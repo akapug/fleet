@@ -1,6 +1,6 @@
 
 /* One screen's frame. The shell's line about the connection steps back, so the page starts higher. */
-.sheet h2:first-child,.sheet h2:first-of-type{margin-top:0}
+.sheet h2:first-child{margin-top:0}
 .sheet p{max-width:none;margin:8px 0}
 .sheet p:first-child{margin-top:0}
 .sheet h3{margin-top:14px}
@@ -20,7 +20,7 @@ details.mf{position:relative;text-align:center}.mf>p{position:absolute;z-index:5
 .verdict.unsure{border-color:var(--warn)}
 .verdict.bad{border-color:var(--bad);color:var(--bad)}
 .verdict.bad a{color:inherit}
-details.verdict{margin:8px 0;font-size:var(--t-base)}
+details.verdict{margin:8px 0;padding-block:0;font-size:var(--t-base)}
 .verdict summary{font-weight:400}
 .verdict ul{margin:6px 0;padding-left:18px;font-size:var(--t-sm);color:var(--mut)}
 /* On a phone a row is one block: its first cell on its own line, the others side by side under it. */

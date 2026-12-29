@@ -554,13 +554,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("chat")).unwrap();
         fs::create_dir_all(root.join("global")).unwrap();
-        let store = ChatStore::new(root.join("chat"), root.join("global"));
+        let mut store = ChatStore::new(root.join("chat"), root.join("global"));
+        store.room_window_min_drop_bytes = 0;
         store.ensure_dirs().unwrap();
-        fs::write(
-            root.join("global/settings.json"),
-            br#"{"chat.room_window_min_drop_bytes": 0}"#,
-        )
-        .unwrap();
         (root, store)
     }
 

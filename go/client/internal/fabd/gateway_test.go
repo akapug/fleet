@@ -87,8 +87,14 @@ func fakeSSH(args []string) int {
 				return 255 // a channel the door's sshd refused on a full master: ssh exits 255 at once and says nothing
 			}
 		} else {
-			os.Remove(path) // a socket no one listens on is taken over, as ssh does
-			if err := os.WriteFile(path, []byte("live "+route), 0o600); err != nil {
+			// A socket no one listens on is taken over, as ssh does. The name appears with its words in it: a peer that
+			// read a half-written one took the master for dead and slept the hour.
+			mine := path + "." + strconv.Itoa(os.Getpid())
+			err := os.WriteFile(mine, []byte("live "+route), 0o600)
+			if err == nil {
+				err = os.Rename(mine, path)
+			}
+			if err != nil {
 				fmt.Fprintln(os.Stderr, "fake ssh:", err)
 				return 255
 			}

@@ -31,7 +31,6 @@ const UNTIL_GRANDFATHERED: &[(&str, &str)] = &[
     ("launch.workspace_enabled", "2026-12-15"),
     ("notary.seats", "2026-12-15"),
     ("project:land.create_target", "2026-12-15"),
-    ("relevance.observe_fires", "2026-12-15"),
     ("seats.front_pilots", "2026-12-31"),
     ("seats.wall_regex", "2026-12-15"),
     ("service:admit.allow_overcommit", "2026-12-15"),

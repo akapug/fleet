@@ -17,6 +17,7 @@ use std::path::Path;
 const FIRE_MAX_AGE_S: f64 = 300.0;
 /// The harness truncates a fire record's `prompt` to this many characters, so a delivered text may OPEN with it.
 const FIRE_PROMPT_CHARS: usize = 200;
+/// The transcript tail read (8 MiB built-in window).
 const TAIL_BYTES: u64 = 8 << 20;
 /// The harness-generated openings of a `/loop` wake's delivered text.
 const LOOP_HEADS: &[&str] = &["# Autonomous loop tick", "# Autonomous loop check"];

@@ -23,7 +23,9 @@ pub const USAGE: &str = "usage: fleet notary status SEAT [--log PATH] [--audit] 
        fleet notary digest SEAT [--log PATH] [--since ISO] [--until ISO] [--embedder URL] [--json] [--unmasked]
 What a seat's agents asked to run, from its proxy or hook-recorded notary log: `status` is one line (entries recorded, the last head fabd's witness kept, and whether the log is unaltered since witnessed, self-signed only or ALTERED at entry N); `digest` sorts a period's calls for a person, the record and the sorter's opinion shown apart, with every password, token and key shown as [masked]; `--unmasked` prints them as the record holds them, and that use is itself recorded in `.state/notary-unmasked.jsonl` (when, whose log, who asked). SEAT's log is the `notary.log` in its proxy config, its hook-recorded `notary/notary.jsonl`, or --log. `status` checks the log against the witness's FIRST and LATEST kept heads: an endpoint check, which does not look at the heads kept between them. `status --audit` is the whole check: it reads every head the witness keeps and verifies the log from its first byte against each one, exits 3 when any page of them did not arrive, and runs outside the resident (fleet notary answers with the line to run), since it takes longer than a resident call may.";
 const DISCLAIMER: &str = "Notary receipt shows the record unaltered, its origin, and what that executor saw; not that the work is right.";
-const MIN_BUDGET: i64 = 1 << 20;
+/// Most bytes of held digest windows and chain checkers the notary reader keeps, one per log.
+const WINDOW_CACHE_MAX_BYTES: u64 = 268_435_456;
+const CHECKER_CACHE_MAX_BYTES: u64 = 536_870_912;
 
 /// How many threads verify a log's new head signatures and witness rows at once; only a cold check has many.
 const CHECK_THREADS: usize = 4;
@@ -131,33 +133,18 @@ pub fn env_lookup(global: Option<&Path>) -> Arc<Lookup> {
 impl Limits {
     /// The limits as `setting` reads them, a key it does not answer at the catalog's default.
     pub fn read(setting: &Lookup, home: &Path) -> Limits {
+        const PREFIX_HASH_BYTES: u64 = 256 * 1024 * 1024;
         let get = |k: &str| setting(k).or_else(|| catalog().default_of(k).cloned());
         let default_of = |k: &str| catalog().default_of(k);
-        let int = |k: &str| {
-            get(k)
-                .and_then(|v| fleetd_store::settings::val::as_i64(&v))
-                .or_else(|| default_of(k).and_then(fleetd_store::settings::val::as_i64))
-                .unwrap_or(0)
-        };
         let text = |k: &str| {
             get(k)
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .or_else(|| default_of(k).and_then(|v| v.as_str().map(str::to_owned)))
                 .unwrap_or_default()
         };
-        let budget = |k: &str| {
-            u64::try_from(int(k))
-                .ok()
-                .filter(|b| *b as i64 >= MIN_BUDGET)
-                .or_else(|| {
-                    default_of(k)
-                        .and_then(fleetd_store::settings::val::as_i64)
-                        .and_then(|n| u64::try_from(n).ok())
-                })
-                .unwrap_or(MIN_BUDGET as u64)
-        };
+        const DEFAULT_PARAM: &str = "128s";
         Limits {
-            param: text("notary.param"),
+            param: DEFAULT_PARAM.to_owned(),
             threads: CHECK_THREADS,
             witness_root: expand(&text("notary.witness_client_root"), home),
             look: std::env::var("NOTARY_DIGEST_LOOK")
@@ -174,9 +161,9 @@ impl Limits {
             save_every: WINDOW_SAVE_EVERY,
             embedder_timeout: EMBEDDER_TIMEOUT,
             tail_bytes: CURSOR_TAIL_BYTES,
-            prefix_budget: int("notary.prefix_hash_bytes").max(1) as u64,
-            window_bytes: budget("notary.window_cache_max_bytes"),
-            checker_bytes: budget("notary.checker_cache_max_bytes"),
+            prefix_budget: PREFIX_HASH_BYTES,
+            window_bytes: WINDOW_CACHE_MAX_BYTES,
+            checker_bytes: CHECKER_CACHE_MAX_BYTES,
         }
     }
 }
@@ -198,25 +185,6 @@ struct Lru<T> {
 impl<T> Lru<T> {
     fn new(limit: u64) -> Lru<T> {
         Lru { items: HashMap::new(), tick: 0, limit }
-    }
-
-    fn total_bytes(&self) -> u64 {
-        let tracked = self.items.values().fold(0u64, |acc, v| acc.saturating_add(v.1));
-        let keys: usize = self.items.keys().map(|k| k.as_os_str().len()).sum();
-        let table = self.items.capacity().saturating_mul(std::mem::size_of::<(PathBuf, (Arc<Mutex<T>>, u64, u64))>() + 1);
-        tracked.saturating_add((keys + table) as u64)
-    }
-
-    fn census(slot: &Mutex<Lru<T>>, owner: &str, source_field: &str, bound_kind: &str) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{peek, Reading};
-        let reading = Reading::new(owner, source_field, bound_kind);
-        match peek(slot) {
-            Ok(cache) => {
-                let r = reading.entries(cache.items.len()).bytes(cache.total_bytes());
-                if cache.limit < u64::MAX { r.bound_bytes(cache.limit) } else { r }
-            }
-            Err(why) => reading.skipped(why),
-        }
     }
 
     fn get(&mut self, key: &Path, make: impl FnOnce() -> T) -> Arc<Mutex<T>> {
@@ -246,6 +214,7 @@ pub struct Notary {
     windows: Mutex<Lru<Window>>,
     checkers: Mutex<Lru<Checker>>,
     witnesses: Witnesses,
+    pub prefix_budget: Option<u64>,
 }
 
 impl Default for Notary {
@@ -254,70 +223,8 @@ impl Default for Notary {
             windows: Mutex::new(Lru::new(256 << 20)),
             checkers: Mutex::new(Lru::new(512 << 20)),
             witnesses: Witnesses::default(),
+            prefix_budget: None,
         }
-    }
-}
-
-impl Notary {
-    pub(crate) fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{peek, Reading};
-        let lru_items = {
-            let reading = Reading::new(
-                "front.notary.lru_items",
-                "notary/mod.rs:Lru::items",
-                "notary.window_cache_max_bytes+checker_cache_max_bytes",
-            );
-            match (peek(&self.windows), peek(&self.checkers)) {
-                (Ok(windows), Ok(checkers)) => {
-                    // Entries across both LRU maps; bytes stay None so front.notary.windows / checkers are not double-counted.
-                    let r = reading.entries(windows.items.len().saturating_add(checkers.items.len()));
-                    if windows.limit < u64::MAX && checkers.limit < u64::MAX {
-                        r.bound_bytes(windows.limit.saturating_add(checkers.limit))
-                    } else {
-                        r
-                    }
-                }
-                (Err(why), _) | (_, Err(why)) => reading.skipped(why),
-            }
-        };
-        let checker_wrows = {
-            let reading = Reading::new(
-                "front.notary.checker_wrows",
-                "notary/chain.rs:Checker::wrows",
-                "notary.checker_cache_max_bytes",
-            );
-            match peek(&self.checkers) {
-                Ok(cache) => {
-                    let mut total = 0usize;
-                    let mut busy = None;
-                    for (slot, _, _) in cache.items.values() {
-                        match peek(slot) {
-                            Ok(checker) => total = total.saturating_add(checker.wrows_len()),
-                            Err(why) => {
-                                busy = Some(why);
-                                break;
-                            }
-                        }
-                    }
-                    // Bytes stay None because Checker::bytes() already counts wrows inside front.notary.checkers.
-                    match busy {
-                        Some(why) => reading.skipped(why),
-                        None => {
-                            let r = reading.entries(total);
-                            if cache.limit < u64::MAX { r.bound_bytes(cache.limit) } else { r }
-                        }
-                    }
-                }
-                Err(why) => reading.skipped(why),
-            }
-        };
-        vec![
-            Lru::census(&self.windows, "front.notary.windows", "notary/mod.rs:Notary::windows", "notary.window_cache_max_bytes"),
-            Lru::census(&self.checkers, "front.notary.checkers", "notary/mod.rs:Notary::checkers", "notary.checker_cache_max_bytes"),
-            lru_items,
-            checker_wrows,
-            self.witnesses.census(),
-        ]
     }
 }
 
@@ -447,7 +354,10 @@ impl Notary {
             return usage();
         }
         let (verb, seat) = (args[0].as_str(), args[1].as_str());
-        let limits = Limits::read(&*home.setting, &home.fleet_home);
+        let mut limits = Limits::read(&*home.setting, &home.fleet_home);
+        if let Some(budget) = self.prefix_budget {
+            limits.prefix_budget = budget.max(1);
+        }
         let log = match log {
             Some(l) => Some(l),
             None => match resolve_seat_log(&home.seats_dir, seat) {
@@ -1083,9 +993,6 @@ impl Duty for NotaryDuty {
         Some(self)
     }
 
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        self.notary.census()
-    }
 }
 
 pub fn cold_main(args: &[String]) -> i32 {
@@ -1214,27 +1121,10 @@ mod hardening_tests {
 
     // danger: release: prevents unnamed notary Window/Checker/Witnesses caches and retained Vec slack from blowing box_fleetd_mb
     #[test]
-    fn notary_duty_census_names_caches_and_window_shrinks_after_retain() {
+    fn a_notary_window_shrinks_after_retain() {
         let base = std::env::temp_dir().join(format!("g5notarymem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let duty = NotaryDuty::new(&base, &base);
-        for want in [
-            "front.notary.windows",
-            "front.notary.checkers",
-            "front.notary.lru_items",
-            "front.notary.checker_wrows",
-            "front.notary.witnesses",
-        ] {
-            let r = crate::census_row::of(want, || Duty::census(&duty));
-            if want != "front.notary.witnesses" {
-                assert!(r.bound_bytes.is_some(), "{want} must declare bound_bytes: {r:?}");
-            }
-            if matches!(want, "front.notary.lru_items" | "front.notary.checker_wrows") {
-                assert!(r.bytes.is_none(), "{want} must not double-count parent cache bytes: {r:?}");
-            }
-        }
-
         // Window that grew to 4096 entries and then slid forward to 8 entries must shrink its Vec capacity.
         let log = base.join("notary.jsonl");
         let mut text = format!("{}\n", serde_json::json!({"k": "g", "seq": 0, "log": "l1", "pk": "00", "t": 10.0}));

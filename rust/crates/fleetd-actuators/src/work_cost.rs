@@ -805,26 +805,6 @@ struct CachedWorkCostLog {
     landed: Vec<f64>,
 }
 
-impl CachedWorkCostLog {
-    fn approx_bytes(&self) -> u64 {
-        let checked_b: usize = self
-            .checked
-            .iter()
-            .map(|c| {
-                std::mem::size_of::<Checked>()
-                    + c.job.capacity()
-                    + c.node.capacity()
-                    + c.red.as_ref().map_or(0, String::capacity)
-            })
-            .sum();
-        let slack_b = self.checked.capacity().saturating_sub(self.checked.len()) * std::mem::size_of::<Checked>();
-        (std::mem::size_of::<Self>()
-            + checked_b
-            + slack_b
-            + self.landed.capacity() * std::mem::size_of::<f64>()) as u64
-    }
-}
-
 #[derive(Default)]
 struct WorkCostLogCache {
     clock: u64,
@@ -847,26 +827,7 @@ impl WorkCostLogCache {
 fn work_cost_log_cache() -> &'static std::sync::Arc<std::sync::Mutex<WorkCostLogCache>> {
     static CACHE: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<WorkCostLogCache>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
-        let inner = std::sync::Arc::new(std::sync::Mutex::new(WorkCostLogCache::default()));
-        let weak = std::sync::Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "actuators.work_cost.land_log",
-                "work_cost.rs:WORK_COST_LOG_CACHE",
-                "WORK_COST_LOG_CACHE_CAP",
-            )
-            .bound(WORK_COST_LOG_CACHE_CAP)
-            .read(&cache, |r, c| {
-                let bytes = c
-                    .entries
-                    .iter()
-                    .map(|(k, (_, v))| k.as_os_str().len() as u64 + v.approx_bytes())
-                    .fold(0u64, u64::saturating_add);
-                r.entries(c.entries.len()).bytes(bytes)
-            })])
-        });
-        inner
+        std::sync::Arc::new(std::sync::Mutex::new(WorkCostLogCache::default()))
     })
 }
 
@@ -1167,7 +1128,7 @@ mod tests {
                     serde_json::to_string(&Entry::new(
                         seq,
                         1_798_000_000_000u64 + seq * 1000,
-                        Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None },
+                        Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None },
                     ))
                     .unwrap()
                 )

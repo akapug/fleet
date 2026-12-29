@@ -2,7 +2,11 @@
 use super::{both_fronts, fmt_g, HistGroup, HistWindow, LayerState, NativeFronts, P99_MIN_SAMPLES};
 
 pub const HOOK_RECENT_WINDOW_S: f64 = 900.0;
+/// Steady calls the last window must hold, across both fronts, before it judges.
+/// Never under 100 - below that a nearest-rank p99 is the window's slowest call.
 pub const HOOK_RECENT_MIN_CALLS: u64 = 100;
+/// Steady hook p99 latency bar in milliseconds (same 1000 ms as the release door's postcheck bar).
+pub const HOOK_P99_MS: f64 = 1000.0;
 
 /// The named bounds the hook bar reads.
 #[derive(Clone, Copy, Debug)]
@@ -18,8 +22,8 @@ impl Default for HookBarSettings {
         Self {
             recent_window_s: HOOK_RECENT_WINDOW_S,
             recent_min_calls: HOOK_RECENT_MIN_CALLS,
-            steady_min_calls: P99_MIN_SAMPLES as u64, // stack.hub.hook_min_calls
-            bar_ms: 1000.0,                           // stack.hub.hook_p99_ms
+            steady_min_calls: P99_MIN_SAMPLES as u64,
+            bar_ms: HOOK_P99_MS,
         }
     }
 }

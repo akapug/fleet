@@ -1,4 +1,4 @@
-//! Posting operations: `post`, `reply`, `dm`, `machine_row` and `standup`.
+//! Posting operations: `post`, `reply`, `dm` and `machine_row`.
 
 use crate::error::{ChatError, Result};
 use crate::store::{
@@ -23,7 +23,7 @@ pub struct PostOptions {
     pub ambient: bool,
     /// What a dispatch row asks (`build` or `review`), carried as the row's top-level `kind` field: reach clocks only a review.
     pub kind: Option<String>,
-    /// He types it in his signed-in console: kept in the record of his words before the row is written, so whoever is woken by
+    /// He types it in his signed-in console, or says it by phone: kept in the record of his words before the row is written, so whoever is woken by
     /// the row finds it proven (`ownerproof::typed_record`).
     pub typed: Option<Typed>,
 }
@@ -383,6 +383,8 @@ pub fn dm(
     row.to = Some(mentions);
     row.origin = opts.origin.clone();
     row.idem_key = opts.idem_key.clone();
+    // A lane row says whose it is, as `fleet chat dm` stamps it: without the field only words that name the agent reach its turn.
+    row.extra.insert("dm".into(), recipient.trim().into());
 
     let row = commit_row(store, &resolved, row, opts)?;
     Ok((resolved, row))
@@ -515,20 +517,6 @@ pub(crate) fn machine_options(subsystem: &str, machine_seed: Option<&[u8; 32]>, 
     })
 }
 
-/// Post a structured standup row into `room`.
-pub fn standup(
-    store: &ChatStore,
-    room: &str,
-    from: &str,
-    done: &str,
-    next: &str,
-    blockers: Option<&str>,
-    opts: &PostOptions,
-) -> Result<ChatRow> {
-    let blocker_line = blockers.unwrap_or("none");
-    let body = format!("[STANDUP] done: {done} | next: {next} | blockers: {blocker_line}");
-    post(store, room, from, &body, opts)
-}
 
 /// Expand an emoji literal or `:shortcode:` into its canonical Unicode emoji string.
 pub fn expand_emoji(code: &str) -> std::result::Result<String, String> {

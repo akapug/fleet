@@ -189,11 +189,7 @@ pub fn prepare(
     }
     let mut selected = selected;
     if !project_pages.is_empty() {
-        let action_ms = settings
-            .setting("seats.project_pages_action_ms")
-            .value()
-            .and_then(Value::as_i64)
-            .unwrap_or(PROJECT_PAGES_ACTION_MS);
+        let action_ms = PROJECT_PAGES_ACTION_MS;
         // The doc says 0 keeps Playwright MCP's own bound, so 0 leaves the flag out rather than handing it 0.
         let mut args: Vec<Value> = vec![
             "-y".into(),
@@ -277,12 +273,27 @@ pub fn prepare(
     publish(&directory, "derivation.json", &derivation)?;
     let path = publish(&directory, "servers.json", &serde_json::json!({"mcpServers": selected}))?;
     let mut projected = start;
+    if !project_pages.is_empty() {
+        allow_pages(&mut projected);
+    }
     if !load {
         projected.argv.push("--strict-mcp-config".to_owned());
     }
     projected.argv.push("--mcp-config".to_owned());
     projected.argv.push(path.to_string_lossy().into_owned());
     Ok(Projected { start: projected, said, config: Some(selected) })
+}
+
+/// The browser's tools as the last rules of fleet's own list, ahead of the mode as [`crate::duty::start_args::claude_args`] writes them.
+fn allow_pages(start: &mut Start) {
+    use crate::duty::start_args::{ALLOW_FLAGS, PERMISSION_FLAG};
+    use fleetd_infra::startmode::{DONT_ASK, PROJECT_PAGES_TOOLS};
+    let Some(at) = start.argv.windows(2).position(|w| w[0] == PERMISSION_FLAG && w[1] == DONT_ASK).filter(|_| start.own_rules) else { return };
+    let list = start.argv[..at].iter().rposition(|w| w == ALLOW_FLAGS[0]);
+    let said = &start.argv[list.unwrap_or(at)..at];
+    let flag = list.is_none().then_some(ALLOW_FLAGS[0]);
+    let more: Vec<String> = flag.into_iter().chain(PROJECT_PAGES_TOOLS.into_iter().filter(|t| !said.iter().any(|w| w == t))).map(str::to_owned).collect();
+    start.argv.splice(at..at, more);
 }
 
 /// One private file of a projection (`publish`: written beside it, then replaced), in a private folder.

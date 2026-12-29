@@ -186,8 +186,17 @@ pub(crate) fn owed_by(
     }
     let key = (global_dir.to_path_buf(), seat.to_string());
     let held = cache().lock().ok().and_then(|g| g.get(&key).cloned());
+    let paid_off = |mut reading: OwedBy| {
+        if reading.count() > 0 {
+            let seats = [seat.to_string()];
+            if let Some(now_read) = fleetd_tasks::waits::for_seats(global_dir, chat_dir, &seats, now).remove(seat).filter(|r| r.faults.is_empty()) {
+                (reading.owed_rows, reading.melds) = chat_waits(&now_read);
+            }
+        }
+        reading
+    };
     match held {
-        Some((at, reading)) if at <= now && now - at < ttl => reading,
+        Some((at, reading)) if at <= now && now - at < ttl => paid_off(reading),
         // A reading older than ten times the cache is not this seat's state any more. It stays away for this prompt; the
         // refresh below leaves the next one.
         Some((at, _)) if now - at > stale_reading_s(ttl) => {
@@ -196,7 +205,7 @@ pub(crate) fn owed_by(
         }
         Some((_, reading)) => {
             spawn_refresh(global_dir, chat_dir, seat, now);
-            reading
+            paid_off(reading)
         }
         None => {
             spawn_refresh(global_dir, chat_dir, seat, now);
@@ -205,13 +214,19 @@ pub(crate) fn owed_by(
     }
 }
 
+/// The rows and the melds that wait on the seat, as words.
+fn chat_waits(reading: &fleetd_tasks::waits::Reading) -> (Vec<String>, Vec<String>) {
+    let of = |kind| reading.waits.iter().filter(|w| w.kind == kind).map(|w| w.what.clone()).collect();
+    (of(fleetd_tasks::waits::Kind::Row), of(fleetd_tasks::waits::Kind::Meld))
+}
+
 pub(crate) fn read_uncached(global_dir: &Path, chat_dir: &Path, seat: &str, now: f64) -> OwedBy {
     let reading = fleetd_tasks::waits::on_seat(global_dir, chat_dir, seat, now);
-    let of = |kind| reading.waits.iter().filter(|w| w.kind == kind).map(|w| w.what.clone()).collect();
+    let (owed_rows, melds) = chat_waits(&reading);
     OwedBy {
-        owed_rows: of(fleetd_tasks::waits::Kind::Row),
+        owed_rows,
         asks: reading.outbound_asks.into_iter().map(|w| w.what).collect(),
-        melds: of(fleetd_tasks::waits::Kind::Meld),
+        melds,
         faults: reading.faults,
     }
 }
@@ -289,7 +304,7 @@ mod tests {
         let (root, global, chat) = estate("g5-owed-withdraw");
         std::fs::write(
             global.join("settings.json"),
-            serde_json::to_vec(&json!({"refocus.owed_cache_s": 60, "chat.owed_ask_after_s": 60})).unwrap(),
+            serde_json::to_vec(&json!({"refocus.owed_cache_s": 60})).unwrap(),
         )
         .unwrap();
         let store = ChatStore::new(&chat, &global);
@@ -326,6 +341,10 @@ mod tests {
         };
         assert_eq!(held.asks.len(), 1, "the fresh reading holds the owed ask: {held:?}");
         assert_eq!(owed_by(&global, &chat, &settings, seat, now + 1.0).asks.len(), 1, "inside the cache the held reading is served");
+
+        // A debt the held reading names is asked again before it is said: acked since, it is not.
+        cache().lock().unwrap().entry(key.clone()).and_modify(|(_, r)| r.owed_rows = vec!["paid since".to_owned()]);
+        assert!(owed_by(&global, &chat, &settings, seat, now + 2.0).owed_rows.is_empty(), "the line says a debt pending no longer lists");
 
         // The sender withdraws it the way `fleet chat pending --withdraw` does.
         let chat_settings = fleetd_chat::settings::Settings::new(&global);

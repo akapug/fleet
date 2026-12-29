@@ -418,22 +418,6 @@ static SEAT_FACTS_CACHE: std::sync::OnceLock<Mutex<Vec<SeatFactsCacheEntry>>> = 
 
 fn seat_facts_cache() -> &'static Mutex<Vec<SeatFactsCacheEntry>> {
     SEAT_FACTS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "planner.usagefold.seat_facts_cache",
-                "usagefold.rs:SEAT_FACTS_CACHE",
-                "SEAT_FACTS_CACHE_CAP",
-            )
-            .bound(SEAT_FACTS_CACHE_CAP);
-            let Some(held) = SEAT_FACTS_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.iter().map(|(_, _, _, sz)| *sz).sum();
-                r.entries(c.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -570,11 +554,13 @@ pub(crate) struct FactsPass {
     watched_link: Option<(PathBuf, LinkMark)>,
 }
 
+const FACTS_PUBLISH_S: u64 = 300;
+
 impl FactsPass {
-    /// The first pass, one `seats.facts_publish_s` after mount, never at start: a restart over unchanged stores reads
+    /// The first pass, one cadence after mount, never at start: a restart over unchanged stores reads
     /// none of them (fleetd-front lifecycle.rs), and the file a running front wrote stays fresh for max_age_s across it.
-    pub(crate) fn first(root: &Path) -> Duration {
-        fleetd_infra::time::safe_duration_secs(Settings::load(root).ok().and_then(|s| s.number("seats.facts_publish_s")).unwrap_or(300.0).clamp(10.0, 900.0))
+    pub(crate) fn first(_root: &Path) -> Duration {
+        Duration::from_secs(FACTS_PUBLISH_S)
     }
 
     fn fleet_home_path(root: &Path) -> Option<PathBuf> {
@@ -641,13 +627,6 @@ impl Body for FactsPass {
 }
 
 impl MinutesFold {
-    /// The minutes kept (by size alone) and the per-file read marks.
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{bytes_of, shallow_tree};
-        fleetd_infra::heap::Reading::new("planner.usage_fold", "usagefold.rs:MinutesFold", "retained minutes")
-            .entries(self.minutes.len() + self.read_at.len())
-            .bytes(shallow_tree(&self.minutes) as u64 + bytes_of(&self.read_at))
-    }
 }
 
 #[cfg(test)]
@@ -819,10 +798,6 @@ mod audit18_fail_open_state_tests {
         ]}}});
         publish_seat_facts(&dir, &board2, now + 60.0, &Settings::from_doc(Map::new()), &|_| None, None);
         assert_eq!(published_ceilings(&dir, now + 65.0).get("seat-00").map(|(l, _)| *l), Some(7));
-        assert!(
-            fleetd_infra::heap::registered().iter().any(|r| r.owner == "planner.usagefold.seat_facts_cache"),
-            "seat-facts cache must register with heap census"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

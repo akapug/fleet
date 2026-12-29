@@ -93,11 +93,6 @@ func ownerVerb(verb string) func(args []string) {
 
 func runOwner(verb string, args []string) {
 	sockPath, keyFile, timeoutMs := "", "", -1 // auto: owner.run's client.op_deadline_ms (30000, floored at the handler deadline)
-	if verb == "fab preread" {
-		// Each configured provider leg has its own timeout. The caller may still
-		// give --timeout, but a whole council is not capped by the queue default.
-		timeoutMs = 0
-	}
 	for len(args) > 1 {
 		switch args[0] {
 		case "--sock":
@@ -121,14 +116,6 @@ parsed:
 		sockPath = sock.Resolve()
 	}
 	fields := map[string]any{"verb": verb, "args": args}
-	if verb == "fab preread" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "fab preread: caller checkout:", err)
-			os.Exit(2)
-		}
-		fields["cwd"] = cwd
-	}
 	if ownerReadsBody(verb, args) {
 		body, ok, err := stdinBody()
 		if err != nil {

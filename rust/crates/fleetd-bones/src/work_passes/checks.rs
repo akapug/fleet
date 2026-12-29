@@ -756,24 +756,33 @@ pub fn serve_waits(waits: &[WaitRow], args: &[String], now: f64, default_min_s: 
     if rows.is_empty() {
         return (vec![format!("waits over {min_age}: none")], 0);
     }
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for w in &rows {
-        *counts.entry(w.class.as_str()).or_insert(0) += 1;
-    }
-    let classes = ["fab-job", "land", "gate", "lane"]
-        .iter()
-        .filter_map(|k| counts.get(k).map(|c| format!("{k} {c}")))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // A row of unknown age is listed, but it is not known to be over the threshold.
+    let tally = |known: bool| {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for w in rows.iter().filter(|w| w.age_s.is_some() == known) {
+            *counts.entry(w.class.as_str()).or_insert(0) += 1;
+        }
+        let classes = ["fab-job", "land", "gate", "lane"]
+            .iter()
+            .filter_map(|k| counts.get(k).map(|c| format!("{k} {c}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (counts.values().sum::<usize>(), classes)
+    };
+    let ((measured, classes), (unread, unread_classes)) = (tally(true), tally(false));
     let longest = rows
         .iter()
         .find_map(|w| w.age_s)
         .map_or_else(|| "UNKNOWN".to_string(), age_m_dh);
+    let mut head = format!("waits over {min_age}: {measured}");
+    if measured > 0 {
+        head.push_str(&format!(" ({classes}); longest {longest}"));
+    }
+    if unread > 0 {
+        head.push_str(&format!("; {unread} more of unknown age ({unread_classes}), listed below"));
+    }
     let mut out = vec![
-        format!(
-            "waits over {min_age}: {} ({classes}); longest {longest}",
-            rows.len()
-        ),
+        head,
         format!("  {:<8} {:<34} {:<8} {}", "class", "seat", "age", "what"),
     ];
     for w in &rows {

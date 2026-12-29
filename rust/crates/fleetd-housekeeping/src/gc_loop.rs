@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub use crate::settings::GCLOOP_ROOM;
 pub const KEPT_PASSES_MAX: usize = 8;
 pub const GCLOOP_STATE_NAME: &str = "gcloop.json";
 pub const GCLOOP_RS_STATE_NAME: &str = "gcloop-rs.json";
@@ -35,12 +36,14 @@ pub const WORKTREE_AUTO_APPLY: &str = "gcloop.worktree_auto_apply";
 /// The disk step's two gates: the classes that move and delete files, and the empty slices, which hold none.
 pub const DISK_AUTO_APPLY: &str = "disk.auto_apply";
 pub const SLICES_AUTO_APPLY: &str = "disk.slices.auto_apply";
-/// Cadence in seconds for rare full-tree trash size audit walks (0 disables periodic audit walks).
-pub const TRASH_SIZE_AUDIT_EVERY_KEY: &str = "trash.size_audit_every_s";
+/// Cadence in seconds for rare full-tree trash size audit walks (7 days).
+const TRASH_SIZE_AUDIT_EVERY_S: i64 = 604_800;
 /// Per-step CPU budget in seconds; exceeding it emits one `[ALARM]` row per pass (0 disables).
 pub const STEP_CPU_BUDGET_KEY: &str = "gcloop.step_cpu_budget_s";
-/// Seconds between cold from-byte-0 ledger-verify proofs while scheduled passes extend the proven seal in memory (0 = always cold).
-pub const LEDGER_FULL_VERIFY_S_KEY: &str = "gcloop.ledger_full_verify_s";
+/// Maximum seconds a gc step whose inputs read unchanged is skipped before it runs anyway (6 h).
+pub const MAX_SKIP_S: f64 = 21_600.0;
+/// Seconds between cold from-byte-0 ledger-verify proofs while scheduled passes extend the proven seal in memory (24 h).
+pub const LEDGER_FULL_VERIFY_S: f64 = 86_400.0;
 pub const NONZERO_ERR_STEPS: [&str; 5] = ["work-gc", "work-reap", "retire-rooms", "worktree-gc", "ledger-verify"];
 
 pub const GC_USAGE: &str = concat!(
@@ -52,7 +55,7 @@ pub const GC_USAGE: &str = concat!(
     "       fleet gc --step disk --apply [--manifest PATH --manifest-sha256 HEX] [--json] [--wait]\n",
     "       fleet gc --step trash-reap --manifest PATH --manifest-sha256 HEX --only LIST [--json]   (deletes nothing)\n",
     "       fleet chat retire-rooms [--apply] [--idle-days N]   (the retire-rooms step)\n",
-    "  The resident runs every step each gcloop.pass_every_s, skipping one whose inputs did not move; bare and --dry\n",
+    "  The resident runs every step once an hour, skipping one whose inputs did not move; bare and --dry\n",
     "  print the retention table's verdicts and touch nothing; --apply runs the retention step now. work-gc is\n",
     "  `fab work gc` in process (work-reap is the same pass); worktree-gc's rooms are work-gc's; trash-reap\n",
     "  permanently deletes trash entries past trash.retention_days, and --early runs its oldest-first alarm path now.\n",
@@ -82,7 +85,7 @@ pub const GC_USAGE: &str = concat!(
     "  to gcloop.wait_s and prints its verdicts if it ends in time; --pass ID reads a pass's result after it ends."
 );
 
-pub const INSTALL_TIMER_MSG: &str = "fleet gc: no timer to install — the resident runs the pass every gcloop.pass_every_s; the standalone fleet-gc.timer is retired";
+pub const INSTALL_TIMER_MSG: &str = "fleet gc: no timer to install — the resident runs the pass once an hour; the standalone fleet-gc.timer is retired";
 pub const IDLE_DAYS_ERR: &str = "fleet chat retire-rooms: --idle-days wants a number of days, at least 1";
 pub const MEMORY_GC_APPLY_REFUSAL: &str = "fleet gc --step memory-gc: memory gc is report-only; archive and index writes are unavailable";
 pub const NOT_MOUNTED: &str = "fleet gc: the resident gc loop is not mounted here (gcloop.enabled is off, or this fleetd has no task fold)";
@@ -147,7 +150,7 @@ pub fn merge_status(state_dir: &Path) -> Map<String, Value> {
     legacy
 }
 
-/// Liveness status of the resident GC loop against `gcloop.max_skip_s`.
+/// Liveness status of the resident GC loop against `MAX_SKIP_S` (6 h).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaleStatus {
     pub stale: bool,
@@ -207,7 +210,7 @@ pub fn read_alarm_state(state_dir: &Path) -> Option<Map<String, Value>> {
     load_alarm_state(state_dir).ok().flatten()
 }
 
-/// Judge whether the resident GC loop is stale past `gcloop.max_skip_s`.
+/// Judge whether the resident GC loop is stale past `max_skip_s` (6 h default).
 /// When `max_skip_s <= 0`, falls back to `2 * max(pass_every_s, 60)` so `max_skip_s = 0`
 /// ("never witness-skip") does not false-alarm on every tick.
 pub fn stale_status(doc: &Map<String, Value>, now: f64, max_skip_s: f64, pass_every_s: f64, started_at: Option<f64>) -> StaleStatus {
@@ -217,13 +220,13 @@ pub fn stale_status(doc: &Map<String, Value>, now: f64, max_skip_s: f64, pass_ev
     if let Some(last) = last_ok_at {
         let age = (now - last).max(0.0);
         let stale = now - last > threshold_s;
-        let reason = stale.then(|| format!("last successful pass {}m ago exceeds gcloop.max_skip_s ({thresh_m}m)", (age / 60.0).floor() as i64));
+        let reason = stale.then(|| format!("last successful pass {}m ago exceeds max skip ({thresh_m}m)", (age / 60.0).floor() as i64));
         return StaleStatus { stale, age_s: Some(age), threshold_s, last_ok_at: Some(last), reason };
     }
     if let Some(started) = started_at {
         let age = (now - started).max(0.0);
         let stale = now - started > threshold_s;
-        let reason = stale.then(|| format!("no successful pass completed in {}m since start (exceeds gcloop.max_skip_s {thresh_m}m)", (age / 60.0).floor() as i64));
+        let reason = stale.then(|| format!("no successful pass completed in {}m since start (exceeds max skip {thresh_m}m)", (age / 60.0).floor() as i64));
         return StaleStatus { stale, age_s: Some(age), threshold_s, last_ok_at: None, reason };
     }
     StaleStatus { stale: false, age_s: None, threshold_s, last_ok_at: None, reason: None }
@@ -236,7 +239,7 @@ pub fn render_status_text(doc: &Map<String, Value>, period: i64, scheduled: &str
     let last_line = match liveness.filter(|l| l.get("stale").and_then(Value::as_bool) == Some(true)) {
         Some(l) => {
             let max_m = (l.get("max_skip_s").and_then(Value::as_f64).unwrap_or(0.0) / 60.0).floor() as i64;
-            format!("  last pass: {last} — STALE (exceeds gcloop.max_skip_s {max_m}m; ALARM)")
+            format!("  last pass: {last} — STALE (exceeds max skip {max_m}m; ALARM)")
         }
         None => format!("  last pass: {last}"),
     };
@@ -304,7 +307,7 @@ pub fn render_status_text(doc: &Map<String, Value>, period: i64, scheduled: &str
     lines
 }
 
-/// Whether a rare full-tree trash size audit walk is due now against `trash.size_audit_every_s`.
+/// Whether a rare full-tree trash size audit walk is due now against the periodic audit cadence.
 /// `every_s <= 0` disables periodic audits; `None` (no prior audit stamp) seeds the stamp on the first pass without
 /// triggering an immediate full walk on startup/deploy.
 pub fn audit_due(last_audit_at: Option<f64>, now: f64, every_s: i64) -> bool {
@@ -595,8 +598,10 @@ impl GcHome {
         (period.max(1.0) - (now - stamp)).max(0.0)
     }
 
+const PASS_EVERY_S: i64 = 3600;
+
     pub fn next_delay(&self, settings: &Settings, now: f64) -> f64 {
-        let period = settings.int("gcloop.pass_every_s").max(1) as f64;
+        let period = Self::PASS_EVERY_S as f64;
         let steps = self.scheduled_steps(settings);
         if steps.is_empty() {
             return period;
@@ -606,13 +611,13 @@ impl GcHome {
     }
 
     pub fn first_delay(&self, settings: &Settings, now: f64) -> f64 {
-        let floor = settings.int("gcloop.first_pass_s").max(1) as f64;
-        floor.max(self.next_delay(settings, now)).max(1.0)
+        const FIRST_PASS_S: f64 = 300.0;
+        FIRST_PASS_S.max(self.next_delay(settings, now)).max(1.0)
     }
 
     /// Scheduled steps currently due (`step_delay == 0.0`).
     pub fn due_steps(&self, settings: &Settings, now: f64) -> Vec<String> {
-        let period = settings.int("gcloop.pass_every_s").max(1) as f64;
+        let period = Self::PASS_EVERY_S as f64;
         let state = merge_status(&self.global.join(".state"));
         self.scheduled_steps(settings)
             .into_iter()
@@ -647,11 +652,11 @@ impl GcHome {
         true
     }
 
-    /// Check whether the resident GC loop is stale past `gcloop.max_skip_s`, paging the owner once per
+    /// Check whether the resident GC loop is stale past `MAX_SKIP_S` (6 h), paging the owner once per
     /// stale episode (persisted in `.state/gcloop-alarm.json`) and clearing on recovery.
     pub fn check_stale_alarm(
         &self,
-        settings: &Settings,
+        _settings: &Settings,
         now: f64,
         started_at: Option<f64>,
         push: Option<&AlarmPush>,
@@ -661,8 +666,8 @@ impl GcHome {
         let stale = stale_status(
             &doc,
             now,
-            settings.int("gcloop.max_skip_s") as f64,
-            settings.int("gcloop.pass_every_s") as f64,
+            MAX_SKIP_S,
+            Self::PASS_EVERY_S as f64,
             started_at,
         );
         if !stale.stale {
@@ -707,14 +712,11 @@ impl GcHome {
                 };
             }
         }
-        let detail = stale.reason.as_deref().unwrap_or("past gcloop.max_skip_s");
+        let detail = stale.reason.as_deref().unwrap_or("past max skip (360m)");
         let body = format!("resident gc loop stale: {detail} — check `fleet gc --status` and `fleet jobs`");
         let paged = push.is_some_and(|p| p(&body, STALE_ALARM_TITLE, STALE_ALARM_KIND, STALE_ALARM_SOURCE, &episode));
-        let room = {
-            let alerts = settings.text("chat.alerts_room");
-            if alerts.trim().is_empty() { settings.text("gcloop.room") } else { alerts }
-        };
-        let posted = self.post.as_ref().is_some_and(|p| p(&room, &format!("[ALARM] {body}")).is_ok());
+        let room = "alerts";
+        let posted = self.post.as_ref().is_some_and(|p| p(room, &format!("[ALARM] {body}")).is_ok());
         let mut rec = Map::new();
         rec.insert("v".into(), json!(1));
         rec.insert("active".into(), json!(true));
@@ -766,12 +768,18 @@ impl GcHome {
 
     /// What one step reads: these settings at `now`, over this owner's estate.
     pub fn ctx<'a>(&self, settings: &'a Settings, now: f64, liveness: &'a LivenessFn, roster: &'a RosterFn) -> Ctx<'a> {
-        Ctx::new(settings, &self.global, &self.chat_dir, &self.fab_global, liveness, roster, now, crate::gc_retain::expand_user("~"))
+        let home = self
+            .fleet_home
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::gc_retain::expand_user("~"));
+        Ctx::new(settings, &self.global, &self.chat_dir, &self.fab_global, liveness, roster, now, home)
     }
 
     fn ledger_verify(&self, settings: &Settings, now: f64, force_full: bool) -> (Vec<String>, Vec<String>) {
         let (mut lines, mut errors) = (Vec::new(), Vec::new());
-        let full_verify_s = settings.int(LEDGER_FULL_VERIFY_S_KEY).max(0) as f64;
+        let full_verify_s = LEDGER_FULL_VERIFY_S;
         match verify_ledger(&self.fab_global.join("tasks.jsonl"), None, &self.proven, now, full_verify_s, force_full) {
             Ok(VerifyMode::Cold) => lines.push("ledger-verify: tasks cold prefix verification passed".to_string()),
             Ok(VerifyMode::Incremental) => lines.push("ledger-verify: tasks incremental prefix verification passed".to_string()),
@@ -1221,14 +1229,14 @@ impl GcHome {
         apply && (explicit || settings.bool(gate))
     }
 
-    fn skip(settings: &Settings, kept: &Map<String, Value>, seen: Option<&str>, now: f64) -> Option<String> {
+    fn skip(_settings: &Settings, kept: &Map<String, Value>, seen: Option<&str>, now: f64) -> Option<String> {
         let is = |key: &str| kept.get(key).and_then(Value::as_bool) == Some(true);
         let at = |key: &str| kept.get(key).and_then(valid_stamp);
         let same = seen.is_some() && kept.get("witness").and_then(Value::as_str) == seen;
         if !same || kept.contains_key("cursor") || !(is("ok") || is("partial")) || at("due").is_some_and(|due| now >= due) {
             return None;
         }
-        let ran = at("ran_at").filter(|ran| now - ran < settings.number("gcloop.max_skip_s"))?;
+        let ran = at("ran_at").filter(|ran| now - ran < MAX_SKIP_S)?;
         let said = fleetd_infra::time::UtcTimestamp::from_unix_parts(ran as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
         Some(format!("inputs unchanged since {said}"))
     }
@@ -1278,7 +1286,7 @@ impl GcHome {
             return steps.iter().map(|s| StepOutcome { skipped: Some(off.clone()), ..StepOutcome::base(s) }).collect();
         }
         state.remove("piece_off");
-        let audit_every = settings.int(TRASH_SIZE_AUDIT_EVERY_KEY);
+        let audit_every = TRASH_SIZE_AUDIT_EVERY_S;
         let mut outcomes = Vec::new();
         for step in steps {
             let step_now = crate::unix_now_f64();
@@ -1423,7 +1431,7 @@ impl GcHome {
 
     /// One FYI row when a step acted, failed, or raised a room-count ALARM; a failed post is noted, never raised. An item's
     /// failure is said once: a step that could not do the same items as its last run says nothing new about them.
-    fn announce(&self, settings: &Settings, outcomes: &[StepOutcome]) -> Option<Value> {
+    fn announce(&self, _settings: &Settings, outcomes: &[StepOutcome]) -> Option<Value> {
         let moved: Vec<&StepOutcome> = outcomes.iter().filter(|o| {
             !o.acts.is_empty() || (o.error.is_some() && !o.failed_again) || !step_alarms(o.extra.get("counts").and_then(Value::as_object)).is_empty()
         }).collect();
@@ -1438,15 +1446,14 @@ impl GcHome {
         }).collect();
         let text = format!("[FYI] gc pass: {} — `fleet gc --status` has each step", parts.join("; "));
         let now = crate::unix_now_f64();
-        Some(match post(&settings.text("gcloop.room"), &text) {
+        Some(match post(GCLOOP_ROOM, &text) {
             Ok(()) => json!({"at": now, "sent": true}),
             Err(e) => json!({"at": now, "sent": false, "why": e}),
         })
     }
 
-    fn alerts_room(settings: &Settings) -> String {
-        let alerts = settings.text("chat.alerts_room");
-        if alerts.trim().is_empty() { settings.text("gcloop.room") } else { alerts }
+    fn alerts_room(_settings: &Settings) -> String {
+        "alerts".to_owned()
     }
 
     fn announce_failing(&self, settings: &Settings, state: &Map<String, Value>, now: f64) {
@@ -1492,14 +1499,14 @@ impl GcHome {
         );
     }
 
-    fn tell_owners(&self, settings: &Settings, state: &Map<String, Value>) {
+    fn tell_owners(&self, _settings: &Settings, state: &Map<String, Value>) {
         let Some(post) = self.post.as_ref() else { return };
         let Some(rec) = state.get("steps").and_then(|s| s.get("work-gc")).and_then(Value::as_object) else { return };
         let rows: Vec<Value> = rec.get("landed").and_then(|l| l.get("rows")).and_then(Value::as_array).cloned().unwrap_or_default();
         let pushed_rows: Vec<Value> = rec.get("pushed").and_then(Value::as_array).cloned().unwrap_or_default();
         let word = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
         let now = crate::unix_now_f64();
-        let room = settings.text("gcloop.room");
+        let room = GCLOOP_ROOM;
         let say = self.say_book();
 
         let landed_standing: BTreeSet<String> = rows.iter().map(|r| word(r, "path")).collect();
@@ -1516,7 +1523,7 @@ impl GcHome {
         let _ = say.say_group(
             "gc.landed",
             landed_items,
-            &room,
+            room,
             |_, due| {
                 let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 for d in due {
@@ -1568,7 +1575,7 @@ impl GcHome {
         let _ = say.say_group(
             "gc.pushed",
             pushed_items,
-            &room,
+            room,
             |_, due| {
                 let labels: Vec<String> = due.iter().filter_map(|d| pushed_labels.get(&d.about).cloned()).collect();
                 (!labels.is_empty()).then(|| format!(
@@ -1587,7 +1594,7 @@ impl GcHome {
         let _ = say.say_group(
             "gc.orphan",
             orphan_items,
-            &room,
+            room,
             |_, due| {
                 let labels: Vec<String> = due.iter().filter_map(|d| orphan_labels.get(&d.about).cloned()).collect();
                 (!labels.is_empty()).then(|| format!(
@@ -1601,7 +1608,7 @@ impl GcHome {
         );
     }
 
-    fn tell_setters(&self, settings: &Settings, state: &Map<String, Value>) {
+    fn tell_setters(&self, _settings: &Settings, state: &Map<String, Value>) {
         let Some(post) = self.post.as_ref() else { return };
         let Some(rec) = state.get("steps").and_then(|s| s.get(crate::settings_lapse::STEP)).and_then(Value::as_object) else { return };
         let rows: Vec<Value> = rec.get("ending").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1618,7 +1625,7 @@ impl GcHome {
         let _ = say.say_group(
             "gc.override-ending",
             items,
-            &settings.text("gcloop.room"),
+            GCLOOP_ROOM,
             |_, due| {
                 let parts: Vec<String> = due
                     .iter()
@@ -2024,13 +2031,12 @@ impl GcCli {
     }
 
     /// One non-blocking resident clock tick (`timer:pass:gc`): evaluates stale-loop liveness against
-    /// `gcloop.max_skip_s` (latching an owner alarm on breach), starts a background scheduled pass for any
+    /// `MAX_SKIP_S` (6 h, latching an owner alarm on breach), starts a background scheduled pass for any
     /// due steps without blocking the bones clock, and returns the next wake delay.
     pub fn tick_resident(&self, now: f64, started_at: f64, push: Option<&AlarmPush>) -> ResidentTick {
         let settings = self.home.settings();
-        let period = settings.int("gcloop.pass_every_s").max(60) as f64;
-        let max_skip = settings.int("gcloop.max_skip_s").max(0) as f64;
-        let watchdog_cap = if max_skip > 0.0 { (max_skip / 2.0).max(1.0) } else { period };
+        let period = GcHome::PASS_EVERY_S as f64;
+        let watchdog_cap = (MAX_SKIP_S / 2.0).max(1.0);
         let poll_s = 300.0_f64.min(period).min(watchdog_cap).max(1.0);
         if !self.home.is_mounted(&settings) || self.home.piece_off().is_some() {
             return ResidentTick { next_wake_s: period, action: TickAction::Disabled };
@@ -2108,8 +2114,8 @@ impl GcCli {
             let state_dir = self.home.global.join(".state");
             let now = crate::unix_now_f64();
             let mut doc = merge_status(&state_dir);
-            let period = settings.int("gcloop.pass_every_s");
-            let stale = stale_status(&doc, now, settings.int("gcloop.max_skip_s") as f64, period as f64, None);
+            let period = GcHome::PASS_EVERY_S;
+            let stale = stale_status(&doc, now, MAX_SKIP_S, period as f64, None);
             let alarm = read_alarm_state(&state_dir);
             let alarm_active = alarm.as_ref().and_then(|a| a.get("active")).and_then(Value::as_bool).unwrap_or(false);
             let alarm_paged = alarm.as_ref().and_then(|a| a.get("paged")).and_then(Value::as_bool).unwrap_or(false);
@@ -2265,7 +2271,8 @@ impl GcCli {
             return CommandOutput { rc: 1, stdout, stderr: said, payload: val };
         }
         let started = met == Admit::Started;
-        let bound = settings.number(if has_wait { "gcloop.wait_s" } else { "gcloop.receipt_wait_s" }).max(0.0);
+        const RECEIPT_WAIT_S: f64 = 5.0;
+        let bound = if has_wait { settings.number("gcloop.wait_s").max(0.0) } else { RECEIPT_WAIT_S };
         if let Some(result) = self.wait(&pass, bound) {
             return format_outcomes(&pass, &result, as_json, !started);
         }
@@ -2570,7 +2577,7 @@ mod tests {
         let state_root = global.join("fleetd-front");
         let chat_dir = state_root.join("chat");
         std::fs::create_dir_all(&chat_dir).unwrap();
-        std::fs::write(global.join("settings.json"), r#"{"gcloop.room":"fleet"}"#).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{}"#).unwrap();
 
         let posted = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let posted_ref = Arc::clone(&posted);

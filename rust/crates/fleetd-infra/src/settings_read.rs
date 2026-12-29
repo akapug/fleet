@@ -126,10 +126,6 @@ pub fn fleet_default_u64(key: &str) -> u64 {
     as_u64_val(&fleet_default(key)).unwrap_or(0)
 }
 
-pub fn fleet_default_usize(key: &str) -> usize {
-    usize::try_from(fleet_default_u64(key)).unwrap_or(usize::MAX)
-}
-
 pub fn fleet_default_f64(key: &str) -> f64 {
     as_f64_val(&fleet_default(key)).unwrap_or(0.0)
 }
@@ -278,18 +274,6 @@ static SETTINGS_FILE_CACHE: OnceLock<Mutex<Vec<CachedSettingsDoc>>> = OnceLock::
 #[cfg(unix)]
 fn settings_file_cache() -> &'static Mutex<Vec<CachedSettingsDoc>> {
     SETTINGS_FILE_CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            let r = crate::heap::Reading::new(
-                "infra.settings.file_cache",
-                "fleetd-infra/src/settings_read.rs:SETTINGS_FILE_CACHE",
-                "stat-keyed settings.json cache for ShippedSettings::load",
-            )
-            .bound(SETTINGS_FILE_CACHE_CAP);
-            let Some(held) = SETTINGS_FILE_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }

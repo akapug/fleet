@@ -314,7 +314,8 @@ fn environ_of(raw: &[u8], keep: impl Fn(&str) -> bool) -> Map<String, Value> {
 }
 
 const PROC_ENVIRON_CACHE_MAX_ENTRIES: usize = 4096;
-const PROC_ENVIRON_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Some 800 callers at 10 KiB each, twice what runs here.
+const PROC_ENVIRON_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const PROC_NANOS_PER_SEC: i128 = 1_000_000_000;
 
@@ -365,30 +366,6 @@ static PROC_ENVIRON_CACHE: OnceLock<Mutex<ProcEnvironCache>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 fn proc_environ_cache() -> &'static Mutex<ProcEnvironCache> {
     PROC_ENVIRON_CACHE.get_or_init(|| Mutex::new(ProcEnvironCache::default()))
-}
-
-/// Live heap census reading for [`ProcEnvironCache::entries`], registered in `heap::register_front`.
-pub(crate) fn proc_environ_cache_reading() -> fleetd_infra::heap::Reading {
-    let r = fleetd_infra::heap::Reading::new(
-        "front.caller.proc_environ",
-        "caller.rs:ProcEnvironCache::entries",
-        "caller.PROC_ENVIRON_CACHE_MAX",
-    )
-    .bound(PROC_ENVIRON_CACHE_MAX_ENTRIES)
-    .bound_bytes(PROC_ENVIRON_CACHE_MAX_BYTES as u64);
-    #[cfg(target_os = "linux")]
-    {
-        let Some(cache) = PROC_ENVIRON_CACHE.get() else {
-            return r.entries(0).bytes(0);
-        };
-        r.read(cache, |r, c| {
-            r.entries(c.entries.len()).bytes(c.total_bytes as u64).estimate()
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        r.entries(0).bytes(0)
-    }
 }
 
 /// own-stamp: /proc/environ: a stamp of its own where the path is not /proc
@@ -865,12 +842,6 @@ mod tests {
             "changed startstack must invalidate cached environ immediately"
         );
 
-        // Cache must report live entries and finite bounds through proc_environ_cache_reading().
-        let entry = crate::census_row::of("front.caller.proc_environ", || vec![proc_environ_cache_reading()]);
-        assert_eq!(entry.source_field, "caller.rs:ProcEnvironCache::entries");
-        assert!(entry.entries >= 1 && entry.bytes.is_some_and(|b| b > 0), "expected live entry: {entry:?}");
-        assert!(entry.bound.is_some() && entry.bound_bytes.is_some(), "cache must report finite bounds: {entry:?}");
-
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -891,7 +862,7 @@ mod tests {
 
         let mut env_bytes = b"FLEET_CHAT_NAME=seat-cap\0HOME=/mock/cap\0".to_vec();
         // ~27 KiB HeapSize per entry (matching live heap_census: 16.75 MB / 621 entries), so 700
-        // entries (~19 MiB) overflow the old 16 MiB cap while leaving ample headroom under 32 MiB
+        // entries (~19 MiB) (6.6 MiB as raw bytes) still fit the cap
         // in a cache of this test's own: the process-wide one also holds what other tests read meanwhile.
         for i in 0..120usize {
             env_bytes.extend_from_slice(format!("ENV_KEY_{i:03}={}\0", "v".repeat(65)).as_bytes());
@@ -959,7 +930,7 @@ mod tests {
         // Insert live caller first (oldest tick = 1).
         let _ = read_proc_dir_through(&cache, &live_dir).expect("cold live");
 
-        // Fill cache past its 32 MiB byte cap with 600 ephemeral callers (~64 KiB each = ~38 MiB) that then exit (dir removed).
+        // Fill cache far past its byte cap with 600 ephemeral callers (~64 KiB each = ~38 MiB) that then exit (dir removed).
         for idx in 1..=600u64 {
             let d = write_synthetic_proc_dir(&base, &format!("dead_{idx}"), 1000 + idx, &cwd, &big_env);
             let _ = read_proc_dir_through(&cache, &d).expect("cold dead");

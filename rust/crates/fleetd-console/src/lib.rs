@@ -9,9 +9,6 @@ mod testwait;
 
 pub mod backing;
 pub mod cache;
-#[cfg(test)]
-#[path = "../../../testsupport/census_row.rs"]
-mod census_row;
 pub mod chat;
 pub(crate) mod chat_image;
 pub mod console_follow;
@@ -68,6 +65,7 @@ pub(crate) mod pages_ops_supply;
 pub mod pages_people_trace;
 pub(crate) mod pages_tail;
 pub(crate) mod projects;
+pub use projects::newest_land_by_repo;
 pub(crate) mod rainbow_compact;
 pub mod registry;
 pub mod render;

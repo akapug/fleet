@@ -4,7 +4,7 @@
 use crate::ownerproof::edged;
 use crate::render::Row;
 use fleetd_infra::fs::{open_no_follow, read_regular};
-use fleetd_infra::heap::{HeapSize, Reading};
+use fleetd_infra::heap::HeapSize;
 use fleetd_infra::ownerwords::{Span, WordIndex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,7 +39,6 @@ fn rstr_or<'a>(m: &'a Row, k: &str, d: &'a str) -> &'a str {
 
 trait IncrementalFold: Clone + Default + Send + Sync + 'static {
     fn fold_bytes(&mut self, bytes: &[u8]);
-    fn approx_bytes(&self) -> u64;
 }
 
 #[derive(Clone, Default)]
@@ -79,23 +78,6 @@ impl IncrementalFold for DirectiveActs {
             }
         }
     }
-
-    fn approx_bytes(&self) -> u64 {
-        let sessions: u64 = self.sessions.iter().map(|(k, v)| (k.capacity() + v.capacity() + 64) as u64).sum();
-        let closed: u64 = self.closed.iter().map(|s| (s.capacity() + 32) as u64).sum();
-        let relays: u64 = self.relays.keys().map(|k| (k.capacity() + 256) as u64).sum();
-        192u64.saturating_add(sessions).saturating_add(closed).saturating_add(relays)
-    }
-}
-
-fn hash_table_bytes<K, V>(map: &HashMap<K, V>) -> usize {
-    let cap = map.capacity();
-    if cap == 0 {
-        return 0;
-    }
-    let scaled = usize::try_from((cap as u128).saturating_mul(8) / 7).unwrap_or(usize::MAX);
-    let buckets = scaled.checked_next_power_of_two().unwrap_or(usize::MAX);
-    buckets.saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -182,28 +164,6 @@ impl IncrementalFold for OwnerRecordIndex {
                 self.by_id.insert(id.into(), SeatSessionSlots::One(pair));
             }
         }
-    }
-
-    fn approx_bytes(&self) -> u64 {
-        let seats_bytes = self.seats.capacity() * std::mem::size_of::<Box<str>>()
-            + self.seats.iter().map(|s| s.len()).sum::<usize>()
-            + hash_table_bytes(&self.seat_ids)
-            + self.seat_ids.keys().map(|k| k.len()).sum::<usize>();
-        let sessions_bytes = self.sessions.capacity() * std::mem::size_of::<Box<str>>()
-            + self.sessions.iter().map(|s| s.len()).sum::<usize>()
-            + hash_table_bytes(&self.session_ids)
-            + self.session_ids.keys().map(|k| k.len()).sum::<usize>();
-        let slot_fixed =
-            std::mem::size_of::<Box<str>>() + std::mem::size_of::<SeatSessionSlots>() + 16;
-        let mut total = 64u64;
-        for (k, v) in &self.by_id {
-            let extra = match v {
-                SeatSessionSlots::One(_) => 0,
-                SeatSessionSlots::Many(slice) => slice.len() * std::mem::size_of::<(u32, u32)>(),
-            };
-            total = total.saturating_add((k.len() + slot_fixed + extra) as u64);
-        }
-        total.saturating_add((seats_bytes + sessions_bytes) as u64)
     }
 }
 
@@ -362,7 +322,8 @@ impl IncrementalFold for OwnerPrompts {
         for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
             let Some(row) = crate::ownerrelay::OwnerRow::of(&obj) else { continue };
-            let low = lower_in_place(&fold(&strip_pasted(&row.text)));
+            let mut low = lower_in_place(&fold(&strip_pasted(&row.text)));
+            low.shrink_to_fit();
             rows.push(Arc::new(OwnerPrompt { at: crate::ownerproof::stamp_s(&row.at), low, row }));
         }
         if rows.is_empty() {
@@ -374,10 +335,6 @@ impl IncrementalFold for OwnerPrompts {
             rows.splice(0..0, last.rows.iter().cloned());
         }
         self.parts.push(Arc::new(Part::of(first, rows)));
-    }
-
-    fn approx_bytes(&self) -> u64 {
-        self.parts.iter().map(|p| p.bytes).sum()
     }
 }
 
@@ -409,10 +366,6 @@ impl IncrementalFold for Withdrawn {
             }
         }
     }
-
-    fn approx_bytes(&self) -> u64 {
-        self.ids.heap_bytes() as u64
-    }
 }
 
 struct Entry<T> {
@@ -421,7 +374,6 @@ struct Entry<T> {
     tail_probe: Vec<u8>,
     base: Arc<T>,
     effective: Arc<T>,
-    approx_bytes: u64,
 }
 
 type CacheSlot<T> = OnceLock<Mutex<Vec<(PathBuf, Entry<T>)>>>;
@@ -535,12 +487,6 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
                     (prev_end, prev_probe)
                 };
                 if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && stamp_of(&m) == after_stamp) {
-                    let payload = if Arc::ptr_eq(&base, &effective) {
-                        base.approx_bytes()
-                    } else {
-                        base.approx_bytes().saturating_add(effective.approx_bytes())
-                    };
-                    let approx = (path.as_os_str().len() as u64 + 192).saturating_add(payload);
                     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
                     lru_put(
                         &mut held,
@@ -551,7 +497,6 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
                             tail_probe: new_probe,
                             base,
                             effective: Arc::clone(&effective),
-                            approx_bytes: approx,
                         },
                     );
                 }
@@ -599,12 +544,6 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
         if post.file_type().is_file() && stamp_of(&post) == stamp {
             let keep = PROBE_BYTES.min(end);
             let tail_probe = bytes[end - keep..end].to_vec();
-            let payload = if Arc::ptr_eq(&base, &effective) {
-                base.approx_bytes()
-            } else {
-                base.approx_bytes().saturating_add(effective.approx_bytes())
-            };
-            let approx = (path.as_os_str().len() as u64 + 192).saturating_add(payload);
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             lru_put(
                 &mut held,
@@ -615,7 +554,6 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
                     tail_probe,
                     base,
                     effective: Arc::clone(&effective),
-                    approx_bytes: approx,
                 },
             );
         }
@@ -655,26 +593,6 @@ pub fn withdrawn(record: &Path) -> Result<impl Fn(&str) -> bool, String> {
                 || id.get(..cited).is_some_and(|p| hex8(p) && held.ids.contains(p))
         }),
     }
-}
-
-fn reading<T>(slot: &CacheSlot<T>, name: &'static str, place: &'static str, bound: &'static str) -> Reading {
-    let base = Reading::new(name, place, bound).bound(CACHE_CAP);
-    match slot.get() {
-        Some(m) => base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
-        None => base.entries(0).bytes(0),
-    }
-}
-
-pub(crate) fn census() -> Vec<Reading> {
-    vec![
-        reading(&DIRECTIVE_ACTS_CACHE, "chat.ackop.directive_acts", "ackop_cache.rs:DIRECTIVE_ACTS_CACHE", "CACHE_CAP (32) incremental directive sidecar caches"),
-        reading(&OWNER_INDEX_CACHE, "chat.ackop.owner_record_index", "ackop_cache.rs:OWNER_INDEX_CACHE", "CACHE_CAP (32) incremental owner-words prefix indexes"),
-        reading(&OWNER_PROMPTS_CACHE, "chat.ownerproof.prompts", "ackop_cache.rs:OWNER_PROMPTS_CACHE", "CACHE_CAP (32) incremental owner-words prompts"),
-        reading(&WITHDRAWN_CACHE, "chat.ownerproof.withdrawn", "ackop_cache.rs:WITHDRAWN_CACHE", "CACHE_CAP (32) incremental withdrawal sidecars"),
-    ]
 }
 
 #[cfg(test)]
@@ -867,19 +785,13 @@ mod tests {
             BTreeSet::new()
         );
 
-        // Verify base and effective share the same Arc (zero 2x duplication) and footprint is compact.
-        let (shared_arc, approx_bytes) = {
+        // Verify base and effective share the same Arc (zero 2x duplication).
+        let shared_arc = {
             let held = OWNER_INDEX_CACHE.get().expect("cache init").lock().unwrap();
             let (_, entry) = held.iter().find(|(p, _)| p == &record).expect("record cached");
-            (Arc::ptr_eq(&entry.base, &entry.effective), entry.approx_bytes)
+            Arc::ptr_eq(&entry.base, &entry.effective)
         };
         assert!(shared_arc, "newline-terminated file must share base and effective Arc");
-        // Previously ~371 B/row (~742 KB for 2000 rows); now << 100 B/row (~130 KB).
-        let bytes_per_row = approx_bytes / 2001;
-        assert!(
-            bytes_per_row < 100,
-            "expected compact owner_record_index < 100 B/row (was ~371 B/row), got {bytes_per_row} B/row ({approx_bytes} B)"
-        );
 
         // Unterminated trailing partial line overlays cleanly without corrupting base.
         {

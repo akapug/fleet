@@ -2,7 +2,7 @@
 //! and HTML weight/budget enforcement (`page_weight` / `over_budget`).
 
 use crate::backing::PageData;
-use crate::registry::{ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES, LAND_VETO_ROUTES, MODEL_ROUTES};
+use crate::registry::{ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES, LAND_VETO_ROUTES};
 use crate::settings::{ConsoleSettings, PageBudgets};
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
@@ -863,7 +863,6 @@ impl PageCache {
     }
 
     fn invalidate_for_route(&self, path: &str) {
-        if MODEL_ROUTES.contains(&path) { self.forget(&["models", "models-life"]); }
         if EXPERT_ROUTES.contains(&path) { self.forget(&["experts"]); }
         if ACTUATOR_ROUTES.contains(&path) { self.forget(&["actuators", "actuators-state", "actuators-digest", "deps-switches", "health", "health:ops_readings"]); }
         if CHAT_ROUTES.contains(&path) { self.forget_all_of("chat"); }
@@ -878,6 +877,7 @@ impl PageCache {
             "/api/owner/capacity/set" | "/api/owner/accounts" | "/api/owner/homes" | "/api/owner/burn/declare" | "/api/owner/codex-reset" =>
                 &["capacity", "quota", "home"],
             "/api/owner/projects/state" | "/api/owner/projects/team" => &["projects", "team", "home"],
+            "/api/owner/ship/mode" => &["projects", "home"],
             "/api/owner/prune" => &["sessions"],
             "/api/owner/task/comment" | "/api/owner/force-move" => &["work", "home"],
             "/api/owner/node" => &["nodes", "capacity", "home"],
@@ -1436,39 +1436,19 @@ fn second_largest(warm: &[f64]) -> Option<f64> {
 pub(crate) use fleetd_infra::time::now_epoch as now_unix_s;
 
 impl PageCache {
-    /// The page memo and the encoded JSON payloads, bounded by their own byte budgets (measured by the cache itself).
-    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{peek, Reading};
-        // The cache keeps its own byte counts: a census sweeps idle entries (dropping freed payloads outside the
-        // lock) and reads the totals without walking any payload. A fill holding the lock is not waited on.
-        let (counts, pruned) = match peek(&self.state) {
-            Ok(mut st) => {
-                let pruned = self.prune_idle_locked(&mut st, Instant::now());
-                (Ok((st.memo.len(), st.memo_bytes, st.json.len(), st.json_bytes)), pruned)
-            }
-            Err(why) => (Err(why), Pruned::default()),
-        };
+    /// Drops what no page has asked for past its idle time. A fill holding the lock is not waited on; the freed payloads
+    /// are dropped outside it.
+    pub fn sweep_idle(&self) {
+        let pruned = fleetd_infra::heap::free(&self.state).map(|mut st| self.prune_idle_locked(&mut st, Instant::now()));
         drop(pruned);
-        let (memo_entries, memo_bytes, json_entries, json_bytes) = match counts {
-            Ok(vals) => vals,
-            Err(why) => {
-                return vec![
-                    Reading::new("console.page_cache.memo", "cache.rs:CacheState::memo", "console memo_max_bytes").skipped(why),
-                    Reading::new("console.page_cache.json", "cache.rs:CacheState::json", "console json_cache_max_bytes").skipped(why),
-                ]
-            }
-        };
-        vec![
-            fleetd_infra::heap::Reading::new("console.page_cache.memo", "cache.rs:CacheState::memo", "console memo_max_bytes")
-                .entries(memo_entries)
-                .bytes(memo_bytes as u64)
-                .bound(self.max_entries)
-                .bound_bytes(self.max_memo_bytes as u64),
-            fleetd_infra::heap::Reading::new("console.page_cache.json", "cache.rs:CacheState::json", "console json_cache_max_bytes")
-                .entries(json_entries)
-                .bytes(json_bytes as u64)
-                .bound_bytes(self.max_json_bytes as u64),
-        ]
+    }
+
+    /// What is held after a sweep: the memo's entries and bytes, then the JSON payloads'.
+    #[cfg(test)]
+    fn held_for_test(&self) -> [usize; 4] {
+        self.sweep_idle();
+        let st = lock(&self.state);
+        [st.memo.len(), st.memo_bytes, st.json.len(), st.json_bytes]
     }
 }
 
@@ -1554,28 +1534,27 @@ impl<T: Clone + Send + 'static> Kept<T> {
 }
 
 #[cfg(test)]
-mod heap_census_tests {
+mod held_bytes_tests {
     use super::*;
 
-    /// The tooth for the heap census on a real cache: its reported bytes grow with each payload held, stop at the bound
+    /// The cache's own byte count grows with each payload held, stops at the bound
     /// as the oldest are evicted, and drop to zero once the payloads are gone.
     #[test]
     fn the_json_cache_reads_bytes_that_grow_with_entries_and_drop_after_eviction() {
         let settings = ConsoleSettings { json_cache_max_bytes: 64 * 1024, ..ConsoleSettings::default() };
         let cache = PageCache::from_settings(&settings);
-        let json = |c: &PageCache| c.census().into_iter().find(|r| r.owner == "console.page_cache.json").expect("json reading");
-        assert_eq!((json(&cache).entries, json(&cache).bytes), (0, Some(0)));
+        let json = |c: &PageCache| c.held_for_test()[2..].to_vec();
+        assert_eq!(json(&cache), [0, 0]);
         for n in 0..4 {
             cache.put_json(&format!("page-{n}"), false, 1, 200, vec![b'x'; 10_000]);
         }
-        assert_eq!((json(&cache).entries, json(&cache).bytes), (4, Some(40_000)));
+        assert_eq!(json(&cache), [4, 40_000]);
         for n in 4..10 {
             cache.put_json(&format!("page-{n}"), false, 1, 200, vec![b'x'; 10_000]);
         }
-        let bounded = json(&cache);
-        assert_eq!((bounded.entries, bounded.bytes, bounded.bound_bytes), (6, Some(60_000), Some(64 * 1024)));
+        assert_eq!(json(&cache), [6, 60_000]);
         cache.forget(&[]);
-        assert_eq!((json(&cache).entries, json(&cache).bytes), (0, Some(0)));
+        assert_eq!(json(&cache), [0, 0]);
     }
 
     /// A press on an agent, an account or a project is followed by a read of its own page, which must not be the old one.
@@ -1585,6 +1564,7 @@ mod heap_census_tests {
             ("/api/owner/seat", "seats", "projects"), ("/api/owner/seat/rename", "seats", "projects"), ("/api/owner/accounts", "capacity", "seats"),
             ("/api/owner/projects/team", "projects", "seats"), ("/api/owner/prune", "sessions", "seats"),
             ("/api/owner/task/comment", "work", "seats"),
+            ("/api/owner/ship/mode", "projects", "seats"),
         ] {
             let cache = Arc::new(PageCache::from_settings(&ConsoleSettings::default()));
             for key in [page, other] { cache.put(key.to_owned(), page_v(1)); }
@@ -1615,10 +1595,7 @@ mod heap_census_tests {
             ColdLookup::Fresh(data, gen) => (data.facts["v"].as_u64(), gen),
             _ => panic!("follower must join active cold flight and receive Fresh"),
         });
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while cache.cold_flight_waiters("seats") == 0 && Instant::now() < deadline {
-            thread::yield_now();
-        }
+        crate::testwait::until("a waiter joins the flight", || cache.cold_flight_waiters("seats") > 0);
         assert_eq!(cache.cold_flight_waiters("seats"), 1);
         let gen = guard.commit(page_v(1));
         assert!(gen > 0);
@@ -1637,10 +1614,7 @@ mod heap_census_tests {
             }
             _ => panic!("superseded waiter must become new post-write leader"),
         });
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while cache.cold_flight_waiters("seats") == 0 && Instant::now() < deadline {
-            thread::yield_now();
-        }
+        crate::testwait::until("a waiter joins the flight", || cache.cold_flight_waiters("seats") > 0);
         cache.forget(&["seats"]);
         assert_eq!(post_write_reader.join().unwrap(), 2);
         // Old pre-write leader committing later must NOT overwrite post-write data.
@@ -1665,10 +1639,7 @@ mod heap_census_tests {
             ColdLookup::Lead(g) => g.commit(page_v(3)),
             _ => panic!("waiter must retry and lead after dropped leader"),
         });
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while cache.cold_flight_waiters("seats") == 0 && Instant::now() < deadline {
-            thread::yield_now();
-        }
+        crate::testwait::until("a waiter joins the flight", || cache.cold_flight_waiters("seats") > 0);
         drop(dropped_guard);
         assert!(retry_reader.join().unwrap() > 0);
         let (held, _) = cache.get("seats", 30.0).expect("retry entry committed");
@@ -1713,13 +1684,6 @@ mod heap_census_tests {
             "fixture must demonstrate >3x Value-tree inflation (json={json_text_len}, tree={tree_bytes})"
         );
 
-        let memo_reading = |c: &PageCache| {
-            c.census()
-                .into_iter()
-                .find(|r| r.owner == "console.page_cache.memo")
-                .expect("memo reading")
-        };
-
         // Budget sized for 2 parsed trees (NOT 5): if sized by JSON text length, all 5 fit easily.
         let budget_two = tree_bytes * 2 + 4096;
         let cache = PageCache::from_settings(&ConsoleSettings {
@@ -1727,8 +1691,7 @@ mod heap_census_tests {
             ..ConsoleSettings::default()
         });
         cache.put("p0".into(), make_page());
-        let one = memo_reading(&cache);
-        let single_bytes = one.bytes.expect("memo bytes") as usize;
+        let single_bytes = cache.held_for_test()[1];
         assert!(
             single_bytes >= tree_bytes,
             "single cached PageData must account for parsed Value-tree heap (>= {tree_bytes} B), not JSON text length ({json_text_len} B); got {single_bytes} B"
@@ -1737,16 +1700,10 @@ mod heap_census_tests {
         for i in 1..5 {
             cache.put(format!("p{i}"), make_page());
         }
-        let after = memo_reading(&cache);
+        let [entries, bytes, ..] = cache.held_for_test();
         assert!(
-            after.entries <= 2,
-            "budget for 2 parsed trees ({budget_two} B) must evict past 2 entries; held {} entries ({:?} B)",
-            after.entries,
-            after.bytes
-        );
-        assert!(
-            after.bytes.unwrap_or(u64::MAX) <= budget_two as u64,
-            "accounted memo bytes must not exceed budget: {after:?}"
+            entries <= 2 && bytes <= budget_two,
+            "budget for 2 parsed trees ({budget_two} B) must evict past 2 entries; held {entries} entries ({bytes} B)"
         );
 
         // Budget larger than 4x JSON text length, yet smaller than 1 parsed tree: must not retain oversized tree.
@@ -1757,9 +1714,9 @@ mod heap_census_tests {
             ..ConsoleSettings::default()
         });
         tight.put("oversized".into(), make_page());
-        let tight_memo = memo_reading(&tight);
+        let tight_memo = tight.held_for_test();
         assert_eq!(
-            tight_memo.entries, 0,
+            tight_memo[0], 0,
             "entry whose parsed Value tree ({tree_bytes} B) exceeds budget ({tiny_budget} B) must not stay cached: {tight_memo:?}"
         );
     }
@@ -1770,9 +1727,7 @@ mod heap_census_tests {
             memo_max_bytes: 1_048_576,
             ..ConsoleSettings::default()
         });
-        let memo_bytes = |c: &PageCache| {
-            crate::census_row::of("console.page_cache.memo", || c.census()).bytes.unwrap_or(0)
-        };
+        let memo_bytes = |c: &PageCache| c.held_for_test()[1];
         let make = |text: &str| PageData {
             state: "ok".into(),
             sources: Vec::new(),
@@ -1881,8 +1836,6 @@ mod heap_census_tests {
             let mut copy = PageData::clone(h);
             if crate::signed::hide(&mut copy) { (Held::from(copy), true) } else { (h.clone(), false) }
         };
-        let memo_row = |c: &PageCache| crate::census_row::of("console.page_cache.memo", || c.census());
-        let json_row = |c: &PageCache| crate::census_row::of("console.page_cache.json", || c.census());
 
         let cache = PageCache::from_settings(&ConsoleSettings {
             memo_hidden_idle_s: 1.0,
@@ -1902,22 +1855,22 @@ mod heap_census_tests {
         cache.put_json("trace", false, g_trace, 200, vec![b't'; 16_384]);
         cache.put_json("whispers", false, g_whispers, 200, vec![b'w'; 8_192]);
         let inflight = lock(&cache.state).claim("sessions").expect("claim");
-        let b0 = memo_row(&cache).bytes.unwrap();
-        assert_eq!((memo_row(&cache).entries, json_row(&cache).bytes), (6, Some(24_576)));
+        let [entries, b0, _, json] = cache.held_for_test();
+        assert_eq!((entries, json), (6, 24_576));
 
         // Past memo_hidden_idle_s: idle hidden clones drop while primary data stays SWR-warm.
         let d_hidden = std::time::Duration::from_secs(2);
         for k in ["trace", "seats"] { cache.backdate_for_test(k, d_hidden); }
-        let m1 = memo_row(&cache);
+        let [entries, b1, ..] = cache.held_for_test();
         assert!(!cache.has_hidden("trace") && !cache.has_hidden("seats") && cache.has_hidden("whispers"));
-        assert_eq!(m1.entries, 6);
-        assert!(m1.bytes.unwrap() < b0);
+        assert_eq!(entries, 6);
+        assert!(b1 < b0);
 
         // Past memo_idle_s: idle non-core `trace` + its JSON evict; active, inflight, and core stay.
         let d_idle = std::time::Duration::from_secs(4);
         for k in ["trace", "seats", "home", "landed", "sessions"] { cache.backdate_for_test(k, d_idle); }
-        let m2 = memo_row(&cache);
-        assert_eq!((m2.entries, json_row(&cache).bytes), (5, Some(8_192)));
+        let [entries, _, _, json] = cache.held_for_test();
+        assert_eq!((entries, json), (5, 8_192));
         assert!(cache.get("trace", 3600.0).is_none());
         for k in ["whispers", "seats", "home", "landed", "sessions"] {
             assert!(cache.get(k, 3600.0).is_some(), "{k} must stay warm");
@@ -1930,7 +1883,7 @@ mod heap_census_tests {
         let (h, _) = off.get("trace", 60.0).unwrap();
         let _ = off.hidden_for("trace", g, &h, hide);
         off.backdate_for_test("trace", d_idle);
-        assert_eq!(memo_row(&off).entries, 1);
+        assert_eq!(off.held_for_test()[0], 1);
         assert!(off.has_hidden("trace"));
     }
 }

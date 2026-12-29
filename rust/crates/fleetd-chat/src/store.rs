@@ -659,6 +659,12 @@ pub struct ChatStore {
     /// store a call did not bind.
     own_call: Option<String>,
     gate: Option<PostGate>,
+    pub rotation_retry_bytes: u64,
+    pub room_window_min_drop_bytes: u64,
+    pub boundary_rotate_rooms: usize,
+    pub session_fence_retry_s: f64,
+    pub room_window_s: f64,
+    pub dup_send_window_s: f64,
 }
 
 /// Asked right before a row of a store that carries it is written; shut, nothing is. A call holds one ([`ChatStore::with_gate`]).
@@ -699,8 +705,27 @@ pub fn ensure_dir_following_dangling_link(dir: &Path) -> std::io::Result<()> {
 }
 
 impl ChatStore {
+    const DEFAULT_ROTATION_RETRY_BYTES: u64 = 65_536;
+    const DEFAULT_ROOM_WINDOW_MIN_DROP_BYTES: u64 = 262_144;
+    const DEFAULT_BOUNDARY_ROTATE_ROOMS: usize = 16;
+    const DEFAULT_SESSION_FENCE_RETRY_S: f64 = 0.5;
+    const DEFAULT_ROOM_WINDOW_S: f64 = 604_800.0;
+    const DEFAULT_DUP_SEND_WINDOW_S: f64 = 30.0;
+
     pub fn new(chat_dir: impl Into<PathBuf>, global_dir: impl Into<PathBuf>) -> Self {
-        Self { chat_dir: chat_dir.into(), global_dir: global_dir.into(), settings_root: None, own_call: None, gate: None }
+        Self {
+            chat_dir: chat_dir.into(),
+            global_dir: global_dir.into(),
+            settings_root: None,
+            own_call: None,
+            gate: None,
+            rotation_retry_bytes: Self::DEFAULT_ROTATION_RETRY_BYTES,
+            room_window_min_drop_bytes: Self::DEFAULT_ROOM_WINDOW_MIN_DROP_BYTES,
+            boundary_rotate_rooms: Self::DEFAULT_BOUNDARY_ROTATE_ROOMS,
+            session_fence_retry_s: Self::DEFAULT_SESSION_FENCE_RETRY_S,
+            room_window_s: Self::DEFAULT_ROOM_WINDOW_S,
+            dup_send_window_s: Self::DEFAULT_DUP_SEND_WINDOW_S,
+        }
     }
 
     /// Override the directory `settings.json` is read from when the front's state root (`global_dir`)
@@ -761,9 +786,6 @@ impl ChatStore {
         self.state_path(ACK_FAMILY, &format!("{}.jsonl", slug(room)))
     }
 
-    pub fn cursor_path(&self, room: &str, seat: &str) -> PathBuf {
-        crate::cursor::cursor_path(self, room, seat, None, false)
-    }
 
     pub fn redaction_ledger_path(&self, room: &str) -> PathBuf {
         self.state_path(REDACTED_FAMILY, &format!("{}.jsonl", slug(room)))
@@ -886,7 +908,7 @@ impl ChatStore {
         let mut seen = BTreeSet::new();
         for _hop in 0..ROOM_SCAN_CAP {
             if !target.starts_with(DM_PREFIX) {
-                return Ok(target);
+                return Ok(crate::roomname::key(&self.settings(), &target));
             }
             if !seen.insert(target.clone()) {
                 return Err(ChatError::RedirectLoop(target));
@@ -2325,25 +2347,10 @@ const KEYRING_CACHE_MAX: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct KeyStamp(u64, u64, u64, i64, i64, i64, i64);
 
-fleetd_infra::heap_opaque!(KeyStamp);
 
 type KeyringFiles = BTreeMap<(u8, String), (KeyStamp, Option<String>)>;
 type RingCache = std::sync::Mutex<crate::statkey::Lru<PathBuf, (KeyringFiles, BTreeMap<String, String>)>>;
 static KEYRING_CACHE: std::sync::OnceLock<RingCache> = std::sync::OnceLock::new();
-
-/// The cached keyrings held per keys directory.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = KEYRING_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![fleetd_infra::heap::Reading::new(
-        "chat.store.keyring_cache",
-        "store.rs:KEYRING_CACHE",
-        "KEYRING_CACHE_MAX",
-    )
-    .bound(KEYRING_CACHE_MAX)
-    .read(cache, |r, held| r.of(held.len(), held))]
-}
 
 fn read_key_pkh(path: &Path) -> Option<String> {
     // fail-open-allow: unreadable or malformed key file is skipped rather than poisoning the whole keyring

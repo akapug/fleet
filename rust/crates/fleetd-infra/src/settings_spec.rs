@@ -582,56 +582,6 @@ pub mod repeat_ask {
         scope: SpecScope::Host,
     };
 
-    pub const N: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_n",
-        product: Product::Fleet,
-        kind: SpecKind::int(2, 1, 100),
-        cadence: ReadCadence::Live,
-        doc: "Unanswered bad-news rows of one (program, kind, subject) streak that earn its one [ACT]: at this count the streak's ids are checked against the answers seen so far (an answered streak resets instead of asking), else the owner is asked once and the streak latches asked until a clear marker, an answer or chat.repeat_ask_window_s ends it.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
-    pub const WINDOW_S: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_window_s",
-        product: Product::Fleet,
-        kind: SpecKind::int(604_800, 60, 31_536_000),
-        cadence: ReadCadence::Live,
-        doc: "Seconds a (program, kind, subject) streak may span: a bad row further than this past the streak's last one starts a new episode (count 1, never asked), so last week's outage is not this week's. A row older than this when the pass reaches it never counts at all, however it got there. Also the age past which an unanswered streak's ids stop being kept for the answered check.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
-    pub const FRESH_S: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_fresh_s",
-        product: Product::Fleet,
-        kind: SpecKind::int(21_600, 0, 604_800),
-        cadence: ReadCadence::Live,
-        doc: "Seconds a streak's newest bad row may be old for its [ACT] to post: live rows fold seconds after they land, so an older trigger means a backlog replay or news that has had its chance — the streak keeps counting but nothing pages until a fresh row arrives. 0 lifts the gate. Added after the 12-25 replay asked seats about 1-6-day-old rows.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
-    pub const REARM_S: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_rearm_s",
-        product: Product::Fleet,
-        kind: SpecKind::int(86_400, 0, 31_536_000),
-        cadence: ReadCadence::Live,
-        doc: "Seconds after an [ACT] before a clear marker or an answer re-arms its streak: a clear inside this window resets the count but keeps the ask latched, so one episode pages once however often the program re-posts; past it the next repeat asks again. 0 re-arms at once.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
-    pub const SKIP: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_skip",
-        product: Product::Fleet,
-        kind: SpecKind::words(&["voice-front"]),
-        cadence: ReadCadence::Live,
-        doc: "Sender names the repeat-ask clock never counts (lowercase match): voice-front relays the owner's own voice, whose repeated bad news is the owner's to repeat. Programs, roster seats, owner names and addressed rows are already out by construction.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
     pub const SHADOW: SettingSpec = SettingSpec {
         key: "chat.repeat_ask_shadow",
         product: Product::Fleet,
@@ -642,17 +592,7 @@ pub mod repeat_ask {
         scope: SpecScope::Host,
     };
 
-    pub const COOLDOWN_S: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_cooldown_s",
-        product: Product::Fleet,
-        kind: SpecKind::int(86_400, 0, 31_536_000),
-        cadence: ReadCadence::Live,
-        doc: "Seconds one program may not page the same keeper again: a streak that earns its [ACT] inside this span of the program's last ask to that keeper latches asked without posting or recording — the keeper was already told, and a program whose subjects keep churning cannot page it all window. 0 lifts the bound.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
-    pub const ALL: &[&SettingSpec] = &[&ENABLED, &N, &WINDOW_S, &FRESH_S, &REARM_S, &SKIP, &SHADOW, &COOLDOWN_S];
+    pub const ALL: &[&SettingSpec] = &[&ENABLED, &SHADOW];
 }
 
 #[path = "settings_spec_planner.rs"]
@@ -710,19 +650,6 @@ mod fleet_uncatalogued {
         kind: SpecKind::int(0, 0, 86_400),
         cadence: ReadCadence::Live,
         doc: "Extra slack in seconds added on top of two proxywatch or proxy-drift periods before a record reads stale.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
-
-    const STACK_HUB_RESIDENT_GROWTH_BOUNDED: SettingSpec = SettingSpec {
-        key: "stack.hub.resident_growth_bounded",
-        product: Product::Fleet,
-        kind: SpecKind::Words {
-            default: &["fleetd.queue_pull._READ.__self__.git_watch._roles=work.git_watch_max"],
-            empty_ok: true,
-        },
-        cadence: ReadCadence::Live,
-        doc: "Bounded resident cache holder=cap_setting pairs exempted from hub resident memory-growth alerts while filling up to their configured cap.",
         was: &[],
         scope: SpecScope::Host,
     };
@@ -833,7 +760,6 @@ mod fleet_uncatalogued {
         &MODULES_PRESETS,
         &PROXYWATCH_PASS_PERIOD_S,
         &PROXYWATCH_STALE_SLACK_S,
-        &STACK_HUB_RESIDENT_GROWTH_BOUNDED,
         &STORE_FILE_MODE,
         &STORE_RESOLVE_PROMPT_CAP,
         &TASKS_FAB_HOME,

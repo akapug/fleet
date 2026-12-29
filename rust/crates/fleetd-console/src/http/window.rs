@@ -162,10 +162,10 @@ impl Console {
         let door = self.door();
         chat.bind_calls(Arc::new(move |id: &str| door.as_ref().map_or_else(|| PostGate::new(|| false), |door| door.call_gate(id))));
         let (chat, line) = (Arc::downgrade(chat), Arc::clone(&self.calls));
-        self.windows.on_call_over(move || {
+        self.windows.on_call_over(move |window| {
             line.ring();
             if let Some(chat) = chat.upgrade() {
-                chat.call_over();
+                chat.call_over(window);
             }
         });
     }
@@ -197,7 +197,7 @@ impl Console {
                     let (status, body) = chat.call_dm(&fields, &active.id);
                     HttpResponse::json(status, body)
                 }
-                Ok(Value::Object(fields)) => self.answer_voice(path, &fields),
+                Ok(Value::Object(fields)) => self.answer_voice(path, &fields, Some(&active.id)),
                 Ok(_) => return HttpResponse::json(400, json!({"error":"Expected a JSON object."})),
             },
         };
@@ -280,9 +280,14 @@ impl Console {
                     let ended = self.windows.call(time).and_then(|w| w.map_or(Ok(Value::Null), |w| self.windows.end(&w.id, time)));
                     result(ended.and_then(|_| self.calls_state(d, addr, time)))
                 }
+                // The call that is up ends; the window stands. The line's own thread ends it, so the answer may still name it.
+                Some("call-end") => {
+                    self.calls.end();
+                    result(self.calls_state(d, addr, time))
+                }
                 _ => return denied(),
             };
-            if matches!(action, Some("call-on" | "call-off")) {
+            if matches!(action, Some("call-on" | "call-off" | "call-end")) {
                 response = self.with_write_receipt(path, response, &format!("{} · calls", d.binding));
             } else if !matches!(action, Some("list" | "call")) {
                 let label = format!(

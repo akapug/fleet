@@ -51,7 +51,6 @@ pub struct Caps {
 /// not a read that holds the board.
 pub const CAPS: Caps = Caps { sequence: 500, twin_window: 10_000, cherry: 500 };
 
-
 #[derive(Clone, Debug)]
 pub struct Verdict {
     pub state: &'static str,
@@ -91,8 +90,8 @@ pub fn record_word(doc: &LandDoc, tip: &str, project: Option<&str>) -> RecordWor
     }
     match doc.rows.get(tip) {
         // A row of another project does not answer this checkout (fleet-demoxb-codex's counterexample): UNKNOWN, never git.
-        Some(row) if project.is_some_and(|want| row.get("project").and_then(serde_json::Value::as_str).is_some_and(|have| have != want)) => RecordWord::Unknown,
-        Some(row) if project.is_none() && row.get("project").and_then(serde_json::Value::as_str).is_some_and(|have| !have.is_empty()) => RecordWord::Unknown,
+        Some(row) if project.is_some_and(|want| *row.project != *want) => RecordWord::Unknown,
+        Some(row) if project.is_none() && !row.project.is_empty() => RecordWord::Unknown,
         Some(_) if doc.out.contains(tip) => RecordWord::Unlanded,
         Some(_) => RecordWord::Landed,
         None if doc.out.contains(tip) => RecordWord::Unlanded,
@@ -162,7 +161,7 @@ type Declared = (Option<String>, Option<String>, Option<String>);
 pub struct Repo<'a> {
     pub kept: &'a mut Kept,
     pub git: &'a Git,
-    /// `work.trunk_index_timeout_s`: the trunk's message walk.
+    /// Timeout for the trunk's message walk (120s).
     pub walk_git: &'a Git,
     pub root: PathBuf,
     pub common: PathBuf,
@@ -183,15 +182,6 @@ struct Messages {
     reverts: HashMap<String, Vec<String>>,
 }
 
-impl Messages {
-    fn approx_bytes(&self) -> usize {
-        let map_bytes = |m: &HashMap<String, Vec<String>>| -> usize {
-            m.iter().map(|(k, v)| k.len() + v.iter().map(|s| s.len() + 24).sum::<usize>() + 48).sum()
-        };
-        self.trunk_sha.len() + map_bytes(&self.lands) + map_bytes(&self.reverts)
-    }
-}
-
 const TRUNK_MESSAGES_CAP: usize = 16;
 
 struct CachedTrunkMessages {
@@ -204,24 +194,6 @@ static TRUNK_MESSAGES_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTrunkMessages
 
 fn trunk_messages_cache() -> &'static Mutex<HashMap<PathBuf, CachedTrunkMessages>> {
     TRUNK_MESSAGES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.vcs.trunk_messages",
-                "vcs.rs:TRUNK_MESSAGES_CACHE",
-                "incremental trunk land/revert message index per repository",
-            )
-            .bound(TRUNK_MESSAGES_CAP);
-            let Some(held) = TRUNK_MESSAGES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, map| {
-                let bytes: usize = map.iter().map(|(k, v)| {
-                    k.as_os_str().len() + v.ground.len() + v.messages.approx_bytes() + 128
-                }).sum();
-                r.entries(map.len()).bytes(bytes as u64)
-            })])
-        });
         Mutex::new(HashMap::new())
     })
 }
@@ -809,16 +781,25 @@ impl<'a> Repo<'a> {
         if paths.is_empty() {
             return Err("the paths the range touches could not be read".into());
         }
-        let literal: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
-        let mut args: Vec<&str> = vec!["rev-list", "--no-merges", "--full-history"];
+        let mut args: Vec<&str> = vec!["log", "--no-merges", "--no-renames", "--root", "--no-show-signature", "--ignore-submodules=none", "--name-only", "-z", "--format=%x01%H"];
         args.extend(window.iter().map(String::as_str));
-        args.push("--");
-        args.extend(literal.iter().map(String::as_str));
-        let listed = self.text(&args);
-        let listed: Option<Vec<String>> = listed.ok().then(|| listed.out.split_whitespace().map(str::to_owned).collect());
-        let Some(listed) = listed.filter(|l: &Vec<String>| l.iter().all(|c| full_sha(c))) else {
+        let walked = self.git.call(&self.root, &args, How { read: true, raw: true, ..How::default() });
+        if !walked.ok() {
+            self.unread = true;
             return Err("the trunk window could not be listed".into());
-        };
+        }
+        let (mut commit, mut listed) = ("", BTreeSet::new());
+        for name in walked.out.split('\0').map(|n| n.trim_start_matches('\n')) {
+            if let Some(sha) = name.strip_prefix('\x01') {
+                commit = sha;
+            } else if paths.contains(name) {
+                listed.insert(commit.to_owned());
+            }
+        }
+        let listed: Vec<String> = listed.into_iter().collect();
+        if !listed.iter().all(|c| full_sha(c)) {
+            return Err("the trunk window could not be listed".into());
+        }
         if listed.len() > self.caps.twin_window {
             return Err(format!("the trunk window holds {} commits touching the range's paths, over the {} this question is bounded to", listed.len(), self.caps.twin_window));
         }
@@ -1865,7 +1846,10 @@ mod hardening_w2_tests {
         let board = Board::new("record", 2);
         let trunk = board.git(&["rev-parse", "main"]);
         let tip0 = board.git(&["rev-parse", "lane/l0"]);
-        let row = serde_json::json!({"project": "toy", "lane": "lane/l0", "seat": "t", "commit": trunk, "at": "1970-01-01T00:00:00Z"});
+        let row_of = |project: &str| crate::workgc::LandRow {
+            project: project.into(), lane: "lane/l0".into(), seat: "t".into(), commit: trunk.as_str().into(), at: "1970-01-01T00:00:00Z".into(), ..Default::default()
+        };
+        let row = row_of("toy");
         let mut kept = Board::kept();
         // Landed: the record holds the tip, and git's ancestry agrees (main merged the lane).
         let mut doc = LandDoc::default();
@@ -1893,12 +1877,12 @@ mod hardening_w2_tests {
         assert_eq!(said["l0"].0, LANE_UNKNOWN, "an unreadable record reads UNKNOWN, never git's guess: {said:?}");
         // A row of another project does not answer this checkout: UNKNOWN (project A took T out, B landed the same T).
         let mut other = LandDoc::default();
-        other.rows.insert(tip0.clone(), serde_json::json!({"project": "other", "lane": "lane/l0", "seat": "t", "commit": trunk, "at": "1970-01-01T00:00:00Z"}));
+        other.rows.insert(tip0.clone(), row_of("other"));
         let (said, _) = board.judge(&mut kept, &other, Some("toy"), true, None);
         assert_eq!(said["l0"].0, LANE_UNKNOWN, "a row of another project reads UNKNOWN: {said:?}");
         // The same tip taken out by A and landed by B, asked for A: the row names B, so A gets UNKNOWN, not git's.
         let mut taken = LandDoc::default();
-        taken.rows.insert(tip0.clone(), serde_json::json!({"project": "other", "lane": "lane/l0", "seat": "t", "commit": trunk, "at": "1970-01-01T00:00:00Z"}));
+        taken.rows.insert(tip0.clone(), row_of("other"));
         taken.out.insert(tip0.clone());
         let (said, _) = board.judge(&mut kept, &taken, Some("toy"), true, None);
         assert_eq!(said["l0"].0, LANE_UNKNOWN, "a tip taken out by A and landed by B reads UNKNOWN for A: {said:?}");

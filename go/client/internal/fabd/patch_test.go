@@ -176,16 +176,15 @@ func TestReadPatchUnreadableRefusesAndDashReadsStdin(t *testing.T) {
 	}
 }
 
-func TestPatchConflictNamesControlAndPushQualificationOnlyBesidePatch(t *testing.T) {
+func TestPatchConflictNamesPushQualificationOnlyBesidePatch(t *testing.T) {
 	for _, c := range []struct {
 		words []string
 		want  string
 	}{
-		{[]string{"--patch", "-", "--control", "main"}, "--control"},
 		{[]string{"--push-qualification-json={}", "--patch=p"}, "--push-qualification-json"},
-		{[]string{"--control", "main"}, ""},
-		{[]string{"--patch", "p", "--", "--control"}, ""},
-		{[]string{"--", "--patch", "p", "--control"}, ""},
+		{[]string{"--state", "receipts"}, ""},
+		{[]string{"--patch", "p", "--", "--push-qualification-json"}, ""},
+		{[]string{"--", "--patch", "p", "--push-qualification-json"}, ""},
 	} {
 		if got := PatchConflict(c.words); got != c.want {
 			t.Fatalf("PatchConflict(%q) = %q, want %q", c.words, got, c.want)

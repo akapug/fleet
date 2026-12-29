@@ -300,7 +300,7 @@ impl BurnCfg {
             baseline_capacity_weight: num("claudepace.baseline_capacity_weight")?,
             account_classes: setting_strings(settings, "capacity_pool.account_classes")
                 .ok_or("setting capacity_pool.account_classes does not read")?,
-            wall_min_hours: num("capacity_pool.wall_min_hours")?,
+            wall_min_hours: crate::publisher::WALL_MIN_HOURS as f64,
             republish_lag_s,
             walled_until_max_s: WALLED_UNTIL_MAX_S,
             change_dwell_s: 1200.0,

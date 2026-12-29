@@ -3,10 +3,12 @@
 //! Main itself stays the truth about what is on main. A part that swaps the head and dies before it appends finds, at its
 //! next start, a commit on main that the log does not name, and appends it then.
 
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Digest, Fault, Landed, LineCounts, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
+use crate::kinds::{held_once, Once, Answer, Because, Change, ChangeId, Check, Digest, Fault, Landed, LineCounts, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
+use crate::unread::Said;
 use fleetd_infra::fs::LockGuard;
 use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -15,7 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +28,7 @@ pub enum Event {
     Asked(Change),
     Landed(Landed),
     /// A seat of another family than the author's has read exactly this commit.
-    Read { tip: Oid, by: String, family: String },
+    Read { tip: Oid, by: String, family: String, #[serde(default, skip_serializing_if = "Option::is_none")] said: Option<Said>, #[serde(default, skip_serializing_if = "Option::is_none")] why: Option<String> },
     /// After the landing: a reader has this change of main to itself until then. A change here is its last commit on main,
     /// however it came there.
     Reading { change: Oid, by: String, family: String, until_ms: u64 },
@@ -88,6 +90,10 @@ pub enum Event {
         /// With a round of tests that has ended, and only then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended: Option<Ended>,
+        /// The ended round's counts as numbers, where `did` is its word; absent on beats written before
+        /// the field was, whose words [`crate::behind::tally`] still reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tally: Option<Tally>,
     },
     /// Not written any more. This test was red on `commit` once: asked again there it passed twice.
     Shaky { test: TestId, commit: Oid },
@@ -183,6 +189,28 @@ pub struct Ended {
     pub answered: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub head: Oid,
+    pub passed: u64,
+    pub carried: u64,
+    pub failed: u64,
+    pub unanswered: u64,
+    pub due: u64,
+    pub late: u64,
+    pub red: u64,
+    pub skipped: u64,
+    pub unread: u64,
+}
+
+impl Tally {
+    /// Whether the round left nothing out: every test it asked answered, nothing due, late, skipped or
+    /// left unread, and no red. The word `fleet land heads --whole-green` reads of a head's last round.
+    pub fn whole(&self) -> bool {
+        self.due == 0 && self.late == 0 && self.unanswered == 0 && self.red == 0 && self.skipped == 0 && self.unread == 0
+    }
+}
+
 /// Main's heads less the changes in doubt, as engines up to 7 made them for a live release that never followed one. Read, so that
 /// their logs open, and written by nobody.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,8 +275,22 @@ pub enum Ending {
 /// One row. It is held once and whoever reads the log shares it: a clone is a pointer, so what a log takes in memory does not
 /// grow with its readers. Its fields are [Stamped]'s.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "Stamped")]
 pub struct Entry(Arc<Stamped>);
+
+/// Three folds of a log and their checkpoints keep every landing, each from a read of its own: a landing is held once.
+impl From<Stamped> for Entry {
+    fn from(row: Stamped) -> Self {
+        static LANDED: Once<Stamped> = LazyLock::new(Default::default);
+        Self(if matches!(row.event, Event::Landed(_)) { held_once(&LANDED, row) } else { Arc::new(row) })
+    }
+}
+
+impl std::hash::Hash for Stamped {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.seq, self.at_ms).hash(state);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamped {
@@ -259,7 +301,7 @@ pub struct Stamped {
 
 impl Entry {
     pub fn new(seq: u64, at_ms: u64, event: Event) -> Self {
-        Self(Arc::new(Stamped { seq, at_ms, event }))
+        Stamped { seq, at_ms, event }.into()
     }
 }
 
@@ -284,8 +326,69 @@ impl fmt::Debug for Entry {
 }
 
 /// Shared handle to a [`Landed`] inside a log [`Entry`]. Cloning bumps the `Arc` count and allocates nothing.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LandedRef(Entry);
+
+thread_local! {
+    /// The landings the checkpoint in hand on this thread has named so far, by their row's number ([`landings_once`]).
+    static NAMED: RefCell<Option<HashMap<u64, Entry>>> = const { RefCell::new(None) };
+}
+
+/// Runs `io`, the write or the read of one checkpoint: three folds in it keep every landing, so the first holder
+/// writes the row and each later one its number.
+pub(crate) fn landings_once<T>(io: impl FnOnce() -> T) -> T {
+    struct Ends;
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            NAMED.with(|n| n.borrow_mut().take());
+        }
+    }
+    NAMED.with(|n| *n.borrow_mut() = Some(HashMap::new()));
+    let _ends = Ends;
+    io()
+}
+
+impl serde::Serialize for LandedRef {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let named = NAMED.with(|n| {
+            n.borrow_mut().as_mut().is_some_and(|rows| match rows.get(&self.0.seq) {
+                Some(row) => Arc::ptr_eq(&row.0, &self.0 .0),
+                None => {
+                    rows.insert(self.0.seq, self.0.clone());
+                    false
+                }
+            })
+        });
+        if named { s.serialize_u64(self.0.seq) } else { self.0.serialize(s) }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LandedRef {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Row;
+        impl<'de> serde::de::Visitor<'de> for Row {
+            type Value = LandedRef;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a landing's row, or the number of one named before")
+            }
+            fn visit_u64<E: serde::de::Error>(self, seq: u64) -> Result<LandedRef, E> {
+                let row = NAMED.with(|n| n.borrow().as_ref().and_then(|rows| rows.get(&seq).cloned()));
+                row.map(LandedRef).ok_or_else(|| E::custom(format!("landing {seq} was not named before")))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<LandedRef, A::Error> {
+                let row = Entry::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let row = LandedRef::from_entry(&row).ok_or_else(|| serde::de::Error::custom("a row that is no landing"))?;
+                NAMED.with(|n| {
+                    if let Some(rows) = n.borrow_mut().as_mut() {
+                        rows.entry(row.0.seq).or_insert_with(|| row.0.clone());
+                    }
+                });
+                Ok(row)
+            }
+        }
+        d.deserialize_any(Row)
+    }
+}
 
 impl LandedRef {
     pub fn from_entry(entry: &Entry) -> Option<Self> {
@@ -514,12 +617,6 @@ impl Catalog {
                 self.digests[idx as usize] = None;
             }
         }
-    }
-
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (self.tests.capacity() * std::mem::size_of::<TestId>()
-            + self.index.capacity() * std::mem::size_of::<(TestId, u32)>()
-            + self.digests.capacity() * std::mem::size_of::<Option<Digest>>()) as u64
     }
 
     fn encode_ref(&self, test: &TestId) -> TestRef {
@@ -1096,20 +1193,13 @@ impl FileCursor {
         Self { stamp, read_to: 0, head_probe: Vec::new(), tail_probe: Vec::new() }
     }
 
-    fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64 + self.head_probe.capacity() as u64 + self.tail_probe.capacity() as u64
-    }
 }
 
-struct CacheSlot<V> {
-    state: Mutex<Option<(FileCursor, V)>>,
-    bytes: std::sync::atomic::AtomicU64,
-}
+type CacheSlot<V> = Mutex<Option<(FileCursor, V)>>;
 
 /// Bounded LRU cache keyed by file path for fail-closed incremental log readers.
 pub(crate) struct IncrementalCache<S> {
     inner: std::sync::Arc<Mutex<BoundedMap<S>>>,
-    value_bytes: fn(&S) -> u64,
 }
 
 struct BoundedMap<V> {
@@ -1129,7 +1219,7 @@ impl<V> BoundedMap<V> {
             *t = now;
             return std::sync::Arc::clone(slot);
         }
-        let slot = std::sync::Arc::new(CacheSlot { state: Mutex::new(None), bytes: std::sync::atomic::AtomicU64::new(0) });
+        let slot = std::sync::Arc::new(Mutex::new(None));
         self.entries.insert(path.to_path_buf(), (now, std::sync::Arc::clone(&slot)));
         while self.entries.len() > self.cap {
             let Some(oldest) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
@@ -1142,28 +1232,10 @@ impl<V> BoundedMap<V> {
 }
 
 impl<S: Default + Send + 'static> IncrementalCache<S> {
-    pub(crate) fn new(
-        cap: usize,
-        owner: &'static str,
-        field: &'static str,
-        bound_kind: &'static str,
-        value_bytes: fn(&S) -> u64,
-    ) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         let inner = std::sync::Arc::new(Mutex::new(BoundedMap::<S>::new(cap)));
-        let weak = std::sync::Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            if let Ok(mut held) = cache.try_lock() {
-                held.entries.retain(|_, (t, _)| t.elapsed() < fleetd_infra::filecache::IDLE);
-            }
-            Some(vec![fleetd_infra::heap::Reading::new(owner, field, bound_kind).bound(cap).read(&cache, |r, c| {
-                let bytes = c.entries.iter()
-                    .map(|(k, (_, slot))| k.as_os_str().len() as u64 + slot.bytes.load(std::sync::atomic::Ordering::Relaxed))
-                    .fold(0u64, u64::saturating_add);
-                r.entries(c.entries.len()).bytes(bytes)
-            })])
-        });
-        Self { inner, value_bytes }
+        fleetd_infra::heap::sweep_shared(&inner, |held| held.entries.retain(|_, (t, _)| t.elapsed() < fleetd_infra::filecache::IDLE));
+        Self { inner }
     }
 
     pub(crate) fn entries_len(&self) -> usize {
@@ -1181,10 +1253,9 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
     ) -> Result<R, Fault> {
         let fault = |e: std::io::Error| Fault(format!("{}: {e}", path.display()));
         let slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner).slot(path);
-        let mut guard = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let clear = |guard: &mut Option<(FileCursor, S)>| {
             *guard = None;
-            slot.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
         };
         let mut file = match File::open(path) { // fail-open-allow: the error goes out with the path
             Ok(f) => f,
@@ -1215,7 +1286,6 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
             }
             _ => (FileCursor::new(stamp), S::default()),
         };
-        slot.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
         scan_delta(&mut file, &mut cur.read_to, &mut state)?;
         if let Ok(meta) = file.metadata() {
             let post = FileStamp::of(&meta);
@@ -1227,7 +1297,6 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
         cur.head_probe = head;
         cur.tail_probe = tail;
         let out = render(&state);
-        slot.bytes.store(cur.approx_bytes().saturating_add((self.value_bytes)(&state)), std::sync::atomic::Ordering::Relaxed);
         *guard = Some((cur, state));
         Ok(out)
     }
@@ -1270,12 +1339,26 @@ pub(crate) fn ser_pairs<K: serde::Serialize, V: serde::Serialize, S: serde::Seri
     serde::Serialize::serialize(&map.iter().collect::<Vec<_>>(), s)
 }
 
-/// [`ser_pairs`] for a `HashMap`.
-pub(crate) fn ser_pairs_hash<K: serde::Serialize, V: serde::Serialize, S: serde::Serializer>(
+/// [`ser_pairs`] for a `HashMap`. Pairs are written key-ordered: a `HashMap`'s own order is the hash seed's, so
+/// an unsorted write would put a different byte stream in every checkpoint (and in [`fold_code`]'s sample) for
+/// the same state.
+pub(crate) fn ser_pairs_hash<K: serde::Serialize + Ord, V: serde::Serialize, S: serde::Serializer>(
     map: &std::collections::HashMap<K, V>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(&map.iter().collect::<Vec<_>>(), s)
+    let mut pairs: Vec<(&K, &V)> = map.iter().collect();
+    pairs.sort_by_key(|pair| pair.0);
+    serde::Serialize::serialize(&pairs, s)
+}
+
+/// A `HashSet` written in order, as [`ser_pairs`] writes a map: a checkpoint payload that names the same
+/// members must name them the same way every process, since a `HashSet`'s own order is the hash seed's. The
+/// read side is the derived `HashSet` one: a sequence is a sequence whether sorted or not.
+pub(crate) fn ser_set<T: serde::Serialize + Ord, S: serde::Serializer>(
+    set: &std::collections::HashSet<T>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&set.iter().collect::<std::collections::BTreeSet<_>>(), s)
 }
 
 /// [`ser_pairs`]'s read side, into a `BTreeMap`.
@@ -1326,15 +1409,45 @@ pub(crate) fn scan_ckpt_payload<H: serde::Serialize, R: serde::Serialize>(head: 
     Ok(payload)
 }
 
-/// `path`'s scan checkpoint when its cursor still names this file — same device and inode, no shorter than the
-/// offset it folded to — as (offset, payload). The caller proves the prefix with the probes its payload head
-/// carries; anything else is no checkpoint and the scan reads the file whole, never a wrong state.
-pub(crate) fn scan_ckpt(path: &Path, file: &mut File) -> Option<(u64, Vec<u8>)> {
-    scan_ckpt_at(&scan_checkpoint(path), path, file)
+/// The digest of the program that folds the landing log's scan checkpoints: the whole text of each file the folds are written in, and what they make of [`crate::heads::sample_fold`]'s rows.
+fn fold_code() -> &'static str {
+    static CODE: LazyLock<String> = LazyLock::new(|| {
+        fleetd_infra::crypto::digest_of_each([
+            include_str!("heads.rs"),
+            include_str!("log.rs"),
+            include_str!("kinds.rs"),
+            include_str!("lands.rs"),
+            include_str!("watch.rs"),
+            include_str!("bad.rs"),
+            include_str!("clocks.rs"),
+            include_str!("speed.rs"),
+            include_str!("lints.rs"),
+            include_str!("answered.rs"),
+            include_str!("joined.rs"),
+            include_str!("readers.rs"),
+            include_str!("behind.rs"),
+            &crate::heads::sample_fold(),
+        ])
+    });
+    &CODE
 }
 
-pub(crate) fn scan_ckpt_at(ckpt: &Path, path: &Path, file: &mut File) -> Option<(u64, Vec<u8>)> {
-    let cp = fleetd_infra::checkpoint::load(ckpt).ok()?;
+/// What a checkpoint of `fold` says wrote it: the fold, and the digest of the fold's own code ([`fold_code`]). Another program with the
+/// same fold code folds the same, so a release that changes nothing here goes on from where the one before it stood; one that
+/// changes any of it refuses the checkpoint by its header and reads the log whole.
+pub(crate) fn fold_stamp(fold: &str) -> String {
+    format!("fleetd-land::{fold} {}", fold_code())
+}
+
+/// `path`'s scan checkpoint when `stamp` wrote it and its cursor still names this file — same device and inode, no shorter
+/// than the offset it folded to — as (offset, payload). The caller proves the prefix with the probes its payload head
+/// carries; anything else is no checkpoint and the scan reads the file whole, never a wrong state.
+pub(crate) fn scan_ckpt(path: &Path, file: &mut File, stamp: &str) -> Option<(u64, Vec<u8>)> {
+    scan_ckpt_at(&scan_checkpoint(path), path, file, stamp)
+}
+
+pub(crate) fn scan_ckpt_at(ckpt: &Path, path: &Path, file: &mut File, stamp: &str) -> Option<(u64, Vec<u8>)> {
+    let cp = fleetd_infra::checkpoint::load_stamped(ckpt, stamp).ok()?;
     let cursor = cp.cursors.iter().find(|c| c.path == path.to_string_lossy().as_ref())?;
     let stamp = FileStamp::of(&file.metadata().ok()?);
     let ident = scan_ident(&stamp);
@@ -1501,7 +1614,7 @@ fn entries(path: &Path, mut from: Box<dyn BufRead + '_>, strange: &mut dyn FnMut
             if let Event::Listed { reads, gone, .. } = &e.event {
                 catalog.observe_listed(reads, gone);
             }
-            if let Some(said) = if let Event::Through { change, commit } = &e.event { asked_through(&rows, change, commit) } else { None } {
+            if let Some(said) = if let Event::Through { change, commit } = &e.event { through_as_asked(rows.as_slice(), change, commit) } else { None } {
                 e.event = said;
             }
         }
@@ -1693,10 +1806,27 @@ pub(crate) fn say(kinds: &Strange) -> Option<String> {
     (n > 0).then(|| format!("{n} {} of a newer engine not understood: {names}", if n == 1 { "row" } else { "rows" }))
 }
 
-/// What an `Event::Through` after these rows says, as it is written now. The first row of a commit names whose landing it is.
-fn asked_through(rows: &[Entry], change: &ChangeId, commit: &Oid) -> Option<Event> {
-    let asked = rows.iter().rev().find_map(|e| if let Event::Asked(c) = &e.event { (c.id == *change).then_some(c) } else { None })?;
-    let by = rows.iter().find_map(|e| if let Event::Landed(l) = &e.event { (l.place.commit == *commit).then_some(&l.change) } else { None })?;
+/// The two facts a legacy `Event::Through` is rewritten by: the last `Asked` of the change it names, and the change the first `Landed` of its commit belongs to.
+pub(crate) trait ThroughFacts {
+    fn asked(&self, change: &ChangeId) -> Option<&Change>;
+    fn landed_by(&self, commit: &Oid) -> Option<&ChangeId>;
+}
+
+impl ThroughFacts for [Entry] {
+    fn asked(&self, change: &ChangeId) -> Option<&Change> {
+        self.iter().rev().find_map(|e| if let Event::Asked(c) = &e.event { (c.id == *change).then_some(c) } else { None })
+    }
+    fn landed_by(&self, commit: &Oid) -> Option<&ChangeId> {
+        self.iter().find_map(|e| if let Event::Landed(l) = &e.event { (l.place.commit == *commit).then_some(&l.change) } else { None })
+    }
+}
+
+/// What an `Event::Through` says once rewritten — the `Asked` it really was, its `through` naming the change
+/// the commit's first landing belongs to. `None` leaves the row a `Through`: one whose asked or landed is
+/// not among the facts stays as written for every reader.
+pub(crate) fn through_as_asked(facts: &(impl ThroughFacts + ?Sized), change: &ChangeId, commit: &Oid) -> Option<Event> {
+    let asked = facts.asked(change)?;
+    let by = facts.landed_by(commit)?;
     Some(Event::Asked(Change { through: Some(Through { change: by.clone(), commit: commit.clone() }), ..asked.clone() }))
 }
 
@@ -1819,7 +1949,7 @@ impl Lifecycle {
         }
         for mut entry in delta {
             if let Event::Through { change, commit } = &entry.event {
-                if let Some(said) = asked_through(&self.rows, change, commit) {
+                if let Some(said) = through_as_asked(self.rows.as_slice(), change, commit) {
                     entry.event = said;
                 }
             }
@@ -2684,7 +2814,7 @@ mod tests {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
                 ..Touched::default()
-            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demojc".into(), h2.clone(), 200) };
+            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demokc".into(), h2.clone(), 200) };
 
         let h2_events = vec![
             Event::Landed(land2),
@@ -3008,7 +3138,7 @@ mod tests {
     }
 
     fn whole_round(asked: usize) -> Event {
-        Event::Beat { part: "behind".into(), round: 1, did: "ended".into(), ended: Some(Ended { asked, answered: asked }) }
+        Event::Beat { tally: None, part: "behind".into(), round: 1, did: "ended".into(), ended: Some(Ended { asked, answered: asked }) }
     }
 
     // danger: false-green: a round is called whole, or a change is taken out, on passes that only the killed engine ever held.
@@ -3245,14 +3375,14 @@ mod tests {
 
     #[test]
     fn a_cache_entry_nobody_asked_for_goes_at_the_census() {
-        let cache = IncrementalCache::<u64>::new(8, "test.idle", "test", "cap", |_| 8);
+        let cache = IncrementalCache::<u64>::new(8);
         cache.read(Path::new("/dev/null"), |_, _, _| Ok(()), |_| ()).unwrap();
-        fleetd_infra::heap::registered();
+        fleetd_infra::heap::sweep();
         assert_eq!(cache.entries_len(), 1, "just asked: it stays");
         for (asked, _) in cache.inner.lock().unwrap().entries.values_mut() {
             *asked -= fleetd_infra::filecache::IDLE;
         }
-        fleetd_infra::heap::registered();
+        fleetd_infra::heap::sweep();
         assert_eq!(cache.entries_len(), 0);
     }
 
@@ -3266,7 +3396,7 @@ mod tests {
         let payload = "x".repeat(512 * 1024);
         std::fs::write(&path, &payload).unwrap();
 
-        let cache = Arc::new(IncrementalCache::<u64>::new(8, "test.inc", "test", "cap", |_| 8));
+        let cache = Arc::new(IncrementalCache::<u64>::new(8));
         let scans = Arc::new(AtomicUsize::new(0));
         let (tx_rescan, rx_rescan) = mpsc::channel::<()>();
         let make_scan = |scans: &Arc<AtomicUsize>, tx: Option<mpsc::Sender<()>>| {
@@ -3308,7 +3438,7 @@ mod tests {
         let initial = "a".repeat(512 * 1024);
         std::fs::write(&path, &initial).unwrap();
 
-        let cache = IncrementalCache::<u64>::new(8, "test.inc", "test", "cap", |_| 8);
+        let cache = IncrementalCache::<u64>::new(8);
         let scans = AtomicUsize::new(0);
         let bytes_scanned = AtomicU64::new(0);
         let appended_during_first = AtomicBool::new(false);
@@ -3397,7 +3527,7 @@ mod tests {
         let path = dir.join("proj.jsonl");
         {
             let rows = Rows::open(&path).unwrap();
-            rows.append(100, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "ann".into(), family: "f".into() }).unwrap();
+            rows.append(100, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "ann".into(), family: "f".into() , said: None, why: None }).unwrap();
         }
         let clean_len = std::fs::metadata(&path).unwrap().len();
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
@@ -3552,7 +3682,7 @@ mod tests {
         let path = crate::desk::log_of(&home, "p");
         let dir = path.parent().unwrap();
         std::fs::create_dir_all(dir).unwrap();
-        let beat = Event::Beat { part: "x".into(), round: 1, did: "y".into(), ended: None };
+        let beat = Event::Beat { tally: None, part: "x".into(), round: 1, did: "y".into(), ended: None };
         Rows::open(&path).unwrap().append(100 * DAY_MS, beat).unwrap();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         let old = dir.join(format!("{name}.until-{}.zst", 60 * DAY_MS));
@@ -3566,7 +3696,7 @@ mod tests {
         let project = crate::project::named("p", &[format!("p={row}")]).unwrap();
         // The first open of this desk is the read's, which is given no number. What the read answers is not this test's.
         let desk = crate::desk::Desk::new(&home);
-        let _ = desk.read(&project, &"1".repeat(40), "bob", &|_| None, &At(100 * DAY_MS));
+        let _ = desk.read(&project, &"1".repeat(40), "bob", &|_| None, &At(100 * DAY_MS), (None, None));
         crate::testwait::until("the closed log is packed", || !plain.exists());
         // Packing and pruning hold one lock, so this returns after that pass has ended.
         pack_closed(&home.join("none"), 90, 0).unwrap();
@@ -3757,7 +3887,7 @@ mod tests {
                 h.short = 1_000;
                 h.fold_at = 1_000;
             }
-            mixed.append(100 + 2 * crate::fold::YOUNG_MS, Event::Beat { part: "b".into(), round: 1, did: "folded".into(), ended: None }).unwrap();
+            mixed.append(100 + 2 * crate::fold::YOUNG_MS, Event::Beat { tally: None, part: "b".into(), round: 1, did: "folded".into(), ended: None }).unwrap();
         }
         let folded_bytes = std::fs::metadata(&p25_path).unwrap().len() as usize;
         assert!(folded_bytes * 2 <= p25_text.len(), "folding a Phase 1 log under compact_digests must shrink it by >=2x: before={} after={folded_bytes}", p25_text.len());

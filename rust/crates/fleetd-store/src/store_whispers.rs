@@ -361,24 +361,6 @@ fn seek_whisper_since(file: &mut std::fs::File, limit: u64, target: f64) -> u64 
     0
 }
 
-/// Non-blocking heap census reading for the bounded incremental fire-log cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let base = fleetd_infra::heap::Reading::new(
-        "store.whispers.files",
-        "store_whispers.rs:HELD",
-        "HELD_MAX_FILES",
-    )
-    .bound(HELD_MAX_FILES)
-    .bound_bytes(HELD_MAX_BYTES as u64);
-    let reading = match HELD.get() {
-        Some(lock) => base.read(lock, |r, cache| {
-            r.entries(cache.files.len()).bytes(cache.bytes as u64)
-        }),
-        None => base.entries(0).bytes(0),
-    };
-    vec![reading]
-}
-
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadMetrics {
     bytes_read: u64,
@@ -955,7 +937,7 @@ const UNMAPPED: [(&str, &str); 5] = [
     ),
     (
         "per-cap withheld breakdown",
-        "a withheld id names its bucket, never which cap withheld it, and a bucket lists at most inject.fire_log_names ids",
+        "a withheld id names its bucket, never which cap withheld it, and a bucket lists at most 8 ids",
     ),
     (
         "later delivered / the act that followed",

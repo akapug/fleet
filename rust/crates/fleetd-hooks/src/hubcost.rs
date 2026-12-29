@@ -13,8 +13,8 @@ use fleetd_infra::fs::{read_regular, regular_files, replace_unsynced, ReplaceOpt
 use fleetd_infra::shell;
 use serde_json::{json, Value};
 
-/// Setting: the published book, relative to the fleet global dir.
-pub const BOOK_FILE_KEY: &str = "hub_cost.book_file";
+/// Path of the published book, relative to the fleet global dir.
+pub const BOOK_FILE: &str = ".state/hooks/hub-cost-book.json";
 pub const BOOK_VERSION: i64 = 1;
 
 /// The trap wrappers' folder under the hook chain's state root (`ChainConfig::state_root`, the root
@@ -82,26 +82,9 @@ fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a V
     settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
 
-fn safe_rel_book(raw: &str) -> Option<&str> {
-    let rel = raw.trim();
-    if rel.is_empty() || rel.contains('\0') {
-        return None;
-    }
-    let mut has_normal = false;
-    for comp in Path::new(rel).components() {
-        match comp {
-            std::path::Component::Normal(_) => has_normal = true,
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    has_normal.then_some(rel)
-}
-
 /// The one path of the published book.
-pub fn book_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> PathBuf {
-    let rel = setting(settings, BOOK_FILE_KEY).and_then(Value::as_str).and_then(safe_rel_book);
-    global_dir.join(rel.unwrap_or(".state/hooks/hub-cost-book.json"))
+pub fn book_path(global_dir: &Path, _settings: &BTreeMap<String, Value>) -> PathBuf {
+    global_dir.join(BOOK_FILE)
 }
 
 /// Seconds a published book is fresh (300 s).
@@ -109,9 +92,8 @@ pub fn book_ttl_s(_settings: &BTreeMap<String, Value>) -> f64 {
     300.0
 }
 
-/// Publish the book at [`book_path`]: when `<global_dir>/.state/hooks/.state` holds a learned snapshot, ledger,
-/// seed, or `hub_cost.fab_cost_journal` is configured, fold, feed fab cost events, and publish via
-/// [`book::SharedBook::publish_batched`] (compacting when `fold_due`); otherwise preserve the cells the prior
+/// Publish the book at [`book_path`]: when `<global_dir>/.state/hooks/.state` holds a learned snapshot or ledger,
+/// compact when `fold_due` and publish via [`book::SharedBook::publish_batched`]; otherwise preserve the cells the prior
 /// published book held (none on a first publish or over a corrupt version), stamped `published_at = now` and `ttl_s`.
 /// Returns `now` once written.
 pub fn publish_book(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) -> Result<f64, String> {
@@ -119,9 +101,8 @@ pub fn publish_book(global_dir: &Path, settings: &BTreeMap<String, Value>, now: 
     let ttl_s = book_ttl_s(settings);
     let hooks_state = global_dir.join(".state/hooks");
     let conf = book::BookConf::from_settings(settings);
-    if book::has_backing_files(&hooks_state) || !conf.fab_cost_journal.is_empty() {
+    if book::has_backing_files(&hooks_state) {
         let shared = book::SharedBook::load(&hooks_state, &conf);
-        let _ = shared.feed_fab_cost(&conf);
         if shared.fold_due(&conf) {
             shared
                 .compact_batched(&conf, now)
@@ -180,33 +161,24 @@ pub struct SweepReport {
 }
 
 pub const CALL_FILE_AGE_S: f64 = 172_800.0;
-
-/// Resolve `hub_cost.call_file_age_s` from settings (catalog default `172800.0`).
-pub fn call_file_age_s(settings: &BTreeMap<String, Value>) -> f64 {
-    setting(settings, "hub_cost.call_file_age_s")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(CALL_FILE_AGE_S)
-}
-
-/// Retire finished call files in `<state_root>/.state/hub-cost` using default `hub_cost.call_file_age_s`.
-pub fn sweep(state_root: &Path) -> SweepReport {
-    sweep_with_settings(state_root, &BTreeMap::new())
-}
+/// Wall seconds past which a call counts as long (judged by CPU rate instead of total CPU seconds).
+pub(crate) const BACKGROUND_WALL_S: f64 = 30.0;
+/// CPU cores a long-running call may average over a complete observed rate window.
+pub(crate) const RATE_CORES: f64 = 1.0;
 
 /// Retire finished call files in `<state_root>/.state/hub-cost`, listing regular files only: the folder's fifos
 /// (`.tick`, `.adopt`) and its `scripts` folder are never opened. Finished regular traps with keys and measurements
 /// are credited into `<state_root>/.state/hub-cost-native.jsonl` before retirement; `.stop` traps, live scopes, and
-/// in-progress traps are left to `watch`, and traps that say nothing yet stay until `hub_cost.call_file_age_s`
+/// in-progress traps are left to `watch`, and traps that say nothing yet stay until `CALL_FILE_AGE_S`
 /// regardless of whether the call was foreground or background.
-pub fn sweep_with_settings(state_root: &Path, settings: &BTreeMap<String, Value>) -> SweepReport {
+pub fn sweep(state_root: &Path) -> SweepReport {
     let traps = state_root.join(".state/hub-cost");
     let Ok(files) = regular_files(&traps) else { return SweepReport::default() };
     let cgroup_root = Path::new(watch::CGROUP_ROOT);
     let now = fleetd_infra::time::UtcTimestamp::now()
         .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
         .unwrap_or(0.0);
-    let max_age_s = call_file_age_s(settings);
+    let max_age_s = CALL_FILE_AGE_S;
     let mut retired = 0usize;
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
@@ -303,18 +275,14 @@ pub fn prune_scripts(state_root: &Path, now: f64, max_age_s: f64, max_files: usi
     report
 }
 
-pub fn prune_scripts_with_settings(state_root: &Path, settings: &BTreeMap<String, Value>, now: f64) -> PruneReport {
-    let age = setting(settings, "hub_cost.script_max_age_s").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(SCRIPT_MAX_AGE_S).max(60.0);
-    let max_files = setting(settings, "hub_cost.script_max_files").and_then(Value::as_u64).map_or(SCRIPT_MAX_FILES, |n| n.max(1) as usize);
-    prune_scripts(state_root, now, age, max_files, PRUNE_BATCH)
+pub fn prune_scripts_with_settings(state_root: &Path, _settings: &BTreeMap<String, Value>, now: f64) -> PruneReport {
+    prune_scripts(state_root, now, SCRIPT_MAX_AGE_S, SCRIPT_MAX_FILES, PRUNE_BATCH)
 }
 
 /// Outcome of one [`maintain`] pass.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaintainReport {
-    /// Raw JSONL lines consumed from `hub_cost.fab_cost_journal`.
-    pub fab_events: usize,
-    /// Finished call files retired by [`sweep_with_settings`].
+    /// Finished call files retired by [`sweep`].
     pub retired: usize,
     /// Spent wrapper scripts removed by [`prune_scripts_with_settings`].
     pub pruned: usize,
@@ -328,7 +296,6 @@ pub fn maintain(
 ) -> Result<MaintainReport, String> {
     let conf = book::BookConf::from_settings(settings);
     let shared = book::SharedBook::load(state_root, &conf);
-    let fab_events = shared.feed_fab_cost(&conf);
     if shared.fold_due(&conf) {
         shared
             .compact_batched(&conf, now)
@@ -343,10 +310,9 @@ pub fn maintain(
     } else {
         let _ = publish_book(global_dir, settings, now)?;
     }
-    let swept = sweep_with_settings(state_root, settings);
+    let swept = sweep(state_root);
     let pruned = prune_scripts_with_settings(state_root, settings, now);
     Ok(MaintainReport {
-        fab_events,
         retired: swept.retired,
         pruned: pruned.removed,
     })
@@ -362,24 +328,20 @@ mod hardening_w4_tests {
         let _ = fs::remove_dir_all(&root);
         let global = root.join("nested").join("global");
         fs::create_dir_all(&global).unwrap();
-        let default_path = global.join(".state/hooks/hub-cost-book.json");
+        let default_path = global.join(BOOK_FILE);
 
         let mut trav = BTreeMap::new();
-        trav.insert(BOOK_FILE_KEY.into(), json!("../../escape.json"));
+        trav.insert("hub_cost.book_file".into(), json!("../../escape.json"));
         assert_eq!(book_path(&global, &trav), default_path);
         assert!(publish_book(&global, &trav, 1_800_000_000.0).is_ok());
         assert!(!root.join("escape.json").exists(), "parent traversal must not write outside global_dir");
 
         let abs_target = root.join("abs-escape.json");
         let mut abs = BTreeMap::new();
-        abs.insert(BOOK_FILE_KEY.into(), json!(abs_target.to_string_lossy()));
+        abs.insert("hub_cost.book_file".into(), json!(abs_target.to_string_lossy()));
         assert_eq!(book_path(&global, &abs), default_path);
         assert!(publish_book(&global, &abs, 1_800_000_000.0).is_ok());
         assert!(!abs_target.exists(), "absolute book_file must not write outside global_dir");
-
-        let mut ok = BTreeMap::new();
-        ok.insert(BOOK_FILE_KEY.into(), json!("custom/book.json"));
-        assert_eq!(book_path(&global, &ok), global.join("custom/book.json"));
 
         let _ = fs::remove_dir_all(&root);
     }

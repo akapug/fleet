@@ -48,8 +48,8 @@ pub(crate) fn lifted_by(prev: &Map<String, Value>, next: &Map<String, Value>) ->
     (said || gone || unwaited).then(|| next.get("owner").and_then(Value::as_str).unwrap_or("").to_owned())
 }
 
-/// Stamps one row free, at the instant given; the last word is what ended the wait where that was no blocker's end.
-pub type Free = Arc<dyn Fn(&str, f64, Option<&str>) -> Result<(), String> + Send + Sync>;
+/// Stamps only the revision that was read free, returning false if it moved; the last word is what ended the wait where that was no blocker's end.
+pub type Free = Arc<dyn Fn(&str, u64, f64, Option<&str>) -> Result<bool, String> + Send + Sync>;
 
 /// Writes the one comment that ends a row's block ([`super::blockend`]): the row, the revision it was read at, the words, the
 /// instant. False: the row moved since.
@@ -161,14 +161,25 @@ pub(crate) fn full_sha(cwd: Option<&str>, sha: &str) -> Option<(String, String)>
     (full.ok() && dir.ok()).then(|| (full.out.trim().to_owned(), dir.out.trim().to_owned()))
 }
 
+fn live_home(global: &Path) -> Option<PathBuf> {
+    let estate = fleetd_seats::duty::live_estate_root(global)?;
+    let live = fleetd_seats::duty::live_release_commit(global)?;
+    let dir = estate.join("releases").join(live);
+    fleetd_seats::oldcopy::home_repo(Some(&dir)).map(PathBuf::from)
+}
+
 /// The asked words as the row stores them, or why not. `me` is the row being changed (None for a new one), `row_of` reads
-/// any row, `full_sha` resolves a commit in the caller's checkout to (full sha, that repository).
+/// any row, `own` resolves a commit in the caller's checkout to (full sha, that repository), `global` is the front's
+/// root, whose settings say which estate the live version of fleet is read from, and `cwd` is the folder this was asked
+/// from (the name the refusal gives when no checkout knows the commit).
 /// Returns the items and the repository the `live:` ones are read in.
 pub(crate) fn asked(
     me: Option<&str>,
     words: &[&str],
     row_of: &dyn Fn(&str) -> Option<Map<String, Value>>,
-    full_sha: &dyn Fn(&str) -> Option<(String, String)>,
+    own: &dyn Fn(&str) -> Option<(String, String)>,
+    global: &Path,
+    cwd: Option<&str>,
 ) -> Result<(Vec<String>, Option<String>), String> {
     let (mut items, mut repo) = (Vec::new(), None);
     let mut unknown = Vec::new();
@@ -180,11 +191,22 @@ pub(crate) fn asked(
         } else if word == HIS_CALL {
             format!("{HIS_CALL}:{}", crate::clock::now())
         } else if let Some(sha) = word.strip_prefix("live:") {
-            let Some((full, at)) = full_sha(sha) else {
-                return Err(format!("--after {word}: no such commit in the checkout this was asked from"));
-            };
-            repo = Some(at);
-            format!("live:{full}")
+            let live = live_home(global);
+            let asked_from = cwd.unwrap_or("the folder this was asked from");
+            let live_named = live.as_ref().map_or_else(|| "no checkout".to_owned(), |h| h.to_string_lossy().into_owned());
+            let at_live = live.as_ref().and_then(|home| full_sha(Some(&home.to_string_lossy()), sha));
+            match own(sha).or(at_live) {
+                Some((full, at)) => {
+                    if repo.as_ref().is_some_and(|previous| previous != &at) {
+                        return Err("--after live: commits must share one repository; use separate rows for different repositories".to_owned());
+                    }
+                    repo = Some(at);
+                    format!("live:{full}")
+                }
+                None => {
+                    return Err(format!("--after {word}: no such commit in {asked_from}, nor in {live_named} (the checkout the live version of fleet is read from); run this from a checkout of the repository that holds the commit"));
+                }
+            }
         } else if crate::verbs::full_task_id(word) {
             if Some(word) == me {
                 return Err(format!("--after {word}: a row cannot wait for itself"));
@@ -456,12 +478,28 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
             };
             let over = waits_over(&rows, now, &live, Some(&global));
             due.extend(over.into_iter().filter(|id| !due.contains(id)).collect::<Vec<_>>());
-            let stamp = |id: &String| {
-                free(id, now, undone(id).as_ref().map(|(_, why)| why.as_str()))?;
-                let owner = rows.get(id).and_then(|row| row.get("owner")).and_then(Value::as_str).unwrap_or("");
-                poster.post(FREED, id, serde_json::json!({"seat": owner}))
-            };
-            let mut failed: Vec<String> = due.iter().filter_map(|id| stamp(id).err().map(|why| format!("{id}: {why}"))).collect();
+            let mut failed = Vec::new();
+            // A replacement wait belongs to the next look. Neither wake nor tell for the obsolete one.
+            due.retain(|id| {
+                let row = &rows[id];
+                let Some(rev) = row.get("rev").and_then(Value::as_u64) else {
+                    failed.push(format!("{id}: no row revision to free"));
+                    return false;
+                };
+                match free(id, rev, now, undone(id).as_ref().map(|(_, why)| why.as_str())) {
+                    Ok(false) => return false,
+                    Err(why) => {
+                        failed.push(format!("{id}: {why}"));
+                        return false;
+                    }
+                    Ok(true) => {}
+                }
+                let owner = row.get("owner").and_then(Value::as_str).unwrap_or("");
+                if let Err(why) = poster.post(FREED, id, serde_json::json!({"seat": owner})) {
+                    failed.push(format!("{id}: {why}"));
+                }
+                true
+            });
             let wake = |seat: &String| poster.post(FREED, seat, serde_json::json!({"seat": seat})).err();
             failed.extend(woken.iter().filter(|seat| !seat.is_empty()).filter_map(wake));
             let fyi_failed: Vec<String> = due.iter().filter_map(|id| {
@@ -516,6 +554,11 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `full_sha` as [`asked`] takes it: a caller's checkout by path.
+    fn after_full_sha(cwd: &Path, sha: &str) -> Option<(String, String)> {
+        full_sha(Some(&cwd.to_string_lossy()), sha)
+    }
 
     fn rows(list: Value) -> RowMap {
         list.as_object().unwrap().iter().map(|(id, row)| (id.clone(), Arc::new(row.as_object().unwrap().clone()))).collect()
@@ -575,13 +618,64 @@ mod tests {
         let all = rows(json!({"task/1": {"state": "open"}, "task/2": {"state": "open", "after": ["task/1"]}, "task/3": {"state": "open", "after": ["task/2"]}}));
         let row_of = |id: &str| all.get(id).map(|r| r.as_ref().clone());
         let no_sha = |_: &str| None;
+        let _unused = ();
+        let global = std::env::temp_dir();
         assert_eq!(
-            asked(Some("task/1"), &["task/3"], &row_of, &no_sha).unwrap_err(),
+            asked(Some("task/1"), &["task/3"], &row_of, &no_sha, &global, None).unwrap_err(),
             "--after would close a circle: task/1 waits for task/3 waits for task/2 waits for task/1"
         );
-        assert_eq!(asked(Some("task/1"), &["task/7", "task/8"], &row_of, &no_sha).unwrap_err(), "--after names no such row: task/7, task/8");
-        assert!(asked(None, &["7"], &row_of, &no_sha).is_err());
-        assert_eq!(asked(Some("task/3"), &["task/1", "task/1"], &row_of, &no_sha).unwrap().0, ["task/1"]);
+        assert_eq!(asked(Some("task/1"), &["task/7", "task/8"], &row_of, &no_sha, &global, None).unwrap_err(), "--after names no such row: task/7, task/8");
+        assert!(asked(None, &["7"], &row_of, &no_sha, &global, None).is_err());
+        assert_eq!(asked(Some("task/3"), &["task/1", "task/1"], &row_of, &no_sha, &global, None).unwrap().0, ["task/1"]);
+    }
+
+    #[test]
+    fn a_live_commit_is_read_from_the_live_checkouts_home_repo_when_the_callers_own_does_not_know_it() {
+        let root = std::env::temp_dir().join(format!("after-live-home-{}-{}", std::process::id(), std::time::Duration::from_secs(0).as_nanos()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The caller's own checkout: a folder of its own, holding a commit of its own and no other.
+        let own = root.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ran = crate::git::Git { timeout: std::time::Duration::from_secs(30) }.run(dir, &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat());
+            assert_eq!(ran.code, 0, "{args:?}: {}", ran.err);
+            ran.out.trim().to_owned()
+        };
+        let repo = |dir: &Path, file: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q"]);
+            std::fs::write(dir.join(file), file).unwrap();
+            git(dir, &["add", file]);
+            git(dir, &["commit", "-q", "-m", file]);
+            git(dir, &["rev-parse", "HEAD"])
+        };
+        let (own_commit, fleet_commit) = (repo(&own, "own"), repo(&root.join("fleet"), "fleet"));
+        // The caller's own checkout knows ONLY its own commit; the fleet one it has never seen.
+        let own_only = |sha: &str| if sha == own_commit { after_full_sha(&own, sha) } else { None };
+        // The estate: the live release names fleet's checkout as its home repository.
+        let estate = root.join("estate");
+        let release = estate.join("releases").join("0123456789abcdef0123456789abcdef01234567");
+        std::fs::create_dir_all(&release).unwrap();
+        std::os::unix::fs::symlink(&release, estate.join("live")).unwrap();
+        std::fs::write(release.join("artifact-manifest.json"), json!({"home_repo": root.join("fleet").to_str().unwrap()}).to_string()).unwrap();
+        let global = root.join("global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), json!({fleetd_infra::release_estate::ESTATE_ROOT_KEY: estate.to_str().unwrap()}).to_string()).unwrap();
+        let row_of: fn(&str) -> Option<Map<String, Value>> = |_| None;
+        // A commit of the caller's own checkout: read there, not from the live one.
+        let (items, at) = asked(None, &[format!("live:{own_commit}").as_str()], &row_of, &own_only, &global, None).unwrap();
+        assert_eq!(items, [format!("live:{own_commit}")]);
+        assert_eq!(at.as_deref(), Some(git(&own, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).as_str()), "a commit of the caller's own checkout is read there first");
+        // The same call from a folder that is NO checkout at all: the commit is fleet's, so it is read from the live checkout.
+        let (items, at) = asked(None, &[format!("live:{fleet_commit}").as_str()], &row_of, &own_only, &global, None).unwrap();
+        assert_eq!(items, [format!("live:{fleet_commit}")]);
+        let mixed = [&format!("live:{own_commit}")[..], &format!("live:{fleet_commit}")[..]];
+        assert!(asked(None, &mixed, &row_of, &own_only, &global, None).unwrap_err().contains("one repository"));
+        assert_eq!(at.as_deref(), Some(git(&root.join("fleet"), &["rev-parse", "--path-format=absolute", "--git-common-dir"]).as_str()), "a commit no checkout of the caller knows is read from the live version's home repository");
+        // Neither knows it: the refusal names both places.
+        let why = asked(None, &["live:deadbeef"], &row_of, &own_only, &global, Some("/home/op/elsewhere")).unwrap_err();
+        assert!(why.contains("no such commit in /home/op/elsewhere") && why.contains(root.join("fleet").to_str().unwrap()), "{why}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

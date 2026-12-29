@@ -9,13 +9,33 @@ use std::fmt::Write;
 use std::path::Path;
 
 const LINE_CAP: &str = "door.line_bytes";
-const READ_ONLY: &str = "door.read_only_flags";
-const BRIEF_HEAD: &str = "doors.brief_head_words";
+const READ_ONLY_FLAGS: &[&str] = &["--help", "--dry-run"];
+const BRIEF_HEAD_WORDS: usize = 12;
 const BRIEF_KINDS: &str = "doors.brief_kinds";
-const CHANGE_CONES: &str = "doors.change_cones";
-const CMD_DEPTH: &str = "doors.cmd_prefix_words";
-const CMD_RUNNERS: &str = "doors.cmd_runners";
-const OPTION_VALUES: &str = "doors.cmd_option_values";
+const CHANGE_CONES: &[&str] = &[
+    "fleetd/hooks", "fleetd/chatread", "fleetd/seats", "fleetd/defaults.d",
+    "fleetd/bones/seatwake", "fleetd/capacity", "fleetd/capboard",
+    "fleetd/console_capacity", "fleetd/lanecap", "fleetd/capwords",
+    "fleetd/capwordvalues", "fleetd/foldcheckpoint", "fleetd/foldknobs",
+    "fleetd/burnfold", "fleetd/modulesfold", "fleetd/poolfold",
+    "fleetd/prunefold", "fleetd/searchfold", "fleetd/sessionfold",
+    "fleetd/standupfold", "fleetd/landmeter", "fleetd/landops",
+    "fleetd/landprojverb", "fleetd/landreliability", "fleetd/projectlands",
+    "fleetd/workread_landed", "fleetd/releasehealth", "land/",
+    "scripts/deploy.py", "scripts/node_release.py", "scripts/release_census.py",
+    "scripts/seat_config.py",
+];
+const CMD_DEPTH_DEFAULT: usize = 6;
+const CMD_RUNNERS: &[&str] = &["npx", "pnpx", "bunx", "uvx"];
+const CMD_OPTION_VALUES: &[&str] = &[
+    "fleet:--project|--repo|--client-root|--key|--generation",
+    "fab:--project|--repo|--client-root|--key|--generation",
+    "git:-c|-C|--git-dir|--work-tree|--namespace|--exec-path",
+    "sudo:-u|-g|-h|-p|-C|-T|-r|-t|-U",
+    "systemctl:-t|--type|-H|--host|-M|--machine|-n|--lines|-o|--output|-p|--property|--state|--signal",
+    "timeout:-k|--kill-after|-s|--signal",
+    "make:-C|-f|--file|-j|--jobs|-I",
+];
 const SHELL_DEPTH: &str = "judge.max_depth";
 
 type Route = (String, String);
@@ -52,24 +72,11 @@ pub(crate) fn stands(
             } else {
                 raw_command
             };
-            let found = settings.resolve_many(
-                &[
-                    READ_ONLY,
-                    CMD_DEPTH,
-                    CMD_RUNNERS,
-                    OPTION_VALUES,
-                    SHELL_DEPTH,
-                ],
-                None,
-                now,
-            )?;
+            let found = settings.resolve_many(&[SHELL_DEPTH], None, now)?;
             let Some(detected) = shell_routes(
                 command,
                 cells,
-                &found[READ_ONLY].value,
-                size(&found[CMD_DEPTH].value),
-                &found[CMD_RUNNERS].value,
-                &found[OPTION_VALUES].value,
+                CMD_DEPTH_DEFAULT,
                 size(&found[SHELL_DEPTH].value),
             ) else {
                 return Ok(None);
@@ -77,15 +84,14 @@ pub(crate) fn stands(
             detected
         }
         Some(tool) => {
-            let found = settings.resolve_many(&[BRIEF_HEAD, BRIEF_KINDS, CHANGE_CONES], None, now)?;
+            let found = settings.resolve_many(&[BRIEF_KINDS], None, now)?;
             brief_routes(
                 tool,
                 field("description"),
                 field("prompt"),
                 field("message"),
-                size(&found[BRIEF_HEAD].value),
+                BRIEF_HEAD_WORDS,
                 &found[BRIEF_KINDS].value,
-                &found[CHANGE_CONES].value,
             )
         }
     };
@@ -110,14 +116,9 @@ pub(crate) fn act_cell(
             return Some(route.clone());
         }
     }
-    let runners: BTreeSet<String> = settings
-        .resolve(CMD_RUNNERS, None, now)
-        .ok()
-        .map(|r| words(&r.value).map(str::to_lowercase).collect())
-        .unwrap_or_default();
-    let options = settings.resolve(OPTION_VALUES, None, now).map_or(Value::Null, |r| r.value);
+    let runners: BTreeSet<String> = CMD_RUNNERS.iter().map(|s| s.to_lowercase()).collect();
     let depth = settings.resolve(SHELL_DEPTH, None, now).ok().and_then(|r| r.value.as_u64()).unwrap_or(4) as usize;
-    let values = parse_option_values(&options);
+    let values = parse_option_values(CMD_OPTION_VALUES);
     let read = read_local_shell(command, depth)?;
     for c in read.commands.iter().filter(|c| c.host.is_none() && matches!(c.origin, "top" | "shell-c")) {
         let argv: Vec<&str> = c.words.iter().filter(|w| !w.dynamic).map(|w| w.text.as_str()).collect();
@@ -142,9 +143,9 @@ pub(crate) fn act_cell(
     None
 }
 
-fn parse_option_values(options: &Value) -> BTreeMap<String, BTreeSet<&str>> {
-    let mut values: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    for (program, opts) in words(options).filter_map(|row| row.split_once(':')) {
+fn parse_option_values(options: &[&'static str]) -> BTreeMap<String, BTreeSet<&'static str>> {
+    let mut values: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+    for (program, opts) in options.iter().filter_map(|row| row.split_once(':')) {
         values.entry(program.trim().to_lowercase()).or_default().extend(opts.split('|').map(str::trim));
     }
     values
@@ -162,8 +163,8 @@ fn skip_runners(argv: &[&str], runners: &BTreeSet<String>, values: &BTreeMap<Str
     i
 }
 
-fn has_read_only(args: &[&str], read_only: &Value) -> bool {
-    args.iter().take_while(|&&w| w != "--").any(|w| words(read_only).any(|f| f == *w))
+fn has_read_only(args: &[&str]) -> bool {
+    args.iter().take_while(|&&w| w != "--").any(|w| READ_ONLY_FLAGS.contains(w))
 }
 
 fn cmd_word(word: &str) -> bool {
@@ -402,14 +403,11 @@ fn edit_matches(glob: &str, path: &[char]) -> bool {
 fn shell_routes(
     command: &str,
     cells: &BTreeSet<String>,
-    read_only: &Value,
     depth: usize,
-    runners: &Value,
-    options: &Value,
     shell_depth: usize,
 ) -> Option<Vec<Route>> {
-    let values = parse_option_values(options);
-    let runners: BTreeSet<_> = words(runners).map(str::to_lowercase).collect();
+    let values = parse_option_values(CMD_OPTION_VALUES);
+    let runners: BTreeSet<_> = CMD_RUNNERS.iter().map(|s| s.to_lowercase()).collect();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let read = read_local_shell(command, shell_depth)?;
@@ -434,9 +432,9 @@ fn shell_routes(
             if words.get(start).is_some_and(|w| w.dynamic) {
                 return None;
             }
-            if !has_read_only(&argv[1..start.min(argv.len())], read_only) {
+            if !has_read_only(&argv[1..start.min(argv.len())]) {
                 if let Some(rest) = argv.get(start..) {
-                    fleet_routes(program, rest, read_only, &mut out);
+                    fleet_routes(program, rest, &mut out);
                 }
             }
             continue;
@@ -501,11 +499,11 @@ fn leaf(word: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn fleet_routes(program: &str, argv: &[&str], read_only: &Value, out: &mut Vec<Route>) {
+fn fleet_routes(program: &str, argv: &[&str], out: &mut Vec<Route>) {
     let Some((&verb, rest)) = argv.split_first() else {
         return;
     };
-    if !leaf(verb) || has_read_only(rest, read_only) {
+    if !leaf(verb) || has_read_only(rest) {
         return;
     }
     let root = format!("act.fleet.{verb}");
@@ -541,7 +539,6 @@ fn brief_routes(
     message: &str,
     head: usize,
     kinds: &Value,
-    cones: &Value,
 ) -> Vec<Route> {
     let (description, prompt, mut detected) = if tool == "SendMessage" {
         ("", message, Vec::new())
@@ -586,15 +583,16 @@ fn brief_routes(
     }
     let read = detected.iter().any(|(r, _)| r == "act.brief.read");
     let build = detected.iter().any(|(r, _)| r == "act.brief.build");
-    if (!read || build) && names_cone(&format!("{description}\n{prompt}"), cones) {
+    if (!read || build) && names_cone(&format!("{description}\n{prompt}"), CHANGE_CONES) {
         detected.push(("act.brief.change".into(), "a change brief".into()));
     }
     detected
 }
 
-fn names_cone(text: &str, cones: &Value) -> bool {
+fn names_cone(text: &str, cones: &[&str]) -> bool {
     let text = text.to_lowercase();
-    words(cones)
+    cones
+        .iter()
         .map(|c| c.trim().to_lowercase())
         .filter(|c| !c.is_empty())
         .any(|c| {

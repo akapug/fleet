@@ -36,12 +36,12 @@ func hookFrameOver(req proto.Request, peer *sock.Client) string {
 	body, err := peer.RequestFrame(req)
 	if err == nil {
 		if len(body) > limit {
-			return fmt.Sprintf("request %d bytes, the front reads %d (fleetd.max_frame_bytes); nothing sent", len(body), limit)
+			return fmt.Sprintf("request %d bytes, the front reads %d (max_frame_bytes); nothing sent", len(body), limit)
 		}
 		return ""
 	}
 	if len(req.Payload) > limit {
-		return fmt.Sprintf("payload %d bytes (unreadable JSON), the front reads %d (fleetd.max_frame_bytes); nothing sent", len(req.Payload), limit)
+		return fmt.Sprintf("payload %d bytes (unreadable JSON), the front reads %d (max_frame_bytes); nothing sent", len(req.Payload), limit)
 	}
 	return ""
 }
@@ -70,7 +70,7 @@ func hookPayloadOverProtocol(event string, payload []byte) string {
 }
 
 // defaultToolResponseHead is hooks.tool_response_head_bytes when the seat sets none. The capped field is this many
-// bytes of the original tool_response, its total size and its sha256, which fits fleetd.max_frame_bytes, so a Read
+// bytes of the original tool_response, its total size and its sha256, which fits the 16 MiB frame bound, so a Read
 // of tens of megabytes is answered instead of counted payload_too_large.
 const defaultToolResponseHead = 4096
 

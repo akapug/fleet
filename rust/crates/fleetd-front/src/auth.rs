@@ -345,18 +345,6 @@ impl Identities {
         matches!(self.check_parked(id), ParkedAuth::Confirmed)
     }
 
-    /// Current entry counts across the loaded snapshot's lookup tables (does not reread):
-    /// `(by_key, known_names, by_name_seat, seat_label_lower)`.
-    pub(crate) fn census_counts(&self) -> (usize, usize, usize, usize) {
-        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            held.by_key.len(),
-            held.known_names.len(),
-            held.by_name_seat.len(),
-            held.seat_label_lower.len(),
-        )
-    }
-
     pub fn generation(&self) -> Option<u64> {
         let store = self.store.as_ref()?;
         let (_, epoch) = store.opening();
@@ -827,7 +815,6 @@ mod tests {
         let unique = ids.by_name("Unique-Seat").expect("unique seated name resolves");
         assert_eq!(unique.capabilities, vec!["events.append".to_string()]);
         assert!(ids.by_key(&k1).is_some() && ids.by_key(&k2).is_some() && ids.by_key(&k3).is_some());
-        assert_eq!(ids.census_counts().0, 3);
         assert!(ids.by_name("Dup-Seat").is_none(), "ambiguous seated name must return None");
         assert_eq!(ids.known("Dup-Seat"), Some(true));
         assert_eq!(ids.seat_label("unique-seat"), Some(Some("Unique-Seat".to_string())));

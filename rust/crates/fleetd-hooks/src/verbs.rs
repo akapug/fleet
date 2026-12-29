@@ -38,48 +38,6 @@ fn unanswered_file_cache() -> &'static Mutex<StatCache<PathBuf, UnansweredRows>>
     UNANSWERED_FILE_CACHE.get_or_init(|| Mutex::new(StatCache::new(LEDGER_CACHE_MAX)))
 }
 
-/// Heap census for the `fleet hooks` verb stat-keyed file caches.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![
-        fleetd_infra::heap::Reading::new("hooks.verbs.switch_records", "SWITCH_RECORD_CACHE", "capped")
-            .bound(SWITCH_CACHE_MAX)
-            .read(switch_record_cache(), |r, held| {
-                let bytes: u64 = held
-                    .iter()
-                    .map(|(p, _, (tp, seats), _)| (p.as_os_str().len() + tp.len() + seats.iter().map(String::len).sum::<usize>() + 64) as u64)
-                    .sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.verbs.switch_targets", "SWITCH_TARGET_CACHE", "capped")
-            .bound(SWITCH_CACHE_MAX)
-            .read(switch_target_cache(), |r, held| {
-                let bytes: u64 = held
-                    .iter()
-                    .map(|(p, _, evs, _)| (p.as_os_str().len() + evs.iter().map(String::len).sum::<usize>() + 48) as u64)
-                    .sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.verbs.refused_rows", "REFUSED_ROWS_CACHE", "capped")
-            .bound(LEDGER_CACHE_MAX)
-            .read(refused_rows_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|(p, _, rows, _)| (p.as_os_str().len() + rows.len() * 128 + 48) as u64).sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.verbs.front_windows", "FRONT_WINDOWS_CACHE", "capped")
-            .bound(LEDGER_CACHE_MAX)
-            .read(front_windows_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|(p, _, wins, _)| (p.as_os_str().len() + wins.len() * 16 + 48) as u64).sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.verbs.unanswered_files", "UNANSWERED_FILE_CACHE", "capped")
-            .bound(LEDGER_CACHE_MAX)
-            .read(unanswered_file_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|(p, _, rows, _)| (p.as_os_str().len() + rows.len() * 256 + 48) as u64).sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-    ]
-}
-
 fn read_settled_cached<T: Clone>(
     cache: &Mutex<StatCache<PathBuf, T>>,
     path: &Path,

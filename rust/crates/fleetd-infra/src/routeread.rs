@@ -16,28 +16,11 @@ struct OriginUrlEntry {
     path: PathBuf,
     stamp: FileStamp,
     url: Option<String>,
-    approx_bytes: usize,
 }
 
 fn origin_url_cache() -> &'static Mutex<Vec<OriginUrlEntry>> {
     static CACHE: OnceLock<Mutex<Vec<OriginUrlEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            use crate::heap::Reading;
-            let r = Reading::new(
-                "infra.routeread.origin_url",
-                "routeread.rs:ORIGIN_URL_CACHE",
-                "ORIGIN_URL_CACHE_CAP (256)",
-            )
-            .bound(ORIGIN_URL_CACHE_CAP);
-            let Some(held) = CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, entries| {
-                let bytes: usize = entries.iter().map(|e| e.approx_bytes).sum();
-                r.entries(entries.len()).bytes(bytes as u64)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -120,20 +103,44 @@ pub fn origin_url(common_dir: &Path) -> Option<String> {
         }
     }
     if FileStamp::of_file(&config_path) == Some(open_stamp) {
-        let approx_bytes = config_path
-            .as_os_str()
-            .len()
-            .saturating_add(result.as_ref().map_or(0, String::len))
-            .saturating_add(std::mem::size_of::<OriginUrlEntry>());
         let mut cache = origin_url_cache().lock().unwrap_or_else(|e| e.into_inner());
         hold_newest(
             &mut cache,
             ORIGIN_URL_CACHE_CAP,
-            OriginUrlEntry { path: config_path, stamp: open_stamp, url: result.clone(), approx_bytes },
+            OriginUrlEntry { path: config_path, stamp: open_stamp, url: result.clone() },
             |a, b| a.path == b.path,
         );
     }
     result
+}
+
+/// Every remote's first url, origin first. A section is a remote only with both `[remote "` and `"]`.
+fn remote_urls(common_dir: &Path) -> Vec<(String, String)> {
+    let raw = read_regular(&common_dir.join("config")).unwrap_or_default();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut section = None;
+    for line in String::from_utf8_lossy(&raw).lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line.strip_prefix("[remote \"").and_then(|rest| rest.strip_suffix("\"]")).map(str::to_owned);
+        } else if let (Some(name), Some((key, url))) = (&section, line.split_once('=')) {
+            if key.trim() == "url" && !url.trim().is_empty() && !out.iter().any(|(held, _)| held == name) {
+                let at = if name == "origin" { 0 } else { out.len() };
+                out.insert(at, (name.clone(), url.trim().to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// What a registered checkout is known by: its origin; with none, every remote it has; with no remote, its git folder.
+fn addresses(real: &Path) -> Vec<String> {
+    let Some(common) = common_gitdir(real) else { return vec![real.to_string_lossy().into_owned()] };
+    let urls = match origin_url(&common) {
+        Some(url) => vec![url],
+        None => remote_urls(&common).into_iter().map(|(_, url)| url).collect(),
+    };
+    let known: Vec<String> = urls.iter().map(|u| normalize_remote(u)).filter(|n| !n.is_empty()).collect();
+    if known.is_empty() { vec![common.to_string_lossy().into_owned()] } else { known }
 }
 
 /// SCP-like `user@host:path` remote: `^[\w.+-]+@([^:]+):(.+)$` on the post-scheme text.
@@ -216,15 +223,38 @@ pub fn project_record_of_projects(root: &Path, projects: &Value, git_only: bool)
         {
             return Some(m.clone());
         }
-        let norm = common.as_deref().and_then(origin_url).map(|u| normalize_remote(&u)).unwrap_or_default();
-        if norm.is_empty() { return None; }
-        let mut same: Vec<&ProjectMatch> = checkouts.iter()
-            .filter(|(real, _)| real.is_dir() && project_identity(real) == norm)
-            .map(|(_, m)| m).collect();
-        same.sort_by_key(|m| rank.get(m.key.as_str()).copied().unwrap_or(usize::MAX));
-        if same.is_empty() && Path::new(&norm).is_absolute() { here = PathBuf::from(&norm); continue; }
-        if same.iter().map(|m| m.project.as_str()).collect::<BTreeSet<_>>().len() == 1 { return same.first().copied().cloned(); }
-        return None;
+        let matching = |url: &str| {
+            let norm = normalize_remote(url);
+            checkouts.iter()
+                .filter(|(real, _)| !norm.is_empty() && real.is_dir() && addresses(real).contains(&norm))
+                .map(|(_, m)| m).collect::<Vec<&ProjectMatch>>()
+        };
+        // By origin; only when it names no project, by the other remotes. Two projects are never guessed between.
+        let origin = common.as_deref().and_then(origin_url);
+        let mut same = origin.as_deref().map(&matching).unwrap_or_default();
+        let remotes = match &common {
+            Some(common) if same.is_empty() => remote_urls(common),
+            _ => Vec::new(),
+        };
+        for (_, url) in &remotes {
+            same.extend(matching(url));
+        }
+        if !same.is_empty() {
+            same.sort_by_key(|m| rank.get(m.key.as_str()).copied().unwrap_or(usize::MAX));
+            if same.iter().map(|m| m.project.as_str()).collect::<BTreeSet<_>>().len() == 1 { return same.first().copied().cloned(); }
+            return None;
+        }
+        // A clone of a local checkout is followed, by the path as it is spelled (the normalized one is lowercased).
+        let next = origin.or_else(|| match remotes.as_slice() {
+            [(_, only)] => Some(only.clone()),
+            _ => None,
+        })?;
+        let next = next.trim();
+        let next = next.strip_prefix("file://").unwrap_or(next);
+        if !Path::new(&normalize_remote(next)).is_absolute() { return None; }
+        let path = expanduser(next);
+        let path = path.trim_end_matches('/');
+        here = realpath_lossy(Path::new(path.strip_suffix(".git").unwrap_or(path)));
     }
     None
 }
@@ -276,6 +306,38 @@ mod hardening_w3_tests {
         fs::write(wt2.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
         fs::write(gd.join("commondir"), b"   \n").unwrap();
         assert_eq!(common_gitdir(&wt2), None);
+    }
+
+    /// danger: money: a checkout of a registered project that reads as no project's, by what its remote is called.
+    #[test]
+    fn a_project_is_found_whatever_its_remote_is_called() {
+        let scratch = Scratch::new();
+        let checkout = |dir: &str, config: &str| {
+            let at = scratch.0.join(dir);
+            fs::create_dir_all(at.join(".git")).unwrap();
+            fs::write(at.join(".git/config"), config).unwrap();
+            at
+        };
+        let remote = |name: &str, url: &str| format!("[remote \"{name}\"]\n\turl = {url}\n");
+        let (gt, other) = ("https://example.invalid/o/good.git", "https://example.invalid/o/other.git");
+        let good = checkout("Good", &remote("github", gt));
+        let projects = serde_json::json!({
+            "good": {"path": good.clone(), "kind": "git"},
+            "other": {"path": checkout("other", &remote("origin", other)), "kind": "git"},
+        });
+        let found = |dir: &Path| project_record_of_projects(dir, &projects, true).map(|m| m.project);
+        let submodule = format!("{}[submodule \"lib\"]\n\turl = {other}\n", remote("github", gt));
+        for (dir, config) in [
+            ("store", remote("origin", gt)),
+            ("clone", remote("github", gt)),
+            ("beside", remote("origin", "https://example.invalid/me/fork.git") + &remote("up", gt)),
+            ("submodule", submodule),
+            ("local", remote("origin", good.to_str().unwrap())),
+            ("by-file-address", remote("origin", &format!("file://{}", good.display()))),
+        ] {
+            assert_eq!(found(&checkout(dir, &config)).as_deref(), Some("good"), "{dir}");
+        }
+        assert_eq!(found(&checkout("two", &(remote("a", gt) + &remote("b", other)))), None);
     }
 
     /// danger: stuck: routeread::origin_url reads the entire ~862 KiB .git/config uncached on every call

@@ -18,8 +18,6 @@ use std::path::Path;
 
 /// Whether the pass clears a proxy's quota cooldown for an account the vendor's reading says is allowed.
 pub const ENABLED: &str = "proxywatch.quota_clear_enabled";
-/// Globs over the codex proxy instance names under `INSTANCES_REL` whose cooldowns the pass clears.
-pub const PROXIES: &str = "proxywatch.quota_clear_proxies";
 /// Where the codex proxy instances live, one folder each with its `config.yaml` and management secret.
 pub const INSTANCES_REL: &str = "seats/codex/instances";
 const SECRET_FILE: &str = "proxyusage.secret_file";
@@ -109,13 +107,12 @@ fn clear_proxy(proxy: &str, call: &Call<'_>, want: &Want<'_>, lines: &mut Vec<St
     out
 }
 
-/// The proxies `proxywatch.quota_clear_proxies` names: instance folders under `INSTANCES_REL` matching a glob, sorted.
-pub fn proxies(root: &Path, s: &Settings) -> Vec<String> {
-    let globs = s.words(PROXIES);
+/// Every codex proxy instance folder under `INSTANCES_REL`, sorted.
+pub fn proxies(root: &Path, _s: &Settings) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(root.join(INSTANCES_REL)).into_iter().flatten().flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.') && globs.iter().any(|g| fleetd_infra::glob::fnmatch_case(n, g)))
+        .filter(|n| !n.starts_with('.'))
         .collect();
     out.sort();
     out

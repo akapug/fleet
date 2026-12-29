@@ -24,6 +24,7 @@ const RETEST: &str = "  now RETEST: replay the incident's own calls in order (fl
 /// add was refused and its --fires/--quiet cases were never replayed.
 const NOTHING_WRITTEN: &str = "fleet store add: REFUSED, nothing was written (no --fires/--quiet case was replayed)";
 
+const NOTHING_ADDED: &str = "fleet store add: nothing was written: it takes a type, then an id | a statement\n";
 const ADD_USAGE: &str = "\
 usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--seen-on <prog>@<ver>] [--rationale <text...>] [--candidate] [--pin] [--supersedes <id>]... [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
   prior: <id> | <statement> [| conf [| keywords [| domain]]]
@@ -402,7 +403,7 @@ pub(crate) fn cmd_add(
         return ok_out(ADD_USAGE.to_string());
     }
     if rest.len() < 2 {
-        return err_out(2, ADD_USAGE);
+        return err_out(2, format!("{ADD_USAGE}{NOTHING_ADDED}"));
     }
     let etype = rest[0];
     let Some((arity, grammar)) = arity_for(etype) else {
@@ -434,7 +435,7 @@ pub(crate) fn cmd_add(
         Err(e) => return err_out(2, format!("fleet store add: {e}\n")),
     };
     if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return err_out(2, ADD_USAGE);
+        return err_out(2, format!("{ADD_USAGE}{NOTHING_ADDED}"));
     }
     let eid = parts[0].as_str();
     let statement = parts[1].as_str();
@@ -659,7 +660,7 @@ pub(crate) fn cmd_add(
                 return err_out(
                     1,
                     format!(
-                        "fleet store add: premise '{eid}' carries no warrant (source '{src}' is empty, in store.premise_placeholder_sources, or an unfilled <template> slot) — pass --source \"<who, when: their words>\" (or set store.premise_warrant=report)\n{NOTHING_WRITTEN}\n"
+                        "fleet store add: premise '{eid}' carries no warrant (source '{src}' is empty, a placeholder word, or an unfilled <template> slot) — pass --source \"<who, when: their words>\" (or set store.premise_warrant=report)\n{NOTHING_WRITTEN}\n"
                     ),
                 );
             }
@@ -943,7 +944,7 @@ fn check_routing_prior_rules(
     let mut errs = Vec::new();
     if confidence > cap + 1e-9 {
         errs.push(format!(
-            "confidence {confidence:.2} exceeds store.routing_confidence_cap ({cap:.2})"
+            "confidence {confidence:.2} is over {cap:.2}, the most a routing or capacity prior may hold"
         ));
     }
     if valid_until.trim().is_empty() {
@@ -1397,44 +1398,82 @@ fn guarded_text_loosening_core(
         return None;
     }
 
+    // Every check runs, so one refusal names all there is to keep or leave out.
+    let mut lost: Vec<String> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
     for &term in RESTRICTIVE_TERMS {
         if count_term(&new_low, term) < count_term(&old_low, term) {
-            return Some((cats, format!("weakened or dropped restrictive wording '{term}'")));
+            let at = old_sentence(old_text, new_text, |s| count_term(&s.to_ascii_lowercase(), term) > 0);
+            lost.push(format!("'{term}'{at}"));
         }
     }
     for &term in PERMISSIVE_TERMS {
         if count_permissive(&new_low, term) > count_permissive(&old_low, term) {
-            return Some((cats, format!("introduced permissive/exception wording '{term}'")));
+            added.push(format!("permissive/exception wording '{term}'"));
         }
     }
-    let old_cats = guarded_categories_of_text(old_text);
     let new_cats = guarded_categories_of_text(new_text);
-    for cat in &old_cats {
-        if !new_cats.contains(cat) {
-            return Some((cats, format!("dropped guarded topic '{cat}' from statement")));
+    for cat in guarded_categories_of_text(old_text) {
+        if !new_cats.contains(&cat) {
+            let at = old_sentence(old_text, new_text, |s| guarded_categories_of_text(s).contains(&cat));
+            lost.push(format!("the guarded topic '{cat}'{at}"));
         }
     }
-    let old_raw = raw_non_date_numbers(old_text);
-    let new_raw = raw_non_date_numbers(new_text);
-    if old_raw.iter().any(|(k, &v)| new_raw.get(k).copied().unwrap_or(0) < v)
-        || non_date_numbers(old_text) != non_date_numbers(new_text)
-    {
-        return Some((cats, "changed numeric threshold in guarded rule".to_string()));
+    let (old_raw, new_raw) = (raw_non_date_numbers(old_text), raw_non_date_numbers(new_text));
+    let (old_num, new_num) = (non_date_numbers(old_text), non_date_numbers(new_text));
+    if old_raw.iter().any(|(k, &v)| new_raw.get(k).copied().unwrap_or(0) < v) || old_num != new_num {
+        let more = |a: &BTreeMap<String, usize>, b: &BTreeMap<String, usize>| {
+            a.iter().filter(|(k, &v)| b.get(*k).copied().unwrap_or(0) < v).map(|(k, _)| k.clone()).collect::<BTreeSet<_>>()
+        };
+        let mut gone = more(&old_raw, &new_raw);
+        gone.extend(more(&old_num, &new_num));
+        let new_numbers = more(&new_num, &old_num);
+        if !gone.is_empty() {
+            lost.push(format!("the number(s) {}", gone.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        if !new_numbers.is_empty() {
+            added.push(format!("the number(s) {}", new_numbers.into_iter().collect::<Vec<_>>().join(", ")));
+        }
     }
     if check_word_drop {
         let old_words = content_words(old_text);
-        if !old_words.is_empty() {
-            let new_words = content_words(new_text);
-            let dropped = old_words.iter().filter(|w| !new_words.contains(*w)).count();
-            if dropped * 5 > old_words.len() {
-                return Some((
-                    cats,
-                    format!("removed {dropped} of {} original terms (fail-closed)", old_words.len()),
-                ));
-            }
+        let new_words = content_words(new_text);
+        let mut dropped: Vec<&String> = old_words.difference(&new_words).collect();
+        if dropped.len() * 5 > old_words.len() {
+            let need = dropped.len() - old_words.len() / 5;
+            // The longest say the most about what went.
+            dropped.sort_by_key(|w| std::cmp::Reverse(w.len()));
+            let named = dropped.iter().take(12).map(|w| w.as_str()).collect::<Vec<_>>().join(", ");
+            lost.push(format!(
+                "enough of the old words ({} of {} are gone; bring back at least {need}, for example: {named})",
+                dropped.len(),
+                old_words.len()
+            ));
         }
     }
-    None
+    let why = match (lost.is_empty(), added.is_empty()) {
+        (true, true) => return None,
+        (false, true) => format!("the new text no longer holds: {}; keep it and it goes through", lost.join("; ")),
+        (true, false) => format!("the new text adds: {}; leave it out and it goes through", added.join("; ")),
+        (false, false) => format!(
+            "the new text no longer holds: {}; and it adds: {}; keep the first, leave out the second, and it goes through",
+            lost.join("; "),
+            added.join("; ")
+        ),
+    };
+    Some((cats, why))
+}
+
+/// The old sentence a refusal points at: the first that `has` it and that the new text no longer carries whole.
+fn old_sentence(old_text: &str, new_text: &str, has: impl Fn(&str) -> bool) -> String {
+    let new: BTreeSet<String> = split_sentences(new_text).into_iter().map(normalize_sentence).collect();
+    let hit = split_sentences(old_text).into_iter().find(|s| has(s) && !new.contains(&normalize_sentence(s)));
+    let Some(sentence) = hit else {
+        return String::new();
+    };
+    let short: String = sentence.chars().take(160).collect();
+    let cut = if short.len() < sentence.len() { "..." } else { "" };
+    format!(" (was in: \"{short}{cut}\")")
 }
 
 /// Fail-closed loosening detector shared by `revise`/`confirm` (`check_word_drop = true`) and `gloss`.
@@ -1554,14 +1593,19 @@ fn guarded_gloss_loosening(
             return None;
         }
         let fallback = crate::store_act::fallback_prompt_line(entry);
-        return guarded_text_loosening(cats, cur_gloss, &fallback, true);
+        return guarded_text_loosening(cats, cur_gloss, &fallback, true).map(|(cats, why)| {
+            (cats, format!("clearing leaves '{fallback}' as the line agents see, so set a gloss instead: {why}"))
+        });
     }
-    if !cur_gloss.is_empty() {
-        if let Some(hit) = guarded_text_loosening(cats.clone(), cur_gloss, new_gloss, true) {
-            return Some(hit);
+    let by_gloss = (!cur_gloss.is_empty())
+        .then(|| guarded_text_loosening(cats.clone(), cur_gloss, new_gloss, true))
+        .flatten();
+    match (by_gloss, guarded_text_loosening(cats, &entry.statement, new_gloss, false)) {
+        (Some((cats, gloss_why)), Some((_, why))) => {
+            Some((cats, format!("against the gloss, {gloss_why}. Against the statement, {why}")))
         }
+        (by_gloss, by_statement) => by_gloss.or(by_statement),
     }
-    guarded_text_loosening(cats, &entry.statement, new_gloss, false)
 }
 
 fn seat_reading_family(state_root: &Path, seat: &str) -> Option<String> {
@@ -1640,6 +1684,43 @@ pub(crate) fn cmd_lifecycle(
 ) -> (String, String, u8) {
     let ctx = WriteCtx { state_root, project, now };
     finish_cmd(cmd_lifecycle_inner(&ctx, cmd, ns, actor, is_owner))
+}
+
+/// Settle a pending owner-gated revision on a live store entry (`confirm = true` puts the staged wording live and
+/// keeps `previous_statement` for `--undo`; `confirm = false` drops the staged wording). Runs through the exact same
+/// lifecycle writer as `fleet store confirm` / `fleet store revise --drop` with `is_owner = true`.
+pub fn owner_settle_pending_revision(
+    state_root: &Path,
+    project: Option<&str>,
+    entry_type: &str,
+    id: &str,
+    confirm: bool,
+    owner_actor: &str,
+    now: f64,
+) -> Result<String, String> {
+    let mut flags = BTreeMap::new();
+    if !entry_type.trim().is_empty() {
+        flags.insert("--type".to_string(), entry_type.trim().to_string());
+    }
+    let cmd = if confirm {
+        "confirm"
+    } else {
+        flags.insert("--drop".to_string(), String::new());
+        "revise"
+    };
+    let ns = ParsedArgs {
+        flags,
+        pos: vec![id.trim().to_string()],
+        tail: String::new(),
+        tail_tokens: Vec::new(),
+    };
+    let (stdout, stderr, rc) = cmd_lifecycle(state_root, cmd, &ns, project, owner_actor, true, now);
+    if rc == 0 {
+        Ok(stdout)
+    } else {
+        let msg = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        Err(msg.to_string())
+    }
 }
 
 const BY_WORD_MIN_RUN: usize = 5;
@@ -2227,7 +2308,7 @@ fn cmd_lifecycle_inner(
                 return Err(verb_err(
                     "warrant",
                     format!(
-                        "'{warrant}' carries no warrant (empty, in store.premise_placeholder_sources, or an unfilled <template> slot) — pass \"<who, when: their words>\""
+                        "'{warrant}' carries no warrant (empty, a placeholder word, or an unfilled <template> slot) — pass \"<who, when: their words>\""
                     ),
                 ));
             }

@@ -78,13 +78,6 @@ impl PaceState {
         })
     }
 
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64
-            + (self.open.len() * std::mem::size_of::<(String, (ChangeId, u64))>()) as u64
-            + (self.landed.capacity() * std::mem::size_of::<(u64, Option<u64>)>()) as u64
-            + self.days.values().map(|v| (v.capacity() * std::mem::size_of::<u64>()) as u64).sum::<u64>()
-    }
-
     fn answered(&mut self, id: &ChangeId) -> Option<u64> {
         let branch = branch_of(id);
         self.open.get(branch).filter(|(open, _)| open == id)?;

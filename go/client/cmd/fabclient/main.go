@@ -52,7 +52,7 @@ const (
 		"  --no-answer-reuse             job.fabtest_trial's answer reuse never stands in for this run\n" +
 		"  --again JOB, --job-id ID\n" +
 		"  --booking B                 the booking this job draws from (FAB_BOOKING when absent); only its holder may name it\n" +
-		"  not served, and refused by name: --steps, --state, --control, --cache-results, --rerun-since, --focus, --plan,\n" +
+		"  not served, and refused by name: --steps, --state, --focus, --plan,\n" +
 		"  --volume, --role, --isolated-toolchain"
 	jobUsage = "usage: fab job <get|show|state|list|log|cancel|kill|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
 		"  fab job get JOB             the job's whole record as JSON\n" +
@@ -386,9 +386,10 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		command        []string
 		names          []string // bare words that are test names: `fab test NAME --patch P`
 		cargoWords     []string
-		lane           laneC    // --again, --steps, --only, --job-id, --control, --cache-results, --rerun-since, --state
+		lane           laneC    // --again, --steps, --only, --job-id, --state
 		optionWords    []string
 		cargoFlag      string
+		stray          []string // that flag and its value, as typed
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -423,7 +424,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			}
 			return true
 		}
-		if taken, ok := lane.take(flagName, needVal, needBool); taken {
+		if taken, ok := lane.take(flagName, needVal); taken {
 			if !ok {
 				return 1
 			}
@@ -768,6 +769,10 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			if !ok {
 				return 1
 			}
+			if patchNamed {
+				fmt.Fprintln(os.Stderr, "fab: --patch is given twice and a job applies one diff: join them into one file, or give one")
+				return 1
+			}
 			patchSource, patchNamed = v, true
 		case "--fab-source":
 			if !needBool() {
@@ -808,7 +813,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			}
 			if strings.HasPrefix(a, "-") {
 				if strings.HasPrefix(a, "--") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-					cargoFlag = flagName
+					cargoFlag, stray = flagName, append(stray, a, args[i+1])
 					i++
 					continue
 				}
@@ -851,9 +856,12 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			fmt.Fprintf(os.Stderr, "%s\n", ref)
 			return 1
 		}
-		fmt.Fprintf(os.Stderr, "fab: unknown flag %q: %s is cargo's own, and cargo's flags belong to the COMMAND."+
-			" This is the call that works:\n  fab test --repo . -- cargo test %s\n",
-			cargoFlag, cargoFlag, strings.Join(args, " "))
+		if call, _ := byname.CargoCall(slices.Concat(stray, names), command); call != "" {
+			fmt.Fprintf(os.Stderr, "fab: unknown flag %q: %s is cargo's own, and cargo's flags belong to the COMMAND."+
+				" This is the call that works:\n  %s\n", cargoFlag, cargoFlag, call)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "fab: unknown flag %q\n", cargoFlag)
 		return 1
 	}
 	var pushQualification map[string]any
@@ -1110,17 +1118,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			fmt.Fprintf(os.Stderr, "fab: %s\n", msg)
 		}
 	}
-	if lane.observes() {
-		dirty, err := fabd.Git(repoDir, "status", "--porcelain", "--untracked-files=normal")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		if dirty != "" {
-			fmt.Fprintln(os.Stderr, "fab: native observations/push qualification require a clean committed checkout (or --control main)")
-			return 1
-		}
-	}
 	var tip, tree string
 	ran := fabd.Ran{}
 	if patchNamed {
@@ -1201,8 +1198,8 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		command = built
 		say("test: by name:\n  " + strings.Join(lines, "\n  "))
 	}
-	// A rerun keeps its source job's command, and --control runs the trunk, not this tree.
-	if !lane.againNamed && lane.control == "" {
+	// A rerun keeps its source job's command.
+	if !lane.againNamed {
 		var folder string
 		if command, folder = fabd.CargoFolder(repoDir, tip, command); folder != "" {
 			say(fmt.Sprintf("test: the checkout's root has no Cargo.toml: runs in %s/", folder))
@@ -1292,23 +1289,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	if priority != "" {
 		fields["priority"] = priority
 	}
-	if lane.control != "" {
-		fields["control"] = lane.control
-	}
-	if lane.cacheResults {
-		fields["cache_results"] = true
-	}
-	if lane.rerunNamed {
-		since, err := fabd.Git(repoDir, "rev-parse", "--verify", "--end-of-options", lane.rerunSince+"^{commit}")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		if _, err := fabd.ShipSource(b, repoDir, project, repoID, since, say); err != nil {
-			return exitForErr(err)
-		}
-		fields["rerun_since"] = since
-	}
 	if lane.state != "" {
 		fields["state"] = lane.state
 	}
@@ -1397,23 +1377,48 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	}
 
 	if carrier != nil {
-		// The preview picks the node, the carrier forwards to that one node, so the submit's pin is hard.
-		chosen, err := fabd.HubPortPreview(b, fields, key, fabd.NumInt(resources["wall_ms"]), quiet)
-		if err != nil {
-			return classifyTestErr(err, key)
+		pinned := map[string]any{}
+		if ask, ok := fields["placement"].(map[string]any); ok {
+			for _, name := range []string{"host", "strict", "requires", "executor", "role", "quiet",
+				"work_kind", "min_core_speed_milli", "avoid_hosts", "fallback", "booking", "exclude_hosts"} {
+				if v := ask[name]; v != nil {
+					pinned[name] = v
+				}
+			}
 		}
-		pinned, _ := fields["placement"].(map[string]any)
-		if pinned == nil {
-			pinned = map[string]any{}
-		}
-		pinned["host"], pinned["strict"] = chosen, "hub-port carrier forwards to this node"
 		fields["placement"] = pinned
-		if err := carrier.Start(chosen); err != nil {
-			fmt.Fprintf(os.Stderr, "fab: %v\n", err)
-			return 1
+		var lastErr error
+		for range 3 {
+			chosen, err := fabd.HubPortPreview(b, fields, key, fabd.NumInt(resources["wall_ms"]), quiet)
+			if err != nil {
+				return classifyTestErr(err, key)
+			}
+			pinned["host"], pinned["strict"] = chosen, "hub-port carrier forwards to this node"
+			if err := carrier.Start(chosen); err != nil {
+				var refused *fabd.HubPortRefusal
+				if !errors.As(err, &refused) || host != "" {
+					fmt.Fprintf(os.Stderr, "fab: %v\n", err)
+					return 1
+				}
+				lastErr = err
+				if !quiet {
+					fmt.Fprintf(os.Stderr, "fab: %s forwards no port, asking for another box\n", refused.Host)
+				}
+				list, _ := pinned["exclude_hosts"].([]any)
+				list = append(list, refused.Host)
+				pinned["exclude_hosts"] = list
+				continue // the carrier state of the failed try is closed (Start closed it); ask for another box
+			}
+			if !carrier.Alive() {
+				fmt.Fprintln(os.Stderr, "fab: hub-port carrier ended before submission; nothing was submitted")
+				return 1
+			}
+			lastErr = nil // this box took the forward; no earlier refusal stands
+			break
 		}
-		if !carrier.Alive() {
-			fmt.Fprintln(os.Stderr, "fab: hub-port carrier ended before submission; nothing was submitted")
+		if lastErr != nil {
+			// No box took the forward: nothing was submitted, and the last refusal stands as it always did.
+			fmt.Fprintf(os.Stderr, "fab: %v\n", lastErr)
 			return 1
 		}
 	}
@@ -1899,7 +1904,7 @@ func cmdJob(args []string) int {
 			fabd.StampJobListIDs(reply["jobs"])
 		}
 		jobs, _ := reply["jobs"].([]any)
-		fmt.Fprintf(os.Stderr, "fab job list: project %s\n", project)
+		fmt.Fprintf(os.Stderr, "fab job list: project %s\n", fabd.CurrentName(project))
 		if asJSON {
 			doc := map[string]any{"jobs": reply["jobs"], "next_before": reply["next_before"]}
 			if held, cut := reply["held_since"]; cut {
@@ -1908,6 +1913,11 @@ func cmdJob(args []string) int {
 			}
 			out, _ := json.Marshal(doc)
 			fmt.Println(string(out))
+		} else if failed {
+			// One line a job, as fabc prints it: the records whole were 1.3 MB for 200, and a tool cuts that.
+			for _, line := range fabd.FailedJobLines(reply["jobs"]) {
+				fmt.Println(line)
+			}
 		} else {
 			out, _ := json.Marshal(reply["jobs"])
 			fmt.Println(string(out))
@@ -2371,7 +2381,12 @@ func buildsWords(tip, repoDir, inputPath string) string {
 	}
 	words := fmt.Sprintf("builds commit %.12s of %s", tip, repoDir)
 	if inputPath != "" {
-		words += fmt.Sprintf("; --input %s is data beside it at $FAB_INPUT_DIR, not what is built", inputPath)
+		at := "$FAB_INPUT_DIR"
+		// A single file lies under its own name there.
+		if info, err := os.Stat(inputPath); err == nil && info.Mode().IsRegular() {
+			at = fmt.Sprintf("\"$FAB_INPUT_DIR/%s\" (the job's own shell expands it: -- bash -c '... \"$FAB_INPUT_DIR/%[1]s\"')", filepath.Base(inputPath))
+		}
+		words += fmt.Sprintf("; --input %s is data beside it at %s, not what is built", inputPath, at)
 	}
 	return words
 }

@@ -6,7 +6,7 @@ use fleetd_infra::duty::CliAnswer;
 use super::{canon, MapIndex};
 
 /// agentmap.py `USAGE`.
-pub(crate) const USAGE: &str = "usage: fleet map <query...> [--budget N] [--source S]... [--project P] [--region project:P|lanes:P] [--json]\n       fleet map --trailhead [PROJECT] [--json] | fleet map --regions [--project P] [--json]\nThe agent map: one wide, shallow net over the store, the task ledger, journals, docs, trunk commits, chat rooms, cv\ntranscripts and the verbs. Addresses only, one line per hit, grouped by source with a count; a source it can't read\nprints UNKNOWN with the reason. Drill in by address: fleet store get, fab task show, Read <path> at <line>,\ngit -C <repo> show <sha>, fleet chat read --id, cv show <id>, fleet <verb> --help. Budgets are settings: map.budget_lines, map.cap.<source>, map.wall_budget_s.";
+pub(crate) const USAGE: &str = "usage: fleet map <query...> [--budget N] [--source S]... [--project P] [--region project:P|lanes:P] [--json]\n       fleet map --trailhead [PROJECT] [--json] | fleet map --regions [--project P] [--json]\nThe agent map: one wide, shallow net over the store, the task ledger, journals, docs, trunk commits, chat rooms, cv\ntranscripts and the verbs. Addresses only, one line per hit, grouped by source with a count; a source it can't read\nprints UNKNOWN with the reason. Drill in by address: fleet store get, fab task show, Read <path> at <line>,\ngit -C <repo> show <sha>, fleet chat read --id, cv show <id>, fleet <verb> --help. Budgets: default 30 lines, settings map.wall_budget_s.";
 /// agentmap.py `_VALUED`.
 const VALUED: &[&str] = &["--budget", "--source", "--project", "--region"];
 

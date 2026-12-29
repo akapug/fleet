@@ -523,39 +523,55 @@ impl Boxes {
             // fail-open-allow: it was said, and a test without a row is asked again
             let read = |text: &str| project::rows::<Row>(&format!("job {job}"), text).unwrap_or_default();
             let text = String::from_utf8_lossy(whole);
-            let mut rows = if listing {
+            // Stage listing, pending and twice updates locally so a transient `sent_with` failure
+            // rolls back cleanly and re-reads this chunk without losing buffered answers.
+            let mut chunk_listed = HashMap::new();
+            let mut chunk_pending = Vec::new();
+            let mut finished_listing = false;
+            let (mut before_ready, mut after_rows) = if listing {
                 let (before, after) = whole_listed_split(&text).map_or((&*text, None), |(before, _, after)| (before, Some(after)));
                 // A program that linked runs while others still compile: the answer of a test listed with these very reads
                 // counts as it comes.
                 let mut ready = Vec::new();
                 for r in read(before) {
                     if !r.is_answer() {
-                        listed.insert(r.test, r.reads);
-                    } else if listed.get(&r.test) == Some(&r.reads) {
+                        chunk_listed.insert(r.test, r.reads);
+                    } else if chunk_listed.get(&r.test).or_else(|| listed.get(&r.test)) == Some(&r.reads) {
                         ready.push(r);
                     } else {
-                        pending.push(r);
+                        chunk_pending.push(r);
                     }
                 }
+                let mut tail = Vec::new();
                 if let Some(after) = after {
-                    listing = false;
-                    ready.append(&mut pending);
-                    ready.extend(read(after));
+                    finished_listing = true;
+                    tail.append(&mut chunk_pending);
+                    tail.extend(read(after));
                 }
-                ready
+                (ready, tail)
             } else {
-                read(&text)
+                (Vec::new(), read(&text))
             };
-            if going.whole_part {
-                // A red test's own output is there too, and can hold a row of a test that nobody listed.
-                rows.retain(|r| r.is_answer() && listed.contains_key(&r.test));
-            }
-            // Gone rows count only once the job ends SUCCEEDED (never while still running or if cut/unbuilt).
-            rows.retain(|r| !r.gone);
-            rows.retain(|r| twice.get_mut(&r.test).filter(|n| **n > 0).map(|n| *n -= 1).is_none());
-            if !rows.is_empty() {
+            // A red test's own output can hold rows of unlisted tests; gone rows count only once the job ends SUCCEEDED.
+            let keep = |r: &Row| {
+                (!going.whole_part || (r.is_answer() && (listed.contains_key(&r.test) || chunk_listed.contains_key(&r.test))))
+                    && !r.gone
+            };
+            let mut next_twice = twice.clone();
+            let mut take_once = |r: &Row| keep(r) && next_twice.get_mut(&r.test).filter(|n| **n > 0).map(|n| *n -= 1).is_none();
+            before_ready.retain(|r| take_once(r));
+            let pending_keep: Vec<bool> = if finished_listing {
+                pending.iter().map(&mut take_once).collect()
+            } else {
+                Vec::new()
+            };
+            after_rows.retain(|r| take_once(r));
+            let any_pending = pending_keep.iter().any(|&k| k);
+            if !before_ready.is_empty() || any_pending || !after_rows.is_empty() {
                 let now = Wall.now_ms();
-                let has_red = rows.iter().any(|r| r.passed == Some(false));
+                let has_red = before_ready.iter().any(|r| r.passed == Some(false))
+                    || pending.iter().zip(&pending_keep).any(|(r, &k)| k && r.passed == Some(false))
+                    || after_rows.iter().any(|r| r.passed == Some(false));
                 let cached = meta
                     .as_ref()
                     .filter(|(id, _, _, at)| *id == job && !has_red && now.saturating_sub(*at) < META_REFRESH_MS)
@@ -572,12 +588,25 @@ impl Boxes {
                         (fresh, cores)
                     }
                 };
+                let mut rows = before_ready;
+                if finished_listing {
+                    rows.extend(pending.drain(..).zip(pending_keep).filter_map(|(r, k)| k.then_some(r)));
+                }
+                rows.extend(after_rows);
                 said.ended_ms = now;
                 said.core_ms = said.ended_ms.saturating_sub(since) * cores.max(1);
                 since = said.ended_ms;
                 rows.iter().for_each(|r| *told.entry(r.test.clone()).or_default() += 1);
                 hears(&said, rows);
             }
+            listed.extend(chunk_listed);
+            if finished_listing {
+                listing = false;
+                pending.clear();
+            } else {
+                pending.extend(chunk_pending);
+            }
+            twice = next_twice;
             to += whole.len() as u64;
             if going.whole_part && !listing {
                 if let Some(f) = watch.on_listed {
@@ -2153,7 +2182,7 @@ printf '{"job_id":"j","idempotency_key":"%s","terminal":true,"tree":"%s","exit_c
         lock(&b.heard_of).insert("box-a".to_owned());
         lock(&b.red_on).insert(serde_json::from_value(serde_json::json!(["p", "s", "b"])).unwrap(), "box-a".to_owned());
         b.each(&[ask("b")], &|_| true);
-        let ta = Ask { check: Check::Types(BTreeSet::from(["app".into()])), place: Place { commit: c.clone(), tree: t, parent: c }, why: fleetd_land::seams::For::Door, change: None, wall_ms: 60_000 };
+        let ta = Ask { check: Check::Types(["app".into()].into()), place: Place { commit: c.clone(), tree: t, parent: c }, why: fleetd_land::seams::For::Door, change: None, wall_ms: 60_000 };
         let _ = b.jobs.run(std::slice::from_ref(&ta));
         let _ = b.jobs.run_but(std::slice::from_ref(&ta), &BTreeSet::from(["box-a".to_owned()]));
         let calls = std::fs::read_to_string(home.join("calls")).unwrap();
@@ -2414,6 +2443,7 @@ if [ "$1 $2" = "job wait" ] || [ "$1 $2" = "job cancel" ]; then
   exit 0
 fi
 if [ "$1 $2" = "job get" ]; then
+  if [ -e "$at/fail-get-once" ]; then rm -f "$at/fail-get-once"; exit 1; fi
   if [ "$3" = job_old ]; then cat "$at/old"; exit 0; fi
   key=$(cat "$at/key-$3" 2>/dev/null)
   tree=$(cat "$at/tree-$3" 2>/dev/null)
@@ -2634,6 +2664,46 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         assert!(matches!(ended, Some(Err(_))), "a part that broke before its whole-line is no list: {ended:?}");
         let streamed = streamed.into_inner().unwrap();
         assert!(matches!(&streamed[..], [p] if p.answer == Answer::Failed), "the red, once: {streamed:#?}");
+        std::fs::remove_dir_all(&home).unwrap();
+
+        // A buffered red answer in `pending` must survive a transient `job get` failure when the whole-line arrives.
+        let (home, mut boxes) = parts_shop("early-red-retry", &["p0"], Arc::default());
+        boxes.read_ms = 20;
+        std::fs::write(home.join("held"), "").unwrap();
+        let log_path = home.join("log-job_p0");
+        std::fs::write(
+            &log_path,
+            "{\"test\":[\"c0\",\"s\",\"ok\"],\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"ok\"],\"passed\":true,\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"red\"],\"passed\":false,\"reads\":\"d0\"}\n",
+        )
+        .unwrap();
+        let (streamed, boxes) = (Mutex::new(Vec::new()), &boxes);
+        let _ = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                boxes.round_parts(&there(), 60_000, 60_000, &Carried::default(), &|some| {
+                    lock(&streamed).extend(some);
+                    true
+                })
+            });
+            crate::testwait::until("chunk 1 read and ok streamed", || !lock(&streamed).is_empty());
+            std::fs::write(home.join("fail-get-once"), "").unwrap();
+            let mut body = std::fs::read_to_string(&log_path).unwrap();
+            body.push_str("{\"test\":[\"c0\",\"s\",\"red\"],\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"tail\"],\"reads\":\"d0\"}\n{\"listed\":3}\n");
+            std::fs::write(&log_path, &body).unwrap();
+            crate::testwait::until("transient job get failure fired", || !home.join("fail-get-once").exists());
+            body.push_str("{\"test\":[\"c0\",\"s\",\"tail\"],\"passed\":true,\"reads\":\"d0\"}\n");
+            std::fs::write(&log_path, &body).unwrap();
+            crate::testwait::until("post-retry tail streamed", || {
+                lock(&streamed).iter().filter(|p| p.answer == Answer::Passed).count() >= 2
+            });
+            std::fs::write(home.join("fail-p0"), "").unwrap();
+            std::fs::remove_file(home.join("held")).unwrap();
+            run.join().unwrap()
+        });
+        let streamed = streamed.into_inner().unwrap();
+        assert!(
+            streamed.iter().any(|p| p.answer == Answer::Failed),
+            "buffered red must survive transient job get failure: {streamed:#?}"
+        );
         std::fs::remove_dir_all(&home).unwrap();
     }
 

@@ -6,6 +6,8 @@ pub const WORKING: &str = "Working";
 pub const FROZEN: &str = "Frozen";
 pub const LISTENING: &str = "Listening";
 pub const NOT_LISTENING: &str = "Not listening";
+/// Its reason for one that no watch wakes and that is reached all the same.
+pub const TYPED_TO: &str = "normal for a program with no hooks: Fleet types a message into its window";
 pub const PAUSED: &str = "Paused";
 pub const STUCK: &str = "Stuck";
 pub const CUT_OFF: &str = "Cut off";
@@ -15,6 +17,8 @@ pub const CRASHED: &str = "Crashed";
 pub const GONE: &str = "Gone";
 pub const UNKNOWN: &str = "Unknown";
 pub const RETIRED: &str = "Retired";
+/// Added and never started ([`crate::record::added_never_started`]): Gone to the walk, yet no program of it ever ran.
+pub const NOT_STARTED: &str = "Not started";
 pub const PARKED: &str = "Parked";
 pub const ARCHIVED: &str = "Archived";
 pub const UNATTENDED: &str = "Unattended";
@@ -34,7 +38,7 @@ pub fn proven_stopped(state: &str) -> bool {
 /// Whether an agent in `state` is there to do its office's work; None where its state did not read, which proves neither.
 pub fn held(state: &str) -> Option<bool> {
     let is = |words: &[&str]| words.iter().any(|word| word.eq_ignore_ascii_case(state.trim()));
-    (!is(&["", UNKNOWN])).then(|| !is(&[GONE, PAUSED, ASLEEP, SAVED_ONLY, ARCHIVED, RETIRED, CRASHED, PARKED]))
+    (!is(&["", UNKNOWN])).then(|| !is(&[GONE, PAUSED, ASLEEP, SAVED_ONLY, ARCHIVED, RETIRED, CRASHED, PARKED, NOT_STARTED]))
 }
 
 pub fn shown(state: &str) -> &str {
@@ -534,7 +538,7 @@ impl Facts {
         if is_true(&self.hookless) {
             return at!(
                 NOT_LISTENING,
-                det.get("unreachable").cloned().unwrap_or_else(|| "normal for a program with no hooks: Fleet types a message into its window".to_owned())
+                det.get("unreachable").cloned().unwrap_or_else(|| TYPED_TO.to_owned())
             );
         }
         if let Some(broken) = det.get("beaconless") {

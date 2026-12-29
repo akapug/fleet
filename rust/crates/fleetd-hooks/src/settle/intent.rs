@@ -32,7 +32,7 @@ fn append(env: &record::Env<'_>, s: &Settlement, effect: &ValidatedEffect) -> Op
     let text = |key: &str, default: &'static str| {
         env.settings.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(default).to_string()
     };
-    let dest = destination(env.global_dir, env.home, &text("home.intent_log_file", DEFAULT_FILE));
+    let dest = destination(env.global_dir, env.home, DEFAULT_FILE);
     let zone = Zone::load(Path::new("/usr/share/zoneinfo"), &text("clock.zone", DEFAULT_ZONE)).unwrap_or_else(|_| Zone::utc());
     let now = s.at as i64;
     let line = format!(

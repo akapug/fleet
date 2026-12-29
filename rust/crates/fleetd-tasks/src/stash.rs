@@ -9,6 +9,7 @@ use crate::custody::Book;
 use crate::git::{Git, How};
 use crate::settings::Settings;
 use crate::verbs::Say;
+use crate::work::Stop;
 use crate::Caller;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -27,19 +28,6 @@ fn lane_stash_ref(lane: &str, name: &str) -> String {
 }
 
 type Opts = BTreeMap<&'static str, String>;
-
-/// Why a stash stopped: a refusal line with its exit code, or an UNKNOWN reading.
-#[derive(Debug)]
-pub enum Stop {
-    Refused(String, i32),
-    Unknown(String),
-}
-
-impl From<String> for Stop {
-    fn from(why: String) -> Stop {
-        Stop::Unknown(why)
-    }
-}
 
 fn refused<T>(line: impl Into<String>, code: i32) -> Result<T, Stop> {
     Err(Stop::Refused(line.into(), code))
@@ -288,14 +276,24 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
             .ok_or_else(|| Stop::Unknown(format!("cannot read refs/lanes/{lane}/stash/*, which is not the same as empty")))?,
         None => Vec::new(),
     };
-    if let Some((root, top, lane)) = own.as_ref().filter(|_| sub != "list" && !hits(&own_rows, needle).is_empty()) {
-        if sub != "show" {
-            lines.extend(foreign_write(settings, book_root, root, lane, sub, &opts, caller)?);
-        }
-        lines.append(&mut lane_act(&git, top, sub, needle, Some(own_rows), "fab work stash list")?);
-        return Ok(lines);
-    }
+    // An identifier outranks a message in either source. A failed stack read cannot rule out an exact match.
     let rows = shared_entries(&git, &venue)?;
+    if sub != "list" {
+        let Some(shared) = &rows else {
+            return Err(Stop::Unknown(format!("cannot read the stash list of {}; use --lane for lane stashes only", venue.display())));
+        };
+        let shared_id = shared.iter().any(|r| r.exact(needle));
+        if shared_id && own_rows.iter().any(|r| r.exact(needle)) {
+            return refused(format!("fab work stash: AMBIGUOUS: {needle:?} names both a lane and a shared stash; nothing changed"), 2);
+        }
+        if let Some((root, top, lane)) = own.as_ref().filter(|_| !shared_id && !hits(&own_rows, needle).is_empty()) {
+            if sub != "show" {
+                lines.extend(foreign_write(settings, book_root, root, lane, sub, &opts, caller)?);
+            }
+            lines.append(&mut lane_act(&git, top, sub, needle, Some(own_rows), "fab work stash list")?);
+            return Ok(lines);
+        }
+    }
     if sub == "list" {
         let Some(rows) = rows else {
             return Err(Stop::Unknown(format!("cannot read the stash list of {}, which is not the same as empty", venue.display())));
@@ -314,10 +312,10 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
         }
         return Ok(lines);
     }
-    let Row { reference, id, msg } = resolve(rows, needle, "fab work stash list")?;
+    let Row { reference, id, oid, msg } = resolve(rows, needle, "fab work stash list")?;
     let here = own.as_ref().map(|(_, _, lane)| lane.as_str());
     if let Some(theirs) = lane_of_row(&msg).filter(|l| sub != "show" && Some(*l) != here) {
-        if needle != id && !needle.to_lowercase().contains(&format!("lane/{theirs}").to_lowercase()) {
+        if needle != id && needle != oid && !needle.to_lowercase().contains(&format!("lane/{theirs}").to_lowercase()) {
             return refused(
                 format!("fab work stash: REFUSED: that stash was made on lane/{theirs}, not here; nothing changed. If you mean it, name its lane too: fab work stash {sub} {msg:?}"),
                 2,
@@ -325,8 +323,15 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
         }
     }
     let words: Vec<&str> = if sub == "show" {
-        vec!["stash", "show", "-p", &reference]
+        vec!["stash", "show", "-p", &oid]
+    } else if sub == "apply" {
+        vec!["stash", "apply", &oid]
     } else {
+        // Git pop/drop require a stack position. Recheck it last; this is not atomic with an outside writer.
+        let fresh = shared_entries(&git, &venue)?.ok_or_else(|| Stop::Unknown("cannot recheck the shared stash list".into()))?;
+        if !fresh.iter().any(|r| r.reference == reference && r.oid == oid && r.msg == msg) {
+            return refused("fab work stash: shared stack changed; nothing done. Check `fab work stash list` again", 2);
+        }
         vec!["stash", sub, &reference]
     };
     let ran = git.call(&venue, &words, How::default());
@@ -373,14 +378,22 @@ fn holder_of(settings: &Settings, book_root: &Path, token: &str, lane: &str) -> 
 
 /// One stash: the revision git acts on, the word that names it alone (a lane stash's stamp, a shared one's commit), and
 /// its message.
+#[derive(Clone)]
 struct Row {
     reference: String,
     id: String,
+    oid: String,
     msg: String,
 }
 
+impl Row {
+    fn exact(&self, needle: &str) -> bool {
+        !needle.is_empty() && (self.id == needle || self.reference == needle || self.oid == needle)
+    }
+}
+
 fn shared_entries(git: &Git, venue: &Path) -> Result<Option<Vec<Row>>, Stop> {
-    let ran = git.run(venue, &["stash", "list", "--format=%gd\t%h\t%gs"]);
+    let ran = git.run(venue, &["stash", "list", "--format=%gd\t%h\t%H\t%gs"]);
     if !ran.ok() {
         return Ok(None);
     }
@@ -394,7 +407,7 @@ fn lane_entries(git: &Git, venue: &Path, lane: &str) -> Result<Option<Vec<Row>>,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)\t%(refname:lstrip=4)\t%(contents:subject)",
+            "--format=%(refname)\t%(refname:lstrip=4)\t%(objectname)\t%(contents:subject)",
             &pattern,
         ],
     );
@@ -407,8 +420,8 @@ fn lane_entries(git: &Git, venue: &Path, lane: &str) -> Result<Option<Vec<Row>>,
 fn parse_rows(out: &str) -> Vec<Row> {
     out.lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t').map(|p| p.trim().to_owned());
-            Some(Row { reference: parts.next()?, id: parts.next()?, msg: parts.next()? })
+            let mut parts = line.splitn(4, '\t').map(|p| p.trim().to_owned());
+            Some(Row { reference: parts.next()?, id: parts.next()?, oid: parts.next()?, msg: parts.next()? })
         })
         .collect()
 }
@@ -418,8 +431,9 @@ fn hits<'a>(rows: &'a [Row], needle: &str) -> Vec<&'a Row> {
     if needle.is_empty() {
         return Vec::new();
     }
-    if let Some(row) = rows.iter().find(|r| r.id == needle || r.reference == needle) {
-        return vec![row];
+    let exact: Vec<_> = rows.iter().filter(|r| r.exact(needle)).collect();
+    if !exact.is_empty() {
+        return exact;
     }
     let lower = needle.to_lowercase();
     rows.iter().filter(|r| r.msg.to_lowercase().contains(&lower)).collect()
@@ -461,7 +475,7 @@ fn resolve(
             format!("fab work stash: no stash message contains {needle:?} ({hint})"),
             2,
         ),
-        [one] => Ok(Row { reference: one.reference.clone(), id: one.id.clone(), msg: one.msg.clone() }),
+        [one] => Ok((*one).clone()),
         many => {
             let listing: Vec<String> = many.iter().map(|r| format!("    {}  [{}]", r.msg, r.id)).collect();
             refused(
@@ -499,7 +513,7 @@ fn positional(needle: &str) -> bool {
     false
 }
 
-fn lane_push(git: &Git, venue: &Path, lane: &str, message: &str) -> Result<Vec<String>, Stop> {
+pub(crate) fn lane_push(git: &Git, venue: &Path, lane: &str, message: &str) -> Result<Vec<String>, Stop> {
     let message = if message.is_empty() {
         format!("{lane} lane stash")
     } else {

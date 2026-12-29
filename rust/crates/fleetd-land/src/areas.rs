@@ -109,7 +109,7 @@ impl Areas {
                     a.unread.retain(|c| c.seq > upto);
                 }
             }
-            Event::Read { by, .. } | Event::ReadAfter { by, .. } => {
+            Event::Read { by,.. } | Event::ReadAfter { by, .. } => {
                 self.seen.insert(name(by).to_owned(), entry.at_ms);
             }
             _ => {}

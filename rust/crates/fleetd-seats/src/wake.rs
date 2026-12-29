@@ -73,7 +73,7 @@ pub mod waiters {
     pub const SEAT_ENV: [&str; 2] = ["FLEET_CHAT_NAME", "MELD_CHAT_NAME"];
     pub const ARGV_BYTES: usize = 65_536;
     pub const BOOLEAN: [&str; 7] = ["ambient", "follow", "once", "replace", "down", "any", "on-behalf"];
-    pub const VALUED: [&str; 7] = ["sock", "key-file", "timeout", "hold-ms", "room", "seat", "waiter"];
+    pub const VALUED: [&str; 8] = ["sock", "key-file", "timeout", "hold-ms", "bundle", "room", "seat", "waiter"];
 
     pub fn wrapper_end(command: &str) -> Option<usize> {
         const CALL: &str = "hub-cost/scripts/call_";
@@ -276,6 +276,10 @@ pub mod waiters {
         "agy=fleet chat wait --seat {seat}",
         "claude-native=fleet chat wait --seat {seat} --replace --follow",
         "claude-proxy=fleet chat wait --seat {seat} --replace --follow",
+        "claude-native/lead=fleet chat wait --seat {seat} --replace --follow --bundle 600",
+        "claude-native/expert=fleet chat wait --seat {seat} --replace --follow --bundle 600",
+        "claude-proxy/lead=fleet chat wait --seat {seat} --replace --follow --bundle 600",
+        "claude-proxy/expert=fleet chat wait --seat {seat} --replace --follow --bundle 600",
     ];
     /// Streaming Monitor lease duration in seconds (Claude Code's 30-minute cap; prior default `beacons.lease_s`).
     pub const LEASE_S: u64 = 1800;
@@ -597,11 +601,8 @@ pub mod rest {
         by.eq_ignore_ascii_case("owner") || owners.iter().any(|name| name.eq_ignore_ascii_case(by))
     }
 
-    pub fn kind_words(record: &RestRecord) -> String {
-        kind_words_named(record, &[])
-    }
-
-    /// [`kind_words`] with the home's owner names: the fallback word depends on WHO recorded the rest.
+    /// `owners` are the home's owner names ([`owner_names`]); an empty slice asks whether `by` is an owner without
+    /// them, so the word falls back to "rest set by <by>" for anyone but `owner` itself.
     pub fn kind_words_named(record: &RestRecord, owners: &[String]) -> String {
         if let Some(word) = record
             .kind
@@ -1995,7 +1996,7 @@ pub mod rebind {
             current.insert("started_at".into(), Value::from(started));
             if let Some(stamp) = crate::record::epoch_ts(started) { current.insert("ts".into(), Value::from(stamp)); }
             current.insert("started_by".into(), Value::from(launch.by));
-            if let Some(asked) = launch.asked_by.map(str::trim).filter(|n| !n.is_empty() && crate::record::valid_name(n)) {
+            if let Some(asked) = launch.asked_by.map(str::trim).filter(|n| !n.is_empty() && crate::record::valid_name(n) && !n.eq_ignore_ascii_case(seat)) {
                 current.insert(crate::record::OPENED_BY.into(), Value::from(asked.to_owned()));
             }
             current.remove(super::rest::STOPPED);
@@ -2097,20 +2098,13 @@ pub mod panewake {
 
     fn stamp_key(value: &serde_json::Value) -> f64 { match value { serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0), _ => 0.0 } }
 
-    /// The notice a JAMMED turn's pane shows before fleet's one Escape, and how long its end is re-read after it ([`unjam`]).
-    pub const UNJAM_NOTICE_KEY: &str = "seats.wall_unjam_notice_s";
-    pub const UNJAM_SETTLE_KEY: &str = "seats.wall_unjam_settle_s";
+    /// How long a JAMMED turn's pane shows fleet's notice before one Escape ([`unjam`]).
+    pub const UNJAM_NOTICE_S: f64 = 60.0;
+    /// How long a jammed turn's end is re-read after fleet's one Escape.
+    pub const UNJAM_SETTLE_S: f64 = 30.0;
     /// The ledger row an unjam keeps per wall key (`unjam/<key>`: noticed_at, escaped_at), so a restart neither notices nor
     /// presses twice; [`crate::wallturn::typed_near`] reads only `wall-turn/` rows.
     pub const UNJAM_LEAD: &str = "unjam/";
-
-    fn seconds(settings: &dyn crate::recipe::Settings, key: &str, absent: f64) -> f64 {
-        match settings.setting(key) {
-            crate::recipe::Lookup::Value(v) => v.as_f64().unwrap_or(absent).max(0.0),
-            crate::recipe::Lookup::Absent => absent,
-            crate::recipe::Lookup::Unreadable(_) => 0.0,
-        }
-    }
 
     /// `seats.wall_unjam_notice_s` 0 is the rollback: a jammed turn is `busy` as before.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2122,8 +2116,7 @@ pub mod panewake {
     ) -> Option<ContinueOutcome> {
         let out = |status: &'static str, why: String| Some(ContinueOutcome { status, why });
         let jam = if jam_why.is_empty() { "its turn is jammed".to_owned() } else { jam_why.to_owned() };
-        let notice_s = seconds(settings, UNJAM_NOTICE_KEY, 60.0);
-        if notice_s <= 0.0 { return out("busy", jam); }
+        let notice_s = UNJAM_NOTICE_S;
         let word = match crate::recipe::dismiss_key(record, settings) {
             Ok(w) => w,
             Err(err) => return out("held", format!("its turn is jammed ({jam}) and its dismiss key did not read ({err})")),
@@ -2172,7 +2165,7 @@ pub mod panewake {
             }
         }
         if let Err(err) = pressed { return out("stuck", format!("the Escape into its jammed turn was refused ({err})")); }
-        let deadline = now() + seconds(settings, UNJAM_SETTLE_KEY, 30.0);
+        let deadline = now() + UNJAM_SETTLE_S;
         loop {
             if matches!(turn_state(record), Ok((t, _)) if crate::state::ENDED_TURNS.contains(&t.as_str())) { return None; }
             if now() >= deadline { return out("stuck", format!("its turn did not end within the settle after the one Escape fleet pressed ({jam})")); }
@@ -2285,12 +2278,8 @@ pub mod panewake {
                 if let Err(err) = host.send(handle, &key_str, false) {
                     return out("held", format!("the pane host refused its {word} ({err}); input readiness is unknown"));
                 }
-                let settle_s = match settings.setting("seats.vendor_cli_dismiss_settle_s") {
-                    crate::recipe::Lookup::Value(v) => v.as_f64().unwrap_or_default().max(0.0),
-                    crate::recipe::Lookup::Absent => crate::duty::shipped_num("seats.vendor_cli_dismiss_settle_s"),
-                    crate::recipe::Lookup::Unreadable(_) => 0.0,
-                };
-                let deadline = now() + settle_s;
+                const VENDOR_CLI_DISMISS_SETTLE_S: f64 = 3.0;
+                let deadline = now() + VENDOR_CLI_DISMISS_SETTLE_S;
                 loop {
                     let Ok(screen) = host.tail(handle, 200) else { return out("held", format!("its {name} pane screen is unknown")); };
                     if !screen.trim().is_empty() && !title.is_match(&screen) { break; }
@@ -2349,7 +2338,7 @@ pub mod live_set {
         }
         let at = last_live(entry)?;
         let stamp = entry.get("last_live").and_then(serde_json::Value::as_str).unwrap_or_default();
-        (now - at > bound).then(|| format!("{CARRIED_PAST} {stamp}, past seats.live_set_carry_s ({} s), so it is not called awake", bound as i64))
+        (now - at > bound).then(|| format!("{CARRIED_PAST} {stamp}, more than {} s ago, so it is not called awake", bound as i64))
     }
 
     #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2946,7 +2935,7 @@ pub mod relaunch {
         loop {
             match probe() {
                 Ok(proven) => return Ok(proven),
-                Err(why) if (clock.now)() - began + poll > window => return Err(format!("{why} within {window}s (seats.start_confirm_s)")),
+                Err(why) if (clock.now)() - began + poll > window => return Err(format!("{why} within {window}s (start confirm)")),
                 Err(_) => (clock.sleep)(poll),
             }
         }

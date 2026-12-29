@@ -307,6 +307,9 @@ fn serve_names(root: &Path, args: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
+const STORE_ROOT_REL: &str = "accounts/claude";
+const RETIRE_SUFFIX: &str = ".retired-%Y-%m-%d";
+
 fn read_store_settings(root: &Path) -> Result<(bool, PathBuf, String), String> {
     let settings = crate::settings::Settings::load(root)?;
     let enabled = match settings.get("accounts.store") {
@@ -317,41 +320,13 @@ fn read_store_settings(root: &Path) -> Result<(bool, PathBuf, String), String> {
             ))
         }
     };
-    let explicit_root = read_json_object(&root.join("settings.json"))
-        .ok()
-        .flatten()
-        .and_then(|m| m.get("accounts.store_root").cloned())
-        .is_some();
-    let root_val = settings.get("accounts.store_root");
-    let raw_root = root_val
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("{global}/accounts/claude");
-    let expanded_root = expand_store_root(root, raw_root);
-    let store_root = if explicit_root || expanded_root.is_dir() {
+    let expanded_root = root.join(STORE_ROOT_REL);
+    let store_root = if expanded_root.is_dir() {
         expanded_root
     } else {
         root.join("accounts")
     };
-    let retire_suffix = settings
-        .get("accounts.retire_suffix")
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(".retired-%Y-%m-%d")
-        .to_owned();
-    Ok((enabled, store_root, retire_suffix))
-}
-
-fn expand_store_root(root: &Path, raw: &str) -> PathBuf {
-    let replaced = raw.replace("{global}", &root.display().to_string());
-    if let Some(rest) = replaced.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(replaced)
+    Ok((enabled, store_root, RETIRE_SUFFIX.to_owned()))
 }
 
 fn format_retire_suffix(pattern: &str) -> String {
@@ -958,17 +933,10 @@ mod hardening_w3_tests {
     fn serve_store_uses_accounts_store_root_and_retire_suffix() {
         let dir = std::env::temp_dir().join(format!("g5-accounts-store-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let custom = dir.join("custom-claude/beta");
+        let custom = dir.join("accounts/claude/beta");
         std::fs::create_dir_all(&custom).unwrap();
         std::fs::write(custom.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"beta@example.com"}}"#).unwrap();
         std::fs::write(custom.join(".credentials.json"), r#"{"token":"x"}"#).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            json!({
-                "accounts.store_root": "{global}/custom-claude",
-                "accounts.retire_suffix": ".old-%Y"
-            }).to_string(),
-        ).unwrap();
         let sources = Sources::default();
         let verb = Verb {
             state_root: &dir,
@@ -981,7 +949,7 @@ mod hardening_w3_tests {
         let list = serve(&verb, &["store".into(), "--json".into()]);
         assert_eq!(list.rc, 0, "{list:?}");
         let doc: Value = serde_json::from_str(&list.lines.join("\n")).unwrap();
-        assert_eq!(doc["root"], json!(dir.join("custom-claude").display().to_string()));
+        assert_eq!(doc["root"], json!(dir.join("accounts/claude").display().to_string()));
         assert_eq!(doc["homes"][0]["name"], json!("beta"));
 
         let dry = serve(&verb, &["store".into(), "--retire".into(), "beta".into()]);
@@ -991,7 +959,7 @@ mod hardening_w3_tests {
         let applied = serve(&verb, &["store".into(), "--retire".into(), "beta".into(), "--apply".into()]);
         assert_eq!(applied.rc, 0, "{applied:?}");
         assert!(!custom.join(".credentials.json").exists(), "applied retire must rename");
-        assert!(applied.lines[0].contains(".credentials.json.old-"), "{:?}", applied.lines);
+        assert!(applied.lines[0].contains(".credentials.json.retired-"), "{:?}", applied.lines);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

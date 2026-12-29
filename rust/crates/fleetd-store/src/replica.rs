@@ -631,12 +631,6 @@ fn note(held: &mut Held, item: &str, sha: Option<String>, path: PathBuf, sig: Si
 
 /// The beats the duty answers on the wire, one per call.
 impl Duty for ReplicaDuty {
-    /// The replica feed's held items (values by size alone) and their order.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{bytes_of, shallow_hash};
-        vec![fleetd_infra::heap::Reading::new("store.replica.held", "replica.rs:Held", "replica.state_records")
-            .read(&self.held, |r, h| r.entries(h.rows.len()).bytes(shallow_hash(&h.rows) as u64 + bytes_of(&h.seqs) + bytes_of(&h.order)))]
-    }
 
     fn number(&self) -> u8 {
         11

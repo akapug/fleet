@@ -19,7 +19,6 @@ pub const DIAL_MAX: i64 = 50;
 pub const DIAL_DEFAULT: i64 = 5;
 pub const DIAL_REFUSAL: &str = "The number must be a whole number from 2 to 50.";
 pub const DIAL_USAGE: &str = "fleet friction dial [N] [--json]  (N is a whole number from 2 to 50)";
-const LOCK_WAIT_KEY: &str = "projects.lock_wait_s";
 const LOCK_WAIT_DEFAULT_S: f64 = 10.0;
 
 pub fn read_dial(authored: &Path) -> Value {
@@ -74,7 +73,7 @@ pub fn read_dial(authored: &Path) -> Value {
 pub(super) fn serve(
     global_dir: &Path,
     state_root: &Path,
-    map: &BTreeMap<String, Value>,
+    _map: &BTreeMap<String, Value>,
     args: &[String],
     seat: Option<&str>,
     now: f64,
@@ -116,11 +115,6 @@ pub(super) fn serve(
                 rc: 2,
             });
         };
-        let lock_wait_s = map
-            .get(LOCK_WAIT_KEY)
-            .and_then(Value::as_f64)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(LOCK_WAIT_DEFAULT_S);
         let entry = PyJson::obj([
             ("value", PyJson::int(value)),
             ("by", PyJson::str(seat.unwrap_or(""))),
@@ -131,7 +125,7 @@ pub(super) fn serve(
             &authored,
             DIAL_KEY,
             entry,
-            fleetd_infra::time::safe_duration_secs(lock_wait_s),
+            fleetd_infra::time::safe_duration_secs(LOCK_WAIT_DEFAULT_S),
         ) {
             Ok(was) => was,
             Err(exc) => {

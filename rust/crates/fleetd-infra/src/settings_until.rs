@@ -128,10 +128,7 @@ pub use crate::json::truthy;
 
 /// Restore the prior value from an expired `_settings_until` record.
 pub fn restore_prior(rec: &Map<String, Value>) -> Option<Value> {
-    if let Some(pp) = rec.get("prior_present") {
-        return truthy(pp).then(|| rec.get("prior").cloned().unwrap_or(Value::Null));
-    }
-    rec.get("was").filter(|w| !w.is_null()).cloned()
+    restore_prior_ref(rec).cloned()
 }
 
 /// The baseline a new timed write of `key` ends on: the value held, or, while that value is itself a timed write (live or
@@ -147,7 +144,7 @@ pub fn standing_prior(doc: &Map<String, Value>, key: &str) -> Option<Value> {
 /// Borrowed prior lookup for callers returning `Option<&Value>`.
 pub fn restore_prior_ref(rec: &Map<String, Value>) -> Option<&Value> {
     if let Some(pp) = rec.get("prior_present") {
-        return truthy(pp).then(|| rec.get("prior")).flatten();
+        return truthy(pp).then(|| rec.get("prior").unwrap_or(&Value::Null));
     }
     rec.get("was").filter(|w| !w.is_null())
 }

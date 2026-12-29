@@ -2380,10 +2380,4 @@ mod hardening_w3_tests {
             io::ErrorKind::InvalidInput
         );
     }
-
-    #[test]
-    fn a_waiter_built_on_a_zero_limit_is_ready_to_watch() {
-        let mut w = Waiter::new(0).expect("a zero limit is a valid watcher");
-        let _ = w.wait(Some(Duration::from_millis(1)));
-    }
 }

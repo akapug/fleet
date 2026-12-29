@@ -568,11 +568,7 @@ fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'stati
         Ok(None) => "main".to_owned(),
         Err(why) => return ("UNKNOWN", format!("shared_ff.branch unreadable: {why}")),
     };
-    let follow_detached = match cfg.get("shared_ff.follow_detached") {
-        Ok(Some(v)) => v.as_bool().unwrap_or(true),
-        Ok(None) => true,
-        Err(why) => return ("UNKNOWN", format!("shared_ff.follow_detached unreadable: {why}")),
-    };
+    let follow_detached = true;
     if !valid_git_token(remote) || !valid_ref_name(&branch) {
         return ("UNKNOWN", format!("invalid shared_ff remote or branch ({remote}/{branch})"));
     }
@@ -712,12 +708,12 @@ pub(crate) fn enrich_readiness(
             down_i += 1;
             continue;
         }
-        // A seat on another computer is not this box's to prove up.
-        if st == fleetd_seats::state::ELSEWHERE {
+        // A seat on another computer is not this box's to prove up, and one that has left or never started is not owed.
+        if st == fleetd_seats::state::ELSEWHERE || st == fleetd_seats::state::NOT_STARTED || crate::pages_people_trace::is_left_out(&st) {
             continue;
         }
         owed += 1;
-        if st_in(&st, &["unknown", "gone", "cut off", "crashed"]) {
+        if st_in(&st, &["unknown", "cut off", "crashed"]) {
             if st_in(&st, &["cut off", "crashed"]) {
                 red = true;
             }

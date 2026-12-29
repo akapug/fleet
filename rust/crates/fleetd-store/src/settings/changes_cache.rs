@@ -612,22 +612,6 @@ struct CacheState {
 fn cache() -> &'static Mutex<CacheState> {
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "store.settings.changes_cache",
-                "settings/changes_cache.rs:CACHE",
-                "CHANGES_CACHE_CAP",
-            )
-            .bound(CHANGES_CACHE_CAP)
-            .bound_bytes(CHANGES_CACHE_MAX_BYTES as u64);
-            let Some(m) = CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            match fleetd_infra::heap::peek(m) {
-                Ok(g) => Some(vec![r.entries(g.entries.len()).bytes(g.total_bytes as u64).estimate()]),
-                Err(why) => Some(vec![r.skipped(why)]),
-            }
-        });
         Mutex::new(CacheState::default())
     })
 }

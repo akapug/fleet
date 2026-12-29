@@ -76,16 +76,10 @@ struct ReceiptLedgerRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionStateKey {
-    pub rule: String,
-    pub session: String,
-    pub agent: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionStateSnapshot {
-    pub version: i64,
-    pub value: Value,
+struct SessionStateKey {
+    rule: String,
+    session: String,
+    agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,7 +93,6 @@ struct SessionStateRecord {
 #[derive(Debug, Clone)]
 struct SessionStateEntry {
     version: i64,
-    value: Value,
     bytes: usize,
     calls: VecDeque<String>,
 }
@@ -197,20 +190,10 @@ impl FleetEffectSink {
         }
     }
 
-    /// Bind the chain host's live settings view so settle honors runtime `hub_cost.call_file_age_s` updates.
+    /// Bind the chain host's live settings view for runtime settle settings.
     pub(crate) fn with_live_settings(mut self, live_settings: Arc<crate::facts::LiveSettings>) -> Self {
         self.live_settings = Some(live_settings);
         self
-    }
-
-    fn hubcost_call_file_age_s(&self) -> f64 {
-        if let Some(live) = self.live_settings.as_ref() {
-            return crate::hubcost::call_file_age_s(&live.current());
-        }
-        if let Some(ss) = self.session_start.as_ref() {
-            return crate::hubcost::call_file_age_s(&ss.settings);
-        }
-        crate::hubcost::CALL_FILE_AGE_S
     }
 
     /// Settle SessionStart's writes: the join through `seam` (none: a `sessionstart_join` effect fails, and nothing is
@@ -273,34 +256,7 @@ impl FleetEffectSink {
         &self.state_root
     }
 
-    /// Read current bounded in-memory per-session state for `(rule, session, agent)`.
-    pub fn read_session_state(&self, key: &SessionStateKey) -> SessionStateSnapshot {
-        let mut guard = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.entries.get(key).cloned() {
-            guard.touch(key);
-            SessionStateSnapshot {
-                version: entry.version,
-                value: entry.value,
-            }
-        } else {
-            SessionStateSnapshot {
-                version: 0,
-                value: Value::Null,
-            }
-        }
-    }
 
-    /// Read a session's counter value (`0` if absent).
-    pub fn read_counter(&self, session: &str, counter: &str) -> Result<i64, String> {
-        let path = session_counters_path(&self.state_root, session);
-        let bytes = match fleetd_infra::fs::read_regular(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(io_err(err)),
-        };
-        let rec: CounterFileRecord = json::decode(&bytes).map_err(io_err)?;
-        Ok(rec.counters.get(counter).copied().unwrap_or(0))
-    }
 
     fn receipts_path(&self) -> PathBuf {
         self.state_root.join(".state").join("effect-receipts.jsonl")
@@ -543,12 +499,12 @@ impl FleetEffectSink {
         ensure_parent(&path).map_err(SinkError::Transient)?;
         replace_atomic(&path, &doc, self.config.replace_options())
             .map_err(|e| SinkError::Transient(io_err(e)))?;
-        crate::facts::seat::cache_json_written(&path, serde_json::json!({ "version": next_version, "state": value.clone() }));
+        crate::facts::seat::cache_json_written(&path, serde_json::json!({ "version": next_version, "state": value }));
         let mut calls = guard.entries.get(&key).map(|e| e.calls.clone()).unwrap_or_default();
         calls.push_back(receipt.call_id.clone());
         while calls.len() > self.config.dedup_ring_capacity.max(1) { calls.pop_front(); }
         if let Some(old) = guard.entries.remove(&key) { guard.total_bytes = guard.total_bytes.saturating_sub(old.bytes); }
-        guard.entries.insert(key.clone(), SessionStateEntry { version: next_version, value, bytes: serialized_len, calls });
+        guard.entries.insert(key.clone(), SessionStateEntry { version: next_version, bytes: serialized_len, calls });
         guard.total_bytes += serialized_len;
         guard.touch(&key);
         guard.evict(&key, self.config.max_sessions.max(1), self.config.max_total_bytes.max(self.config.max_entry_bytes));
@@ -585,7 +541,7 @@ impl FleetEffectSink {
             return Ok(());
         }
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-        let max_age_s = self.hubcost_call_file_age_s();
+        let max_age_s = crate::hubcost::CALL_FILE_AGE_S;
         if let Some(said) = crate::hubcost::watch::read_trap(&trap_path) {
             let cgroup_root = Path::new(crate::hubcost::watch::CGROUP_ROOT);
             let live = said
@@ -1042,24 +998,6 @@ impl FleetEffectSink {
         fleetd_seats::mood::record_blocker(&at.global_dir.join(".state"), seat, blocker, &knobs, now)
             .map_err(SinkError::Transient)
     }
-
-    fn apply_keeper_nag_mark(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
-        let at = self.estate("keeper_nag_mark")?;
-        let seat = req_str(&effect.args, "seat")?;
-        if !fleetd_seats::record::valid_name(seat) {
-            return Err(SinkError::Conflict(format!("keeper_nag_mark: invalid seat {seat:?}")));
-        }
-        let session = req_str(&effect.args, "session")?;
-        let count = req_i64(&effect.args, "count")?;
-        let dir = at.global_dir.join(".state").join("helpers");
-        fs::create_dir_all(&dir).map_err(|e| SinkError::Transient(io_err(e)))?;
-        let path = dir.join(format!("{seat}.nag.json"));
-        let mut doc = Map::new();
-        doc.insert(session.to_string(), Value::from(count));
-        let body = format!("{}\n", Value::Object(doc));
-        replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o600 })
-            .map_err(|e| SinkError::Transient(io_err(e)))
-    }
 }
 
 impl FleetEffectSink {
@@ -1086,7 +1024,6 @@ impl FleetEffectSink {
             "memory_stamp_write" => self.apply_memory_stamp_write(effect)?,
             "stopreply_latch" => self.apply_stopreply_latch(effect)?,
             "hooktext_teach" => self.apply_hooktext_teach(effect)?,
-            "keeper_nag_mark" => self.apply_keeper_nag_mark(effect)?,
             "beacon_latch" => self.apply_beacon_latch(effect)?,
             "inbox_latch" => self.apply_inbox_latch(effect)?,
             "sensorgate_log" => self.apply_sensorgate_log(effect)?,
@@ -1314,29 +1251,6 @@ mod failopen_wave4_tests {
             call_id: id.to_string(),
             index: 0,
         }
-    }
-
-    #[test]
-    fn read_counter_refuses_symlink_and_dangling_symlink() {
-        let root = scratch_dir("read-counter");
-        let sink = FleetEffectSink::new(&root, EffectsConfig::default());
-        let counters_dir = root.join(".state").join("counters");
-        fs::create_dir_all(&counters_dir).unwrap();
-
-        let decoy = root.join("decoy-counter.json");
-        fs::write(&decoy, serde_json::to_vec(&json!({"counters": {"turns": 7}})).unwrap()).unwrap();
-        symlink(&decoy, counters_dir.join("s-sym.json")).unwrap();
-        assert!(
-            sink.read_counter("s-sym", "turns").is_err(),
-            "read_counter must refuse symlinked counter file"
-        );
-
-        symlink(root.join("missing-counter.json"), counters_dir.join("s-dangling.json")).unwrap();
-        assert!(
-            sink.read_counter("s-dangling", "turns").is_err(),
-            "read_counter must refuse dangling symlink instead of returning 0"
-        );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

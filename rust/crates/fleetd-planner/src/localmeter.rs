@@ -1,5 +1,5 @@
 //! Under `capacity.local_min_lane_tps` the ceiling steps DOWN a lane per pass; at or over it, UP one lane per pass, never
-//! past the authorized cap (an uncapped seat: `subagent_cap.declared_uncapped_width`). A missing, stale or unread file is
+//! past the authorized cap (an uncapped seat: `fleetd_infra::DECLARED_UNCAPPED_WIDTH`). A missing, stale or unread file is
 //! UNKNOWN, never 0 and never unlimited.
 //!
 //! The previous ceiling lives between board passes in `<state root>/.state/local-meter-ceiling.json` (read by [`read_prev`],
@@ -58,11 +58,11 @@ fn min_lane_tps(s: &Settings) -> f64 {
 }
 
 /// The authorized ceiling a measured one never passes: the seat's cap, or an uncapped seat's
-/// `subagent_cap.declared_uncapped_width` (shipped 12), never unlimited.
-fn authorized_cap(seat: &Seat<'_>, s: &Settings) -> Option<i64> {
+/// `fleetd_infra::DECLARED_UNCAPPED_WIDTH` (12), never unlimited.
+fn authorized_cap(seat: &Seat<'_>, _s: &Settings) -> Option<i64> {
     match seat.cap {
         Some(n) => Some(n),
-        None if seat.uncapped => s.number("subagent_cap.declared_uncapped_width").filter(|n| *n >= 1.0).map(|n| n as i64),
+        None if seat.uncapped => Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH),
         None => None,
     }
 }
@@ -274,8 +274,11 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
             users.iter().copied().partition(|x| !x.word && !x.parked && x.running.is_some() && x.need.is_some());
         let cards: Vec<&str> = users.iter().map(|x| x.name).filter(|n| rows.contains(n)).collect();
         if sharers.is_empty() {
-            // Retire the last holder without stepping an engine nobody is sharing.
-            if !cards.is_empty() && cards.iter().all(|name| read_meter(path, name, now, s).is_ok()) {
+            // Retire the last holder without stepping an engine nobody is sharing. Unread free-slot memos (no seat at all
+            // has a runner count) or an unread task fold (a live seat with no queue) are not an empty card: keep the shares.
+            let unread = seats.iter().all(|x| x.running.is_none())
+                || users.iter().any(|x| !x.word && !x.parked && x.running.is_some() && x.need.is_none());
+            if !unread && !cards.is_empty() && cards.iter().all(|name| read_meter(path, name, now, s).is_ok()) {
                 fresh.insert(family);
             }
             continue;
@@ -304,29 +307,58 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
         match card {
             Ok((lanes, engines, stamp)) => {
                 fresh.insert(family);
-                let room = (lanes - others.iter().filter_map(|x| x.running).sum::<i64>()).max(0);
+                // Several promises can exceed i64 even though each fits. Keep the exact shortfall.
+                let mut words = Vec::new();
+                let mut reserved = 0_i128;
+                for x in others {
+                    let mut held = x.running.unwrap_or(0).max(0);
+                    if x.word {
+                        let width = authorized_cap(x, s).unwrap_or(0);
+                        words.push(format!("{}={width}", x.name));
+                        held = held.max(width);
+                    }
+                    reserved += i128::from(held);
+                }
+                let balance = i128::from(lanes) - reserved;
+                let room = balance.max(0) as i64;
+                let shortage = if balance < 0 && !words.is_empty() {
+                    format!("; shortfall {} after reserving words ({}) and runners", -balance, words.join(", "))
+                } else { String::new() };
                 // Bound growth before filling. A repeated reading cannot grow a share at all.
                 let open: Vec<Seat<'_>> = sharers.iter().map(|x| {
                     let before = held(x.name);
                     let from = before.as_ref().map_or(x.running.unwrap_or(0).max(1), |b| b.0);
                     let same = before.is_some_and(|(_, at)| at == stamp);
-                    let cap = if same { Some(from) } else { step.map(|k| from.saturating_add(k)) };
-                    Seat { cap, step_from: Some(from), ..(*x).clone() }
+                    // With no queue, leave one place. follow_work still charges any draining runners.
+                    let ready = x.need.unwrap_or(0);
+                    let demand = if ready > 0 { x.running.unwrap_or(0).saturating_add(ready) } else { 1 };
+                    let top = if same { from } else { step.map_or(demand, |k| from.saturating_add(k)) };
+                    // Even when not every seat fits a cushion, fill up to one for an idle seat, never beyond it.
+                    Seat { need: Some(demand), cap: Some(top.min(demand)), step_from: Some(from), ..(*x).clone() }
                 }).collect();
                 // A spare lane per seat must not force a larger cut elsewhere. Keep the
                 // step alone if that fits; only a tighter budget forces a faster drop.
-                let minimum = |x: &Seat<'_>| step.map_or(0, |k| (x.step_from.unwrap_or(0) - k).max(0));
+                let minimum = |x: &Seat<'_>| {
+                    step.map_or(0, |k| (x.step_from.unwrap_or(0) - k).max(0)).min(x.cap.unwrap_or(0))
+                };
                 let cushion = |x: &Seat<'_>| {
                     if x.cap == x.step_from { x.step_from.unwrap_or(0) } else { minimum(x).max(1) }
                 };
-                let start: &dyn Fn(&Seat<'_>) -> i64 = if open.iter().map(cushion).sum::<i64>() <= room {
+                // follow_work can defer a refill, but not a floor. Test the floor alongside
+                // runners that still occupy the card even when their new target is smaller.
+                let fits = |floor: &dyn Fn(&Seat<'_>) -> i64| {
+                    open.iter().map(|x| floor(x).max(x.running.unwrap_or(0))).sum::<i64>() <= room
+                };
+                let start: &dyn Fn(&Seat<'_>) -> i64 = if fits(&cushion) {
                     &cushion
-                } else if open.iter().map(minimum).sum::<i64>() <= room {
+                } else if fits(&minimum) {
                     &minimum
                 } else {
                     &|_| 0
                 };
-                let split = crate::ceilings::follow_work(&open.iter().collect::<Vec<_>>(), room, &BTreeMap::new(), start, step, &|_| false);
+                // When even one each will not fit, a real row beats an idle seat's single place.
+                let active: BTreeSet<_> = sharers.iter().filter(|x| x.need > Some(0) || x.running > Some(0)).map(|x| x.name).collect();
+                let split = crate::ceilings::follow_work(&open.iter().collect::<Vec<_>>(), room, &BTreeMap::new(), start, step, &|name| active.contains(name));
                 for x in &sharers {
                     let share = split[x.name];
                     next.insert(card_key(x.name), (share, stamp.clone()));
@@ -334,7 +366,7 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
                     if rows.contains(&x.name) {
                         next.insert(x.name.to_owned(), (share, stamp.clone()));
                     }
-                    let source = format!("{share} of the {lanes} places the local card{engines} carries, shared by waiting work (read {stamp})");
+                    let source = format!("{share} of the {lanes} places the local card{engines} carries, shared by waiting work (read {stamp}){shortage}");
                     ceilings.insert(x.name.to_owned(), Ceiling { cap: Some(share), pool_id: Some(engines.trim().to_owned()),
                                                                  source: Some(source), ..Ceiling::default() });
                 }
@@ -360,7 +392,7 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
 /// UNKNOWN (never the fallback), and a seat whose row is stale reads UNKNOWN too. Each pass steps from the previous ceiling
 /// ([`read_prev`]) and stores the new ones back with the instant of the reading they came from ([`write_prev`]): a pass over
 /// the same reading holds that ceiling instead of stepping a second time from it. A pass that measured nothing metered
-/// leaves the file as it found it.
+/// leaves the file as it found it. Here `Seat::need` is `could_start`: waiting rows only, without runners or past usage.
 pub fn apply(mut ceilings: BTreeMap<String, Ceiling>, seats: &[Seat<'_>], state_root: &Path, home: &Path, now: f64, s: &Settings)
              -> BTreeMap<String, Ceiling> {
     let path = meter_path(home, s);

@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// `fleet pause` usage line.
-const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default 24h; never past pause.max_due_h)";
+const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default 24h; never past 336h)";
 const GREEN: &str = "GREEN";
 const RED: &str = "RED";
 const UNKNOWN: &str = "UNKNOWN";
@@ -226,7 +226,7 @@ fn due_of(at: &At, text: Option<&str>, now: f64) -> Result<f64, String> {
     let ahead = due - now;
     if ahead > at.max_due_h as f64 * 3600.0 {
         return Err(format!(
-            "--due is {:.0}h ahead; pause.max_due_h allows {}h",
+            "--due is {:.0}h ahead; the most is {}h",
             ahead / 3600.0,
             at.max_due_h
         ));

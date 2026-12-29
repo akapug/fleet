@@ -13,7 +13,7 @@
 
 use crate::desk::seat_of;
 use crate::hands::Offer;
-use crate::kinds::{ChangeId, Danger, Fault, Oid, Project};
+use crate::kinds::{ChangeId, Danger, Fault, Oid, Project, Text};
 use crate::log::{Entry, Event};
 use fleetd_infra::glob::glob_matches;
 use serde::{Deserialize, Serialize};
@@ -71,12 +71,12 @@ pub struct Commit {
     pub parents: Vec<Oid>,
     /// When it came to main. Commits of one push have the same time.
     pub came_ms: u64,
-    pub seat: String,
-    pub subject: String,
+    pub seat: Text,
+    pub subject: Text,
     /// When its author wrote it: with the subject this is still the same after a rebase.
     pub written: u64,
     /// Files and changed lines. For a merge only what differs from the plain merge of its parents.
-    pub files: Vec<(String, u64)>,
+    pub files: Vec<(Text, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverts: Option<Oid>,
     /// Commits its message names as read.
@@ -87,12 +87,12 @@ pub struct Commit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub at_ms: u64,
-    pub by: String,
+    pub by: Text,
     /// As it was named: a full id or the start of one.
     pub tip: String,
     pub word: String,
     /// The commits it could see, with what stays the same of each after a rebase.
-    pub saw: Vec<(Oid, u64, String)>,
+    pub saw: Vec<(Oid, u64, Text)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +103,7 @@ pub enum Row {
     /// A source of verdicts is read up to this byte.
     ReadTo { file: PathBuf, byte: u64 },
     /// What a row of the chat opened, or did not (see bare_reads).
-    Said(Said),
+    Said(Spoken),
     /// The count as it was then: the beat of this part, and its history. `oldest_first_ms` is the oldest of the first rank
     /// alone: a record written before this holds None, and the line then says only that it is not known.
     Counted {
@@ -122,12 +122,19 @@ pub enum Row {
     },
 }
 
-/// A row of the chat about commits: the door's row of a `fleet land read`, or a row that names a commit and a file.
+/// What a reading said of what it opened: the room its row went to, and whether its words name a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Said {
-    pub at_ms: u64,
     pub room: String,
-    pub by: String,
+    pub file: bool,
+}
+
+/// A row of the chat about commits: the door's row of a `fleet land read`, or a row that names a commit and a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spoken {
+    pub at_ms: u64,
+    pub room: Text,
+    pub by: Text,
     /// The commits as they were named: a full id or at least its first 10 signs.
     pub tips: Vec<String>,
     /// The door's row of a `fleet land read`.
@@ -162,9 +169,9 @@ fn finding(word: &str) -> bool {
 /// So near before or after its bare line a row of the same seat still says what the reading found.
 const BESIDE_MS: u64 = 600_000;
 
-impl Said {
+impl Spoken {
     /// Whether this row of the same seat stands near its bare `line` and names the commit too.
-    fn beside(&self, line: &Said) -> bool {
+    fn beside(&self, line: &Spoken) -> bool {
         self.room == line.room && self.at_ms.abs_diff(line.at_ms) <= BESIDE_MS && line.tips.first().is_some_and(|tip| self.tips.iter().any(|t| tip.starts_with(t.as_str())))
     }
 }
@@ -173,7 +180,7 @@ impl Said {
 /// and is too old for one to come ([bare_reads] asks for nothing else), and each mark of a file but its last.
 pub(crate) fn drop_spent(rows: &mut Vec<Row>) {
     let mut newest = 0;
-    let mut lines: HashMap<&str, Vec<&Said>> = HashMap::new();
+    let mut lines: HashMap<&str, Vec<&Spoken>> = HashMap::new();
     for s in rows.iter().filter_map(|r| if let Row::Said(s) = r { Some(s) } else { None }) {
         newest = newest.max(s.at_ms);
         if s.line {
@@ -194,26 +201,11 @@ pub(crate) fn drop_spent(rows: &mut Vec<Row>) {
     rows.shrink_to(rows.len() + rows.len() / 8);
 }
 
-impl Row {
-    /// What it holds beside its own place in a list, for the census of memory.
-    pub(crate) fn text_bytes(&self) -> u64 {
-        let words = |all: &[String]| all.iter().map(|w| size_of::<String>() + w.capacity()).sum::<usize>();
-        let held = match self {
-            Self::Commit(c) => c.parents.capacity() * size_of::<Oid>() + c.seat.capacity() + c.subject.capacity() + c.files.iter().map(|(path, _)| size_of::<(String, u64)>() + path.capacity()).sum::<usize>() + words(&c.names),
-            Self::Verdict(v) => v.by.capacity() + v.tip.capacity() + v.word.capacity() + v.saw.iter().map(|(_, _, subject)| size_of::<(Oid, u64, String)>() + subject.capacity()).sum::<usize>(),
-            Self::ReadTo { file, .. } => file.as_os_str().len(),
-            Self::Said(s) => s.room.capacity() + s.by.capacity() + words(&s.tips),
-            Self::Counted { .. } => 0,
-        };
-        held as u64
-    }
-}
-
 /// The readings by `fleet land read` that are bare, as (seat, commit): none of the seat's lines on the commit names a
 /// file, and no row of the seat in the same room, near one of them, names the commit and a file.
 pub fn bare_reads(rows: &[Row]) -> HashSet<(&str, &str)> {
     let said = || rows.iter().filter_map(|r| if let Row::Said(s) = r { Some(s) } else { None });
-    let (mut lines, mut found): (Vec<&Said>, HashMap<&str, Vec<&Said>>) = (Vec::new(), HashMap::new());
+    let (mut lines, mut found): (Vec<&Spoken>, HashMap<&str, Vec<&Spoken>>) = (Vec::new(), HashMap::new());
     for s in said() {
         if s.line {
             lines.push(s);
@@ -324,7 +316,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     let mut rebased: HashMap<(u64, &str), usize> = HashMap::new();
     for (i, c) in commits.iter().enumerate() {
         own.insert(c.id.as_str(), i);
-        rebased.insert((c.written, &c.subject), i);
+        rebased.insert((c.written, &*c.subject), i);
     }
     let starting = |name: &str| (name.len() >= 8).then(|| own.range(name..).next()).flatten().filter(|(id, _)| id.starts_with(name)).map(|(_, i)| *i);
 
@@ -421,7 +413,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             }
             // One table of families for builder and reader: a seat record names some models by their seat.
             // Accept either a commit of the lane (groups) OR the merge commit on main (via its second parent).
-            Event::Read { tip, by, .. } => {
+            Event::Read { tip, by,.. } => {
                 let typed = bare.contains(&(by.split(' ').next().unwrap_or(by), tip.as_str()));
                 groups_of(tip, e.seq).into_iter().flat_map(|g| &groups[g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
             }
@@ -550,7 +542,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             (hit(path, &s.last), under.collect())
         });
     }
-    let dangers_of = |files: &[&(String, u64)]| {
+    let dangers_of = |files: &[&(Text, u64)]| {
         let (mut dangers, mut rank) = (BTreeSet::new(), s.first.len() + usize::from(files.is_empty()));
         for (r, kind) in files.iter().flat_map(|(path, _)| &marks[path.as_str()].1) {
             dangers.insert((*kind).clone());
@@ -566,7 +558,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         }
         let last = commits[tip];
         // The whole change, read or not: a day's sample is drawn from these, so its rank is of all of it.
-        let every: Vec<&(String, u64)> = alive.iter().flat_map(|i| &commits[*i].files).filter(|(path, _)| !marks[path.as_str()].0).collect();
+        let every: Vec<&(Text, u64)> = alive.iter().flat_map(|i| &commits[*i].files).filter(|(path, _)| !marks[path.as_str()].0).collect();
         let (dangers, rank) = dangers_of(&every);
         // The merge that carried it in is named with it, so a reader may name the change by its merge sha.
         let mut named_commits: Vec<Oid> = alive.iter().map(|i| commits[*i].id.clone()).collect();
@@ -579,7 +571,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             id: last.id.clone(),
             came_ms: last.came_ms,
             seat: seats[tip].to_owned(),
-            subject: last.subject.clone(),
+            subject: last.subject.to_string(),
             dangers,
             rank,
             commits: named_commits,
@@ -588,10 +580,11 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             read: alive.iter().all(|i| read[*i].is_some()),
         });
         let left: Vec<&Commit> = g.iter().filter(|i| read[**i].is_none() && !gone[**i]).map(|i| commits[*i]).collect();
-        if left.is_empty() {
+        // The record keeps what it once read in, also when the start is set later: such a change can be named, and is asked of nobody.
+        if left.is_empty() || last.came_ms < s.since_ms {
             continue;
         }
-        let files: Vec<&(String, u64)> = left.iter().flat_map(|c| &c.files).filter(|(path, _)| !marks[path.as_str()].0).collect();
+        let files: Vec<&(Text, u64)> = left.iter().flat_map(|c| &c.files).filter(|(path, _)| !marks[path.as_str()].0).collect();
         let (mut dangers, mut rank) = dangers_of(&files);
         for &i in g {
             if read[i].is_none() && !gone[i] && !flagged_dangers[i].is_empty() {
@@ -603,7 +596,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             id: last.id.clone(),
             came_ms: last.came_ms,
             seat: seats[tip].to_owned(),
-            subject: last.subject.clone(),
+            subject: last.subject.to_string(),
             commits: left.iter().map(|c| c.id.clone()).collect(),
             lines: files.iter().map(|(_, n)| n).sum(),
             dangers,
@@ -646,13 +639,19 @@ pub fn flagged_in_log(
     if !log_path.is_file() {
         return Ok(Vec::new());
     }
+    flagged_in(&flagged_rows(log_path)?, ancestors, family_of, project)
+}
+
+fn flagged_rows(log_path: &std::path::Path) -> Result<Vec<Entry>, Fault> {
     let mut rows = crate::heads::with_lifecycle(log_path, true, |rows| rows.to_vec())?;
     for entry in crate::heads::unread_entries(log_path)? {
         if matches!(entry.event, Event::Read { .. } | Event::ReadAfter { .. }) {
             rows.push(entry);
         }
     }
-    flagged_in(&rows, ancestors, family_of, project)
+    rows.sort_by_key(|e| e.seq);
+    rows.dedup_by_key(|e| e.seq);
+    Ok(rows)
 }
 
 /// Every flagged unread landing in `rows` whose landed commit is an ancestor of the queried commit (`ancestors`),
@@ -683,7 +682,7 @@ pub(crate) fn flagged_in(
             Event::TakenOut { change, commit, .. } => {
                 undone_by.entry(change).or_default().push(commit);
             }
-            Event::Read { tip, by, family } => {
+            Event::Read { tip, by, family, .. } => {
                 reads.entry(tip).or_default().push((by.clone(), family.clone()));
             }
             Event::ReadAfter { change, commits, by, family, .. } => {
@@ -715,6 +714,8 @@ pub(crate) fn flagged_in(
                 seen_readers.extend(list.iter().cloned());
             }
         }
+        seen_readers.sort();
+        seen_readers.dedup();
         if crate::readers::enough(author, &author_family, &seen_readers) {
             continue;
         }
@@ -883,4 +884,32 @@ pub fn line(count: &Count, s: &Settings, project: &str, now_ms: u64) -> String {
         )
     };
     format!("{engine}; first rank unread: {first}{oldest_first}; {}; {in_hand} in hand{sampled}", per_rank.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn a_finding_read_after_folds_once() {
+        let dir = std::env::temp_dir().join(format!("unread-flagged-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        let oid = |n: u64| Oid::try_from(format!("{n:040x}")).expect("a test oid");
+        let rows = vec![
+            Entry::new(1, 1_000, Event::ReadAfter { change: oid(31), commits: vec![oid(32)], by: "seat-c".to_owned(), family: "fam-c".to_owned(), fix: Some(oid(33)), why: "found a bug".to_owned() }),
+            Entry::new(2, 2_000, Event::ReadAfter { change: oid(34), commits: vec![], by: "seat-d".to_owned(), family: "fam-d".to_owned(), fix: None, why: String::new() }),
+        ];
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            for e in &rows {
+                writeln!(f, "{}", serde_json::to_string(e).unwrap()).unwrap();
+            }
+        }
+        let folded = flagged_rows(&log_path).unwrap();
+        assert_eq!(folded.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2], "each row folds once, in log order");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

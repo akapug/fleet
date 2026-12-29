@@ -46,7 +46,7 @@ pub const USAGE: &str = "usage: fleet corpus backup [--dry] [--dest DIR] [--stat
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// corpus.compare_buffer_bytes: bytes read at a time from each file.
+    /// Bytes read at a time from each file (1 MiB).
     pub compare_buffer_bytes: usize,
     /// corpus.dedup_prefix: a changed transcript's previous snapshot goes when it is a verified prefix of the new one.
     pub dedup_prefix: bool,
@@ -542,7 +542,7 @@ fn load_manifest(dest: &str) -> Result<Map<String, Value>, Refused> {
 }
 
 /// json.dumps(doc) through one atomic rename.
-// writes: ~/corpus-archive; shipped corpus.argv
+// writes: ~/corpus-archive; asked fleet corpus backup
 fn save_json(path: &Path, doc: &Value) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -696,7 +696,7 @@ fn prefix_sha(old: &Path, new: &Path, buf: usize) -> io::Result<Option<String>> 
 /// THE ONE removal of an archived snapshot: old goes only when prefix_sha proves its bytes an exact prefix of new, a
 /// different file. The removal row is appended to condense.jsonl and fsynced, with every directory from the kept
 /// snapshot and the log to the root, BEFORE the remove. -> the removed size, or None when old stays.
-// writes: ~/corpus-archive; shipped corpus.argv
+// writes: ~/corpus-archive; asked fleet corpus backup
 fn drop_superseded(dest: &str, old: &Path, new: &Path, why: &str, buf: usize) -> Option<u64> {
     let receipt = state_path(dest, CONDENSED).ok()?;
     let size = fs::symlink_metadata(old).ok()?.len();
@@ -742,7 +742,7 @@ fn drop_superseded(dest: &str, old: &Path, new: &Path, why: &str, buf: usize) ->
 }
 
 /// Link scratch tmp into <dest>/<date>/<rel>, or the first free <date>.<n>/<rel>: never over another file.
-// writes: ~/corpus-archive; shipped corpus.argv
+// writes: ~/corpus-archive; asked fleet corpus backup
 fn land(tmp: &Path, dest: &str, date: &str, rel: &str) -> io::Result<PathBuf> {
     for n in 0u64.. {
         let daily = if n == 0 { date.to_string() } else { format!("{date}.{n}") };
@@ -772,7 +772,7 @@ enum Landed {
 /// One transcript into the dated archive: stream-copied hashing en route into scratch, fsynced, then linked no-clobber
 /// into the first free slot. A hash equal to the recorded one means the bytes are archived already (mtime churn): the
 /// scratch goes and the cursor is refreshed.
-// writes: ~/corpus-archive; shipped corpus.argv
+// writes: ~/corpus-archive; asked fleet corpus backup
 fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, refs: &mut HashMap<String, Vec<String>>,
             cost: &mut Cost, st: &Settings) -> io::Result<(Landed, u64)> {
     let prev = man.get(&row.p).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -987,7 +987,7 @@ fn file_name(p: &str) -> String {
 
 /// The verb's engine; copies only when not dry. Per-file fail-open; the manifest is saved even on a partial run, and
 /// errored files stay out of it so they retry.
-// writes: ~/corpus-archive; shipped corpus.argv
+// writes: ~/corpus-archive; asked fleet corpus backup
 fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], global_dir: &str, st: &Settings, dry: bool, now: f64) -> Result<Report, Refused> {
     state_path(dest, "manifest.json")?; // refuse an older-only state before any write
     let words = crate::duty::hook_settings(Path::new(global_dir));

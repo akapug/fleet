@@ -757,11 +757,12 @@ fn import_answer(mut say: Say, got: Result<Imported, String>, dry: bool) -> Say 
 }
 
 fn list(r: &Record, mut say: Say, kind: Option<&str>, include_closed: bool, as_json: bool, project: Option<&str>) -> Say {
+    let today = crate::custodyserve::Today::of(r.root());
     let rows: Vec<&Row> = r
         .items(include_closed)
         .into_iter()
         .filter(|rec| kind.is_none_or(|k| s(rec, "kind") == k))
-        .filter(|rec| project.is_none_or(|p| verbs::tagged_project(rec) == Some(p)))
+        .filter(|rec| project.is_none_or(|p| verbs::tagged_project(rec).map(|w| today.name(w)) == Some(today.name(p))))
         .collect();
     if as_json {
         if include_closed {
@@ -1075,7 +1076,14 @@ pub(crate) fn revised(
         new.insert("title".into(), Value::from(title));
     }
     if let Some(next) = text_of("next") {
+        // A `next` that already holds these words changes nothing, so the instant beside them stays the instant they were
+        // first written; a fresh stamp here would make the ask differ from the row and a repeat revise write instead of
+        // answering unchanged (goals.rs's "already as asked").
+        let kept = new.get("next").and_then(Value::as_str) == Some(next.as_str());
         new.insert("next".into(), Value::from(next));
+        if !kept {
+            new.insert("next_at".into(), Value::from(now));
+        }
     }
     if let Some(to) = text_of("owner") {
         owner_error(roster, &to)?;
@@ -1337,7 +1345,7 @@ fn slowed(r: &mut Record, rid: &str, words: &str, by: &str) -> Result<Row, Stop>
 }
 
 /// Whether `by` may end the task row `rec` as no longer needed.
-fn may_abandon_row(root: &Path, settings: &Settings, rec: &Row, by: &str) -> Result<(), String> {
+fn may_abandon_row(root: &Path, settings: &Settings, rec: &Row, by: &str, maker: Option<&str>) -> Result<(), String> {
     use crate::resident::{ownerwait, values};
     let rid = s(rec, "id");
     if crate::owner::owner_names(settings).contains(&by.trim().to_lowercase()) {
@@ -1346,19 +1354,18 @@ fn may_abandon_row(root: &Path, settings: &Settings, rec: &Row, by: &str) -> Res
     if ownerwait::is_owner_ask(rec, &ownerwait::Knobs::of(&values(root)).label) {
         return Err(format!("{rid} is the owner's own ask, so only he ends it: his words close it, fab task close {rid} 'owner-withdrawn \"<quote>\"'"));
     }
+    if crate::update::writer_may(rec, maker, by, "end") {
+        return Ok(());
+    }
     if !crate::handoff::may_move(root, settings, rec, by) {
-        return Err(format!("only {rid}'s owner seat, its project's lead or the integrator may end it as no longer needed; put the reason to them: fab task comment {rid} TEXT"));
+        return Err(format!("only {rid}'s writer, owner seat, its project's lead or the integrator may end it as no longer needed; put the reason to them: fab task comment {rid} TEXT"));
     }
     Ok(())
 }
 
 fn may_abandon(r: &Record, rec: &Row, by: &str) -> Result<(), String> {
-    let id = crate::record::s(rec, "id");
-    let maker = r.maker(id);
-    if crate::update::filer_may_correct(maker, rec, by, "end") {
-        return Ok(());
-    }
-    may_abandon_row(r.root(), &r.settings, rec, by)
+    let maker = r.maker(crate::record::s(rec, "id"));
+    may_abandon_row(r.root(), &r.settings, rec, by, maker)
 }
 
 /// Abandon a routed legacy ledger row in the ledger that holds it (`status: "abandoned"`, never `"done"`, with who, when,
@@ -1389,6 +1396,7 @@ fn abandon_routed(
     };
     let home_project = rows.homes.get(&held).cloned();
     let ts = now();
+    let maker = t.with_record(|r| Ok(r.maker(&held).map(str::to_owned))).ok().flatten();
     let build = |prev: &Row| -> Result<Option<Row>, String> {
         let status = s(prev, "status");
         if status == "abandoned" {
@@ -1403,7 +1411,7 @@ fn abandon_routed(
                 check.insert("project".into(), json!(proj));
             }
         }
-        may_abandon_row(t.root(), st, &check, by)?;
+        may_abandon_row(t.root(), st, &check, by, maker.as_deref())?;
         let mut row = crate::legacy::derived(prev, ts);
         for (k, v) in [
             ("status", json!("abandoned")),

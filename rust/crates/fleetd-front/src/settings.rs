@@ -19,6 +19,8 @@ pub fn until_view(values: &Map<String, Value>, now: f64) -> Map<String, Value> {
 /// below may lower the bound, never raise it.
 pub const MAX_WIRE_FRAME_BYTES: u64 = 16 << 20;
 
+pub const ATTEMPT_MEMO_CAP: usize = 256;
+
 /// What a setting holds.
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
@@ -93,14 +95,19 @@ pub fn unread(global: &std::path::Path) -> usize {
 }
 
 pub fn ignored(values: &Map<String, Value>) -> Vec<String> {
+    let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
     let mut keys: Vec<&String> = values
         .keys()
         .filter(|k| k.starts_with(FRONT_PIECE))
-        .filter(|k| SPECS.iter().all(|s| s.key != k.as_str()) && !catalog().contains(k.as_str()))
+        .filter(|k| {
+            SPECS.iter().all(|s| s.key != k.as_str())
+                && !shipped.has(k.as_str())
+                && !catalog().contains(k.as_str())
+        })
         .collect();
     keys.sort();
     keys.into_iter()
-        .map(|key| match retired().get(key.as_str()) {
+        .map(|key| match shipped.retired_why(key.as_str()).or_else(|| retired().get(key.as_str()).map(String::as_str)) {
             Some(why) => format!("{key}: IGNORED (retired: {why})"),
             None => format!(
                 "{key}: REFUSED ({key} is not a settings key (fleet settings explain lists them)); the default stands"
@@ -124,11 +131,6 @@ pub const SPECS: &[Spec] = &[
         doc: "Calls the front holds at once. Past it a dial is closed unanswered (a hook caller reads that as unread).",
     },
     Spec {
-        key: "fleetd.max_frame_bytes",
-        kind: Kind::Count { default: MAX_WIRE_FRAME_BYTES, min: 512, max: MAX_WIRE_FRAME_BYTES },
-        doc: "The largest request body; refused on the 4-byte length prefix before the body is read.",
-    },
-    Spec {
         key: "fleetd.max_response_bytes",
         kind: Kind::Count { default: MAX_WIRE_FRAME_BYTES, min: 512, max: MAX_WIRE_FRAME_BYTES },
         doc: "The largest answer; a bigger one is refused response_too_large, naming its size.",
@@ -142,16 +144,6 @@ pub const SPECS: &[Spec] = &[
         key: "fleetd.request_timeout_s",
         kind: Kind::Seconds { default: 5.0, min: 0.1, max: 600.0 },
         doc: "How long a connection may take to send its one request after the ack.",
-    },
-    Spec {
-        key: "fleetd.write_timeout_s",
-        kind: Kind::Seconds { default: 2.0, min: 0.001, max: 600.0 },
-        doc: "How long an answer may take to leave; a caller that stops reading is dropped past it.",
-    },
-    Spec {
-        key: "fleetd.conn_stack_bytes",
-        kind: Kind::Count { default: 2 << 20, min: 64 << 10, max: 64 << 20 },
-        doc: "The stack of each connection's thread (one thread per admitted call, docs/duty1-front.md Concurrency).",
     },
     Spec {
         key: "fleetd.stop_budget_s",
@@ -184,44 +176,14 @@ pub const SPECS: &[Spec] = &[
         doc: "How long a start with no front to take over from waits for the identity store while another process holds it, before it refuses and names that process. A front that was killed can leave a child between fork and exec, which holds the store's writer lock until exec closes it. 0 refuses at once.",
     },
     Spec {
-        key: "fleetd.handover_call_wait_s",
-        kind: Kind::Seconds { default: 30.0, min: 1.0, max: 600.0 },
-        doc: "On a reload, how long a call that needs the identity store waits, from its own start, while the serving front has let the store go for the next one. Past this it is refused STORAGE_BUSY; a call that does not need the store never waits.",
-    },
-    Spec {
-        key: "fleetd.handover_adopt_s",
-        kind: Kind::Seconds { default: 10.0, min: 0.1, max: 120.0 },
-        doc: "On a reload under a service manager, how long the serving front waits for the manager to adopt the next front as the unit's main process (MAINPID=, verified through systemctl show) before reclaiming ownership and serving on.",
-    },
-    Spec {
-        key: "fleetd.max_waits",
-        kind: Kind::Count { default: 64, min: 1, max: 65536 },
-        doc: "Long polls (chat.wait, replica.since) parked at once. A parked wait leaves the call pool, so waiters never starve other calls; one past this is refused too_many_waits.",
-    },
-    Spec {
         key: "fleetd.handler_timeout_s",
         kind: Kind::Seconds { default: 30.0, min: 0.001, max: 3600.0 },
         doc: "How long a handler's body may run before its caller is answered handler_deadline. The body runs on to its end; its answer is kept for a retry carrying the same attempt.",
     },
     Spec {
-        key: "fleetd.release_export_check_timeout_s",
-        kind: Kind::Seconds { default: 55.0, min: 0.001, max: 55.0 },
-        doc: "Deadline for release export --check only. A 30s train check needs headroom, but a stuck check must answer handler_deadline before the kept client's 60s read limit. An explicit cli.run handler deadline takes precedence.",
-    },
-    Spec {
         key: "fleetd.handler_deadlines_s",
         kind: Kind::SecondsByOp { min: 0.001, max: 3600.0 },
         doc: "A handler's own deadline, by op ({\"work.claim\": 100}), over the route table's deadline_s and fleetd.handler_timeout_s. An op the table does not hold refuses the start.",
-    },
-    Spec {
-        key: "fleetd.attempt_memo",
-        kind: Kind::Count { default: 256, min: 1, max: 65536 },
-        doc: "Finished writes whose answer a late try with the same attempt reads instead of running the write again.",
-    },
-    Spec {
-        key: "fleetd.attempt_memo_timeout_s",
-        kind: Kind::Seconds { default: 120.0, min: 0.001, max: 3600.0 },
-        doc: "How long a finished write's answer is kept for a late try.",
     },
     Spec {
         key: "front.attempt_age_max_s",
@@ -249,21 +211,6 @@ pub const SPECS: &[Spec] = &[
         doc: "How long after it says ready the front keeps asking its duties whether their warm state is loaded, to mark its phase record warm. Past it the front stops asking and names the duties still warming.",
     },
     Spec {
-        key: "fleetd.warm_poll_s",
-        kind: Kind::Seconds { default: 0.25, min: 0.001, max: 60.0 },
-        doc: "The stride between two checks of the duties' warm state after ready.",
-    },
-    Spec {
-        key: "fleetd.identities_file",
-        kind: Kind::File { default: "identities.json" },
-        doc: "Standing identities seed file ({generation, keys}): each time it changes, rows not yet in the front's identity store are imported. The store proves callers.",
-    },
-    Spec {
-        key: "fleetd.domain_file",
-        kind: Kind::File { default: "domain.json" },
-        doc: "The domain record: the domain id a proof signs and the start epoch.",
-    },
-    Spec {
         key: "fleetd.malloc_trim_s",
         kind: Kind::Seconds { default: 60.0, min: 0.0, max: 86400.0 },
         doc: "Seconds between two trims of the front's heap (glibc malloc_trim(0)): once the arenas hold enough free bytes, free pages return to the kernel and ops.stats memory.trim reports RssAnon before and after. Re-read live before each trim; 0 disables.",
@@ -281,27 +228,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "fleetd.heap_census_s",
         kind: Kind::Seconds { default: 300.0, min: 0.0, max: 86400.0 },
-        doc: "Seconds between two heap census lines: every long-lived structure of the front and its duties with its entries, heap bytes and bound, beside glibc's mallinfo2, RssAnon and thread count, appended to fleetd.heap_census_file. Re-read live when host overrides change; 0 disables census writes while ops.stats still answers.",
-    },
-    Spec {
-        key: "fleetd.heap_census_file",
-        kind: Kind::File { default: "heap-census.current.jsonl" },
-        doc: "The heap census's JSON-lines file beneath the state root (fleetd.heap_census_s).",
-    },
-    Spec {
-        key: "fleetd.heap_census_budget_ms",
-        kind: Kind::Count { default: 200, min: 1, max: 60_000 },
-        doc: "The most a heap census pass spends reading structures: past it the pass takes no more locks and marks remaining structures 'skipped: over budget'. A pass never waits on a lock ('skipped: busy') and samples collections past 64 entries ('estimate'). Re-read live.",
-    },
-    Spec {
-        key: "fleetd.store_keep_land_settlements",
-        kind: Kind::Count { default: 500, min: 50, max: 1_000_000 },
-        doc: "Newest land settlement receipts kept by the front's store at each start.",
-    },
-    Spec {
-        key: "fleetd.store_keep_land_admissions",
-        kind: Kind::Count { default: 1000, min: 50, max: 1_000_000 },
-        doc: "Newest land admission receipts kept by the front's store at each start.",
+        doc: "Seconds between two heap census lines: what each call site holds by the allocator's own profile, beside glibc's mallinfo2, RssAnon and thread count, appended to heap-census.current.jsonl. Re-read live when host overrides change; 0 disables census writes while ops.stats still answers.",
     },
     Spec {
         key: "fleetd.nofile",
@@ -366,18 +293,11 @@ pub struct Settings {
     pub malloc_trim: Duration,
     /// Between two heap census lines; zero writes none (`fleetd.heap_census_s`).
     pub heap_census: Duration,
-    /// The heap census file, relative to the state root (`fleetd.heap_census_file`).
     pub heap_census_file: String,
     /// The census file's size past which it rotates to `.1` (`fleetd.heap_census_max_bytes`).
     pub heap_census_max_bytes: u64,
-    /// The most a census pass spends reading structures (`fleetd.heap_census_budget_ms`).
-    pub heap_census_budget: Duration,
     /// The longest line a ledger reader holds (`fleetd.ledger_line_max_bytes`, fleetd_infra::lines).
     pub ledger_line_max_bytes: usize,
-    /// Newest land settlement receipts kept by the front's store (`fleetd.store_keep_land_settlements`).
-    pub store_keep_land_settlements: u64,
-    /// Newest land admission receipts kept by the front's store (`fleetd.store_keep_land_admissions`).
-    pub store_keep_land_admissions: u64,
     /// Soft RLIMIT_NOFILE target fleetd raises itself to at start; 0 disables (`fleetd.nofile`).
     pub nofile: u64,
     /// The trunk keeper's git bound in seconds (`keeper_lag.git_timeout_s`, duty 5's threads git source reads it too).
@@ -448,47 +368,44 @@ impl Settings {
         };
         let mut count = |key: &str| get(key).as_u64().expect("checked as a count");
         let max_connections = count("fleetd.max_connections") as usize;
-        let max_frame_bytes = count("fleetd.max_frame_bytes") as usize;
+        let max_frame_bytes = MAX_WIRE_FRAME_BYTES as usize;
         let max_response_bytes = count("fleetd.max_response_bytes") as usize;
-        let conn_stack_bytes = count("fleetd.conn_stack_bytes") as usize;
-        let max_waits = count("fleetd.max_waits") as usize;
-        let attempt_memo = count("fleetd.attempt_memo") as usize;
+        let conn_stack_bytes: usize = 2 << 20;
+        let max_waits: usize = 64;
+        let attempt_memo: usize = ATTEMPT_MEMO_CAP;
         let page_bytes = count("fleetd.page_bytes") as usize;
         let page_held_bytes = count("fleetd.page_held_bytes") as usize;
         let ready_warm_wait = Duration::from_millis(count("fleetd.ready_warm_wait_ms"));
         let heap_census_max_bytes: u64 = 64 << 20;
-        let heap_census_budget = Duration::from_millis(count("fleetd.heap_census_budget_ms"));
         let ledger_line_max_bytes = count("fleetd.ledger_line_max_bytes") as usize;
-        let store_keep_land_settlements = count("fleetd.store_keep_land_settlements");
-        let store_keep_land_admissions = count("fleetd.store_keep_land_admissions");
         let nofile = count("fleetd.nofile");
         let keeper_lag_git_timeout_s = count("keeper_lag.git_timeout_s");
         let mut secs =
             |key: &str| fleetd_infra::time::safe_duration_secs(get(key).as_f64().expect("checked as seconds"));
         let hello_timeout = secs("fleetd.hello_timeout_s");
         let request_timeout = secs("fleetd.request_timeout_s");
-        let write_timeout = secs("fleetd.write_timeout_s");
+        let write_timeout = Duration::from_secs(2);
         let stop_budget = secs("fleetd.stop_budget_s");
         let stop_active = secs("fleetd.stop_active_s");
         let stop_poll = secs("fleetd.stop_poll_s");
         let handler_timeout = secs("fleetd.handler_timeout_s");
-        let release_export_check_timeout = secs("fleetd.release_export_check_timeout_s");
-        let attempt_memo_timeout = secs("fleetd.attempt_memo_timeout_s");
+        let release_export_check_timeout = Duration::from_secs(55);
+        let attempt_memo_timeout = Duration::from_secs(120);
         let attempt_age_max = secs("front.attempt_age_max_s");
         let page_hold = secs("fleetd.page_hold_s");
-        let warm_poll = secs("fleetd.warm_poll_s");
+        let warm_poll = Duration::from_millis(250);
         let malloc_trim = secs("fleetd.malloc_trim_s");
         let heap_census = secs("fleetd.heap_census_s");
         let handover_arm = secs("fleetd.handover_arm_s");
-        let handover_adopt = secs("fleetd.handover_adopt_s");
-        let handover_call_wait = secs("fleetd.handover_call_wait_s");
+        let handover_adopt = Duration::from_secs(10);
+        let handover_call_wait = Duration::from_secs(30);
         let store_lock_wait = secs("fleetd.store_lock_wait_s");
         let watchdog = secs("fleetd.watchdog_s");
         let mut text = |key: &str| get(key).as_str().expect("checked as a file").to_owned();
-        let identities_file = text("fleetd.identities_file");
-        let domain_file = text("fleetd.domain_file");
+        let identities_file = "identities.json".to_owned();
+        let domain_file = "domain.json".to_owned();
         let chat_dir = text("fleetd.chat_dir");
-        let heap_census_file = text("fleetd.heap_census_file");
+        let heap_census_file = "heap-census.current.jsonl".to_owned();
         let handler_deadlines = get("fleetd.handler_deadlines_s")
             .as_object()
             .expect("checked as seconds by op")
@@ -535,10 +452,7 @@ impl Settings {
             heap_census,
             heap_census_file,
             heap_census_max_bytes,
-            heap_census_budget,
             ledger_line_max_bytes,
-            store_keep_land_settlements,
-            store_keep_land_admissions,
             nofile,
             keeper_lag_git_timeout_s,
         };
@@ -674,12 +588,14 @@ mod tests {
         assert_eq!(s.request_timeout, Duration::from_secs(5));
         assert_eq!(s.max_frame_bytes, 16 << 20);
         assert_eq!(s.ledger_line_max_bytes, fleetd_infra::lines::LINE_MAX_BYTES);
+        let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+        let missing: Vec<&str> = SPECS.iter().map(|spec| spec.key).filter(|k| !shipped.has(k)).collect();
+        assert!(missing.is_empty(), "front SPECS keys missing from shipped_fleet.json: {missing:?}");
     }
 
     #[test]
     fn the_shipped_unit_stop_timeout_outlasts_the_front_stop() {
-        let shipped: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
-        let unit = shipped["keys"]["servicetier.resident_stop_timeout_s"]["default"].as_u64().expect("shipped");
+        let unit = fleetd_release::units::UnitsSettings::DEFAULT_RESIDENT_STOP_TIMEOUT_S;
         let s = Settings::defaults();
         let front = s.stop_active + s.stop_budget + crate::handover::EXIT_TAIL;
         assert!(Duration::from_secs(unit) > front, "TimeoutStopSec {unit} s is not past the front's {front:?} stop");
@@ -725,12 +641,12 @@ mod tests {
     fn the_front_s_own_keys_keep_their_bounds() {
         let refused = |doc: Value| !with(doc).1.is_empty();
         assert!(
-            refused(json!({"fleetd.max_frame_bytes": (16u64 << 20) + 1})),
+            refused(json!({"fleetd.max_response_bytes": (16u64 << 20) + 1})),
             "never past the wire ceiling"
         );
         assert!(refused(json!({"fleetd.hello_timeout_s": -1})));
-        assert!(refused(json!({"fleetd.identities_file": "../keys.json"})));
-        assert!(refused(json!({"fleetd.identities_file": "/etc/keys.json"})));
+        assert!(refused(json!({"fleetd.chat_dir": "../keys.json"})));
+        assert!(refused(json!({"fleetd.chat_dir": "/etc/keys.json"})));
         assert_eq!(
             with(json!({"fleetd.hello_timeout_s": 0.25}))
                 .0
@@ -848,8 +764,6 @@ mod tests {
     fn heap_census_keys_are_accepted_and_not_refused() {
         let doc = json!({
             "fleetd.heap_census_s": 120,
-            "fleetd.heap_census_file": "heap-census.jsonl",
-            "fleetd.heap_census_budget_ms": 250,
         });
         let map = doc.as_object().unwrap();
         let (_, refused) = Settings::from_values(map);

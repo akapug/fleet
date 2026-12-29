@@ -5,7 +5,7 @@
 //!  (a) the word names a seat that is Gone (no record), Archived or renamed: it binds no live seat;
 //!  (b) its `--because` rests on a seat that is Gone, Archived or renamed, on a user unit that is not running, or on a
 //!   mechanism (`seats.exemption_mechanisms`: an operator agent, a dispatcher) no running unit or recorded seat carries;
-//!  (c) it has no end (no `--until`, no `:valid_until=`) and is older than `seats.exemption_review_days`, or no ledger row
+//!  (c) it has no end (no `--until`, no `:valid_until=`) and is older than 14 days, or no ledger row
 //!   says who wrote it or why.
 //!
 //! The seat doctor (duty 13, `fleet seat doctor`, `fleet doctor`) and the capacity board's seat lines (duty 10) read this
@@ -14,7 +14,7 @@
 use fleetd_infra::filecache::FileStamp;
 use crate::record::{archive_live_map, archive_phrase, lineage_path, read_lineage_pub};
 use fleetd_infra::seat_exemption::{
-    off_word, seat_keyed, word_end, DEFAULT_LOOKBACK_DAYS, DEFAULT_MECHANISMS, DEFAULT_NOTICE_H, DEFAULT_REVIEW_DAYS, REVIEW_DAYS_KEY,
+    off_word, seat_keyed, word_end, DEFAULT_LOOKBACK_DAYS, DEFAULT_MECHANISMS, DEFAULT_NOTICE_H, DEFAULT_REVIEW_DAYS,
 };
 use fleetd_infra::settings_until::{format_until_iso, parse_until_str, until_view, RECORDS};
 use fleetd_infra::time::{self, Zone};
@@ -48,37 +48,6 @@ fn setters_cache() -> &'static Mutex<Vec<CachedSetters>> {
     SETTERS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Heap census for the exemption settings-ledger cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![fleetd_infra::heap::Reading::new(
-        "seats.exemptions.setters_cache",
-        "SETTERS_CACHE",
-        "capped",
-    )
-    .bound(SETTERS_CACHE_MAX)
-    .read(setters_cache(), |r, held| {
-        let bytes: u64 = held
-            .iter()
-            .map(|e| {
-                (e.path.as_os_str().len()
-                    + e.rows
-                        .iter()
-                        .map(|((k, w), s)| {
-                            k.len()
-                                + w.len()
-                                + s.ts.len()
-                                + s.who.len()
-                                + s.why.len()
-                                + s.until.as_ref().map_or(0, String::len)
-                                + 96
-                        })
-                        .sum::<usize>()) as u64
-            })
-            .sum();
-        r.entries(held.len()).bytes(bytes)
-    })]
-}
-
 /// The settings ledger every settings write appends to, beside the override (fleetd-store's `settings-changes.jsonl`).
 const LEDGER: &str = "settings-changes.jsonl";
 const OVERRIDES: &str = "settings.json";
@@ -109,7 +78,6 @@ impl Review {
     /// From the caller's settings reader (`get(key)`, Null when unset): a value that is unset or not of the key's type
     /// reads the shipped default.
     pub fn read(get: &dyn Fn(&str) -> Value) -> Review {
-        let positive = |key: &str, default: f64| get(key).as_f64().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(default);
         let mechanisms = DEFAULT_MECHANISMS.iter().map(|w| (*w).to_owned()).collect();
         let text = |key: &str, default: &str| -> String {
             get(key).as_str().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_owned()
@@ -117,7 +85,7 @@ impl Review {
         let zone = Zone::load(Path::new(&text(ZONEINFO_KEY, DEFAULT_ZONEINFO)), &text(ZONE_KEY, DEFAULT_ZONE))
             .unwrap_or_else(|_| Zone::utc());
         Review {
-            days: positive(REVIEW_DAYS_KEY, DEFAULT_REVIEW_DAYS),
+            days: DEFAULT_REVIEW_DAYS,
             mechanisms,
             lookback_days: DEFAULT_LOOKBACK_DAYS,
             notice_h: DEFAULT_NOTICE_H,
@@ -680,7 +648,7 @@ pub fn review(
             (None, None) => ex.reds.push("no ledger row says who wrote it or why (fleet settings history KEY)".to_owned()),
             (None, Some(set)) => match set.at {
                 Some(at) if (now - at) / DAY_S > review.days => ex.reds.push(format!(
-                    "no --until, written {:.0} d ago, past seats.exemption_review_days ({} d)",
+                    "no --until, written {:.0} d ago, past the review bound ({} d)",
                     (now - at) / DAY_S,
                     review.days
                 )),

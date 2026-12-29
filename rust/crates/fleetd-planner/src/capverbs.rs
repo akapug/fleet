@@ -25,7 +25,7 @@ Autoroute timers are retired; run-next names work and never claims a row for a s
 const TOKENS: &str = "fleet capacity tokens is retired (12-22): its record (.state/tokencost-usage.json) was written only by \
 prior's hand-run token-cost study (staging/tokencost.py, last run 2026-11-12), so it read UNKNOWN from 11-14 on. Read the \
 ledger's live folds instead: the board's opencode-go usage and api-credit lines (`fleet capacity board`), and `fleet q cost` \
-and `fleet q cost-plan` for what tokens cost";
+for what tokens cost";
 const SHARE_LEVERS: &str = "the family share binds, so raising this word changes nothing; the levers are that budget's N or its split weights (subagent_cap.family_lanes, a settings.set holder's write)";
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
 
@@ -560,8 +560,8 @@ fn cap_word_said(inputs: &Inputs, n: i64) -> String {
     }
     let s = inputs.settings.as_ref().ok();
     match s.and_then(|s| inputs.word_width(s, n)) {
-        Some(w) => format!("cap {w}, uncapped (-1, judged at subagent_cap.declared_uncapped_width)"),
-        None => "uncapped (-1), its width unread (subagent_cap.declared_uncapped_width is no count)".to_owned(),
+        Some(w) => format!("cap {w}, uncapped (-1, judged at declared uncapped width)"),
+        None => "uncapped (-1), its width unread".to_owned(),
     }
 }
 
@@ -659,7 +659,8 @@ fn own_word(
     }
     let tomorrow = crate::clock::utc_date_after(call.now, 1);
     match until.as_deref() {
-        Some(day) if day > tomorrow.as_str() => {
+        // Only a YYYY-MM-DD word is compared; anything else is refused below as no calendar day.
+        Some(day) if day.len() == tomorrow.len() && day > tomorrow.as_str() => {
             return refuse(format!(
                 "a seat's own word stands at most until {tomorrow} (tomorrow, UTC); {day} is later"
             ))

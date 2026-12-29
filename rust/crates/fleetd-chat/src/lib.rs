@@ -79,6 +79,7 @@ mod restroute;
 mod ringkeep;
 pub mod rename_seam;
 pub mod render;
+pub mod roomname;
 pub mod roster;
 pub mod rotate;
 pub mod flushwatch;
@@ -99,41 +100,6 @@ pub mod wait;
 pub mod wake;
 pub mod wordre;
 pub mod whose;
-
-/// The crate's process-wide memos no duty holds (each module's statics), for the front's heap census. The rooms held
-/// parsed are the chat duty's (`ChatDuty::census`), which reads their budgets.
-pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = ackop_cache::census();
-    out.extend(activity::census());
-    out.extend(askedbefore::census());
-    out.extend(boundary::census());
-    out.extend(citenote::census());
-    out.extend(cursor::census());
-    out.extend(delivery::census());
-    out.extend(machinekey::census());
-    out.extend(meld::census());
-    // The compiled urgency lists (their patterns are not walked: a list's text is its key).
-    out.extend(needs_act::COMPILED.get().map(|map| {
-        fleetd_infra::heap::Reading::new("chat.needs_act.compiled", "needs_act.rs:COMPILED", "65 lists, cleared whole")
-            .bound(65)
-            .read(map, |r, held| r.entries(held.len()).bytes(held.keys().map(String::capacity).sum::<usize>() as u64))
-    }));
-    out.extend(owedasks::census());
-    out.extend(owedindex::census());
-    out.extend(owner_cards::census());
-    out.extend(pending::census());
-    out.extend(positionkeep::census());
-    out.extend(reachsaid::census());
-    out.extend(roster::census());
-    out.extend(rotate::census());
-    out.extend(rotate_flush::census());
-    out.extend(settings::census());
-    out.extend(span_index::census());
-    out.extend(stopread::census());
-    out.extend(store::census());
-    out.extend(wake::census());
-    out
-}
 
 pub use ackop_cache::withdrawn as owner_words_withdrawn;
 pub use duty::{chat_pending_writes, chat_post_prepare_writes, ChatDuty, SERVED_OPS};

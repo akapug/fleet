@@ -8,7 +8,9 @@ use crate::settings::Settings;
 use crate::store::{dm_room, is_machine, slug};
 
 /// A pair's standing room is a conversation: every row one of the pair posts there is addressed to the other.
-pub const PAIR_ROOM: &str = "chat.pair_room_addressed";
+/// Whether a pair's standing room is a conversation: every row one of the pair posts there is addressed to the
+/// other.
+pub const PAIR_ROOM_ADDRESSED: bool = true;
 /// A meld's "still working" turn: the `[HOLD]` marker `say --marker HOLD` appends, or the `HOLDING:` line it says.
 fn holding(body: &str) -> bool {
     let trimmed = body.trim_end();
@@ -76,12 +78,12 @@ pub struct Scope {
 pub use fleetd_infra::pair_room::{is_pair_room as is_standing_room, room_for};
 
 /// `pair_row`: is `room` this seat's standing room with the row's poster, so the row is addressed to the seat @ or not?
-pub fn pair_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> bool {
+pub fn pair_row(_settings: &Settings, m: &Row, room: &str, names: &[String]) -> bool {
     let frm = py_str(m.get("from").unwrap_or(&serde_json::Value::Null));
     if frm.is_empty()
         || !is_standing_room(room)
         || names_match(&frm, names.iter())
-        || !settings.flag(PAIR_ROOM)
+        || !PAIR_ROOM_ADDRESSED
     {
         return false;
     }
@@ -295,7 +297,7 @@ pub fn deliverable(
         && scope.project_only
         && broadcast(
             text,
-            settings.flag("wake.broadcast_lead_only"),
+            true,
             owner_message(m, settings),
         )
     {
@@ -310,7 +312,7 @@ pub fn deliverable(
     // posts do NOT auto-wake.
     broadcast(
         text,
-        settings.flag("wake.broadcast_lead_only"),
+        true,
         owner_message(m, settings),
     )
 }

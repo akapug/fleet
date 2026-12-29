@@ -409,6 +409,9 @@ pub fn vendor_pool(provider: &str, now: f64, slot: &Value, age: Option<f64>, max
            "fresh_until": age.map(|a| now - a + max_age),
            "members": members, "accounts_detail": Value::Object(accounts.clone()),
            "best_account": best.map(|(k, _, _)| k), "why": why});
+    if let Some((_, b, _)) = best.filter(|_| why.is_none()) {
+        (doc["burn_pct_h"], doc["burn_window"]) = (b["burn_pct_h"].clone(), b["burn_window"].clone());
+    }
     if let Some(fams) = slot.get("families").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
         doc["families"] = fams.clone();
     }
@@ -530,7 +533,7 @@ pub(crate) fn vendor_pools(record: Option<&Value>, read_why: Option<String>, now
 pub(crate) fn from_room(room: &Value, now: f64) -> Option<Pool> {
     let name = text(&room["name"])?;
     let left = num(&room["left_pct"]);
-    // An expired room (a stated reading past `usagestated.stand_in_max_age_s`) reads UNKNOWN whatever level it carries:
+    // An expired room (a stated reading past the 43200s stand-in bound) reads UNKNOWN whatever level it carries:
     // `reading.rs` stamps `expired` and its `why`, and `figures`' stand-in bound must hold through the assembler too.
     let expired = room.get("expired").is_some_and(|e| !e.is_null() && *e != Value::Bool(false));
     let unread = expired || room["state"].as_str() == Some("UNKNOWN") || left.is_none();
@@ -582,6 +585,13 @@ pub(crate) fn from_room(room: &Value, now: f64) -> Option<Pool> {
     // and the vendor-meter family/provider coverage (`families`, `vendor_provider`) carried only where the room states them.
     for k in ["quota_group", "account", "burst_of", "fold", "families", "vendor_provider"] {
         if let Some(v) = room.get(k).filter(|v| !v.is_null()) { pool.room.insert(k.to_owned(), v.clone()); }
+    }
+    // A vendor meter that measured its pace walks to its reset like any one-meter pool.
+    if pool.burn_pct_h.is_some() && room["vendor_provider"].is_string() {
+        pool.burn_window = text(&room["burn_window"]);
+        if let Some(forecast) = single_meter_forecast(&pool, room, now) { pool.forecast = forecast; }
+        pool.room.extend([("burn_pct_h", json!(pool.burn_pct_h)), ("burn_window", json!(pool.burn_window)), ("pace_why", Value::Null)]
+            .map(|(k, v)| (k.to_owned(), v)));
     }
     Some(pool)
 }
@@ -773,6 +783,9 @@ mod tests {
         let no_reset = Pool::of(&json!({"quota_known": true, "accounts": 1, "capacity_pct": 100.0, "remaining_pct": 2.0,
                                        "actual_pct_per_h": 0.5}), now, None, None).forecast;
         assert_eq!(no_reset.why.as_deref(), Some("dated single-meter or whole-pool forecast unread"), "no reset ahead");
+        let vendor = from_room(&json!({"name": "zai pool", "family": "zai", "vendor_provider": "zai", "state": "READ", "accounts": 1,
+            "capacity_pct": 100.0, "left_pct": 2.0, "reset_at": now + 10.0 * HOUR, "burn_pct_h": 0.5, "burn_window": "1h"}), now).unwrap();
+        assert_eq!((vendor.forecast.dry_at, vendor.room["burn_pct_h"].as_f64()), (Some(1_014_400.0), Some(0.5)), "a vendor meter walks too");
     }
 
     #[test]

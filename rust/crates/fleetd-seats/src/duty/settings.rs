@@ -245,21 +245,13 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
         };
         map.insert(key.to_owned(), json!(path));
     }
-    for key in [crate::seathooks::RESTART_WAIT_KEY, crate::seathooks::HELLO_KEY] {
-        match fleet_setting(&map, key, global_dir).ok().filter(Value::is_u64) {
-            Some(ms) => map.insert(key.to_owned(), ms),
-            None => map.remove(key),
-        };
-    }
     // The status line's switch and the folder its command writes to (seathooks::place_statusline).
     match fleet_setting(&map, crate::seathooks::STATUSLINE_KEY, global_dir).ok().filter(Value::is_boolean) {
         Some(on) => map.insert(crate::seathooks::STATUSLINE_KEY.to_owned(), on),
         None => map.remove(crate::seathooks::STATUSLINE_KEY),
     };
-    match fleet_setting(&map, crate::seathooks::STATUSLINE_DIR_KEY, global_dir).ok().and_then(|v| v.as_str().map(|w| w.trim().replace("{global}", &global))) {
-        Some(dir) if dir.starts_with('/') => map.insert(crate::seathooks::STATUSLINE_DIR_KEY.to_owned(), json!(dir)),
-        _ => map.remove(crate::seathooks::STATUSLINE_DIR_KEY),
-    };
+    let statusline_dir = global_dir.join(fleetd_infra::STATUSLINE_DIR_REL);
+    map.insert(crate::seathooks::STATUSLINE_DIR.to_owned(), json!(statusline_dir.to_string_lossy()));
     // Where the planner keeps them (planner.slots_dir; its default, `.state`, is no catalog row).
     let memos = fleet_setting(&map, "planner.slots_dir", global_dir).ok().and_then(|v| v.as_str().map(|w| w.trim().replace("{global}", &global)));
     let memos = global_dir.join(memos.as_deref().unwrap_or(".state"));
@@ -539,7 +531,7 @@ fn shipped_fleet_catalog() -> &'static str {
 }
 
 /// The shipped catalog's own entry for a key (`min`, `max`, `default` and friends), read from the one table the front
-/// ships: a per-call override of a setting (`fleet watch --stall` over `watch.stall_s`, `fleet seat fold
+/// ships: a per-call override of a setting (`fleet seat fold
 /// --keep-recent-s` over `compaction.fold_keep_recent_s`) is held to the bounds the setting ITSELF has, never to a
 /// second hand-kept pair. `None` when the catalog carries no such key.
 pub(crate) fn shipped_entry(key: &str) -> Option<&'static Value> {
@@ -674,12 +666,6 @@ pub(super) fn pane_host_setting(global: &Path) -> String {
         .and_then(|map| map.get("seats.pane_host").and_then(Value::as_str).map(str::to_owned))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "orca".to_owned())
-}
-
-/// A words setting through the host settings (the shipped catalog under the host override); one that does not read is empty.
-pub(super) fn setting_words_of(hs: &DutyHostSettings<'_>, key: &str) -> Vec<String> {
-    use crate::host::Settings;
-    hs.get(key).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())).unwrap_or_default()
 }
 
 pub(super) fn words_from_setting(file: &Map<String, Value>, key: &str, global_dir: &Path) -> Vec<String> {
@@ -883,9 +869,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("create root");
         let doc = json!({
-            "seats.idle_assigned.repeat_s": 14400,
+            "seats.expired_key": 14400,
             "_settings_until": {
-                "seats.idle_assigned.repeat_s": {
+                "seats.expired_key": {
                     "value": 14400,
                     "until": 1_000_000.0,
                     "prior": null,
@@ -906,7 +892,7 @@ mod tests {
         let second = read_settings_cached(&root).expect("second read");
         let raw = read_settings_file(&root).expect("raw read");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(first.get("seats.idle_assigned.repeat_s").is_none(), "lapsed override must revert");
+        assert!(first.get("seats.expired_key").is_none(), "lapsed override must revert");
         assert_eq!(first.get("seats.future_key"), Some(&json!(99)), "unlapsed override must hold");
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),

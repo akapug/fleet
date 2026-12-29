@@ -3,6 +3,9 @@ use crate::read::{list_room_names, room_name_is_slug};
 use crate::readop::{now_epoch, parse_ts_epoch};
 use crate::ownerclock::OwnerClock;
 use crate::render::{clip, cut_tail, day_stamp, field, launder, py_repr, Budget, Row};
+
+/// Maximum newest hits kept in hand by one `fleet chat search`.
+pub const SEARCH_MAX_HITS: usize = 1000;
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use serde_json::Value;
@@ -105,7 +108,7 @@ pub fn search_line(room: &str, m: &Row, full: bool, settings: &Settings) -> Stri
     let (rid, clean) = (launder(&field(m, "id", "?")), clean_text(m));
     const READ_FULL_ROW_BYTES: usize = 65_536;
     let (text, dropped, unit) = if full { clip(&clean, None, Some(READ_FULL_ROW_BYTES)) }
-        else { clip(&clean, Some(settings.usize("chat.read_row_chars")), None) };
+        else { clip(&clean, Some(crate::render::READ_ROW_CHARS), None) };
     let tail = if dropped > 0 { let cut = cut_tail(&rid, dropped, unit, full, None); format!(" {}", cut.strip_prefix('\n').unwrap_or(&cut)) } else { String::new() };
     format!("[{rid}] {} {} {}: {text}{tail}", launder(room), stamp(m, settings), launder(&field(m, "from", "?")))
 }
@@ -274,9 +277,15 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
             &fallback_rooms
         }
     };
+    // A room named but with no log is a wrong name, not a search that found nothing.
+    if let Some(named) = room.filter(|r| !r.is_empty() && !slug(r).starts_with(DM_PREFIX)) {
+        if targets.iter().all(|(_, path)| !path.exists()) {
+            return (Vec::new(), vec![format!("fleet chat search: no live room {} has a log, so nothing was searched (`fleet chat rooms` lists them)", py_repr(&Value::String(named.to_string())))], 2);
+        }
+    }
     let ask = Ask { lowered: pattern.to_lowercase(), seat, cutoff: since.map(|s| now - s), stop };
     let total_rooms = targets.len();
-    let mut hits = NewestHits { cap: settings.usize("chat.search_max_hits").max(1), total: 0, kept: BTreeMap::new() };
+    let mut hits = NewestHits { cap: SEARCH_MAX_HITS, total: 0, kept: BTreeMap::new() };
     let mut counts = SeatDay::default();
     let clock = OwnerClock::of(settings);
     let mut sink = if counted { Sink::Count(&mut counts, &clock) } else { Sink::Hits(&mut hits) };
@@ -298,7 +307,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     let had_printed = !lines.is_empty();
     let mut notes = Vec::new();
     if let Some(ref sroom) = stopped {
-        notes.push(format!("fleet chat search: stopped at chat.search_deadline_ms {deadline_ms} in room {}; {} of {total_rooms} live room{} searched whole, the rest not read", launder(sroom), searched.len(), if total_rooms == 1 { "" } else { "s" }));
+        notes.push(format!("fleet chat search: stopped after {deadline_ms} ms in room {}; {} of {total_rooms} live room{} searched whole, the rest not read", launder(sroom), searched.len(), if total_rooms == 1 { "" } else { "s" }));
     }
     if had_printed && !faults.is_empty() {
         notes.push(format!("fleet chat search: live room{} unread whole ({}); the rows above may not be all of them", if faults.len() == 1 { "" } else { "s" }, launder(&faults.join("; "))));

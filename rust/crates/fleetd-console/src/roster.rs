@@ -12,6 +12,7 @@ use fleetd_infra::transcript;
 use fleetd_seats::census::{Census, Row as ProcRow};
 use fleetd_seats::host::Settings as SeatSettings;
 use fleetd_seats::recipe::{Lookup, Settings as RecipeSettings};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -31,6 +32,7 @@ const MAX_TAIL_BYTES: u64 = 512 << 10;
 const MAX_SETTINGS_BYTES: u64 = 256 << 10;
 const EPOCH_MS_FLOOR: f64 = 1e12;
 const RULES_CACHE_MAX_FILES: usize = 1024;
+const ALWAYS_ROWS_MAX: usize = 64;
 const RULES_CACHE_MAX_EVENTS_PER_FILE: usize = 65_536;
 const RULES_CACHE_MAX_BYTES: usize = 16 << 20;
 const MEMO_SEATS_CACHE_MAX: usize = 32;
@@ -39,7 +41,7 @@ const MEMO_SLOT_FILE_CACHE_MAX: usize = 512;
 const MEMO_UNANSWERED_CACHE_MAX: usize = 16;
 const MEMO_MOODS_CACHE_MAX: usize = 16;
 const STOP_SLOTS_MAX_FILES: usize = 512;
-const TRANSCRIPT_RULES_CACHE_MAX: usize = 256;
+const TRANSCRIPT_RULES_CACHE_MAX: usize = 1024;
 const PACKED_RULES_CACHE_MAX: usize = 256;
 const PACKED_STREAM_LINE_CAP: usize = 256 << 10;
 const PACKED_STREAM_OVERLAP: usize = 192;
@@ -171,22 +173,6 @@ static MEMO_CACHE: OnceLock<Mutex<MemoCache>> = OnceLock::new();
 
 fn memo_cache() -> &'static Mutex<MemoCache> {
     MEMO_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let bound = MEMO_SEATS_CACHE_MAX
-                + MEMO_SLOTS_DIR_CACHE_MAX
-                + MEMO_SLOT_FILE_CACHE_MAX
-                + MEMO_UNANSWERED_CACHE_MAX
-                + MEMO_MOODS_CACHE_MAX;
-            let r = Reading::new("console.roster.memo_cache", "roster.rs:MEMO_CACHE", "stat-keyed seats.jsonl, stopguard-slots, unanswered, and moods cache")
-                .bound(bound);
-            let Some(held) = MEMO_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                r.entries(c.seats_jsonl.len() + c.slots_dirs.len() + c.slot_files.len() + c.unanswered.len() + c.moods.len())
-            })])
-        });
         Mutex::new(MemoCache::default())
     })
 }
@@ -414,6 +400,22 @@ fn is_resting(rest_dir: &Path, seat: &str, now: f64) -> bool {
     )
 }
 
+/// A measured mood's reason as the owner reads it.
+fn plain_why(why: &str) -> String {
+    if why == "no refusal in the window" { return "fleet's guards have not stopped it lately".to_owned(); }
+    let words: Vec<&str> = why.split_whitespace().collect();
+    let count = match words.first() {
+        Some(&"1") => "once".to_owned(),
+        Some(n) if words.get(1).is_some_and(|w| w.starts_with("refusal")) => format!("{n} times"),
+        _ => return why.to_owned(),
+    };
+    if words.get(2..5) == Some(&["in", "a", "row"][..]) { return format!("fleet's guards stopped it {count} in a row"); }
+    match words.iter().position(|w| *w == "in").and_then(|at| words.get(at + 1)) {
+        Some(mins) => format!("fleet's guards stopped it {count} in {mins} min"),
+        None => why.to_owned(),
+    }
+}
+
 /// Each seat record's row of the mood rollup as `mood` ({level, mood, face, stale, old, blocked, at, age_s, said}), for every
 /// place a face is drawn. `said` is the reason it gave. `old`: past `mood.old_s`, or given before the agent's last change of
 /// state, so no page draws it as today's. A Retired seat is not in the rollup and carries none. One that is down also gets
@@ -463,14 +465,14 @@ pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &P
                 .and_then(|state| events["down"][format!("{seat_name}#{state}")].as_f64());
             if let Some(at) = down_since { obj.insert("down_since".into(), json!(at)); }
             let measured = row["source"] == "measured";
-            let said = if measured { row["measured"]["reason"].as_str().or_else(|| row["measured"]["state"].as_str()) } else {
-                ["blocker", "why", "word"].iter().find_map(|k| row["report"][*k].as_str())
+            let said = if measured { row["measured"]["reason"].as_str().map(plain_why).or_else(|| row["measured"]["state"].as_str().map(str::to_owned)) } else {
+                ["blocker", "why", "word"].iter().find_map(|k| row["report"][*k].as_str()).map(str::to_owned)
             };
             let at = row["age_s"].as_f64().map(|age| now - age);
             let old = at.is_some_and(|at| now - at > old_s || state_changed_at(obj, down_since, &rest_dir).is_some_and(|changed| changed > at));
             let mut mood = json!({"level": row["level"], "mood": row["mood"], "face": row["face"], "stale": row["stale"], "old": old, "at": at,
                 "blocked": !measured && row["report"]["blocker"].is_string(),
-                "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said.unwrap_or(""), "source": row["source"]});
+                "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said.unwrap_or_default(), "source": row["source"]});
             if let Some(why) = row.get("unread").and_then(Value::as_str).or(day_unread.as_deref()) {
                 mood["unread"] = json!(why);
             }
@@ -669,19 +671,6 @@ static SEEN_DIR_CACHE: OnceLock<Mutex<SeenDirCache>> = OnceLock::new();
 
 fn seen_dir_cache() -> &'static Mutex<SeenDirCache> {
     SEEN_DIR_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.roster.seen_dir_cache",
-                "roster.rs:SEEN_DIR_CACHE",
-                "stat-keyed .seen.* directory listing cache",
-            )
-            .bound(SEEN_DIR_CACHE_MAX);
-            let Some(held) = SEEN_DIR_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.dirs.len()))])
-        });
         Mutex::new(SeenDirCache::default())
     })
 }
@@ -746,11 +735,16 @@ fn read_seen_beats(store: &ChatStore) -> HashMap<String, f64> {
     out
 }
 
-#[derive(Clone, Debug)]
+/// One turn's firing; `seat` where it is not the one the file is named for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RuleEvent {
+    #[serde(rename = "l")]
     line_start: u64,
+    #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
     seat: Option<String>,
+    #[serde(rename = "f")]
     fired: u64,
+    #[serde(rename = "a")]
     at: f64,
 }
 
@@ -760,6 +754,7 @@ impl RuleEvent {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct CachedRulesFile {
     dev: u64,
     ino: u64,
@@ -790,6 +785,33 @@ struct RulesFileCache {
     tick: u64,
     bytes: usize,
     files: HashMap<PathBuf, CachedRulesFile>,
+    /// The always-on rules of a store by the state of all its files ([`always_rows`]).
+    always: HashMap<u64, Vec<AlwaysRow>>,
+}
+
+/// A live always-on rule: its id, when it was written, the project it is for (`*`: every one) and until when it holds.
+type AlwaysRow = (String, Option<f64>, String, String);
+
+/// The live always-on rules `project` reads, of every owner. The store's 2,900 files are read only where one of them moved.
+fn always_rows(global_dir: &Path, project: Option<&str>, now: f64) -> Vec<AlwaysRow> {
+    use fleetd_store::{store_jit, store_model};
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let roots = store_model::scoped_roots(global_dir, &BTreeMap::new(), project);
+    let files = store_model::scoped_files(&roots);
+    let mut state = DefaultHasher::new();
+    for f in &files { (f.root_idx, &f.sig).hash(&mut state); }
+    let (state, racy) = (state.finish(), store_jit::racy_s(global_dir));
+    if let Some(rows) = rules_cache().lock().ok().and_then(|c| c.always.get(&state).cloned()) { return rows; }
+    let read = store_model::rows_of_read_shared(global_dir, &roots, &files, racy, now);
+    let rows: Vec<AlwaysRow> = read.rows.iter().filter(|e| e.load_class == "always" && e.status == "live")
+        .map(|e| (e.id.clone(), rule_pin_ts(e), e.project_owner().to_owned(), e.valid_until.clone())).collect();
+    if read.unread.is_empty() && !read.unverified && files.iter().all(|f| now - f.sig.changed_s() > racy) {
+        if let Ok(mut c) = rules_cache().lock() {
+            if c.always.len() >= ALWAYS_ROWS_MAX { c.always.clear(); }
+            c.always.insert(state, rows.clone());
+        }
+    }
+    rows
 }
 
 impl RulesFileCache {
@@ -855,24 +877,8 @@ static RULES_CACHE: OnceLock<Mutex<RulesFileCache>> = OnceLock::new();
 
 fn rules_cache() -> &'static Mutex<RulesFileCache> {
     RULES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![rules_cache_census()]));
         Mutex::new(RulesFileCache::default())
     })
-}
-
-fn rules_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "console.roster.rules_cache",
-        "roster.rs:RULES_CACHE",
-        "incremental whisper-fires / hooks-fire parsed rules cache",
-    )
-    .bound(RULES_CACHE_MAX_FILES)
-    .bound_bytes(RULES_CACHE_MAX_BYTES as u64);
-    let Some(cache) = RULES_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| r.entries(st.files.len()).bytes(st.bytes as u64))
 }
 
 fn evict_rules_path(path: &Path) {
@@ -943,7 +949,9 @@ fn parse_rules_chunk(
     (events, trailing, cursor)
 }
 
-fn trim_rules_entry(entry: &mut CachedRulesFile) {
+/// Drop what no later look counts: the turns before `floor`, which only moves on, and those before the tail window.
+fn trim_rules_entry(entry: &mut CachedRulesFile, floor: f64) {
+    entry.events.retain(|ev| ev.at <= 0.0 || ev.at >= floor);
     let tail_start = entry.file_len.saturating_sub(MAX_TAIL_BYTES);
     if tail_start > 0 {
         while entry.events.front().is_some_and(|ev| ev.line_start <= tail_start) {
@@ -1092,8 +1100,9 @@ fn read_cached_rules_file(
         if buf.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
             fleetd_infra::fs::fadvise_dontneed_range(&file, seek_off, buf.len() as u64);
         }
-        let (new_events, trailing, new_offset) =
+        let (mut new_events, trailing, new_offset) =
             parse_rules_chunk(&buf, seek_off, skip_first_partial, metrics);
+        for ev in new_events.iter_mut().filter(|ev| ev.seat.is_some() && ev.seat.as_deref() == fallback_seat) { ev.seat = None; }
         let new_file_len = seek_off.saturating_add(buf.len() as u64);
 
         let mut guard = rules_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1109,7 +1118,7 @@ fn read_cached_rules_file(
                     entry.file_len = new_file_len;
                     entry.mtime = fmtime;
                     entry.last_used = tick;
-                    trim_rules_entry(entry);
+                    trim_rules_entry(entry, floor);
                     entry.recompute_approx_bytes(path);
                     let new_bytes = entry.approx_bytes;
                     fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
@@ -1137,7 +1146,7 @@ fn read_cached_rules_file(
             last_used: tick,
             approx_bytes: 0,
         };
-        trim_rules_entry(&mut entry);
+        trim_rules_entry(&mut entry, floor);
         entry.recompute_approx_bytes(path);
         fold_rules_entry(&entry, fallback_seat, floor, now, out, activity);
         guard.insert_entry(path.to_path_buf(), entry);
@@ -1380,19 +1389,6 @@ static SETTINGS_SUMMARY_CACHE: OnceLock<Mutex<SettingsSummaryCache>> = OnceLock:
 
 fn settings_summary_cache() -> &'static Mutex<SettingsSummaryCache> {
     SETTINGS_SUMMARY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.roster.settings_summary_cache",
-                "roster.rs:SETTINGS_SUMMARY_CACHE",
-                "stat-keyed compact settings.json summary cache",
-            )
-            .bound(SETTINGS_SUMMARY_CACHE_MAX);
-            let Some(held) = SETTINGS_SUMMARY_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(SettingsSummaryCache::default())
     })
 }
@@ -1488,6 +1484,13 @@ fn is_idle_state(state: &str) -> bool {
         .any(|s| state.trim().eq_ignore_ascii_case(s))
 }
 
+/// The folder a seat keeps its skills, rules and settings in: its record's `config_home`, else the `--config-dir` its
+/// launch line names (a pi seat carries no `config_home`), the one the seat card reads (seat_card.rs).
+fn config_home_of(rec: &Map<String, Value>) -> Option<PathBuf> {
+    non_empty(rec, "config_home").map(PathBuf::from)
+        .or_else(|| fleetd_seats::recipe::pi_config_dir(rec).map(PathBuf::from))
+}
+
 fn check_skills_dot(rec: &Map<String, Value>, vendor_words: &[String], user_home: Option<&Path>) -> Value {
     let skills = if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
         let vendor = crate::seat_culture::vendor_cli_word(rec).and_then(|cli| {
@@ -1496,8 +1499,8 @@ fn check_skills_dot(rec: &Map<String, Value>, vendor_words: &[String], user_home
         });
         match vendor {
             Some(home) => home.join("skills"),
-            None => match non_empty(rec, "config_home") {
-                Some(ch) => Path::new(ch).join("skills"),
+            None => match config_home_of(rec) {
+                Some(home) => home.join("skills"),
                 None => return dot_obj("unknown", "record names no config home", None),
             },
         }
@@ -1558,7 +1561,7 @@ fn code_mode_talk(talk: Option<&Result<TranscriptRulesHit, String>>, started_at:
 }
 
 /// The newest call the main conversation made itself: whether it was a Code Mode script's (or the wait on one), and when.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct OwnCall {
     repl: bool,
     at: f64,
@@ -1642,7 +1645,7 @@ fn format_rules_reading(found: usize, total: usize, place: &str, newer: usize) -
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct TranscriptRulesHit {
     found: usize,
     found_mask: Vec<bool>,
@@ -1665,12 +1668,13 @@ struct IncrementalRulesCursor {
     call: Option<OwnCall>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TranscriptRulesEntry {
     tick: u64,
     stamp: Option<FileStamp>,
     dev: u64,
     ino: u64,
+    #[serde(skip)]
     inc: Option<IncrementalRulesCursor>,
     hit: TranscriptRulesHit,
 }
@@ -1685,31 +1689,6 @@ static TRANSCRIPT_RULES_CACHE: OnceLock<Mutex<TranscriptRulesCache>> = OnceLock:
 
 fn transcript_rules_cache() -> &'static Mutex<TranscriptRulesCache> {
     TRANSCRIPT_RULES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.roster.transcript_rules_cache",
-                "roster.rs:TRANSCRIPT_RULES_CACHE",
-                "stat- and append-cursor-keyed transcript always-on rules presence cache",
-            )
-            .bound(TRANSCRIPT_RULES_CACHE_MAX);
-            let Some(held) = TRANSCRIPT_RULES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|((p, _), e)| {
-                        let inc_b = e.inc.as_ref().map_or(0, |ic| {
-                            ic.head_mark.capacity() + ic.tail_mark.capacity() + ic.found_mask.capacity()
-                        });
-                        (p.as_os_str().len() + inc_b + e.hit.found_mask.capacity() + 160) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(TranscriptRulesCache::default())
     })
 }
@@ -1865,29 +1844,6 @@ static PACKED_RULES_CACHE: OnceLock<Mutex<PackedRulesCache>> = OnceLock::new();
 
 fn packed_rules_cache() -> &'static Mutex<PackedRulesCache> {
     PACKED_RULES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.roster.packed_rules_cache",
-                "roster.rs:PACKED_RULES_CACHE",
-                "rule-set-independent stat-keyed packed (.jsonl.zst) injected-rule-id summary cache",
-            )
-            .bound(PACKED_RULES_CACHE_MAX);
-            let Some(held) = PACKED_RULES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|(p, e)| {
-                        let ids_b: usize = e.found_ids.iter().map(|s| s.capacity() + 24).sum();
-                        (p.as_os_str().len() + ids_b + 128) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(PackedRulesCache::default())
     })
 }
@@ -2084,38 +2040,6 @@ static PLAIN_RULES_CACHE: OnceLock<Mutex<PlainRulesCache>> = OnceLock::new();
 
 fn plain_rules_cache() -> &'static Mutex<PlainRulesCache> {
     PLAIN_RULES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.roster.plain_rules_cache",
-                "roster.rs:PLAIN_RULES_CACHE",
-                "rule-set-independent stat- and append-cursor-keyed plain (.jsonl) injected-rule-id cache",
-            )
-            .bound(TRANSCRIPT_RULES_CACHE_MAX);
-            let Some(held) = PLAIN_RULES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|(p, e)| {
-                        let ids_b: usize = e
-                            .found_ids
-                            .iter()
-                            .chain(e.trailing_ids.iter())
-                            .map(|s| s.capacity() + 24)
-                            .sum();
-                        (p.as_os_str().len()
-                            + e.head_mark.capacity()
-                            + e.tail_mark.capacity()
-                            + ids_b
-                            + 192) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(PlainRulesCache::default())
     })
 }
@@ -3124,65 +3048,33 @@ fn scan_transcript_rules_kept(path: &Path, expected: &[String], state_root: Opti
 }
 
 /// Moves when the reading rules above change: a kept answer of another reader is no answer.
-const RULES_READER: u64 = 3;
+const RULES_READER: u64 = 4;
 
-/// One transcript's answer as the kept read of the agents carries it: path, the asked ids' hash, the file's stamp (dev,
-/// ino, len, mtime, ctime), found, after compaction, over the window, written at, newest own call (in Code Mode, when),
-/// compaction timestamp, and per-rule presence mask.
-type KeptRules = (
-    String,
-    u64,
-    (u64, u64, u64, i64, i64, i64, i64),
-    usize,
-    bool,
-    bool,
-    Option<f64>,
-    Option<(bool, f64)>,
-    Option<f64>,
-    Vec<bool>,
-);
-
-/// The answers held for settled files, for the next front (http.rs keep_seats): a packed transcript never changes, and
-/// decoding every one again took most of the first read after a start.
+/// What this front knows of files that stand as it read them, for the next one (http.rs KEPT_SEATS): the answers of settled transcripts, the turns of the last day, each agent's newest words and the store files without an always-on rule.
 pub(crate) fn rules_kept() -> Value {
-    let Ok(cache) = transcript_rules_cache().lock() else { return Value::Null };
-    let rows: Vec<KeptRules> = cache
-        .entries
-        .iter()
-        .filter_map(|((path, ids), e)| {
-            let s = e.stamp?;
-            let stamp = (s.dev, s.ino, s.len, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec);
-            Some((
-                path.to_str()?.to_owned(),
-                *ids,
-                stamp,
-                e.hit.found,
-                e.hit.after_compaction,
-                e.hit.over_window,
-                e.hit.mtime_s,
-                e.hit.call.map(|c| (c.repl, c.at)),
-                e.hit.compact_at,
-                e.hit.found_mask.clone(),
-            ))
-        })
-        .collect();
-    json!({"reader": RULES_READER, "rows": rows})
+    let (Ok(talks), Ok(fires)) = (transcript_rules_cache().lock(), rules_cache().lock()) else { return Value::Null };
+    let rows: Vec<_> = talks.entries.iter().filter(|(_, e)| e.stamp.is_some()).collect();
+    let pi: Vec<(String, PiLedgerKept)> = pi_ledger_cache().lock().map(|c| c.iter().map(|(p, k)| (p.display().to_string(), k.clone())).collect()).unwrap_or_default();
+    json!({"reader": RULES_READER, "rows": rows, "fires": fires.files.iter().collect::<Vec<_>>(),
+        "always": fires.always.iter().collect::<Vec<_>>(), "said": crate::sensors::said_kept(), "no_rule": fleetd_seats::guide::files_without_rule(), "pi": pi})
 }
 
 pub(crate) fn rules_held() -> bool { transcript_rules_cache().lock().is_ok_and(|c| !c.entries.is_empty()) }
 
-/// Hold what the last front read. Each answer counts only while its file has the very stamp it was read at
-/// (scan_transcript_rules); one that does not parse is as if absent.
+/// Hold what the last front read. Each answer counts only while its file has the very stamp it was read at, or has grown from
+/// it; a part that does not parse is as if absent.
 pub(crate) fn hold_kept_rules(kept: &Value) {
-    if kept.get("reader").and_then(Value::as_u64) != Some(RULES_READER) { return; }
-    for row in kept.get("rows").and_then(Value::as_array).into_iter().flatten() {
-        let Ok((path, ids, s, found, after_compaction, over_window, mtime_s, call, compact_at, found_mask)) =
-            serde_json::from_value::<KeptRules>(row.clone())
-        else { continue };
-        let stamp = FileStamp { dev: s.0, ino: s.1, len: s.2, mtime: s.3, mtime_nsec: s.4, ctime: s.5, ctime_nsec: s.6 };
-        let call = call.map(|(repl, at)| OwnCall { repl, at });
-        let hit = TranscriptRulesHit { found, found_mask, after_compaction, compact_at, over_window, mtime_s, call };
-        store_transcript_rules_entry((PathBuf::from(path), ids), TranscriptRulesEntry { tick: 0, stamp: Some(stamp), dev: s.0, ino: s.1, inc: None, hit });
+    fn part<T: serde::de::DeserializeOwned>(kept: &Value, name: &str) -> Vec<T> { Vec::deserialize(&kept[name]).unwrap_or_default() }
+    if kept["reader"] != RULES_READER { return; }
+    for (key, entry) in part(kept, "rows") { store_transcript_rules_entry(key, entry); }
+    if let Ok(mut fires) = rules_cache().lock() {
+        for (path, entry) in part(kept, "fires") { fires.insert_entry(path, entry); }
+        fires.always.extend(part::<(u64, Vec<AlwaysRow>)>(kept, "always"));
+    }
+    crate::sensors::hold_said(part(kept, "said"));
+    fleetd_seats::guide::hold_files_without_rule(part(kept, "no_rule"));
+    if let Ok(mut pi) = pi_ledger_cache().lock() {
+        for (path, kept) in part::<(String, PiLedgerKept)>(kept, "pi") { pi.insert(PathBuf::from(path), kept); }
     }
 }
 
@@ -3233,6 +3125,88 @@ fn check_rules_from_agy(
     dot_obj("unknown", format!("cannot tell: agy sends its rules file in the system prompt, and {why}; {found} of {total} rules in transcript"), age)
 }
 
+/// The last bytes of a pi ledger a start row is read from. The seat rows stand at each start and the ledger grows with
+/// every call, so the newest one is read from the end and never from the whole file (a page is on a diet).
+const PI_LEDGER_TAIL_BYTES: u64 = 4 << 20;
+
+const PI_LEDGER_FIRST_BYTES: u64 = 256 << 10;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PiLedgerKept {
+    off: u64,
+    /// What this front read of it: the last 256 KB at first, then only what the ledger grew by.
+    read: u64,
+    row: Option<Value>,
+}
+
+static PI_LEDGER_CACHE: OnceLock<Mutex<HashMap<PathBuf, PiLedgerKept>>> = OnceLock::new();
+
+fn pi_ledger_cache() -> &'static Mutex<HashMap<PathBuf, PiLedgerKept>> {
+    PI_LEDGER_CACHE.get_or_init(Default::default)
+}
+
+/// The bytes of a file from `start` up to `end`, read plainly: not through the filecache, so nothing whole is kept.
+fn read_span(path: &Path, start: u64, end: u64) -> Option<Vec<u8>> {
+    // fail-open-allow: a ledger that cannot be read holds no start row, which reads as absent, never as a verdict.
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(end - start).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The newest `ev: "seat"` row of what was read, or None where it holds none.
+fn newest_start_row(bytes: &[u8]) -> Option<Value> {
+    bytes
+        .rsplit(|&b| b == b'\n')
+        .filter(|l| l.first() == Some(&b'{'))
+        .find_map(|l| serde_json::from_slice::<Value>(l).ok()
+            .filter(|r| r.get("ev").and_then(Value::as_str) == Some("seat")))
+}
+
+fn pi_ledger_state(path: &Path) -> Option<PiLedgerKept> {
+    let len = fs::metadata(path).ok()?.len();
+    let mut cache = pi_ledger_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let (mut off, mut read, mut row) = cache.get(path).map(|k| (k.off, k.read, k.row.clone())).unwrap_or((0, 0, None));
+    if len < off { off = 0; read = 0; row = None; }
+    let had_off = off != 0;
+    // What was read to: the end of the last whole line of this read. A line still being written is read again whole.
+    let line_end = |bytes: &[u8], start: u64| bytes.iter().rposition(|&b| b == b'\n').map_or(start, |i| start + i as u64 + 1);
+    let start = if had_off { off } else { len - PI_LEDGER_FIRST_BYTES.min(len) };
+    let mut bytes = read_span(path, start, len)?;
+    read += len - start;
+    off = line_end(&bytes, start);
+    let found = newest_start_row(&bytes);
+    if found.is_some() {
+        row = found;
+    } else if row.is_none() && !had_off && len > PI_LEDGER_FIRST_BYTES {
+        let start = len - PI_LEDGER_TAIL_BYTES.min(len);
+        bytes = read_span(path, start, len)?;
+        read += PI_LEDGER_TAIL_BYTES.min(len);
+        off = line_end(&bytes, start);
+        row = newest_start_row(&bytes);
+    }
+    let kept = PiLedgerKept { off, read, row };
+    cache.insert(path.to_path_buf(), kept.clone());
+    Some(kept)
+}
+
+/// The rules a pi seat loaded at its newest start, from its own ledger: the file the launch line's DIR holds
+/// (`pi-local-ledger.jsonl`), whose `ev: "seat"` row names each rules file with its characters. A pi seat reads no
+/// Claude transcript, so this is where its rules are told. None: the ledger holds no start row to read.
+fn pi_ledger_rules(run_dir: &str, _expected_ids: &[String], now: f64) -> Option<Value> {
+    let row = pi_ledger_state(&Path::new(run_dir).join("pi-local-ledger.jsonl"))?.row?;
+    let names: Vec<&str> = row.get("rules").and_then(Value::as_array)?.iter().filter_map(|r| r.as_str()).collect();
+    if names.is_empty() { return None; }
+    let age = row.get("t").and_then(Value::as_f64).filter(|&t| t > 0.0).map(|t| age_since(now, t));
+    let chars = row.get("rules_chars").and_then(Value::as_u64);
+    // The ledger names files but holds no rule content, so we cannot count found against expected without reading
+    // each file. Name them without a verdict: "unknown", not "trusted" for any non-empty list.
+    let reading = format!("{} rules files it loaded at its start, {}: {}", names.len(),
+        chars.map_or_else(|| "no count of their characters".to_owned(), |c| format!("{c} chars")), names.join(", "));
+    Some(dot_obj("unknown", reading, age))
+}
+
 fn check_rules_from_transcript(
     rec: &Map<String, Value>,
     session: &str,
@@ -3243,6 +3217,9 @@ fn check_rules_from_transcript(
 ) -> Value {
     if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") && crate::seat_culture::vendor_cli_word(rec) == Some("devin") {
         return with_guide_file(rec, check_rules_from_devin_talk(rec, session, expected, expected_ids, now), expected_ids);
+    }
+    if let Some(dir) = fleetd_seats::recipe::pi_run_dir(rec) {
+        return pi_ledger_rules(&dir, expected_ids, now).unwrap_or_else(|| dot_obj("unknown", "not known for this kind of agent", None));
     }
     let Some(talk) = talk else {
         return dot_obj("unknown", "no readable transcript for this seat", None);
@@ -3327,26 +3304,6 @@ static DEVIN_RULES_CACHE: OnceLock<Mutex<DevinRulesCache>> = OnceLock::new();
 
 fn devin_rules_cache() -> &'static Mutex<DevinRulesCache> {
     DEVIN_RULES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.roster.devin_rules_cache",
-                "roster.rs:DEVIN_RULES_CACHE",
-                "head-cursor-keyed Devin live-talk always-on rules cache",
-            )
-            .bound(DEVIN_RULES_CACHE_MAX);
-            let Some(held) = DEVIN_RULES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|((p, s, _), e)| (p.as_os_str().len() + s.capacity() + e.found_mask.capacity() + 128) as u64)
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(DevinRulesCache::default())
     })
 }
@@ -3668,17 +3625,11 @@ pub(crate) fn enrich_roster(
         let elsewhere = seat_state == fleetd_seats::state::ELSEWHERE;
         let proj_key = non_empty(obj, "project").map(str::to_owned);
         let (expected_rules, expected_ids) = always_by_project.entry(proj_key.clone()).or_insert_with(|| {
-            let rows = fleetd_store::store_model::load_all_rows_shared(&sources.global_dir, proj_key.as_deref(), now);
             let mut by_id: BTreeMap<String, Option<f64>> = BTreeMap::new();
-            for e in rows.iter().filter(|e| {
-                e.load_class == "always"
-                    && e.status == "live"
-                    && e.injects_into(proj_key.as_deref(), true)
-                    && !fleetd_store::store_model::expired(e, now)
-            }) {
-                let ts = rule_pin_ts(e);
+            for (id, ts, owner, until) in always_rows(&sources.global_dir, proj_key.as_deref(), now) {
+                if owner != "*" && proj_key.as_ref() != Some(&owner) || fleetd_store::store_model::is_expired_until(&until, now) { continue; }
                 by_id
-                    .entry(e.id.clone())
+                    .entry(id)
                     .and_modify(|prev| {
                         if let Some(t) = ts {
                             *prev = Some(prev.map_or(t, |p| p.min(t)));
@@ -4124,15 +4075,6 @@ mod roster_hotspots_tests {
         assert_eq!(rec["running"], json!(2));
         assert_eq!(rec["dots"]["lanes"]["verdict"], "ok");
 
-        // Verify heap census registers both new bounded caches once touched.
-        let _ = read_seen_beats(&ChatStore::new(&chat, &global));
-        let _ = read_settings_summary(&root.join("missing-settings.json"));
-        let _ = settings_summary_cache();
-        let _ = seen_dir_cache();
-        let registered = fleetd_infra::heap::registered();
-        assert!(registered.iter().any(|r| r.owner == "console.roster.settings_summary_cache"));
-        assert!(registered.iter().any(|r| r.owner == "console.roster.seen_dir_cache"));
-
         // Verify wall_held + roster_checked_shared + ListenSnapshot end-to-end in enrich_roster.
         let pid = u64::from(std::process::id());
         let beacons_dir = global.join(".state/beacons");
@@ -4222,7 +4164,7 @@ mod rules_cache_tests {
     }
 
     #[test]
-    fn rules_cache_zero_reread_at_rest_exact_delta_on_append_and_heap_census() {
+    fn rules_cache_zero_reread_at_rest_exact_delta_on_append() {
         let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("roster-rules-unit-{}-{nanos}", std::process::id()));
         let state_root = root.join("state");
@@ -4295,16 +4237,6 @@ mod rules_cache_tests {
         assert_eq!(r5, uncached_rules_window(&state_root, &global_dir, now));
         assert_eq!(m5.full_reads, 1);
         assert_eq!(m5.cache_hits, 1);
-
-        // Heap census registration
-        let reading = crate::census_row::of("console.roster.rules_cache", || vec![rules_cache_census()]);
-        assert_eq!(reading.bound, Some(RULES_CACHE_MAX_FILES));
-        assert_eq!(reading.bound_bytes, Some(RULES_CACHE_MAX_BYTES as u64));
-        assert!(reading.entries >= 2);
-        assert!(
-            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.roster.rules_cache"),
-            "console.roster.rules_cache must be registered in fleetd_infra::heap::registered()"
-        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4500,9 +4432,9 @@ mod seat_check_tests {
         scan_transcript_rules(&path, &expected).unwrap();
         let mut kept = rules_kept();
         let rows = kept["rows"].as_array_mut().unwrap();
-        rows.retain(|r| r[0].as_str() == path.to_str());
+        rows.retain(|r| r[0][0].as_str() == path.to_str());
         assert_eq!(rows.len(), 1, "the settled answer is kept");
-        rows[0][3] = json!(2);
+        rows[0][1]["hit"]["found"] = json!(2);
         evict_rules_path(&path);
         hold_kept_rules(&kept);
         assert_eq!(scan_transcript_rules(&path, &expected).unwrap().found, 2, "an unchanged file is not read again");
@@ -4676,10 +4608,6 @@ mod seat_check_tests {
         assert!(
             warm_rchar < 64 * 1024,
             "4 rule-set lookups over unchanged >5 MiB .jsonl.zst read {warm_rchar} B (expected < 64 KiB, not 20+ MiB re-decompression)"
-        );
-        assert!(
-            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.roster.packed_rules_cache"),
-            "console.roster.packed_rules_cache must be registered in fleetd_infra::heap::registered()"
         );
 
         // Replacing the .zst invalidates immediately.

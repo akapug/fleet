@@ -5,13 +5,106 @@ bin=$1 cap=$2 deadline=$3
 # From reds_first.rs, each empty for none: the script that runs a part of what was asked, what the end of the log says of it,
 # the names of the one cargo test asked for, and whether its log will hold cargo's whole count of them.
 again=$4 say=$5 asked=$6 counted=$7
-shift 7
+# The name of the job's cgroup (fab-ATTEMPT.scope); the seconds what the command left behind gets to end by
+# itself, and the seconds between its TERM and its KILL.
+scope=$8 left_s=$9 kill_s=${10}
+shift 10
 for tool in tee awk timeout head; do type -P "$tool" >/dev/null || exec "$@"; done
+# A command that ended can leave processes running that hold its output, so no reader of it ever reaches its end.
+# Left behind is a process of the job's own cgroup that is neither this shell, above it, nor below it: its parent
+# ended. No process outside that cgroup is ever looked at.
+_fab_above() {  # REPLY: the parent of $1; fails for a process that is gone or a zombie
+    local stat
+    { read -r -d '' stat </proc/$1/stat; } 2>/dev/null
+    [[ $stat == *') '* ]] || return 1
+    stat=${stat##*) }
+    [[ $stat != Z* ]] || return 1
+    stat=${stat#* }; REPLY=${stat%% *}
+}
+_fab_look() {  # left: the pids of $1/cgroup.procs that are left behind
+    local -A up=()
+    local pid p=$$
+    while ((p > 0)); do up[$p]=1; _fab_above "$p" || break; p=$REPLY; done
+    left=()
+    while read -r pid; do
+        ((pid > 1)) && [[ -z ${up[$pid]:-} ]] && _fab_above "$pid" || continue
+        while ((REPLY > 1 && REPLY != $$)); do _fab_above "$REPLY" || break; done
+        ((REPLY == $$)) || left+=("$pid")
+    done 2>/dev/null <"$1/cgroup.procs"
+}
+_fab_scope_dir() {  # REPLY: the folder of the cgroup $2 (/proc/self/cgroup) says this shell is in, if it is the one named $1
+    local line
+    while read -r line; do
+        [[ $line == 0::* && ${line##*/} == "$1" ]] && { REPLY=/sys/fs/cgroup${line#0::}; return 0; }
+    done 2>/dev/null <"$2"
+    return 1
+}
+# Where a build's time went, in one line: libraries from the node's cache and compiled, and the three programs that took longest,
+# each from its rustc's start (own-builds, the cache wrapper's) to its file's last write, its link from link-waits (fab's cc).
+_fab_build_said() {  # $1 what sccache says as it stops
+    local line hits='' misses=0 avg=0 said='' _
+    while read -r line; do
+        case $line in
+            'Cache hits  '*) hits=${line##* };;
+            'Cache misses  '*) misses=${line##* };;
+            'Average compiler  '*) line=${line% s}; avg=${line##* };;
+        esac
+    done <<<"$1"
+    [[ $hits$misses =~ ^[0-9]+$ && -n $hits && $avg =~ ^[0-9.]+$ ]] || return 0
+    said=$(
+        cd -- "${FAB_JOB_SCRATCH:-/nonexistent}" 2>/dev/null && [[ -f own-builds && ! -L own-builds && -f link-waits && ! -L link-waits ]] || exit 0
+        outs=()
+        while read -r _ _ _ line; do [[ $line != /* ]] || outs+=("$line"); done < <(tail -n 200 link-waits)
+        ((${#outs[@]})) || exit 0
+        timeout 5 stat -c '%.6Y %n' -- "${outs[@]}" 2>/dev/null | LC_ALL=C awk '
+            FILENAME == "own-builds" { from[$2]=$1; next }
+            FILENAME == "link-waits" { p=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", p); link[p]=$3; next }
+            { p=$0; sub(/^[^ ]+ /, "", p); b=p; sub(/.*\//, "", b); if (p in done || !(b in from) || $1 < link[p]) next
+              done[p]=1; t=$1 - from[b]; sub(/-[0-9a-f]+$/, "", b); if (t >= 2) print t, $1 - link[p], b }' own-builds link-waits - |
+            sort -rn | head -n 3 | LC_ALL=C awk '{ printf "; %s took %.0f s, %.0f s of it the link", $3, $1, $2 }'
+    )
+    ((hits + misses)) || [[ -n $said ]] || return 0
+    printf '[fab] building: %s of %s libraries came from the node'"'"'s cache' "$hits" "$((hits + misses))"
+    ((misses == 0)) || LC_ALL=C awk -v n="$misses" -v a="$avg" 'BEGIN { printf ", %d compiled (%.0f s one after another)", n, n * a }'
+    printf '%s\n' "$said"
+}
+_fab_end_left() {
+    local dir line pid name i j
+    local -a left
+    local -A seen=() many=()
+    [[ -n $scope ]] && _fab_scope_dir "$scope" /proc/self/cgroup || return 0
+    dir=$REPLY
+    # The compile cache's server is one fab's own wrapper started, not the command's: it is asked to stop.
+    # What it says as it stops is its count of the job's compiles.
+    [[ ! -S ${SCCACHE_SERVER_UDS:-} ]] || _fab_build_said "$(timeout 5 sccache --stop-server 2>/dev/null)"
+    for ((i = 0; i < left_s * 5; i++)); do _fab_look "$dir"; ((${#left[@]})) || return 0; sleep 0.2; done
+    for sig in TERM KILL; do
+        # Again after the KILL: what was forked since the last look ends too.
+        for ((i = 0; i < 10; i++)); do
+            _fab_look "$dir"; ((${#left[@]})) || break 2
+            for pid in "${left[@]}"; do
+                [[ -z ${seen[$pid]:-} ]] || continue
+                name=; { read -r name </proc/$pid/comm; } 2>/dev/null
+                seen[$pid]=1; name=${name:-unnamed}; many[$name]=$((${many[$name]:-0} + 1))
+            done
+            kill -$sig "${left[@]}" 2>/dev/null
+            if [[ $sig == TERM ]]; then
+                for ((j = 0; j < kill_s * 5; j++)); do _fab_look "$dir"; ((${#left[@]})) || break; sleep 0.2; done
+                break
+            fi
+            sleep 0.1
+        done
+    done
+    ((${#seen[@]})) || return 0
+    line=
+    for name in "${!many[@]}"; do line+=", $name x${many[$name]}"; done
+    printf '[fab] %s processes the command left behind were ended: %s\n' "${#seen[@]}" "${line#, }"
+}
 # Runs a command and says what its log showed.
 watch() {
 exec 3>&1
 summary=$(
-    "$@" 3>&- 2>&1 | tee -p >(LC_ALL=C awk '
+    { "$@" 3>&-; r=$?; _fab_end_left 3>&-; exit "$r"; } 2>&1 | tee -p >(LC_ALL=C awk '
         { sub(/\r$/, ""); gsub(/\033\[[0-9;]*m/, "") }
         # The verdict of the runner itself: a pipe or a later command can hide its exit. Read to the end for it.
         /^test result: FAILED|^error: test failed|^FAIL(\t|$)|^FAILED \(|(^|[ =])[1-9][0-9]* failed([ ,]|$)/ { red=1 }
@@ -257,6 +350,10 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
         # has answered: its last line is not "not stopped".
         code=0 block=$(FAB_FAILED_TEST_EXE=$exe FAB_FAILED_TEST_SAID=$said timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192; exit "${PIPESTATUS[0]}") || code=$?
         [[ -z $block ]] || printf '%s\n' "$block"
+        # The rerun gets the job's environment, not what the command set itself in front of its test (job_8e9f42c0f68f2b53a59d1340:
+        # `TMPDIR="$d" go test` was red, the rerun without it passed).
+        [[ -z $block || ! $* =~ (^|[[:space:];&|\(])TMPDIR= ]] ||
+            printf 'pa debug: that run did not have the TMPDIR the command set, so it may be another case than the red one\n'
         case $block:$code in *'pa debug: '*) ;; *:124|*:137) printf 'pa debug: not stopped: time limit reached\n';; esac
     else
         printf 'pa debug: not run: %s unavailable on this worker\n' "$bin"

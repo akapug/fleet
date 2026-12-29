@@ -35,14 +35,21 @@ fn named_in(words: &Value, seat: &str) -> Option<(String, u32)> {
     })
 }
 
-/// Whether `seat` is a guest: the setting names it, with its sessions a day, or its gate file stands (`fleet seat guest join`
-/// writes it, leave removes it). A guest the setting does not name has no session a day: the person there starts them.
+/// Whether `seat` is a guest: its gate file stands (`fleet seat guest join` writes it, leave removes it), with its
+/// sessions a day from `seats.guest_sessions` (0 when the setting does not name it: the person there starts them).
 pub(crate) fn guest_of(words: Option<&Value>, global_dir: &Path, seat: &str) -> Option<(String, u32)> {
-    words.and_then(|w| named_in(w, seat)).or_else(|| {
-        let name = seat.to_ascii_lowercase();
-        crate::lifecycle::valid_seat_name(&name).then_some(())?;
-        crate::guest::gate_file(global_dir, &name).is_file().then_some((name, 0))
-    })
+    let name = seat.to_ascii_lowercase();
+    crate::guest::plain(&name).then_some(())?;
+    if !crate::guest::gate_file(global_dir, &name).is_file() {
+        return None;
+    }
+    let day = words.and_then(|w| named_in(w, &name)).map_or(0, |(_, day)| day);
+    Some((name, day))
+}
+
+/// Whether `seat` runs on another computer, by the gate file the roster's "On another computer" is read from.
+pub fn is_guest(global_dir: &Path, seat: &str) -> bool {
+    guest_of(None, global_dir, seat).is_some()
 }
 
 /// The computer `names` run on, by the ssh name the fleet keeps for it, read off the first of their gate files whose
@@ -109,8 +116,8 @@ pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, n
     facts.details.insert("elsewhere".into(), format!("{on}; {how}; {heard}{says}"));
 }
 
-/// When each guest's door last said no, and its words.
-pub(super) type Refusals = std::sync::Mutex<BTreeMap<String, (Instant, String)>>;
+/// When each guest's door last said no, whether a turn of it ran then, and its words.
+pub(super) type Refusals = std::sync::Mutex<BTreeMap<String, (Instant, bool, String)>>;
 
 impl SeatsDuty {
     fn guest_setting(&self, key: &str) -> Option<Value> {
@@ -127,6 +134,9 @@ impl SeatsDuty {
         self.guest_entry(seat).map(|(_, day)| day)
     }
 
+    /// Whether guest `seat` runs on our key ([`crate::guest::on_our_key`]), not on a person's login.
+    pub fn guest_on_our_key(&self, seat: &str) -> bool { crate::guest::on_our_key(&self.global_dir, seat) }
+
     /// The name of the computer `seat` runs on, read off its own gate file (the one `seats.guest_wake_argv`'s command
     /// reads): `Ok(None)` when the seat is no guest or its gate stands or names none, `Err` naming why one that stands
     /// would not read. A board reads this for a seat whose state word says it runs on another computer; the word itself
@@ -142,7 +152,7 @@ impl SeatsDuty {
     pub fn guest_start(&self, seat: &str) -> TypeAs {
         use crate::host::Holds as _;
         let Some((canon, day)) = self.guest_entry(seat) else {
-            return TypeAs::Refused(format!("{seat} is no guest seat ({SESSIONS_KEY} does not name it)"));
+            return TypeAs::Refused(format!("{seat} is no guest seat (no gate file stands for it)"));
         };
         if day == 0 {
             return TypeAs::Refused(format!("{canon} runs on another computer and reads its messages itself; nothing here starts a session of it"));
@@ -162,9 +172,12 @@ impl SeatsDuty {
         let key = canon.to_ascii_lowercase();
         let mut refusals = self.guest_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let retry_s = self.guest_setting(RETRY_KEY).and_then(|v| v.as_f64()).unwrap_or(900.0);
-        if let Some((at, why)) = refusals.get(&key) {
+        let running = || crate::guest::turn_runs(&self.global_dir, &canon, fleetd_infra::time::now_epoch());
+        let ran = running();
+        if let Some((at, then, why)) = refusals.get(&key) {
             let left = retry_s - at.elapsed().as_secs_f64();
-            if left > 0.0 {
+            // A no said while a turn ran ends with that turn: the owed row starts the next one.
+            if left > 0.0 && !(*then && !ran) {
                 return TypeAs::Refused(format!("{why}; asked again in {} s", left.ceil() as i64));
             }
         }
@@ -182,7 +195,7 @@ impl SeatsDuty {
             },
             Err(e) => format!("the command that starts {canon} did not run ({e})"),
         };
-        refusals.insert(key, (Instant::now(), why.clone()));
+        refusals.insert(key, (Instant::now(), ran || running(), why.clone()));
         TypeAs::Refused(why)
     }
 }
@@ -206,6 +219,8 @@ mod tests {
             let root = std::env::temp_dir().join(format!("guest-door-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("seats")).unwrap();
+            std::fs::create_dir_all(root.join("remote-seat/gates")).unwrap();
+            std::fs::write(root.join("remote-seat/gates/far.json"), "{}").unwrap();
             let knock = root.join("knock");
             std::fs::write(&knock, format!("#!/bin/sh\necho \"$*\" >> {0}/calls\necho up\necho busy there >&2\nexit $(cat {0}/rc)\n", root.display())).unwrap();
             std::fs::set_permissions(&knock, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -253,6 +268,17 @@ mod tests {
         e.answers(0);
         assert!(matches!(e.duty.guest_start("far"), TypeAs::Sent(_)));
         assert_eq!(e.calls().len(), 2);
+
+        // A turn that ran when the door said no and has ended since lifts the hold: the row starts the next one.
+        let e = Estate::new("ended", 900);
+        let turn = fleetd_infra::fs::LockGuard::try_exclusive(&e.root.join("remote-seat/gates/far.turns")).unwrap();
+        e.answers(75);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(_)));
+        e.answers(0);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(ref w) if w.contains("asked again in")));
+        drop(turn);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Sent(_)), "{:?}", e.calls());
+        assert_eq!(e.calls().len(), 2);
     }
 
     #[test]
@@ -279,5 +305,26 @@ mod tests {
         e2.answers(0);
         assert_eq!(e2.duty.guest_start("FAR"), TypeAs::Sent("started a session of far on its own machine (up)".into()));
         assert_eq!(e2.calls(), vec!["--go far 5"], "argv must carry canonical seat name: {:?}", e2.calls());
+    }
+
+    // danger: login: seats.guest_sessions only sets turns-a-day for an enrolled guest whose gate file stands;
+    // naming an unenrolled seat (or a local pane seat with =0 or >0) must not mark it a guest or invoke guest_wake_argv.
+    #[test]
+    fn a_name_without_a_gate_file_in_guest_sessions_starts_nothing() {
+        let e = Estate::new("no-gate", 900);
+        e.answers(0);
+        let knock = e.root.join("knock");
+        // Sidecar metadata files (e.g. `<seat>.seen.json`, guest.rs:800) share `gates/`; plain() must reject them.
+        std::fs::write(e.root.join("remote-seat/gates/far.seen.json"), "{}").unwrap();
+        std::fs::write(
+            e.root.join("settings.json"),
+            json!({SESSIONS_KEY: ["far=5", "far.seen=5", "stranger=5", "near=0", "--flag=5"], WAKE_ARGV_KEY: [knock, "--go"], RETRY_KEY: 900}).to_string(),
+        ).unwrap();
+        assert_eq!(e.duty.guest_sessions("far"), Some(5));
+        for unenrolled in ["far.seen", "stranger", "near", "--flag"] {
+            assert_eq!(e.duty.guest_sessions(unenrolled), None, "{unenrolled} has no gate file");
+            assert!(matches!(e.duty.guest_start(unenrolled), TypeAs::Refused(ref w) if w.contains("no guest seat")));
+        }
+        assert!(e.calls().is_empty(), "unenrolled names must never invoke guest_wake_argv: {:?}", e.calls());
     }
 }

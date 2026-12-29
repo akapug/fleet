@@ -1,4 +1,4 @@
-//! File path: `<fleet_global>/<incidents.dark_file>` (default `<fleet_global>/declared-dark.json`),
+//! File path: `<fleet_global>/declared-dark.json`,
 //! written atomically with mode `0600`.
 //!
 //! Exact on-disk schema:
@@ -8,11 +8,9 @@ use crate::CommandOutput;
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,10 +21,10 @@ pub const DARK_V: i64 = 1;
 /// Wildcard selector covering every unit or incident.
 pub const DARK_EVERYTHING: &str = "*";
 
-/// Default file name under `<fleet_global>` (`incidents.dark_file`).
+/// Default file name under `<fleet_global>`.
 pub const DEFAULT_DARK_FILE: &str = "declared-dark.json";
 
-/// Default maximum span in seconds (`incidents.dark_max_s`, 48h).
+/// Default maximum span in seconds (48h).
 pub const DEFAULT_DARK_MAX_S: i64 = 172_800;
 
 /// Maximum readable size for `declared-dark.json` (256 KiB).
@@ -41,7 +39,7 @@ pub const DRYDOCK_REMOVE: [&str; 3] = ["scope-thawed", "timer-started", "service
 /// Usage text for `fleet incidents dark`.
 pub const INCIDENTS_USAGE: &str = "usage: fleet incidents [status] [--json] | dark [--units U,...] [--incidents I,...] [--from-drydock LOG] [--all] --until SPAN --because TEXT | dark --clear [ID]   (the resident owner's last pass; `dark` writes the declared-dark file)";
 
-/// Resolve `<fleet_global>/<incidents.dark_file>` (default `declared-dark.json`).
+/// Resolve `<fleet_global>/<name>` (default `declared-dark.json`).
 pub fn dark_file_path(fleet_global: &Path, dark_file_setting: Option<&str>) -> PathBuf {
     let name = dark_file_setting
         .map(str::trim)
@@ -65,90 +63,6 @@ pub struct DarkRecord {
 struct DarkDoc {
     v: i64,
     records: Vec<DarkRecord>,
-}
-
-const DUP_KEY_ERR: &str = "__fleet_duplicate_json_key__";
-
-struct UniqueValue(Value);
-
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueValue;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any valid JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Bool(v)))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Number(v.into())))
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Number(v.into())))
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| UniqueValue(Value::Number(n)))
-                    .ok_or_else(|| de::Error::custom("non-finite float"))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(v.to_string())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(v)))
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(el) = seq.next_element::<UniqueValue>()? {
-                    items.push(el.0);
-                }
-                Ok(UniqueValue(Value::Array(items)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut obj = Map::new();
-                while let Some((k, v)) = map.next_entry::<String, UniqueValue>()? {
-                    if obj.contains_key(&k) {
-                        return Err(de::Error::custom(DUP_KEY_ERR));
-                    }
-                    obj.insert(k, v.0);
-                }
-                Ok(UniqueValue(Value::Object(obj)))
-            }
-        }
-
-        deserializer.deserialize_any(UniqueVisitor)
-    }
-}
-
-fn parse_unique_json(raw: &str) -> Result<Value, String> {
-    let parsed: UniqueValue = serde_json::from_str(raw).map_err(|e| {
-        if e.to_string().contains(DUP_KEY_ERR) {
-            "duplicate JSON key".to_string()
-        } else {
-            e.to_string()
-        }
-    })?;
-    Ok(parsed.0)
 }
 
 fn json_num(v: &Value) -> Option<f64> {
@@ -248,7 +162,10 @@ pub fn dark_records(target: &Path) -> Result<Vec<DarkRecord>, String> {
         return Err("declared-dark document too large".into());
     }
     let raw = String::from_utf8(buf).map_err(|e| e.to_string())?;
-    let parsed = parse_unique_json(&raw)?;
+    let parsed = fleetd_infra::json::decode_strict(raw.as_bytes()).map_err(|err| match err {
+        fleetd_infra::json::StrictDecodeError::DuplicateMember => "duplicate JSON key".to_string(),
+        fleetd_infra::json::StrictDecodeError::Json(e) => e.to_string(),
+    })?;
     let Some(obj) = parsed.as_object() else {
         return Err("invalid declared-dark document".into());
     };

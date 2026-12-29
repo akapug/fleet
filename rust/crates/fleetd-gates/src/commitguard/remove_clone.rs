@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use fleetd_infra::fs::{normalize_lexical, open_no_follow, read_regular, HeldDirectory};
 use fleetd_infra::guardhooks::{self, VENUES};
-use fleetd_store::registry_write::{non_hint_stderr, real_uid, standalone_git, unregister_clone, Unregistered};
+use fleetd_store::registry_write::{non_hint_stderr, real_uid, standalone_git, unregister_clone, CloneRefusal, Unregistered};
 
 use super::git::{Out, Repo};
 use super::hooks;
@@ -270,7 +270,10 @@ fn execute(ctx: &Context<'_>, args: &Args) -> Result<(i32, Vec<String>), Refused
     no_lease(&real, ctx.global).map_err(Refused::in_use)?;
     let used = |name: &str| (ctx.used)(name, &real, &rules.session_homes);
     let unregister = |at: &Path, write: bool| {
-        unregister_clone(ctx.projection, ctx.authored, &real, at, &rules.land, &used, write, rules.lock_wait).map_err(|e| Refused::from(e.to_string()))
+        unregister_clone(ctx.projection, ctx.authored, &real, at, &rules.land, &used, write, rules.lock_wait).map_err(|e| match e {
+            CloneRefusal::NotAClone(reason) => Refused::not_a_clone(reason.to_string()),
+            CloneRefusal::Registry(reason) => Refused::from(reason.to_string()),
+        })
     };
     // Manual removal can clean up left-over hooks. A timer needs positive remote proof on both sides of the move.
     let inspect = |at: &Path| {
@@ -521,12 +524,11 @@ impl Rules {
         let fold = settings.fold();
         let fleet = fold.get("fleet").ok_or("no fleet settings")?;
         let words = |key: &str| -> Result<Vec<String>, String> { serde_json::from_value(fleet.lookup_strict(key, None)?).map_err(|e| format!("{key}: {e}")) };
-        let wait = fleet.lookup_strict("projects.lock_wait_s", None)?.as_f64().ok_or("projects.lock_wait_s is no number")?;
         Ok(Rules {
             kept: words("judge.whole_delete_roots")?.iter().map(|raw| at_home(raw)).collect::<Result<_, _>>()?,
             land: [words("land.next.projects")?, words("land.next.on")?].concat(),
             session_homes: words("door.hook_homes")?,
-            lock_wait: fleetd_infra::time::safe_duration_secs(wait),
+            lock_wait: Duration::from_secs(10),
         })
     }
 }

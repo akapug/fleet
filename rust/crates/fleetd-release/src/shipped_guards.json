@@ -632,11 +632,6 @@
       "lost": "sent work can name an AI as its author"
     },
     {
-      "id": "stop-clean/keeper",
-      "purpose": "Makes an agent start its standing helpers before stopping",
-      "lost": "a helper that should be running can stay off"
-    },
-    {
       "id": "edit-checks/guard-birth",
       "purpose": "A new refusing rule needs a real case and end",
       "lost": "new refusing rules can arrive with no reason and never end"

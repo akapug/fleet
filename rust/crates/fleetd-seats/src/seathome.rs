@@ -67,9 +67,10 @@ impl Home {
     }
 }
 
+/// One bounded git call.
 fn git(top: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"]).arg(top).args(args)
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.trustctime=false", "-C"]).arg(top).args(args)
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE");
     let ran = fleetd_infra::child::bounded(&mut cmd, None, GIT_TIMEOUT).map_err(|e| format!("git did not run: {e}"))?;
@@ -179,3 +180,7 @@ pub fn home_of(_global_dir: Option<&Path>, seat: &str, record: &Map<String, Valu
     let lane = got.branch.map(|b| b.filter(|b| b != "main" && b != "master" && *b != own).unwrap_or_default());
     Home { behind: got.behind, lane, dirty: got.dirty, why: got.why }
 }
+
+#[cfg(test)]
+#[path = "seathome_tests.rs"]
+mod tests;

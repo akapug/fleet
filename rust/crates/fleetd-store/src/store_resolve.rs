@@ -4,7 +4,7 @@
 //!   - `Lane::new`: JIT candidates + `_probes` + `_df_map`;
 //!   - `Lane::resolve`: `_probe_hits` (word-boundary, inflection-tolerant `_probe_re`, heuristic token
 //!     floor, specificity guard), `multi` (`distinct_support`), lone-word census hold (`LONE_COMMON`
-//!     over `promptcensus`), `whisper.rank_multi_over_single`, confidence x sum(1/df), recency, cap.
+//!     over `promptcensus`), `RANK_MULTI`, confidence x sum(1/df), recency, cap.
 
 use crate::store_cmd_read::parse_typed_id;
 use crate::store_model::{
@@ -228,17 +228,20 @@ mod census_cache_tests {
     }
 }
 
-/// `settings.get("whisper.rank_multi_over_single")`.
-pub fn rank_multi(state_root: &Path) -> bool {
-    crate::settings::products::host_setting_bool(state_root, "whisper.rank_multi_over_single")
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("whisper.rank_multi_over_single"))
+/// Whether multi-word matches rank above single-word matches in store resolution (shared by store and hooks).
+pub const RANK_MULTI: bool = true;
+
+/// Whether multi-word matches rank above single-word matches in store resolution.
+pub fn rank_multi(_state_root: &Path) -> bool {
+    RANK_MULTI
 }
 
-/// `settings.get("stop_guard.reply_max_chars")` (default 8000).
-pub fn reply_max_chars(state_root: &Path) -> usize {
-    crate::settings::products::host_setting_usize(state_root, "stop_guard.reply_max_chars")
-        .filter(|&n| n > 0)
-        .unwrap_or(8000)
+/// Tail characters of the final reply the Stop guard's reply resolve scans (shared by store and hooks).
+pub const REPLY_MAX_CHARS: usize = 8000;
+
+/// Tail characters of the final reply scanned by stop-guard reply resolve.
+pub fn reply_max_chars(_state_root: &Path) -> usize {
+    REPLY_MAX_CHARS
 }
 
 fn injectable(e: &StoreEntry) -> bool {

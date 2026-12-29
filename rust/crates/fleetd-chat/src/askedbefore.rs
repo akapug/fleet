@@ -14,7 +14,6 @@ use crate::ackop_cache::{owner_prompts, withdrawn, OwnerPrompt, OwnerPrompts};
 use crate::ownerproof::{clean, holds_word, minute, names_him, owner_label, setting, AROUND, ID_SHOWN};
 use crate::render::launder;
 use crate::settings::Settings;
-use fleetd_infra::heap::Reading;
 use fleetd_infra::ownerwords::{excerpt, fold, fold_char, lower_in_place, strip_pasted_with, STOP};
 use fleetd_infra::regex::{python, Regex};
 use fleetd_infra::shell::is_py_space;
@@ -81,12 +80,6 @@ const SENTENCE_CHARS: usize = 160;
 
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn census() -> Vec<Reading> {
-    vec![Reading::new("chat.askedbefore.index", "askedbefore.rs:INDEX", "one record's index").bound(1).read(&INDEX, |r, held| {
-        r.entries(held.iter().count()).bytes(held.as_ref().map_or(0, Index::bytes))
-    })]
-}
 
 /// Who asks: the settings' root, the root of the seat register, and the seat (its family decides whether it is shown his words).
 #[derive(Clone)]
@@ -252,7 +245,7 @@ pub fn turn_notes(asker: &Asker, text: &str) -> Vec<(String, String)> {
     notes.collect()
 }
 
-/// His earlier words nearest to `text`. It answers within `asked_before.limit_ms` (or `most`, when that is less), whatever the disk
+/// His earlier words nearest to `text`. It answers within [`LIMIT_MS`] (or `most`, when that is less), whatever the disk
 /// does: the read runs on a thread of its own, and one that comes late still leaves the index ready for the next.
 pub fn look(asker: &Asker, text: &str, most: Option<Duration>) -> Found {
     look_for(asker, text, most, false)
@@ -271,7 +264,8 @@ pub fn warm(global: PathBuf) {
 /// [`look`], and with `general` the kinds that are for every question no other kind is for.
 fn look_for(asker: &Asker, text: &str, most: Option<Duration>, general: bool) -> Found {
     let settings = Settings::new(&asker.global);
-    let limit = Duration::from_millis(settings.int("asked_before.limit_ms").max(0) as u64);
+    const LIMIT_MS: u64 = 400;
+    let limit = Duration::from_millis(LIMIT_MS);
     let limit = most.map_or(limit, |m| m.min(limit));
     struct Slot;
     impl Drop for Slot {
@@ -688,11 +682,6 @@ impl Hit {
 }
 
 impl Index {
-    fn bytes(&self) -> u64 {
-        let lists: usize = self.held.values().map(|v| std::mem::size_of::<(u64, Vec<(u32, u32)>)>() + v.capacity() * std::mem::size_of::<(u32, u32)>()).sum();
-        (lists + self.docs.capacity() * std::mem::size_of::<Doc>()) as u64
-    }
-
     fn caught_up<'a>(slot: &'a mut Option<Index>, record: &Path, prompts: &OwnerPrompts, whose: Whose) -> &'a mut Index {
         let stands = slot.as_ref().is_some_and(|i| {
             i.record == record && i.whose == whose && i.read <= prompts.len() && (i.read == 0 || prompts.at(i.read - 1).row.id == i.last)
@@ -905,7 +894,7 @@ mod tests {
     fn a_lookup_that_hangs_answers_not_checked_in_its_time() {
         let dir = std::env::temp_dir().join(format!("fleet-asked-hang-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".state")).unwrap();
-        std::fs::write(dir.join("settings.json"), r#"{"chat.owner_names": ["Robin"], "asked_before.limit_ms": 100}"#).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"chat.owner_names": ["Robin"]}"#).unwrap();
         std::fs::write(dir.join(".state/owner-words.jsonl"), "{\"id\": \"a\", \"at\": \"2026-12-09T11:29:01Z\", \"speaker\": \"robin\", \"text\": \"never move the heater\"}\n").unwrap();
         let asker = Asker { global: dir.clone(), seats: dir.clone(), seat: None };
         // Every lookup needs the index, which stays taken until the callers have their answers.
@@ -924,7 +913,7 @@ mod tests {
         drop(held);
         asks.join().unwrap();
         assert_eq!(answers[0], "the row goes with no note", "{answers:?}");
-        assert!(answers[1].contains("no answer within 100 ms"), "{answers:?}");
+        assert!(answers[1].contains("no answer within 400 ms"), "{answers:?}");
         assert_eq!(answers.last().unwrap(), "4 lookups already run");
         let _ = std::fs::remove_dir_all(&dir);
     }

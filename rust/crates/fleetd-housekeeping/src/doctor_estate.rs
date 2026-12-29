@@ -35,14 +35,10 @@ pub struct EstateContext {
     pub pause_registry: PathBuf,
     pub unanswered_window_s: f64,
     pub unanswered_tail_bytes: u64,
-    pub relevance_stale_s: f64,
-    pub relevance_tail_bytes: u64,
 }
 
 const UNANSWERED_WINDOW_S: f64 = 900.0;
 const UNANSWERED_TAIL_BYTES: u64 = 1_048_576;
-const RELEVANCE_STALE_S: f64 = 3600.0;
-const RELEVANCE_TAIL_BYTES: u64 = 262_144;
 
 impl EstateContext {
     pub fn new(fleet_global: &Path, state_root: &Path, chat_dir: &Path, settings: &crate::settings::Settings) -> Self {
@@ -54,7 +50,7 @@ impl EstateContext {
             durable_dir: state_root.join(settings.text("chat.durable_dir")),
             artifacts_dir: (!artifact_root.is_empty()).then(|| fleet_global.join(artifact_root)),
             follower_state: follower_state(fleet_global),
-            pause_registry: fleet_global.join(".state").join(settings.text("pause.registry_file")),
+            pause_registry: fleet_global.join(".state").join("pauses.jsonl"),
             fleet_global: fleet_global.to_path_buf(),
             estate_dir: state_root.to_path_buf(),
             release_root: release_tree(),
@@ -65,8 +61,6 @@ impl EstateContext {
             units: user_units(),
             unanswered_window_s: UNANSWERED_WINDOW_S,
             unanswered_tail_bytes: UNANSWERED_TAIL_BYTES,
-            relevance_stale_s: RELEVANCE_STALE_S,
-            relevance_tail_bytes: RELEVANCE_TAIL_BYTES,
         }
     }
 
@@ -235,13 +229,6 @@ pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
         ctx.unanswered_tail_bytes.min(64 * MIB),
     ));
     out.push(check_sensors(&ctx.fleet_global, now_s));
-    out.push(check_relevance(
-        &ctx.fleet_global,
-        ctx.install_kind(),
-        now_s,
-        ctx.relevance_stale_s,
-        ctx.relevance_tail_bytes.min(16 * MIB),
-    ));
     crate::doctor::guard_check_names(out)
 }
 
@@ -1167,95 +1154,6 @@ fn check_sensors(fleet_global: &Path, now_s: f64) -> Check {
             None,
         )
     }
-}
-
-fn valid_score_ts(row: &Map<String, Value>) -> Option<i64> {
-    let prob = |v: Option<&Value>| {
-        v.and_then(Value::as_f64)
-            .is_some_and(|n| n.is_finite() && (0.0..=1.0).contains(&n))
-    };
-    let scores = row.get("scores").and_then(Value::as_object)?;
-    if row.get("ev").and_then(Value::as_str) != Some("score")
-        || !row
-            .get("turn")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-        || !scores.values().all(|v| prob(Some(v)))
-        || (!scores.is_empty() && !prob(row.get("threshold")))
-        || row.get("keep").is_some_and(|v| {
-            !v.as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string))
-        })
-    {
-        return None;
-    }
-    let ts = UtcTimestamp::parse_iso_utc(row.get("ts")?.as_str()?)?;
-    Some(ts.unix_parts().0)
-}
-
-/// Whether the fires the hooks record are being scored. A person's own install that has no fire ledger yet has
-/// recorded no fire, so there is no scorer to judge: n/a.
-fn check_relevance(fleet_global: &Path, kind: InstallKind, now_s: f64, stale: f64, max: u64) -> Check {
-    const NAME: &str = "relevance scorer";
-    let state = fleet_global.join(".state");
-    let ledger = state.join("inject-ledger.jsonl");
-    let fired = match fleetd_infra::reading::read(&ledger, now_s, Some(stale), fleetd_infra::reading::written_at) {
-        Ok(at) => at,
-        Err(fleetd_infra::reading::Unread::Absent(path)) if kind == InstallKind::Local => {
-            return Check::say(NAME, NA, format!("{} does not exist: no hook has recorded a fire on this install yet", path.display()));
-        }
-        Err(why) => return Check::unknown(NAME, format!("no recent fire to judge the scorer by: the fire ledger is {why}")),
-    };
-    let mut scored: Option<i64> = None;
-    for path in [
-        state.join("relevance-ledger.jsonl"),
-        state.join("relevance-ledger.jsonl.1"),
-    ] {
-        match read_tail(&path, max, true) {
-            Ok(raw) => {
-                let best = json_rows(&raw).iter().filter_map(valid_score_ts).max();
-                scored = scored.max(best);
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Check::unknown(
-                    NAME,
-                    format!("{} does not read ({})", path.display(), io_class(&e)),
-                );
-            }
-        }
-    }
-    let why = if let Some(at) = scored {
-        let lag = fired - at as f64;
-        let stamp = UtcTimestamp::from_unix_parts(at, 0)
-            .map(UtcTimestamp::format_utc_seconds)
-            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
-        if lag <= stale {
-            return Check::say(
-                NAME,
-                OK,
-                format!(
-                    "last score {stamp}, {}s before the last fire",
-                    lag.max(0.0) as i64
-                ),
-            );
-        }
-        format!(
-            "the last score row is {stamp}, {:.1}h before the last fire",
-            lag / 3600.0
-        )
-    } else {
-        "no score row in the relevance ledger's tail".to_string()
-    };
-    Check::new(
-        NAME,
-        FAULT,
-        format!(
-            "fires are recording and nothing scores them: {why}, so the fire census's off-topic share reads UNKNOWN"
-        ),
-        "`fleet settings get relevance.observe_fires` (must be true) and `relevance.scorer_url` (must name the scorer); a fleetd restart reads the url; then run `fleet doctor` to check fresh scoring evidence",
-        None,
-    )
 }
 
 #[cfg(test)]

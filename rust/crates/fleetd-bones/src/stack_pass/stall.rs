@@ -1,6 +1,7 @@
 //! Desktop-stall hub readings for `fleet q stack`: `timer-wake p99` and `keystroke echo`.
 
 use super::{fmt_g, LayerState, StackItem, P99_MIN_SAMPLES};
+use crate::desktop_wake::expand_home;
 use crate::settings::value;
 use fleetd_infra::filecache::{hold_newest, touch, FileStamp};
 use serde_json::{Map, Value};
@@ -15,29 +16,12 @@ struct StallCacheEntry {
     path: PathBuf,
     stamp: FileStamp,
     runs: Arc<BTreeMap<String, Value>>,
-    bytes: u64,
 }
 
 static STALL_CACHE: OnceLock<Mutex<Vec<StallCacheEntry>>> = OnceLock::new();
 
 fn stall_cache() -> &'static Mutex<Vec<StallCacheEntry>> {
     STALL_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "bones.stack_pass.stall",
-                "stack_pass/stall.rs:STALL_CACHE",
-                "stat-keyed parsed desktop-stall receipt cache",
-            )
-            .bound(STALL_CACHE_CAP);
-            let Some(held) = STALL_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.iter().map(|e| e.bytes).sum();
-                r.entries(c.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -126,15 +110,7 @@ fn resolve_path(
         };
         expanded = expanded.replace("{fleet}", &f.to_string_lossy());
     }
-    let path = if expanded == "~" || expanded.starts_with("~/") {
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-            return Err(format!("cannot expand ~ in {trimmed}: HOME is not set"));
-        };
-        let rest = expanded.strip_prefix("~/").unwrap_or("");
-        PathBuf::from(home).join(rest)
-    } else {
-        PathBuf::from(&expanded)
-    };
+    let path = expand_home(&expanded, trimmed)?;
     if path.is_absolute() {
         return Ok(path);
     }
@@ -234,7 +210,7 @@ fn sample_at(
             hold_newest(
                 &mut guard,
                 STALL_CACHE_CAP,
-                StallCacheEntry { path: path.clone(), stamp, runs: Arc::clone(&runs), bytes: meta.len() },
+                StallCacheEntry { path: path.clone(), stamp, runs: Arc::clone(&runs) },
                 |a, b| a.path == b.path,
             );
         }
@@ -612,7 +588,7 @@ fn wake_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
             "timer-wake p99",
             LayerState::Unmeasured,
             format!(
-                "no fresh steady run within {}s (stack.hub.stall_run_max_age_s; newest stale: {newest})",
+                "no fresh steady run within {}s (newest stale: {newest})",
                 fmt_g(s.run_max_age_s)
             ),
             bar,
@@ -670,7 +646,7 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
             "keystroke echo",
             LayerState::Unmeasured,
             format!(
-                "no fresh echo run within {}s (stack.hub.stall_run_max_age_s; newest stale: {newest})",
+                "no fresh echo run within {}s (newest stale: {newest})",
                 fmt_g(s.run_max_age_s)
             ),
             bar,
@@ -712,7 +688,7 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
     } else if any_unmeasured {
         LayerState::Unmeasured
     } else if slow > 0 {
-        notes.push(format!("shown, not broken: slow in the last {slow}, broken at {stands} running (stack.hub.echo_p99_runs)"));
+        notes.push(format!("shown, not broken: slow in the last {slow}, broken at {stands} running"));
         LayerState::Amber
     } else {
         LayerState::Ok

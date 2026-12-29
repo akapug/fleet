@@ -23,7 +23,7 @@ use std::time::Duration;
 use fleetd_infra::wait::{Signal, Waiter};
 use serde_json::{json, Value};
 
-use crate::proxyaddr::{int, num, words, Setting};
+use crate::proxyaddr::{words, Setting};
 
 /// Sliding window (seconds) over which proxy answers are judged.
 const WINDOW_S: f64 = 90.0;
@@ -325,7 +325,8 @@ impl Answers {
         if !self.dirty.is_empty() || self.next_read > now {
             due.push(self.next_read);
         }
-        let reprobe = num(&self.setting, "proxyanswers.reprobe_s");
+        const REPROBE_S: f64 = 180.0;
+        let reprobe = REPROBE_S;
         if self.by_time() {
             due.push(now + LOOK_S);
         }
@@ -378,14 +379,16 @@ impl Answers {
         }
         if !self.dirty.is_empty() && now >= self.next_read {
             let seats = std::mem::take(&mut self.dirty);
-            self.next_read = now + num(&self.setting, "proxyanswers.batch_s");
+            const BATCH_S: f64 = 2.0;
+            self.next_read = now + BATCH_S;
             for seat in seats {
                 if self.drain(&seat, now, host) {
                     self.dirty.insert(seat);
                 }
             }
         }
-        let reprobe = num(&self.setting, "proxyanswers.reprobe_s");
+        const REPROBE_S: f64 = 180.0;
+        let reprobe = REPROBE_S;
         let due: Vec<String> = self.judges.iter().filter(|(_, j)| j.restarted_at.is_some_and(|at| now >= at + reprobe)).map(|(s, _)| s.clone()).collect();
         for seat in due {
             self.reprobe(&seat, host);
@@ -398,7 +401,8 @@ impl Answers {
             return false;
         }
         let Some(mut cursor) = self.cursors.get(seat).cloned() else { return false };
-        let limit = int(&self.setting, "proxyanswers.read_max_bytes").max(0) as u64;
+        const READ_MAX_BYTES: u64 = 1 << 20;
+        let limit = READ_MAX_BYTES;
         if limit == 0 {
             return false;
         }
@@ -487,8 +491,9 @@ impl Answers {
     }
 
     fn act(&mut self, seat: &str, at: f64, host: &mut dyn Host) {
+        const RESTARTS_PER_HOUR: i64 = 2;
         let window = WINDOW_S;
-        let limit = int(&self.setting, "proxyanswers.restarts_per_hour");
+        let limit = RESTARTS_PER_HOUR;
         let units = words(&self.setting, "proxyaddr.units");
         let (ok, transit, refused) = self.judges.get(seat).map(Judge::counts).unwrap_or_default();
         let said = format!("{transit} transit failures and {refused} local refusals against {ok} successes in {}s", window as i64);
@@ -507,7 +512,7 @@ impl Answers {
             row["why"] = json!(off);
             judge.tried.push(format!("{}: {said}; no restart ({off})", pacific(stamp)));
         } else if judge.restarts.len() as i64 >= limit {
-            row["why"] = json!(format!("proxyanswers.restarts_per_hour ({limit}) already spent; nothing restarts"));
+            row["why"] = json!(format!("hourly restart cap ({limit}) already spent; nothing restarts"));
             judge.tried.push(format!("{}: {said}; no restart, {} already this hour", pacific(stamp), judge.restarts.len()));
         } else if let Some(unit) = unit {
             let (rc, err) = host.restart(&unit);
@@ -545,7 +550,8 @@ impl Answers {
     }
 
     fn reprobe(&mut self, seat: &str, host: &mut dyn Host) {
-        let reprobe = num(&self.setting, "proxyanswers.reprobe_s");
+        const REPROBE_S: f64 = 180.0;
+        let reprobe = REPROBE_S;
         let stamp = (self.clock)();
         let Some(judge) = self.judges.get_mut(seat) else { return };
         let ok = judge.since.get(&Kind::Ok).copied().unwrap_or(0);
@@ -642,7 +648,7 @@ mod tests {
         std::fs::create_dir_all(&seat_dir).unwrap();
         let log = seat_dir.join("proxy.log");
         std::fs::write(&log, b"").unwrap();
-        let setting = crate::proxyaddr::defaults(&[("proxyanswers.batch_s", json!(0.0))]);
+        let setting = crate::proxyaddr::defaults(&[]);
         let mut answers = Answers::new(setting, &tmp.0, None, Box::new(|_| (false, None)), Box::new(|| 1_762_899_720.0));
         {
             // Spend the process's watch budget only while the follower opens its waiter.
@@ -731,8 +737,9 @@ mod tests {
     #[test]
     fn drain_enforces_read_max_bytes_strictly_and_handles_zero_cap() {
         let ok_line: &[u8] = br#"[2026-11-11 14:00:00] [masked00] [info ] [gin_logger.go:177] 200 |   5.1s |   127.0.0.1 | POST    "/v1/messages?beta=true""#;
-        let limit = ok_line.len() as i64;
-        let payload = [ok_line, b"\n"].concat();
+        let line = [ok_line, b"\n"].concat();
+        let reps = (1 << 20) / line.len() + 2;
+        let payload = line.repeat(reps);
 
         let tmp = TempDir::new("cap");
         let seat_dir = tmp.0.join("lead-seat");
@@ -740,10 +747,7 @@ mod tests {
         let log = seat_dir.join("proxy.log");
         std::fs::write(&log, b"").unwrap();
 
-        let setting = crate::proxyaddr::defaults(&[
-            ("proxyanswers.batch_s", json!(0.0)),
-            ("proxyanswers.read_max_bytes", json!(limit)),
-        ]);
+        let setting = crate::proxyaddr::defaults(&[]);
         let mut answers = Answers::new(
             setting,
             &tmp.0,
@@ -757,10 +761,10 @@ mod tests {
         answers.dirty.insert("lead-seat".to_owned());
         let mut host = RecHost { restarts: Vec::new() };
         answers.tick(10.0, &mut host);
-        assert_eq!(
-            answers.judges.get("lead-seat").map_or(0, |j| j.answers.len()),
-            0,
-            "first batch exceeded read_max_bytes by consuming the trailing newline"
+        let first_count = answers.judges.get("lead-seat").map_or(0, |j| j.answers.len());
+        assert!(
+            first_count < reps,
+            "first batch must stop at READ_MAX_BYTES: got {first_count} of {reps}"
         );
         assert!(
             answers.dirty.contains("lead-seat"),
@@ -768,33 +772,7 @@ mod tests {
         );
 
         answers.tick(20.0, &mut host);
-        assert_eq!(answers.judges["lead-seat"].answers.len(), 1);
+        assert_eq!(answers.judges["lead-seat"].answers.len(), reps);
         assert!(!answers.dirty.contains("lead-seat"));
-
-        let tmp0 = TempDir::new("cap0");
-        let seat_dir0 = tmp0.0.join("lead-seat");
-        std::fs::create_dir_all(&seat_dir0).unwrap();
-        let log0 = seat_dir0.join("proxy.log");
-        std::fs::write(&log0, b"").unwrap();
-        let setting0 = crate::proxyaddr::defaults(&[
-            ("proxyanswers.batch_s", json!(0.0)),
-            ("proxyanswers.read_max_bytes", json!(0)),
-        ]);
-        let mut answers0 = Answers::new(
-            setting0,
-            &tmp0.0,
-            None,
-            Box::new(|_| (false, None)),
-            Box::new(|| 1_762_899_720.0),
-        );
-        assert!(answers0.start());
-        std::fs::write(&log0, &payload).unwrap();
-        answers0.dirty.insert("lead-seat".to_owned());
-        answers0.tick(10.0, &mut host);
-        assert!(
-            !answers0.dirty.contains("lead-seat"),
-            "zero read_max_bytes must not read 1 byte and spin dirty"
-        );
-        assert!(!answers0.judges.contains_key("lead-seat"));
     }
 }

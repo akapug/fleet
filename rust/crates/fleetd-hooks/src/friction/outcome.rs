@@ -15,12 +15,8 @@ use crate::settle::friction::token;
 
 use autopilot::Bar;
 
-const USAGE: &str = "usage: fleet friction outcome REFUSAL-ID wrong-guard|prevented-mistake --proof TASK-NUMBER
-       fleet friction outcome last|REFUSAL-ID wrong-guard --why TEXT
+const USAGE: &str = "usage: fleet friction outcome last|REFUSAL-ID wrong-guard --why TEXT
        fleet friction outcome - wrong-tool --call CMD --said ANSWER --why TEXT";
-const REQUIRED: &str = "fleet friction outcome: refusal and closed proof row for its cause are required";
-const MISMATCH: &str = "fleet friction outcome: proof row needs a matching guard-correct: or guard-wrong: closure";
-const UNKNOWN: &str = "fleet friction outcome: the row's closure does not independently prove this refusal's outcome; disposition stays UNKNOWN";
 const NO_SEAT: &str = "fleet friction outcome: no admitted seat";
 const NO_ROW: &str = "fleet friction outcome: no friction row for this seat; use the wrong-tool form";
 const MARK: &str = "[fleet/friction-outcome:";
@@ -45,9 +41,8 @@ pub(super) fn serve(
     now: f64,
 ) -> CliAnswer {
     // Form 3 leads with "-"; form 2 leads with "last" or a refusal ID and puts the claim
-    // "wrong-guard" at args[1]; form 1 (--proof) carries the flag "--proof".
+    // "wrong-guard" at args[1].
     let claim = args.get(1).map(String::as_str);
-    let is_proof = args.iter().any(|a| a == "--proof");
     match args.first().map(String::as_str) {
         Some("-") => {
             if seat.is_none_or(str::is_empty) {
@@ -56,34 +51,15 @@ pub(super) fn serve(
             let ctx = Outcome { global_dir, tasks, map, seat: seat.unwrap_or_default(), seams };
             wrong_tool(&ctx, args)
         }
-        _ if !is_proof && claim == Some("wrong-guard") => {
+        _ if claim == Some("wrong-guard") => {
             if seat.is_none_or(str::is_empty) {
                 return CliAnswer::refuse(1, NO_SEAT.into());
             }
             let ctx = Outcome { global_dir, tasks, map, seat: seat.unwrap_or_default(), seams };
             second_form(&ctx, args, now)
         }
-        _ => proof_form(tasks, map, args, seat, now),
+        _ => super::refused(USAGE),
     }
-}
-
-/// Form 1: the --proof form, unchanged.
-fn proof_form(tasks: &Tasks, map: &BTreeMap<String, Value>, args: &[String], seat: Option<&str>, now: f64) -> CliAnswer {
-    let [id, claim, flag, number] = args else { return super::refused(USAGE) };
-    if flag != "--proof" || !fleetd_infra::shell::py_isdigit(number) || !matches!(claim.as_str(), "wrong-guard" | "prevented-mistake") {
-        return super::refused(USAGE);
-    }
-    if seat.is_none_or(str::is_empty) {
-        return CliAnswer::refuse(1, NO_SEAT.into());
-    }
-    let Some(reason) = proof(tasks, map, id, number, now) else {
-        return CliAnswer::refuse(1, REQUIRED.into());
-    };
-    let matches = match claim.as_str() {
-        "prevented-mistake" => reason.starts_with("guard-correct"),
-        _ => reason.starts_with("guard-wrong:"),
-    };
-    CliAnswer::refuse(1, if matches { UNKNOWN } else { MISMATCH }.into())
 }
 
 /// Form 2: `outcome last|REFUSAL-ID wrong-guard --why TEXT`.
@@ -293,50 +269,6 @@ fn find_row(global_dir: &Path, map: &BTreeMap<String, Value>, id: Option<&str>, 
         }
     }
     newest.map(|(_, row)| row)
-}
-
-/// native-only: NativeOnly::FrictionOutcome
-fn proof(tasks: &Tasks, map: &BTreeMap<String, Value>, id: &str, number: &str, now: f64) -> Option<String> {
-    // Follow.ledger_rows(include_closed=True), not the routed union or a second Record::open.
-    let key = format!("task/{number}");
-    let mut rows = tasks.native_rows_where(fleetd_tasks::NativeOnly::FrictionOutcome, |r| r.get("id").and_then(Value::as_str) == Some(key.as_str())).ok()?;
-    let task = fleetd_tasks::union::task_row(rows.pop()?.as_object()?);
-    if task.get("status")?.as_str()? != "closed" {
-        return None;
-    }
-    let ledger = tasks.root().join(".state/friction.jsonl");
-    let mut refusal = None;
-    for file in super::ledger_generations(&ledger, None, now, super::Settings::of(map).retain_days) {
-        // Oldest match wins, but even a later unreadable generation invalidates the read.
-        if super::stream_friction_file(&file, |raw, terminated| {
-            if !terminated || refusal.is_some() {
-                return;
-            }
-            if let Ok(row) = fleetd_infra::json::decode::<Value>(raw) {
-                if row.get("id").and_then(Value::as_str) == Some(id)
-                    && row.get("guard").and_then(Value::as_str).is_some_and(token)
-                {
-                    refusal = Some(row);
-                }
-            }
-        })
-        .is_err()
-        {
-            return None;
-        }
-    }
-    let cause = cause_ref(&refusal?);
-    if !task.get("refs")?.as_array()?.iter().any(|r| r.as_str() == Some(cause.as_str())) {
-        return None;
-    }
-    // closed_of: older rows spell this flat, native Follow keeps the close under closed.why.
-    let reason = task
-        .get("closed_reason")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| task.get("closed")?.get("why")?.as_str())
-        .unwrap_or_default();
-    Some(reason.to_lowercase())
 }
 
 pub(super) fn cause_ref(row: &Value) -> String {

@@ -32,7 +32,6 @@ pub struct Mark {
     pub id: String,
     pub start: (u64, Option<String>),
 }
-fleetd_infra::heap_size!(Mark; id, start);
 
 // A deleted room's inode can be reused by any room. Birth time survives appends;
 // without it, prefer a miss on append to inheriting another generation's marker.
@@ -123,6 +122,26 @@ fn row_at_span(file: &fs::File, off: u64, end: u64, mid: &str) -> Option<Map<Str
     line_row(bytes.strip_suffix(b"\n")?).filter(|row| row.get("id").and_then(Value::as_str) == Some(mid))
 }
 
+/// A legacy delivery key is not in the id index or in the row's bytes. Scan only the restored prefix on the
+/// pinned file, once per generation. A cut that removed the row also removed all history before it.
+fn legacy_start(mut file: &fs::File, end: u64, key: &str) -> std::io::Result<(u64, Option<String>)> {
+    file.rewind()?;
+    let mut lines = fleetd_infra::lines::Lines::new(file.take(end), 0);
+    while let Some(line) = lines.next_line()? {
+        let at = line.at + line.len;
+        if at >= end { break; }
+        let whole;
+        let bytes = if line.over_long {
+            whole = fleetd_infra::lines::read_span(file, line.at, line.len)?;
+            &whole[..]
+        } else { line.bytes() };
+        if line_row(bytes).is_some_and(|row| crate::delivery::row_key(&row) == key) {
+            return Ok((at, Some(key.to_owned())));
+        }
+    }
+    Ok((0, None))
+}
+
 /// `bootsettle.mark`: this boot's restore marker in `room`, else `None`. Kept per room and file generation: the restore writes a room by
 /// replacing it whole, so a file with no marker never gains one, and rows are only appended after it.
 pub fn mark(store: &ChatStore, room: &str) -> Option<Mark> {
@@ -152,6 +171,7 @@ pub fn mark(store: &ChatStore, room: &str) -> Option<Mark> {
                 None => (end, Some(mid.clone())),
                 // No such row: these are the room's first, or a cut took it with everything before them.
                 Some("") => (0, None),
+                Some(after) if after.starts_with('@') => legacy_start(&file, end, after).ok()?,
                 Some(after) => find(after, |_| true).ok()?.filter(|(at, _)| *at < end).map_or((0, None), |(at, _)| (at, Some(after.to_owned()))),
             };
             Some(Mark { dev, ino, end, id: mid, start })
@@ -163,7 +183,7 @@ pub fn mark(store: &ChatStore, room: &str) -> Option<Mark> {
     got
 }
 
-/// `bootsettle.start`: (offset, row id) a position minted from the room's start stands at, by this boot's restore marker
+/// `bootsettle.start`: (offset, delivery key) a position minted from the room's start stands at, by this boot's restore marker
 /// (`Mark::start`) when the room holds one, else (0, None).
 pub fn start(store: &ChatStore, room: &str) -> (u64, Option<String>) {
     mark(store, room).map_or((0, None), |got| got.start)
@@ -313,7 +333,7 @@ pub fn baseline(
         let Some(cut) = (0..rows.len()).rev().find(|&i| before(&rows[i].0)) else {
             let off = tail_start.max(min_off);
             let rid = (off == min_off).then_some(min_rid.as_deref()).flatten();
-            return Ok(state(off, rid, crate::cursor::Anchor::Start));
+            return Ok(state(off, rid, key_or_start(rid)));
         };
         rows.truncate(cut + 1);
         rows
@@ -326,7 +346,7 @@ pub fn baseline(
     let mut rid = rows.iter().rev()
         .find_map(|(row, _)| row.as_ref().and_then(|r| r.get("id").and_then(Value::as_str)).map(str::to_string));
     let mut end = rows.last().map_or(0, |(_, e)| *e);
-    if end < min_off {
+    if end <= min_off {
         end = min_off;
         rid = min_rid;
     }
@@ -407,11 +427,12 @@ pub fn scan_rooms(
                 .into_iter()
                 .filter(|r| named.contains(&slug(r)))
                 .collect();
+            let own = if hint.iter().any(|r| slug(r).starts_with(DM_PREFIX)) { crate::readop::own_dm_lanes(store, seat) } else { BTreeSet::new() };
             // Each room once, under the first name that lists it: a hint naming a room twice or under two spellings of one
             // slug is one room, not two.
             let mut extra: Vec<String> = Vec::new();
             for r in hint {
-                if !seen.contains(&slug(r)) && listed(store, r) {
+                if !seen.contains(&slug(r)) && (listed(store, r) || own.contains(&slug(r)) && has_log(store, r)) {
                     seen.insert(slug(r));
                     extra.push(r.clone());
                 }
@@ -428,7 +449,13 @@ pub fn scan_rooms(
 // ---------------------------------------------------------------------------
 
 pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> Cow<'static, str> {
-    use crate::names::{CHECKED, OWNER_HEADER, PEER_HEADER, QUOTING_HEADER, SERVICE_HEADER};
+    speaker_header_to(row, settings, &[])
+}
+
+/// [`speaker_header`] for a line `reader`, a seat by all its names, is woken with: a card's answer is his only to the agent
+/// it was sent to. Empty: no reader is known.
+fn speaker_header_to(row: &crate::render::Row, settings: &Settings, reader: &[String]) -> Cow<'static, str> {
+    use crate::names::{CARD_HEADER, CHECKED, OWNER_HEADER, PEER_HEADER, PRESS_HEADER, QUOTING_HEADER, SERVICE_HEADER, UNPROVEN_HEADER};
     if crate::needs_act::by_phone(row, settings) { return format!("{} ", crate::names::PHONE_MARK).into(); }
     if crate::needs_act::owner_message(row, settings) {
         if let Some(id) = crate::ownerproof::typed_record(settings, row) {
@@ -436,8 +463,10 @@ pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> Cow<'sta
         }
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
         let text = crate::render::launder(text);
-        return if [OWNER_HEADER, QUOTING_HEADER].iter().any(|h| text.trim_start().starts_with(h)) { PEER_HEADER } else { "" }.into();
+        return if [OWNER_HEADER, QUOTING_HEADER, CARD_HEADER, PRESS_HEADER].iter().any(|h| text.trim_start().starts_with(h)) { UNPROVEN_HEADER } else { "" }.into();
     }
+    if let Some(proven) = crate::ownerproof::card_header(settings, row, reader) { return proven.into(); }
+    if crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings)) { return UNPROVEN_HEADER.into(); }
     if crate::needs_act::sender_is_machine(row) { return SERVICE_HEADER.into(); }
     crate::ownerproof::quoted_record(settings, row).map_or(PEER_HEADER.into(), |id| format!("{QUOTING_HEADER}{id}{CHECKED}").into())
 }
@@ -458,12 +487,16 @@ pub fn row_bytes(settings: &Settings, seat: &str) -> Option<usize> {
     seat_word(settings, "chat.row_bytes_by_seat", seat).map(|n| n.max(ROW_BYTES_FLOOR))
 }
 
-pub fn act_row_bytes(settings: &Settings) -> usize {
-    crate::names::MAX_BYTES.max(settings.usize("chat.act_row_chars"))
+pub const ACT_ROW_CHARS: usize = 1500;
+
+pub fn act_row_bytes(_settings: &Settings) -> usize {
+    crate::names::MAX_BYTES.max(ACT_ROW_CHARS)
 }
 
-pub fn owner_row_bytes(settings: &Settings) -> usize {
-    crate::names::MAX_BYTES.max(settings.usize("chat.owner_row_bytes"))
+pub const OWNER_ROW_BYTES: usize = 8192;
+
+pub fn owner_row_bytes(_settings: &Settings) -> usize {
+    crate::names::MAX_BYTES.max(OWNER_ROW_BYTES)
 }
 
 pub fn delivery_line(
@@ -487,9 +520,9 @@ pub(crate) fn render_delivery(
     render_delivery_to(row, where_, seat, names, settings, None)
 }
 
-/// [`render_delivery`] with room for `room` bytes of a row, when the surface has it: a ring in an event ([`event_ring`]).
+/// [`render_delivery`] with room for `room` bytes of a row, when the surface has it: a ring in an event ([`event_ring`]), a one-shot wait.
 /// It keeps that row's line breaks as " ⏎ ", never as a line of its own.
-fn render_delivery_to(
+pub(crate) fn render_delivery_to(
     row: &crate::render::Row,
     where_: &str,
     seat: &str,
@@ -497,7 +530,7 @@ fn render_delivery_to(
     settings: &Settings,
     room: Option<usize>,
 ) -> (String, bool) {
-    let header = speaker_header(row, settings);
+    let header = speaker_header_to(row, settings, names);
     let proven_owner = header.starts_with(crate::names::OWNER_HEADER);
     let cap = if proven_owner {
         owner_row_bytes(settings)
@@ -509,17 +542,12 @@ fn render_delivery_to(
             (None, None) => crate::names::MAX_BYTES,
         }
     };
-    // The header spends the clip, never adds to it; his own stands beside the clip, so it cuts none of his words. The one that
-    // names his record spends no more than a seat's plain one: the row shows as many of its words.
-    let spent = if header.starts_with(crate::names::QUOTING_HEADER) { crate::names::PEER_HEADER.len() } else { header.len() };
+    // The header spends the clip, never adds to it; his own stands beside the clip, so it cuts none of his words. One that
+    // names his record, or his name alone, spends no more than a seat's plain one: the row shows as many of its words.
+    let spent = if header == crate::names::UNPROVEN_HEADER || !crate::names::backed_header(&header).is_empty() { crate::names::PEER_HEADER.len() } else { header.len() };
     let cap = if proven_owner { cap } else { cap.saturating_sub(spent).max(1) };
     let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-    let raw_body: Cow<'_, str> = if (proven_owner || room.is_some()) && text.contains('\n') {
-        Cow::Owned(crate::doorbell::join_body(text))
-    } else {
-        Cow::Borrowed(text)
-    };
-    let body = crate::needs_act::lead_mention(&raw_body, names, cap);
+    let body = crate::needs_act::lead_mention(text, names, cap);
     let rid = row.get("id").and_then(Value::as_str);
     let ts = match row.get("ts") {
         Some(v) if crate::render::truthy(Some(v)) => crate::render::py_str(v),
@@ -621,42 +649,52 @@ pub fn ring_rows(text: &str) -> Vec<String> {
     out
 }
 
-/// How much of a row a ring shows.
+/// How much of a row a ring shows. `Split`: its first lines, the others come with the next event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shown { Whole, Cut, Not }
+pub(crate) enum Shown { Whole, Split, Cut, Not }
 
-/// A ring as one event carries it whole: `rows` (room, row), the lead first, wrapped under the line an event shows and as many
-/// as `beacon_doorbell.event_chars` holds. A row that does not fit is left out, except the lead, which is then cut as it
-/// always was and names its own read. -> the lines, and how much of each row in turn they show; None when
-/// either setting is 0.
-pub(crate) fn event_ring(rows: &[(&str, &crate::render::Row)], seat: &str, names: &[String], settings: &Settings)
-                         -> Option<(Vec<String>, Vec<Shown>)> {
+/// One event of a ring as Claude Code carries it whole: `carry` (the rest of the row split before), then `rows` (room, row),
+/// the lead first, wrapped under the line an event shows, as many as [`EVENT_CHARS`] holds. A lead too long for one event
+/// is split at its lines; in the `last` event of a ring it is cut and names its own read, and room is kept for the pointer
+/// to the rows left out. -> the lines, how much of each row in turn they show, and the split row's other lines.
+pub(crate) fn event_ring(carry: Vec<String>, rows: &[(&str, &crate::render::Row)], seat: &str, names: &[String], settings: &Settings, last: bool)
+                         -> (Vec<String>, Vec<Shown>, Vec<String>) {
     const EVENT_CHARS: usize = 2_700;
-    let budget = EVENT_CHARS;
-    let width = EVENT_WHOLE_CHARS.saturating_sub(LINE_SPARE);
-    if budget == 0 || width < 2 * ROW_BYTES_FLOOR { return None; }
-    // The last line's `(+N waiting — fleet chat read --id a,b)`, at its longest: 12 hex digits and a comma for each row.
-    let ids = rows.len().saturating_sub(1).min(24);
-    let tail = if ids == 0 { 0 } else { 48 + 13 * ids };
-    let (mut out, mut shown, mut left) = (Vec::new(), Vec::new(), budget.saturating_sub(tail));
+    let width = EVENT_WHOLE_CHARS - LINE_SPARE;
     let size = |lines: &[String]| lines.iter().map(|l| event_size(l) + 1).sum::<usize>();
-    for (i, (where_, row)) in rows.iter().enumerate() {
-        let (line, all) = render_delivery_to(row, where_, seat, names, settings, Some(budget));
-        let fits = all.then(|| wrap_row(&line, width, false)).flatten().filter(|l| size(l) <= left);
-        let whole = fits.is_some();
-        let lines = match fits {
-            Some(lines) => lines,
-            None if i == 0 => wrap_row(&render_delivery(row, where_, seat, names, settings).0, width, true)?,
-            None => {
-                shown.push(Shown::Not);
-                continue;
+    // The last line's `(+N waiting — fleet chat read --id a,b)`, at its longest: 12 hex digits and a comma for each row.
+    let ids = rows.len().saturating_sub(usize::from(carry.is_empty())).min(24);
+    let tail = if last && ids > 0 { 48 + 13 * ids } else { 0 };
+    let mut left = EVENT_CHARS.saturating_sub(tail + size(&carry));
+    let (mut out, mut shown, mut rest) = (carry, Vec::new(), Vec::new());
+    for (where_, row) in rows {
+        let lead = out.is_empty();
+        // Past one event a lead may run into the next: rendered with room for both.
+        let room = if lead && !last { 2 * EVENT_CHARS - 200 } else { EVENT_CHARS };
+        let (line, all) = render_delivery_to(row, where_, seat, names, settings, Some(room));
+        let mut wrapped = all.then(|| wrap_row(&line, width, false)).flatten();
+        let how = match &mut wrapped {
+            Some(lines) if size(lines) <= left => Shown::Whole,
+            Some(lines) if lead && !last && size(lines) <= left + EVENT_CHARS - 200 => {
+                let mut used = 0;
+                let head = lines.iter().take_while(|l| { used += event_size(l) + 1; used <= left }).count();
+                rest = lines.split_off(head);
+                Shown::Split
             }
+            _ if lead => {
+                wrapped = wrap_row(&render_delivery(row, where_, seat, names, settings).0, width, true);
+                Shown::Cut
+            }
+            _ => Shown::Not,
         };
-        left = left.saturating_sub(size(&lines));
-        out.extend(lines);
-        shown.push(if whole { Shown::Whole } else { Shown::Cut });
+        if how != Shown::Not {
+            let lines = wrapped.unwrap_or_default();
+            left = if how == Shown::Split { 0 } else { left.saturating_sub(size(&lines)) };
+            out.extend(lines);
+        }
+        shown.push(how);
     }
-    Some((out, shown))
+    (out, shown, rest)
 }
 
 // ---------------------------------------------------------------------------
@@ -1260,13 +1298,6 @@ fn note_signals(signals: &[Signal], shared: &WatchShared, chat_dir: &Path, dm_mi
     retry_dm
 }
 
-/// The restore-marker offsets, one per room file generation looked at, all dropped past `WAKE_MARKS_MAX`.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let reading = fleetd_infra::heap::Reading::new("chat.wake.marks", "wake.rs:MARKS", "WAKE_MARKS_MAX");
-    let reading = reading.bound(crate::settings::WAKE_MARKS_MAX);
-    vec![reading.read(marks(), |r, held| r.of(held.len(), held))]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1323,6 +1354,7 @@ mod tests {
         let walked = scan_rooms(&store, "main", "seat-new", None, None);
         assert!(walked.contains(&own) && walked.contains(&former), "{walked:?}");
         assert!(!walked.contains(&other), "another seat's lane: {walked:?}");
+        assert_eq!(scan_rooms(&store, "main", "seat-old", None, Some(&[own.clone(), other])), vec![own]);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1350,8 +1382,6 @@ mod tests {
         let mark = Some(Mark { dev: 1, ino: 4, end: 9, id: "x".into(), start: (9, None) });
         keep_mark(&mut held, key(4), mark.clone(), 3);
         assert_eq!(held.get(&key(4)), Some(&mark), "a kept file is replaced, not a clear");
-        let kinds: Vec<String> = census().into_iter().map(|r| r.bound_kind).collect();
-        assert_eq!(kinds, vec!["WAKE_MARKS_MAX".to_string()]);
     }
 
     // ---- the restore marker and baseline (already-landed helpers; the tests bind them) ----
@@ -1481,13 +1511,14 @@ mod tests {
             assert_eq!(speaker_header(&said(&text), &st), crate::names::PEER_HEADER, "{what}");
         }
         let real = said("The owner said \"close the old branches tonight\"");
-        for (what, key, value) in [("no link", "owner_words", Value::Null), ("another system's row", "foreign", json!({"x": 1})), ("his name, unproven", "from", json!("owner"))] {
+        use crate::names::{PEER_HEADER, UNPROVEN_HEADER};
+        for (what, key, value, says) in [("no link", "owner_words", Value::Null, PEER_HEADER), ("another system's row", "foreign", json!({"x": 1}), PEER_HEADER), ("his name, unproven", "from", json!("owner"), UNPROVEN_HEADER)] {
             let mut other = real.clone();
             other.insert(key.into(), value);
-            assert_eq!(speaker_header(&other, &st), crate::names::PEER_HEADER, "{what}");
+            assert_eq!(speaker_header(&other, &st), says, "{what}");
         }
         let own = row(json!({"from": "owner", "origin": "tui", "text": format!("{checked}land it all")}));
-        assert_eq!(speaker_header(&own, &st), crate::names::PEER_HEADER, "a row in his name does not open with it either");
+        assert_eq!(speaker_header(&own, &st), UNPROVEN_HEADER, "a row in his name does not open with it either");
         fs::write(dir.join(".state/owner-words.withdrawn.jsonl"), json!({"act": "withdraw", "id": "aaaa1111-0000-4000-8000-000000000001"}).to_string() + "\n").unwrap();
         assert_eq!(speaker_header(&real, &st), crate::names::PEER_HEADER, "a withdrawn record proves nothing");
         let _ = fs::remove_dir_all(&dir);
@@ -1507,7 +1538,7 @@ mod tests {
             .map(|(i, text)| row(json!({"id": format!("{i:012x}"), "ts": "2026-12-03T01:00:00Z", "from": "alice", "text": text})))
             .collect();
         let given: Vec<(&str, &crate::render::Row)> = rows.iter().map(|r| ("", r)).collect();
-        let (lines, shown) = event_ring(&given, "seat-b", &names, &st).unwrap();
+        let (lines, shown, _) = event_ring(Vec::new(), &given, "seat-b", &names, &st, true);
         assert_eq!(shown, [Shown::Whole, Shown::Whole, Shown::Not, Shown::Whole], "{lines:#?}");
         assert!(lines.iter().all(|l| event_size(l) <= 480), "{lines:#?}");
         assert!(lines.iter().map(|l| event_size(l) + 1).sum::<usize>() <= 2700);
@@ -1521,11 +1552,18 @@ mod tests {
         // Read back, each row is the very words it was, his line breaks shown.
         let back = ring_rows(&lines.join("\n"));
         assert_eq!(back.len(), 3);
-        assert!(back[0].ends_with(&crate::doorbell::join_body(&long)), "{}", back[0]);
+        assert!(back[0].ends_with(&crate::names::one_line(&long)), "{}", back[0]);
+
+        // Before the last event a lead too long for one is split at its lines: nothing of it is cut, and nothing joins it.
+        let two = row(json!({"id": "222222222222", "ts": "2026-12-03T01:00:00Z", "from": "alice", "text": format!("@seat-b {}end", "word ".repeat(700))}));
+        let (head, shown, rest) = event_ring(Vec::new(), &[("", &two), ("", &rows[3])], "seat-b", &names, &st, false);
+        assert_eq!(shown, [Shown::Split, Shown::Not]);
+        assert!(head.iter().chain(&rest).map(|l| l.matches("word").count()).sum::<usize>() == 700 && rest.last().unwrap().ends_with("end"), "{rest:#?}");
+        assert!(rest.iter().all(|l| l.starts_with(RING_MORE)) && head.iter().map(|l| event_size(l) + 1).sum::<usize>() <= 2700, "{rest:#?}");
 
         // A lead past the event is cut as before and names its read; one word longer than a line is still never cut by it.
         let huge = row(json!({"id": "feedfeedfeed", "ts": "2026-12-03T01:00:00Z", "from": "alice", "text": format!("@seat-b [ACT] {}", "x".repeat(4000))}));
-        let (lines, shown) = event_ring(&[("", &huge), ("", &rows[3])], "seat-b", &names, &st).unwrap();
+        let (lines, shown, _) = event_ring(Vec::new(), &[("", &huge), ("", &rows[3])], "seat-b", &names, &st, true);
         assert_eq!(shown, [Shown::Cut, Shown::Whole]);
         assert!(lines.iter().all(|l| event_size(l) <= 480) && lines.join("").contains("[fleet chat read --id feedfeedfeed --full]"), "{lines:#?}");
         let _ = fs::remove_dir_all(&dir);
@@ -1533,7 +1571,7 @@ mod tests {
 
     #[test]
     fn delivery_line_carries_an_ask_whole_and_a_plain_row_at_the_clip() {
-        let (dir, store) = temp_store_with("line", json!({"chat.act_row_chars": 1500, "chat.owner_names": ["owner"]}));
+        let (dir, store) = temp_store_with("line", json!({"chat.owner_names": ["owner"]}));
         let st = store.settings();
         let names = vec!["seat-b".to_string()];
         let peer = row(json!({"id":"p1","ts":"2026-12-03T01:00:00Z","from":"alice","text":"y".repeat(250)}));
@@ -1552,18 +1590,23 @@ mod tests {
         let do_ = delivery_line(&own, " dm", "seat-b", &names, &st);
         assert_eq!(do_.len(), 256 + " o1".len() + "Dec 2, 5:00 PM PT ".len(), "no header, so 200 clipped bytes + env: {do_:?}");
         assert!(do_.starts_with("[fleet chat dm o1 \u{2192} seat-b Dec 2, 5:00 PM PT @2026-12-03T01:00:00Z] "), "{do_:?}");
+        crate::post::dm(&store, "seat-b", "alice", "[ACT]\ndo not\r\ndelete", &Default::default()).unwrap();
+        let lane = store.room_path(&store.resolve_dm_target(&crate::store::dm_room("seat-b")).unwrap());
+        let two = row(serde_json::from_str(fs::read_to_string(lane).unwrap().trim()).unwrap());
+        let (line, said) = (delivery_line(&two, " dm", "seat-b", &names, &st), "[ACT] do not \u{23ce} delete");
+        assert!(line.ends_with(said), "beside a call: {line}");
+        assert!(crate::doorbell::headline(&st, &line, std::slice::from_ref(&two)).0.ends_with(said), "by the watch: {line}");
+        let inbox = crate::pending::Pending { store: &store, settings: &st }.inbox_shown("seat-b", &Default::default(), false, None, "fleet chat inbox", None).0.join("\n");
+        assert!(inbox.contains(said), "in the inbox: {inbox}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn act_row_bytes_never_sinks_below_the_clip() {
-        // catalog default 1500; min in the catalog is 200. The floor is MAX_BYTES, so a 0 or tiny setting still clips at 200.
         let (dir, store) = temp_store("arb");
-        assert_eq!(act_row_bytes(&store.settings()), 1500);
-        let (dir2, store2) = temp_store_with("arb2", json!({"chat.act_row_chars": 200}));
-        assert_eq!(act_row_bytes(&store2.settings()), crate::names::MAX_BYTES);
+        assert_eq!(act_row_bytes(&store.settings()), ACT_ROW_CHARS);
+        assert!(act_row_bytes(&store.settings()) >= crate::names::MAX_BYTES);
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&dir2);
     }
 
 

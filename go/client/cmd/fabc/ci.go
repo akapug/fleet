@@ -28,6 +28,8 @@ func cmdCI(args []string) int {
 		case "run":
 			// Observed TEST execution, never a landing verdict.
 			return cmdTestObserved(args[1:], "TEST", true)
+		case "trunk":
+			return die("fab ci trunk is retired: fleet q main says what is red on main")
 		}
 	}
 	return queuePage(args, "TEST")

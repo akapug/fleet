@@ -1,7 +1,7 @@
 
 use crate::address;
-use crate::names::{canonical, clip, names_match, recipient_matches, seat_label};
-use crate::pending::{commit_key, epoch, fault_lines, fmt_age, is_ask, recipients, roster_keys, ConsumeMemo, Pending};
+use crate::names::{canonical, clip, names_match, one_line, recipient_matches, seat_label};
+use crate::pending::{commit_key, epoch, fault_lines, fmt_age, is_ask, recipients, seat_keys, ConsumeMemo, Pending};
 use crate::render::{display_note, foreign_note, launder, truthy, Line, Row, Verifier};
 use crate::roster;
 use crate::store::{dm_room, is_machine};
@@ -81,7 +81,7 @@ pub struct OwedRow {
 /// A name of this seat the roster no longer holds (its DM lane from before a rename) is this seat: judged under the old name
 /// it has no cursor and no last beat, so no read ever discharged its rows.
 fn on_roster(rc: String, me: &str, keys: &BTreeMap<String, String>) -> String {
-    if canonical(&rc).is_some_and(|c| keys.contains_key(&c)) { rc } else { me.to_string() }
+    canonical(&rc).and_then(|c| keys.get(&c).cloned()).unwrap_or_else(|| me.to_string())
 }
 
 fn recipient_for(
@@ -262,7 +262,7 @@ impl Pending<'_> {
             .collect();
         let touched_rooms: BTreeSet<String> = owes.iter().map(|o| crate::store::slug(&o.room)).collect();
         crate::readop::filter_dm_faults(self.store, &mut faults, &my_lanes, &touched_rooms, false);
-        let keys = roster_keys(&rows);
+        let keys = seat_keys(self.store, &rows);
         let mut memo = ConsumeMemo::new(&rows);
         let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
         let owners = self.owner_names();
@@ -344,11 +344,11 @@ impl Pending<'_> {
             let shown = if is_dm { lane_shown.get(&id) } else { None };
             let his = crate::needs_act::bears_owner_name(m, &owners);
             let body = match shown {
-                _ if his => launder(text),
+                _ if his => one_line(text),
                 Some(line) => {
-                    let whole = launder(text);
+                    let whole = one_line(text);
                     if line.partial {
-                        let chars = self.settings.usize("chat.read_row_chars");
+                        let chars = crate::render::READ_ROW_CHARS;
                         let (kept, dropped, unit) = crate::render::clip(&whole, Some(chars), None);
                         format!("{kept} … [+{dropped} {unit} cut; {} prints it whole]", crate::render::whole_command(&id))
                     } else {
@@ -356,7 +356,7 @@ impl Pending<'_> {
                     }
                 }
                 None => {
-                    let whole = launder(text);
+                    let whole = one_line(text);
                     let shown = clip(&whole, TEXT);
                     if shown != whole {
                         format!("{shown} [\u{60}{}\u{60} prints it whole]", crate::render::whole_command(&id))
@@ -437,10 +437,11 @@ impl Pending<'_> {
         let mut batch_faults = Vec::new();
         let owed_batches =
             crate::owedindex::query_batch_meta_with(self.store, &queries, comms_liveness, false, &mut batch_faults);
-        let keys = roster_keys(&rows);
+        let keys = seat_keys(self.store, &rows);
         let owners = self.owner_names();
         let dropped_before = crate::rotate_flush::dropped_before(self.store, self.settings, now);
-        let ask_after = self.settings.int("chat.owed_ask_after_s");
+        const OWED_ASK_AFTER_S: i64 = 1_800;
+        let ask_after = OWED_ASK_AFTER_S;
         const OWED_ASK_SEEN_AFTER_S: i64 = 7_200;
         let ask_seen_after = OWED_ASK_SEEN_AFTER_S;
         let ask_zone = crate::askdue::zone(self.settings);
@@ -473,19 +474,22 @@ impl Pending<'_> {
             let mut unjudged = 0i64;
             let mut oldest: Option<(f64, &str)> = None;
             let mut owed: Vec<OwedRow> = Vec::new();
+            // The reminder says an ask for this long, wherever the seat's cursor was armed.
+            let said_since = now - crate::owedasks::Settings::of(self.store).horizon_s;
             for owe in &owes {
                 let room = &owe.room;
                 let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
                 if names_match(&owe.frm, &names) && !owe.helper_dm {
                     continue;
                 }
-                if comms_liveness {
-                    if owe.closed_meld_outcome || owe.room_meld_closed {
-                        continue;
-                    }
-                    if self.is_service_sender(&owe.frm, &keys, &owners) {
-                        continue;
-                    }
+                if comms_liveness && (owe.closed_meld_outcome || owe.room_meld_closed) {
+                    continue;
+                }
+                // The reminder says a fleet service's [ACT] ask, so the rows list it; its plain rows and the Layer 7 count do not.
+                let service = comms_liveness && self.is_service_sender(&owe.frm, &keys, &owners);
+                let recent = want_rows && owe.ts_epoch.is_some_and(|at| at >= said_since);
+                if service && !(recent && owe.explicit_ask) {
+                    continue;
                 }
                 let rc = if let Some(m) = &owe.row {
                     recipient_for(m, is_dm, &me, &names, &keys)
@@ -534,6 +538,8 @@ impl Pending<'_> {
                     &mut row_faults,
                 );
                 seat_faults.extend(row_faults);
+                // A cursor armed past an unanswered ask reads it as seen, not as paid.
+                let st = if recent && owe.explicit_ask && st == "baselined" { "seen" } else { st };
                 if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
                     continue;
                 }
@@ -558,6 +564,13 @@ impl Pending<'_> {
                     None
                 };
                 let row_ref = owe.row.as_ref().or(lazy_row.as_ref());
+                if service && !row_ref.is_some_and(|m| crate::pending::is_named_ask(m, &names) || crate::pending::is_invite(m, &names)) {
+                    continue;
+                }
+                // An invite to a meeting that has ended is owed by nobody, as the reminder has it.
+                if row_ref.is_some_and(|m| crate::pending::is_invite(m, &names) && crate::owedasks::invite_over(self.store, &seat, get(m, "text"), room, now as f64)) {
+                    continue;
+                }
                 let fyi_for_me = owe.declared_fyi_only
                     || row_ref.is_some_and(|m| address::declared_fyi_for(get(m, "text"), &names));
                 if st == "seen" && fyi_for_me {
@@ -572,7 +585,9 @@ impl Pending<'_> {
                     }
                     if let Some(m) = row_ref {
                         let is_dm_act = is_dm && !owe.has_dm && address::declared_act(get(m, "text"));
-                        if !(is_ask(m, &names) || crate::pending::is_invite(m, &names) || is_dm_act) {
+                        // A seen [ASK] with no [ACT] is owed only as long as the other asks are said.
+                        let named = recent && crate::pending::is_named_ask(m, &names);
+                        if !(named || is_ask(m, &names) || crate::pending::is_invite(m, &names) || is_dm_act) {
                             continue;
                         }
                     }
@@ -704,7 +719,7 @@ impl Pending<'_> {
             return false;
         }
         let (rows, failed) = roster::roster_checked_shared(self.store);
-        failed || !self.is_service_sender(get(row, "from"), &roster_keys(&rows), &self.owner_names())
+        failed || !self.is_service_sender(get(row, "from"), &seat_keys(self.store, &rows), &self.owner_names())
     }
 
     fn open_asks_at(&self, seat: &str, now: i64) -> Result<Vec<OpenAsk>, String> {
@@ -753,7 +768,7 @@ impl Pending<'_> {
             .collect();
         let touched_rooms: BTreeSet<String> = owes.iter().map(|o| crate::store::slug(&o.room)).collect();
         crate::readop::filter_dm_faults(self.store, &mut faults, &my_lanes, &touched_rooms, false);
-        let keys = roster_keys(&rows);
+        let keys = seat_keys(self.store, &rows);
         let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
         let owners = self.owner_names();
         const OWED_ASK_HORIZON_S: i64 = 86_400;
@@ -898,15 +913,18 @@ impl Pending<'_> {
 
     /// The inbox replaces the raw DM page. Only bodies surviving its own fold, cap
     /// and preview budget were actually shown. Keep the room for each receipt.
-    pub(crate) fn inbox_shown(&self, seat: &str, lane_shown: &BTreeMap<String, Line>, unfold: bool, limit: Option<i64>, spell: &str)
+    pub(crate) fn inbox_shown(&self, seat: &str, lane_shown: &BTreeMap<String, Line>, unfold: bool, limit: Option<i64>, spell: &str, for_move: Option<&crate::look::ForAfterMove<'_>>)
         -> (Vec<String>, BTreeMap<String, Vec<String>>) {
         let mut whole = BTreeMap::<String, Vec<String>>::new();
         let mut listed: Vec<(String, String, usize)> = Vec::new();
         let v = Verifier::new(self.store);
         let (mut items, faults, now, unjudged) = self.owed_items(seat, lane_shown, &v);
+        let found = items.len();
+        items.retain(|it| !for_move.is_some_and(|kept| kept.keeps(&it.row)));
+        let waiting = for_move.and_then(|kept| kept.said(found - items.len()));
         let unjudged_note = if unjudged > 0 {
             format!(
-                "; {unjudged} older {} not judged: past chat.room_window_s an answer can have left memory.",
+                "; {unjudged} older {} not judged: after 7 days an answer can have left memory.",
                 if unjudged == 1 { "row" } else { "rows" }
             )
         } else {
@@ -942,7 +960,7 @@ impl Pending<'_> {
         let (items, folded) = if unfold { (items, Vec::new()) } else { self.fold(items, now) };
         if items.is_empty() && faults.is_empty() && folded.is_empty() {
             let head = format!("fleet chat inbox (as {}): nothing waits for you: no row in your DM lane or a room is new to you or owes your answer, and no ask, decision or task of yours waits{unjudged_note}; what you sent is \u{60}fleet chat pending --outbound\u{60}", seat_label(seat));
-            return (std::iter::once(head).chain(settled_line).collect(), whole);
+            return (waiting.into_iter().chain([head]).chain(settled_line).collect(), whole);
         }
         const INBOX_ROWS: usize = 20;
         let cap = limit.filter(|l| *l > 0).map(|l| l as usize).unwrap_or(INBOX_ROWS);
@@ -951,7 +969,8 @@ impl Pending<'_> {
         let cap = cap.max(his);
         let more = if items.len() > cap { format!(" — showing {cap}; {} more not listed (\u{60}{spell} --last {total}\u{60} lists them)", items.len() - cap) } else { String::new() };
         let folded_note = if folded.is_empty() { String::new() } else { format!("; {} folded below", folded.len()) };
-        let mut out = vec![format!("fleet chat inbox (as {}): {total} waiting{more}{folded_note}{unjudged_note}", seat_label(seat))];
+        let mut out: Vec<String> = waiting.into_iter().collect();
+        out.push(format!("fleet chat inbox (as {}): {total} waiting{more}{folded_note}{unjudged_note}", seat_label(seat)));
         if !items.is_empty() {
             let mut count: BTreeMap<&str, usize> = BTreeMap::new();
             for it in &items {
@@ -965,7 +984,7 @@ impl Pending<'_> {
                 if his > 0 && n == his {
                     out.push(sent.clone());
                 }
-                if !it.id.is_empty() && it.text == launder(get(&it.row, "text")) {
+                if !it.id.is_empty() && it.text == one_line(get(&it.row, "text")) {
                     // The item's last line is its `next:` line, pushed just below.
                     listed.push((it.room.clone(), it.id.clone(), out.len() + 1));
                 }
@@ -1266,7 +1285,7 @@ mod tests {
         );
         std::fs::write(&dm_path, &line).unwrap();
         let meta = std::fs::metadata(&dm_path).unwrap();
-        let cur_path = store.cursor_path(&dm, "seat-a");
+        let cur_path = crate::cursor::cursor_path(&store, &dm, "seat-a", None, false);
         if let Some(p) = cur_path.parent() {
             std::fs::create_dir_all(p).unwrap();
         }
@@ -1318,7 +1337,7 @@ mod tests {
         // An answer that names its sender settles it; it was shown all the same.
         crate::delivery::retire_whole(&store, "lead", Some(&json!(["plain1"])));
         let pending = Pending { store: &store, settings: &settings };
-        let page = |full| pending.inbox_shown("lead", &BTreeMap::new(), full, None, "fleet chat read --dm").0.join("\n");
+        let page = |full| pending.inbox_shown("lead", &BTreeMap::new(), full, None, "fleet chat read --dm", None).0.join("\n");
         let (short, full) = (page(false), page(true));
         let _ = std::fs::remove_dir_all(&root);
         assert!(short.contains("2 waiting") && short.contains("1 UNREAD, 1 READ, not answered"), "{short}");
@@ -1359,7 +1378,7 @@ mod tests {
         let pending = Pending { store: &store, settings: &settings };
         let v = Verifier::new(&store);
         let (items, faults, _, unjudged) = pending.owed_items("lead", &BTreeMap::new(), &v);
-        let (page, _whole) = pending.inbox_shown("lead", &BTreeMap::new(), false, None, "fleet chat inbox");
+        let (page, _whole) = pending.inbox_shown("lead", &BTreeMap::new(), false, None, "fleet chat inbox", None);
         let _ = std::fs::remove_dir_all(&root);
         assert!(faults.is_empty(), "unexpected faults: {faults:?}");
         let ids: Vec<&str> = items.iter().map(|it| it.id.as_str()).collect();
@@ -1369,6 +1388,7 @@ mod tests {
         );
         assert_eq!(unjudged, 1, "exactly the one old ask is counted as not judged: {unjudged}");
         assert!(page[0].contains("1 older row not judged"), "the page names what it left out: {}", page[0]);
+        assert!(!page[0].contains("chat.room_window_s"), "a setting that is gone is not named: {}", page[0]);
         assert!(!page.iter().any(|l| l.contains("old1")), "old1 stands nowhere on the page: {page:?}");
     }
 
@@ -1474,7 +1494,7 @@ mod tests {
         )
         .unwrap();
         let meta = std::fs::metadata(&dm_path).unwrap();
-        let cur_path = store.cursor_path(&dm, "clean-seat");
+        let cur_path = crate::cursor::cursor_path(&store, &dm, "clean-seat", None, false);
         if let Some(p) = cur_path.parent() {
             std::fs::create_dir_all(p).unwrap();
         }
@@ -1614,7 +1634,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
 
         let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(n, at, id)| (n, at as i64, id))));
-        // owed_from(e1) = ts + 7200; minus chat.owed_ask_after_s (1800) so needs.rs's 1800 s bar
+        // owed_from(e1) = ts + 7200; minus 1800 s so needs.rs's 1800 s bar
         // breaks exactly at ts + 2 h — pending's OWED instant for the same ask.
         let want_eng = ts + 5400;
         assert_eq!(of("seat-engaged"), Some(Ok(Some((1, want_eng, "e1".to_string())))),

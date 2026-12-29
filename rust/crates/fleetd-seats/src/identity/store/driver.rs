@@ -1,13 +1,9 @@
 //! The driver-neutral seam: every SQL capability the identity store needs, and nothing else.
 //!
 //! The shape (a value type, not a SQL string parser):
-//!
-//! [`Unlinked`] is what a build with no SQLite driver binds: every call refuses
-//! `RUNTIME_UNSUPPORTED` and names what to link. It is not a silent success and not a fake store.
 
 use std::path::Path;
 
-use super::code;
 use super::StoreError;
 
 /// One SQL value.
@@ -82,8 +78,8 @@ pub trait Tx {
 /// A SQL engine the identity store can run on.
 pub trait Driver {
     /// Bind the database under `root` read-write, after the store's preflight has checked the root
-    /// and created `state.sqlite3` 0600 when it was absent. Refuse `RUNTIME_UNSUPPORTED` when the
-    /// engine cannot bound value/SQL lengths.
+    /// and created `state.sqlite3` 0600 when it was absent. Refuse when the engine cannot bound
+    /// value/SQL lengths.
     fn open(&mut self, root: &Path) -> Result<(), StoreError>;
 
     /// `BEGIN IMMEDIATE`; run `body`; `COMMIT` only on `Ok`, else roll back everything.
@@ -105,52 +101,4 @@ pub trait Driver {
 
     /// Release the engine. Idempotent.
     fn close(&mut self);
-}
-
-/// The driver a build with no SQLite binding has. Every call is a refusal that names the gap; a
-/// caller that reaches it learns what to link instead of reading an empty store as an enrolled one.
-#[derive(Debug, Default)]
-pub struct Unlinked;
-
-impl Unlinked {
-    fn refuse(what: &str) -> StoreError {
-        StoreError::new(
-            code::RUNTIME_UNSUPPORTED,
-            format!(
-                "{what}: no SQLite driver is linked into this build; link the vendored rusqlite \
-                 binding (PLAN.md, the SQLite decision) and open the store on it"
-            ),
-        )
-    }
-}
-
-impl Driver for Unlinked {
-    fn open(&mut self, _root: &Path) -> Result<(), StoreError> {
-        Err(Self::refuse("identity store open"))
-    }
-
-    fn execute_in_tx(
-        &mut self,
-        _body: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        Err(Self::refuse("identity store transaction"))
-    }
-
-    fn execute(&mut self, _sql: &str, _params: &[Sql]) -> Result<usize, StoreError> {
-        Err(Self::refuse("identity store statement"))
-    }
-
-    fn query_one(&mut self, _sql: &str, _params: &[Sql]) -> Result<Option<Row>, StoreError> {
-        Err(Self::refuse("identity store read"))
-    }
-
-    fn query_all(&mut self, _sql: &str, _params: &[Sql]) -> Result<Vec<Row>, StoreError> {
-        Err(Self::refuse("identity store read"))
-    }
-
-    fn reference_manifest(&mut self, _statements: &[&str]) -> Result<Vec<Row>, StoreError> {
-        Err(Self::refuse("identity store schema check"))
-    }
-
-    fn close(&mut self) {}
 }

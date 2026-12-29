@@ -16,9 +16,9 @@ pub const AT_LINE_PCT: u64 = 90;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallSettings {
-    /// `box_weight.tool_stall_pct`: the memory.pressure `full` percent from which a call stands. 0: nobody is told.
+    /// The memory.pressure `full` percent from which a call stands (20%). 0: nobody is told.
     pub pct: f64,
-    /// `box_weight.tool_stall_s`: how long it must stand before its seat is told.
+    /// How long it must stand before its seat is told (300 s).
     pub held_s: f64,
     /// `stack.look_s`: the first look that reads a stall comes up to one look after it began.
     pub look_s: f64,

@@ -7,7 +7,6 @@ export const descriptor: RungDescriptor = {
   cost: "costly",
   facts: [
     "setting:angles.wait_s",
-    "setting:angles.window_s",
     "setting:angles.min_used",
     "setting:angles.families",
     "payload:session_id",
@@ -22,7 +21,7 @@ export const descriptor: RungDescriptor = {
 };
 
 const WAIT_KEY = "angles.wait_s";
-const WINDOW_KEY = "angles.window_s";
+const WINDOW_S = 3600;
 const MIN_USED_KEY = "angles.min_used";
 const FAMILIES_KEY = "angles.families";
 const OWN_DEFAULT = "claude";
@@ -32,7 +31,7 @@ const OBSERVED: readonly string[] = ["read", "history", "upstream", "other-famil
 const COMMANDS: { readonly [angle: string]: string } = {
   read: "read: `git grep -n '<suspect name>'`, then Read the file and its callers",
   history: "history: `git log --since=14.days --oneline -- <suspect path>` and `cv search '<symptom>'`",
-  upstream: "upstream: WebSearch '<runtime or library> <version> <symptom>', cite the fixing version",
+  upstream: "upstream: mcp__exa__web_search_exa '<runtime or library> <version> <symptom>' (WebSearch only on a Claude account), cite the fixing version",
   "other-family": "other-family: `fleet chat meld invite <a seat of another family>` (or /x) to attack the suspect",
 };
 const RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
@@ -193,9 +192,28 @@ function clearKilled(sess: MutableState, command: string | null): void {
   }
 }
 
+/** The `fab|fleet … wait` word of WAITS_RE stands for a wait only when it names the job it waits on: `fab` takes a JOB
+ *  on every one of its verbs (`fab job` usage: `fab job get|show|state|wait|log|… JOB`), so those words with no job
+ *  after them are prose — a quoted criterion or a row description — and answer nothing. A bare `fab job wait` is no
+ *  command, so there is no arm to lose. */
+const FAB_WAIT_RE = /\b(?:fab|fleet)[ \t]+(?:job[ \t]+)?wait\b/;
+/** The wait arms of WAITS_RE that are not the `fab|fleet … wait` words: a shell loop, a sleep, a tail -f, or a
+ *  --follow/--wait flag. A command carrying one of these alongside bare `fab job wait` words is a real wait on the
+ *  current job (the job id lives in a shell variable, e.g. `while ! fab job wait "$J"; do sleep 60; done`), not prose. */
+const WAIT_ARM_RE = /\bsleep[ \t]+[0-9]|\b(?:until|while)\b[^\n]*?\bdo\b|\btail[ \t]+-[A-Za-z]*[fF]|[ \t]--(?:follow|wait)\b/;
+
 function waitsOn(tool: string, command: string | null): string | null {
   const text = command ?? "";
   if (tool !== "Monitor" && !WAITS_RE.test(text)) return null;
+  if (tool !== "Monitor" && FAB_WAIT_RE.test(text)) {
+    JOB_RE.lastIndex = 0;
+    if (!JOB_RE.test(text)) {
+      // A bare `fab job wait` with no literal job id: prose when those words are the only wait signal (a quoted
+      // criterion or row description), but a real wait on the current job when the command also carries another
+      // wait arm (a shell loop or sleep beside it — the job id is in a shell variable, not a literal).
+      if (!WAIT_ARM_RE.test(text)) return null;
+    }
+  }
   if (FAB_KILL_RE.test(text)) {
     for (const part of text.split(/[;&|\n]+/)) {
       if (tool !== "Monitor" && !WAITS_RE.test(part)) continue;
@@ -382,7 +400,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   const rawAgent = host.fact("payload", "agent_id");
   const agent = typeof rawAgent === "string" && rawAgent.trim() !== "" ? rawAgent.trim() : null;
 
-  const window = pyFloat(host.fact("setting", WINDOW_KEY), WINDOW_KEY);
+  const window = WINDOW_S;
   const snap = host.fact("state.session", "angle-wait") as SessionState;
   if (!isObject(snap as unknown as Json) || typeof snap.version !== "number" || typeof snap.now !== "number") {
     throw new TypeError("state.session is not a SessionState");

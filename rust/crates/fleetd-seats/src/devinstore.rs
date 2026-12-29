@@ -20,8 +20,6 @@ const DEVIN_QUERY_CAP: usize = 256;
 const CALL_INDEX_SESSIONS_CAP: usize = 8;
 /// Maximum indexed message nodes kept per session before pruning outside active windows.
 const CALL_INDEX_MAX_NODES: usize = 4096;
-/// Conservative per-connection SQLite handle memory estimate for `heap_census`.
-const DEVIN_CONN_ESTIMATE_BYTES: usize = 4096;
 /// A session counts as a live process's own when active at or after it started, less this slack.
 pub const START_SLACK_S: f64 = 5.0;
 pub const NEWEST_IN_DIR_SQL: &str = "select id, last_activity_at from sessions where working_directory = ? order by last_activity_at desc limit 1";
@@ -141,17 +139,6 @@ impl CachedDevinDb {
         }
     }
 
-    fn heap_bytes(&self) -> usize {
-        let str_map = |m: &BTreeMap<String, bool>| m.keys().map(|k| k.capacity() + 32).sum::<usize>();
-        let nodes_b: usize = self.nodes.keys().map(|k| k.capacity() + 40).sum();
-        let in_dir_b: usize = self.in_dir.keys().map(|(a, b)| a.capacity() + b.capacity() + 64).sum();
-        let newest_b: usize = self
-            .newest
-            .iter()
-            .map(|(k, v)| k.capacity() + v.as_ref().map_or(0, |(id, _)| id.capacity()) + 64)
-            .sum();
-        DEVIN_CONN_ESTIMATE_BYTES + str_map(&self.holds) + nodes_b + in_dir_b + newest_b
-    }
 }
 
 #[derive(Default)]
@@ -287,17 +274,6 @@ impl SessionCallIndex {
         }
     }
 
-    fn heap_bytes(&self) -> usize {
-        let parents_b = self.parents.capacity() * (std::mem::size_of::<i64>() + std::mem::size_of::<Option<i64>>() + 8);
-        let calls_b: usize = self
-            .call_nodes
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity() * std::mem::size_of::<i64>() + 48)
-            .sum();
-        let ranges_b = self.scanned.capacity() * std::mem::size_of::<(i64, i64)>();
-        let unparsed_b = self.unparsed_nodes.capacity() * std::mem::size_of::<i64>();
-        parents_b + calls_b + ranges_b + unparsed_b
-    }
 }
 
 fn extract_call_ids(chat_message: &str) -> Result<Vec<String>, ()> {
@@ -376,47 +352,6 @@ fn session_call_index(key: &Path, ino: (u64, u64), session: &str) -> std::sync::
     let arc = std::sync::Arc::new(Mutex::new(SessionCallIndex::default()));
     store.sessions.insert(session.to_owned(), (pool_tick, std::sync::Arc::clone(&arc)));
     arc
-}
-
-/// Heap census reading for the bounded Devin SQLite connection + query cache and call index.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![
-        fleetd_infra::heap::Reading::new(
-            "seats.devinstore.conns",
-            "devinstore.rs:DEVIN_CONNS",
-            "DEVIN_CONN_CAP",
-        )
-        .bound(DEVIN_CONN_CAP)
-        .read(devin_conns(), |r, pool| {
-            let bytes: usize = pool
-                .entries
-                .iter()
-                .map(|(p, db)| p.as_os_str().len() + db.heap_bytes())
-                .sum();
-            r.entries(pool.entries.len()).bytes(bytes as u64)
-        }),
-        fleetd_infra::heap::Reading::new(
-            "seats.devinstore.call_index",
-            "devinstore.rs:DEVIN_CALL_INDEX",
-            "DEVIN_CONN_CAP * CALL_INDEX_SESSIONS_CAP",
-        )
-        .bound(DEVIN_CONN_CAP * CALL_INDEX_SESSIONS_CAP)
-        .read(devin_call_index(), |r, pool| {
-            let mut entries = 0usize;
-            let mut bytes = 0usize;
-            for (p, st) in &pool.stores {
-                bytes += p.as_os_str().len() + 64;
-                for (sid, (_, idx)) in &st.sessions {
-                    entries += 1;
-                    bytes += sid.capacity() + 64;
-                    if let Ok(guard) = idx.try_lock() {
-                        bytes += guard.heap_bytes();
-                    }
-                }
-            }
-            r.entries(entries).bytes(bytes as u64)
-        }),
-    ]
 }
 
 /// The store opened read-only, or why it did not open; an absent one is never made.

@@ -24,15 +24,12 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use fleetd_infra::heap::Reading;
 use serde_json::{Map, Value};
 
 use super::owner_provenance::{Ledgers, OWNER_PROMPT_SOURCES};
 use super::posture;
 use crate::effects::ValidatedEffect;
 
-/// `punt.prompt_tail_bytes`: the bounded tail window the door scans for its prompt record.
-const K_TAIL_BYTES: &str = "punt.prompt_tail_bytes";
 const DEFAULT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 const K_TAIL_HOLD_BYTES: &str = crate::transcript_tail::K_TAIL_HOLD_BYTES;
@@ -408,21 +405,6 @@ fn prompt_memo() -> &'static Mutex<PromptMemo> {
     PROMPT_MEMO.get_or_init(Default::default)
 }
 
-/// Non-blocking heap census reading for `turn_door`'s bounded per-prompt line memo.
-pub(crate) fn census() -> Vec<Reading> {
-    let Some(memo) = PROMPT_MEMO.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "hooks.turn_door.prompt_memo",
-        "settle/turn_door.rs:PROMPT_MEMO",
-        "PROMPT_MEMO_MAX / PROMPT_MEMO_MAX_BYTES LRU prompt-line memo",
-    )
-    .bound(PROMPT_MEMO_MAX)
-    .bound_bytes(PROMPT_MEMO_MAX_BYTES as u64)
-    .read(memo, |r, held| r.entries(held.0.len()).bytes(held.0.total_bytes() as u64))]
-}
-
 fn stat_ns(secs: i64, nsec: i64) -> Option<i64> {
     secs.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
@@ -676,12 +658,7 @@ fn tail_read(
     if Path::new(transcript).file_name().and_then(|s| s.to_str()) != Some(format!("{session}.jsonl").as_str()) {
         return None;
     }
-    let limit = settings
-        .get(K_TAIL_BYTES)
-        .or_else(|| crate::facts::catalog_default(K_TAIL_BYTES))
-        .and_then(Value::as_i64)
-        .map(|n| n.max(1) as u64)
-        .unwrap_or(DEFAULT_TAIL_BYTES);
+    let limit = DEFAULT_TAIL_BYTES;
     let path = Path::new(transcript);
     let hold_budget = crate::transcript_tail::hold_bytes(settings);
     let verify_len = crate::transcript_tail::verify_bytes(settings);

@@ -66,6 +66,37 @@ pub trait TaskDoor: Send + Sync {
 /// posts `text` into `room`, keyed by `key` so retries never double-post.
 pub trait RoomPost: Send + Sync {
     fn post(&self, room: &str, text: &str, key: &str) -> Result<(), String>;
+
+    fn post_at(&self, _room: &str, _text: &str, _key: &str, _ts: &str) -> Result<(), String> {
+        Err("this door writes no dated row".into())
+    }
+
+    /// A line for one helper of `seat`, said beside its next call and to nobody else. With its words it is offered, with
+    /// none taken back. True: the helper has heard it.
+    fn helper_line(&self, _seat: &str, _helper: &str, _key: &str, _line: Option<&str>) -> Result<bool, String> {
+        Err("this door reaches no helper".into())
+    }
+
+    fn post_dm(&self, _seat: &str, _text: &str, _key: &str) -> Result<(), String> {
+        Err("this door reaches no lane".into())
+    }
+}
+
+#[derive(Default)]
+pub struct GreenHeads {
+    /// (test as the row names it, when it last answered green).
+    pub green: Vec<(String, u64)>,
+    /// (test as the row names it, when its red began).
+    pub red: Vec<(String, u64)>,
+}
+
+impl GreenHeads {
+    pub fn signature(&self) -> String {
+        let mut words: Vec<String> = self.red.iter().map(|(t, at)| format!("r{t}@{at}")).collect();
+        words.extend(self.green.iter().map(|(t, at)| format!("g{t}@{at}")));
+        words.sort();
+        words.join(",")
+    }
 }
 
 /// Duty 9's close of the [ACT] rows a landing discharges, bound by the front as the room post is:
@@ -77,6 +108,10 @@ pub trait ActClose: Send + Sync {
 
     /// Duty 9's close of the read-ask rows a recorded reading discharges: the ordinary ack on each open `[ACT] @seat` row in `room` that asks `seat` to read `sha` — never a row of another seat, of another sha, or already acked.
     fn close_reads(&self, _room: &str, _seat: &str, _sha: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close_reds(&self, _room: &str, _project: &str, _green: &GreenHeads) -> Result<(), String> {
         Ok(())
     }
 }

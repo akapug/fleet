@@ -25,13 +25,6 @@ pub struct Wait {
     pub at: f64,
 }
 
-impl Wait {
-    /// How long it has waited at `now`, in seconds; never negative.
-    pub fn waited_s(&self, now: f64) -> f64 {
-        (now - self.at).max(0.0)
-    }
-}
-
 /// Eight-character row id prefix accepted by `fleet chat ack`.
 fn id8(id: &str) -> String {
     id.chars().take(8).collect()
@@ -57,7 +50,7 @@ pub fn for_seats(global_dir: &Path, chat_dir: &Path, seats: &[String], now: f64)
     let store = fleetd_chat::store::ChatStore::new(chat_dir, state_root).with_settings_root(global_dir);
     let chat = fleetd_chat::settings::Settings::new(global_dir);
     let pending = fleetd_chat::pending::Pending { store: &store, settings: &chat };
-    let take_after = chat.int("meld.converge_entry_window_s").max(0);
+    let take_after = fleetd_chat::meld::converge::DEFAULT_WINDOW_S;
     let mut owed = pending.comms_owed_rows_of(seats);
     let mut out = BTreeMap::new();
     for seat in seats {
@@ -140,14 +133,3 @@ fn rows_past_due(rows: &[Value], now: f64) -> Vec<Wait> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_wait_names_its_age_and_never_a_negative_one() {
-        let wait = Wait { kind: Kind::Row, what: "a1b2c3d4 ← peer".into(), at: 100.0 };
-        assert_eq!(wait.waited_s(160.0), 60.0);
-        assert_eq!(wait.waited_s(40.0), 0.0);
-    }
-}

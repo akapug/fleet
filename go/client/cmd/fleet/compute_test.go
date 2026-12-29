@@ -10,7 +10,7 @@ import (
 func TestNativeComputeAlwaysServes(t *testing.T) {
 	table := &routeTable{}
 	for _, verb := range []string{"build", "capacity", "job", "kill", "nodes", "run", "status", "tail", "test"} {
-		for _, flag := range []string{"--help", "--control", "--min-core-speed", "--isolated-limits", "--hub-port"} {
+		for _, flag := range []string{"--help", "--min-core-speed", "--isolated-limits", "--hub-port"} {
 			if door := table.door("fab", "fab "+verb, routeNew, []string{verb, flag}); door != doorServe {
 				t.Errorf("%s %s reached %s", verb, flag, door)
 			}
@@ -43,7 +43,7 @@ func TestNativeComputeHasNoOldEntryCapability(t *testing.T) {
 	for rel, body := range map[string]string{
 		"bin/fabc-client":      "#!/bin/sh\nprintf 'client %s %s\\n' \"$FABD_DIALECT\" \"$*\"\n",
 		"bin/fabc":             "#!/bin/sh\nprintf 'shim %s %s\\n' \"$FABD_DIALECT\" \"$*\"\n",
-		"fleetd/defaults.json": `{"keys": {"fabd_route.unknown_exit": {"type": "int", "default": 90, "min": 1, "max": 255}}}`,
+		"fleetd/defaults.json": `{"keys": {}}`,
 	} {
 		path := filepath.Join(release, rel)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -63,14 +63,14 @@ func TestNativeComputeHasNoOldEntryCapability(t *testing.T) {
 	fab := filepath.Join(filepath.Dir(entry), "fab")
 	for verb := range routes {
 		word := strings.TrimPrefix(verb, "fab ")
-		for _, argv := range [][]string{{word, "--help"}, {word, "--control", "main"}, {word, "--min-core-speed", "1"}, {word, "--", "--help"}} {
+		for _, argv := range [][]string{{word, "--help"}, {word, "--min-core-speed", "1"}, {word, "--", "--help"}} {
 			out, stderr, code := runEntry(t, home, fab, nil, argv...)
 			prefix := "client runner "
 			if !asksHelp(argv[1:]) && argv[1] == "--min-core-speed" {
 				prefix = "shim runner " // the Python client's own option, said on stderr
 			}
 			want := prefix + strings.Join(argv, " ")
-			if code != 0 || strings.TrimSpace(out) != want || strings.Contains(stderr, "old") {
+			if code != 0 || strings.TrimSpace(out) != want || strings.Contains(stderr, testOld) {
 				t.Fatalf("%v: code %d out %q err %q; want %q", argv, code, out, stderr, want)
 			}
 		}

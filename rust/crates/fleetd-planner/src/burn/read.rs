@@ -393,7 +393,7 @@ pub(super) fn valid_pool(p: &Py, ts: f64, states: &[&str]) -> bool {
             }
         }
     }
-    for k in ["target_pct_per_h", "horizon_at", "reserve_pct", "burn_span_h"] {
+    for k in ["target_pct_per_h", "horizon_at", "reserve_pct"] {
         if py_num(p.get(k)).is_none() {
             return false;
         }
@@ -406,8 +406,15 @@ pub(super) fn valid_pool(p: &Py, ts: f64, states: &[&str]) -> bool {
     }
     if py_num(p.get("horizon_at")).is_none_or(|h| h <= ts)
         || py_num(p.get("reserve_pct")).is_none_or(|r| !(0.0..=100.0).contains(&r))
-        || py_num(p.get("burn_span_h")).is_none_or(|b| b <= 0.0)
     {
+        return false;
+    }
+    // A refill-adjusted pool has no single span (publisher `fold_pool` writes null): its `rate_basis` says what was measured.
+    let spanned = match p.get("burn_span_h") {
+        Some(Py::Null) => py_str(p.get("rate_basis")).is_some_and(|b| !b.is_empty()),
+        said => py_num(said).is_some_and(|b| b > 0.0),
+    };
+    if !spanned {
         return false;
     }
     if !matches!(p.get("normalised"), Some(Py::Bool(_))) {

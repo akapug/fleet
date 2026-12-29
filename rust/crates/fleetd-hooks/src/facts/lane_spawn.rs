@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Map, Value};
 
-use super::{catalog_default, LiveFactContext, LiveReader};
+use super::{LiveFactContext, LiveReader};
 
 /// The lane spawn-note readers, by fact name ([`super::live_reader`]).
 pub(crate) static READERS: &[(&str, LiveReader)] = &[("lane.spawn_lines", read_lane_spawn_lines)];
@@ -16,24 +16,6 @@ const STOPWORDS: &[&str] = &[
     "old", "lane", "lanes", "build", "builder", "port", "test", "tests", "read", "when", "that", "this", "seat", "seats",
     "main", "wt",
 ];
-
-// -- settings: the call's effective settings, the catalog default where a key is unset ------------------------------
-
-fn setting<'a>(ctx: &'a LiveFactContext, key: &str) -> Option<&'a Value> {
-    ctx.settings
-        .get(key)
-        .filter(|v| !v.is_null())
-        .or_else(|| catalog_default(key))
-}
-
-fn set_i64(ctx: &LiveFactContext, key: &str, default: i64) -> i64 {
-    match setting(ctx, key) {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)).unwrap_or(default),
-        Some(Value::Bool(b)) => i64::from(*b),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
-        _ => default,
-    }
-}
 
 // -- the subject words (`words`, `candidates`, `class_of`, `worktree_pattern`) -----------------------------------------
 
@@ -103,14 +85,9 @@ fn class_of(text: &str) -> Option<String> {
     None
 }
 
-/// `re.search(lane_ledger.worktree_pattern, path)` for the catalog's `-wt[/-]`; another pattern is no regex this port
-/// reads, so it is read as the literal text it names.
-fn worktree_pattern(ctx: &LiveFactContext, path: &str) -> bool {
-    match setting(ctx, "lane_ledger.worktree_pattern").and_then(Value::as_str) {
-        None | Some("-wt[/-]") => path.contains("-wt/") || path.contains("-wt-"),
-        Some("") => false,
-        Some(other) => path.contains(other),
-    }
+/// `re.search("-wt[/-]", path)` for the worktree directory pattern.
+fn worktree_pattern(path: &str) -> bool {
+    path.contains("-wt/") || path.contains("-wt-")
 }
 
 /// `words(text)`: the label's content words, stopwords and short or numeric ones dropped, a plural folded.
@@ -146,18 +123,13 @@ fn read_view(ctx: &LiveFactContext) -> Option<Map<String, Value>> {
 
 // -- the overlap (`subject`, `overlap`, `spawn_lines`), over the published view ---------------------------------------
 
-/// `re.split(lane_ledger.worktree_pattern, name)[-1]` as `worktree_pattern` reads the pattern: the catalog's `-wt[/-]`
-/// (a basename holds no `/`, so `-wt-`), another one as its literal text; left to right, matches never overlapping.
-fn pattern_tail<'a>(ctx: &LiveFactContext, name: &'a str) -> &'a str {
-    let sep = match setting(ctx, "lane_ledger.worktree_pattern").and_then(Value::as_str) {
-        None | Some("-wt[/-]") => "-wt-",
-        Some("") => return name,
-        Some(other) => other,
-    };
+/// `re.split("-wt[/-]", name)[-1]` on a basename (which holds no `/`, so `-wt-`).
+fn pattern_tail(name: &str) -> &str {
+    const SEP: &str = "-wt-";
     let mut at = 0;
     let mut tail = name;
-    while let Some(i) = name[at..].find(sep) {
-        at += i + sep.len();
+    while let Some(i) = name[at..].find(SEP) {
+        at += i + SEP.len();
         tail = &name[at..];
     }
     tail
@@ -187,11 +159,11 @@ struct Subject {
 }
 
 /// `subject(label, brief, None, None, class_of(brief))`: a spawn's own subject, from its description and prompt.
-fn brief_subject(ctx: &LiveFactContext, label: &str, brief: &str) -> Subject {
+fn brief_subject(_ctx: &LiveFactContext, label: &str, brief: &str) -> Subject {
     let mut trees = BTreeSet::new();
     for path in candidates(brief) {
-        if worktree_pattern(ctx, &path) {
-            trees.insert(pattern_tail(ctx, basename(path.trim_end_matches('/'))).to_string());
+        if worktree_pattern(&path) {
+            trees.insert(pattern_tail(basename(path.trim_end_matches('/'))).to_string());
         }
     }
     let text = std::iter::once(label.to_string()).chain(trees.iter().cloned()).collect::<Vec<_>>().join(" ");
@@ -199,7 +171,7 @@ fn brief_subject(ctx: &LiveFactContext, label: &str, brief: &str) -> Subject {
 }
 
 /// `overlap(new, row, other)`: why the new spawn's subject overlaps a live lane's, or None.
-fn overlap(ctx: &LiveFactContext, new: &Subject, other: &Subject) -> Option<String> {
+fn overlap(_ctx: &LiveFactContext, new: &Subject, other: &Subject) -> Option<String> {
     if let Some(class) = new.class.as_ref().filter(|c| !c.is_empty()) {
         if other.class.as_ref() == Some(class) {
             return Some(format!("same CLASS {class}"));
@@ -211,7 +183,8 @@ fn overlap(ctx: &LiveFactContext, new: &Subject, other: &Subject) -> Option<Stri
     let shared: Vec<&String> = new.words.intersection(&other.words).collect();
     let least = new.words.len().min(other.words.len()).max(1);
     const OVERLAP_MIN_SHARE: f64 = 0.5;
-    let min_words = usize::try_from(set_i64(ctx, "lane_ledger.overlap_min_words", 2)).unwrap_or(0);
+    const OVERLAP_MIN_WORDS: usize = 2;
+    let min_words = OVERLAP_MIN_WORDS;
     let min_share = OVERLAP_MIN_SHARE;
     if !shared.is_empty() && shared.len() >= min_words.min(least) && shared.len() as f64 / least as f64 >= min_share {
         let named: Vec<&str> = shared.iter().take(4).map(|s| s.as_str()).collect();
@@ -227,7 +200,7 @@ fn string_set(v: Option<&Value>) -> Result<BTreeSet<String>, String> {
 
 /// `spawn_lines(ledger, payload, seat)` from the seat's view as `laneledger.spawn_view` publishes it: the exception line,
 /// then each published lane whose subject overlaps this call's brief (`ctx.payload`'s tool_input description and prompt),
-/// at most `lane_ledger.note_max_names` of them. A view of another shape is an Err: its caller skips the lines.
+/// at most 5 of them. A view of another shape is an Err: its caller skips the lines.
 fn spawn_lines(ctx: &LiveFactContext, view: &Map<String, Value>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     match view.get("exception") {
@@ -240,7 +213,7 @@ fn spawn_lines(ctx: &LiveFactContext, view: &Map<String, Value>) -> Result<Vec<S
     // `str(tin.get(k) or "")`: a falsy value is no text.
     let text = |k: &str| tin.and_then(|t| t.get(k)).filter(|v| fleetd_infra::json::truthy(v)).map(py_text).unwrap_or_default();
     let new = brief_subject(ctx, &text("description"), &text("prompt"));
-    let cap = usize::try_from(set_i64(ctx, "lane_ledger.note_max_names", 5)).unwrap_or(0);
+    let cap: usize = 5;
     let mut said = Vec::new();
     for lane in lanes {
         let lane = lane.as_object().ok_or("a lane is not an object")?;

@@ -148,12 +148,15 @@ impl Waiting {
     }
 }
 
+fn hint_allowed(snap: &Snap, path: &Path, kind: &str) -> bool {
+    snap.knobs.hint_kinds.contains(kind) && !(kind == "twin" && is_build_rs(path))
+}
+
 /// The hints of one run that may be told of `path`, each with its subject: of an allowed kind, not told yet, and no copy in
 /// a `build.rs`.
 fn tellable(snap: &Snap, seen: &[Heard], found: &[Hint], path: &Path, root: &Path, text: &str) -> Vec<(String, Hint)> {
     let canon = path.to_string_lossy();
-    let allowed = |kind: &str| snap.knobs.hint_kinds.contains(kind) && !(kind == "twin" && is_build_rs(path));
-    let own = found.iter().filter(|(file, _, kind, _)| allowed(kind) && names_file(file, path, root));
+    let own = found.iter().filter(|(file, _, kind, _)| hint_allowed(snap, path, kind) && names_file(file, path, root));
     own.map(|(_, line, kind, words)| (canon.to_string(), *line, kind.clone(), words.clone()))
         .map(|hint| (subject(&hint, text), hint))
         .filter(|(subject, hint)| !heard(seen, hint, subject))
@@ -195,6 +198,9 @@ pub(super) fn tell_hint(snap: &Snap, found: &[Hint], path: &Path, root: &Path, s
     let before = waiting.len();
     let mut all: Vec<(String, Hint)> = Vec::new();
     waiting.retain(|w| {
+        if !hint_allowed(snap, path, &w.hint.2) {
+            return false;
+        }
         let again = heard(&seen, &w.hint, &w.subject) || own.iter().any(|(subject, _)| *subject == w.subject);
         let now = (!again).then(|| w.now(&text)).flatten();
         now.map(|hint| all.push((w.subject.clone(), hint))).is_some()

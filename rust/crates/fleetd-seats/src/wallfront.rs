@@ -46,27 +46,35 @@ pub struct FrontSpec {
     pub settings: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reprobe_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_settle_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_spread_s: Option<f64>,
 }
 
 impl FrontSpec {
     pub fn global_dir(&self) -> PathBuf { self.fleet_home.join("_global") }
     fn s_str(&self, k: &str, d: &str) -> String { self.settings.get(k).and_then(Value::as_str).unwrap_or(d).to_owned() }
-    fn s_f64(&self, k: &str, d: f64) -> f64 { self.settings.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d) }
     fn health_path(&self) -> String { "/_fleet/wallhold".to_owned() }
     fn upstream_timeout_s(&self) -> f64 { 900.0 }
-    fn max_wait_s(&self) -> f64 { self.s_f64("proxy.freeze_max_seconds", 3900.0).max(0.0) }
+    fn max_wait_s(&self) -> f64 { self.max_wait_s.filter(|v| v.is_finite()).unwrap_or(3900.0).max(0.0) }
     fn request_max_bytes(&self) -> usize { 67_108_864 }
-    fn reprobe_s(&self) -> f64 { self.s_f64("proxy.freeze_reprobe_s", 300.0).max(0.0) }
-    fn follow_settle_s(&self) -> Result<f64, String> {
-        match self.settings.get("proxy.freeze_front_follow_settle_s") {
-            None => Ok(600.0), // the catalog ships 600
-            Some(v) => v.as_f64().ok_or_else(|| "proxy.freeze_front_follow_settle_s is no number of seconds".to_owned()),
-        }
-    }
+    fn reprobe_s(&self) -> f64 { self.reprobe_s.filter(|v| v.is_finite()).unwrap_or(300.0).max(0.0) }
+    /// Seconds the live link (`<estate>/live`) must be quiet after it last changed before this front re-execs onto it,
+    /// each front then waiting its own stable share of the follow spread. Ships 600s.
+    fn follow_settle_s(&self) -> f64 { self.follow_settle_s.filter(|v| v.is_finite()).unwrap_or(600.0).max(0.0) }
+    /// How often the front asks whether its code is still the live release; 0 turns the follow off. Ships 60s.
     fn follow_s(&self) -> f64 {
-        match self.settings.get("proxy.freeze_front_follow_s") {
-            None => 60.0, // the catalog ships 60
-            Some(v) => v.as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        match self.follow_s {
+            None => 60.0,
+            Some(v) if v.is_finite() && v > 0.0 => v,
+            Some(_) => 0.0,
         }
     }
     fn follow_deadline(&self, now: Instant) -> Option<Instant> {
@@ -74,7 +82,8 @@ impl FrontSpec {
         if every <= 0.0 { return None; }
         now.checked_add(safe_duration_secs(every, 0.0, MAX_DURATION_S))
     }
-    fn follow_spread_s(&self) -> f64 { self.s_f64("proxy.freeze_front_follow_spread_s", 600.0) }
+    /// The window after the settle across which each front waits its own stable share. Ships 600s.
+    fn follow_spread_s(&self) -> f64 { self.follow_spread_s.filter(|v| v.is_finite()).unwrap_or(600.0).max(0.0) }
     fn estate_root(&self) -> PathBuf {
         let global = self.global_dir();
         let file = crate::duty::read_settings_cached(&global).unwrap_or_default();
@@ -342,12 +351,7 @@ fn seat_family_candidates(get: &dyn Fn(&str) -> Option<Value>, rec: &Map<String,
     let explicit_agy = rec.get("antigravity_group").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let agy = explicit_agy.or_else(|| {
         out.iter().any(|f| f == "antigravity").then(|| {
-            let model_groups: Vec<String> = get("vendorread.antigravity_model_groups")
-                .as_ref()
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                .unwrap_or_default();
-            fleetd_infra::seatfamily::antigravity_model_group(rec, &model_groups)
+            fleetd_infra::seatfamily::antigravity_model_group(rec, &[])
         }).flatten()
     });
     (out, agy)
@@ -392,8 +396,8 @@ pub fn pool_headroom(global: &Path, state_root: &Path, seat: &str, get: &dyn Fn(
     if p.get("lifted_only") == Some(&Value::Bool(true)) || p.get("lifted").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { return HeadroomStatus::Available; }
     if state == "UNKNOWN" || p.get("quota_known") == Some(&Value::Bool(false)) { return HeadroomStatus::Unknown; }
     let Some(left) = finite_f64(p.get("left_pct").or_else(|| p.get("remaining_pct")).or_else(|| p.get("remaining"))) else { return HeadroomStatus::Unknown };
-    let floor = get("custody.headroom_floor_pct").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(5.0).max(0.0);
-    if left > 0.0 && left >= floor { HeadroomStatus::Available } else { HeadroomStatus::Walled }
+    const HEADROOM_FLOOR_PCT: f64 = 5.0;
+    if left >= HEADROOM_FLOOR_PCT { HeadroomStatus::Available } else { HeadroomStatus::Walled }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1164,7 +1168,7 @@ impl Front {
             Err(_) => return false,
         };
         if !changed.is_finite() { return false; }
-        let settle = self.spec.follow_settle_s().unwrap_or(600.0);
+        let settle = self.spec.follow_settle_s();
         let wait = settle + self.spec.follow_spread_s() * crate::home::follow_share(&self.spec.route);
         crate::record::now_epoch() >= changed + wait
     }
@@ -1223,7 +1227,7 @@ impl WallfrontManager {
             look_follow(&fronts, &l_bg, &f_bg);
             thread::sleep(Duration::from_millis(if closed { 10 } else { 50 }));
         });
-        // The sweep has its own thread: a thaw the kernel is slow to settle waits up to proxy.freeze_verify_s, and the
+        // The sweep has its own thread: a thaw the kernel is slow to settle waits up to FREEZE_VERIFY_S, and the
         // fronts' gates must keep ticking meanwhile.
         let (l_sw, s_sw, c_sw, h_sw) = (Arc::clone(&listeners), Arc::clone(&stop_all), Arc::clone(&clock), Arc::clone(&headroom));
         let sweeper = thread::spawn(move || {
@@ -1340,7 +1344,7 @@ impl WallfrontManager {
     pub fn tick_all(&self) {
         let fronts: Vec<Arc<Front>> = lock_unpoison(&self.listeners).values().map(|e| Arc::clone(&e.front)).collect();
         for f in &fronts { f.tick(); }
-        // The follow check runs once per `proxy.freeze_front_follow_s` inside `tick`'s cadence; `tick_all` calls it too
+        // The follow check runs once per follow interval inside `tick`'s cadence; `tick_all` calls it too
         // so a test's explicit tick observes the decision without waiting on the maint thread.
         look_follow(&fronts, &self.listeners, &self.follow);
     }
@@ -1366,7 +1370,7 @@ impl Drop for WallfrontManager {
 }
 
 /// How often the manager sweeps the freeze records (seconds). The pool's re-probe inside a sweep still follows each
-/// spec's `proxy.freeze_reprobe_s` (0 turns it off, leaving the horizon).
+/// spec's `reprobe_s` (0 turns it off, leaving the horizon).
 const SWEEP_EVERY_S: f64 = 60.0;
 
 /// The freeze records of every fleet home the listeners' specs name, released through [`crate::freezer::sweep`] even when
@@ -1401,7 +1405,7 @@ fn sweep_listeners(listeners: &Mutex<BTreeMap<PathBuf, ListenerEntry>>, clock: &
                     s.settings = merged;
                     s
                 }
-                None => FrontSpec { seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: fleet_home.clone(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings: home_settings.clone(), release_root: None },
+                None => FrontSpec { seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: fleet_home.clone(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings: home_settings.clone(), release_root: None, max_wait_s: None, reprobe_s: None, follow_s: None, follow_settle_s: None, follow_spread_s: None },
             };
             one.seat = seat.to_owned();
             if one.reprobe_s() <= 0.0 { return HeadroomStatus::Unknown; }
@@ -1461,7 +1465,6 @@ pub fn validate_specs(spec_paths: &[PathBuf]) -> Result<Vec<ValidatedSpec>, Vec<
             None
         };
         if let Some(why) = bad { errs.push((path.clone(), why)); continue; }
-        if let Err(why) = spec.follow_settle_s() { errs.push((path.clone(), why)); continue; }
         let held = match saved_hold(&hold_path_for(&spec.route)) {
             Ok(h) => h.is_some(),
             Err(why) => { errs.push((path.clone(), why)); continue; }
@@ -1696,6 +1699,11 @@ mod hardening_tests {
             chat_dir: PathBuf::from("/tmp/fleet/_global/.state/chat"),
             settings,
             release_root: None,
+            max_wait_s: None,
+            reprobe_s: None,
+            follow_s: None,
+            follow_settle_s: None,
+            follow_spread_s: None,
         };
         let timeout_s = spec.upstream_timeout_s();
         assert!(Duration::try_from_secs_f64(timeout_s).is_ok(), "upstream_timeout_s must fit Duration: {timeout_s}");

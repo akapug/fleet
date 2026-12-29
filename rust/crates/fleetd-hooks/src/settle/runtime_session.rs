@@ -34,28 +34,6 @@ fn settled_link_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     settled.then_some(stamp)
 }
 
-/// Process-wide heap census reading for the settled stat-keyed runtime-session link cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, Reading};
-    let Some(cache) = RUNTIME_SESSION_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "hooks.settle.runtime_session",
-        "settle/runtime_session.rs:RUNTIME_SESSION_CACHE",
-        "CACHE_CAP",
-    )
-    .bound(CACHE_CAP)
-    .read(cache, |r, held| {
-        let bytes: usize = held.shallow_bytes()
-            + held
-                .iter()
-                .map(|(p, _, sid, _)| bytes_of(p) as usize + sid.capacity() + 64)
-                .sum::<usize>();
-        r.entries(held.len()).bytes(bytes as u64)
-    })]
-}
-
 pub fn canonical_of(caller: Option<&Value>) -> Option<String> {
     let caller = caller?;
     if caller.get("native_joined").and_then(Value::as_bool) != Some(true) {

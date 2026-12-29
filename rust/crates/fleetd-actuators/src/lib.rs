@@ -18,12 +18,6 @@ pub const UNSERVED: [(&str, &str); 5] = [
     ("telegram", "retired phone bridge; never used or tested, not served"),
 ];
 
-
-/// The crate's process-wide memos no duty holds, for the front's heap census: the sealed ledgers' verdicts.
-pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    fire::census()
-}
-
 pub mod digest;
 pub use digest::Digest;
 mod duty14;
@@ -108,6 +102,8 @@ pub struct Duty14Context {
     /// call carried none.
     pub caller: Option<serde_json::Value>,
     pub cwd: Option<PathBuf>,
+    /// Test override for the `age` subprocess timeout (`None` uses the 30s constant).
+    pub age_timeout_s: Option<f64>,
 }
 
 /// Whether an environment name holds a secret, by name alone (its value is never inspected).
@@ -177,6 +173,7 @@ impl Duty14Context {
             global: PathBuf::new(),
             caller: None,
             cwd: None,
+            age_timeout_s: None,
         }
     }
 
@@ -191,7 +188,6 @@ impl Duty14Context {
         self.caller = caller;
         self
     }
-
 
     pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
         self.env.insert(k.into(), v.into());
@@ -244,5 +240,4 @@ mod persistence_audit11_teeth {
         assert!(leftovers.is_empty(), "failed atomic_write must not leak secret temp files: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
-
 }

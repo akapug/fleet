@@ -54,6 +54,7 @@ func chatUnknownFlagLine(prog, word string, known chatFlags) string {
 // chatRefuseUnknownFlag answers chatUnknownFlagLine and exits, before any call is sent: a refused flag does nothing.
 func chatRefuseUnknownFlag(prog string, known chatFlags, args []string) {
 	if word := unknownChatFlagWord(known, args); word != "" {
+		runFrontsClient()
 		fmt.Fprint(os.Stderr, chatUnknownFlagLine(prog, word, known))
 		os.Exit(2)
 	}

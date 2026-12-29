@@ -117,6 +117,8 @@ fn prepared(record: &Record, routed: &Rows, now: f64, span: f64) -> Vec<Row> {
             }
         }
     }
+    let today = crate::custodyserve::Today::of(record.root());
+    rows.iter_mut().for_each(|row| today.row(row));
     rows
 }
 
@@ -175,6 +177,8 @@ pub(crate) fn command(record: &Record, mut say: Say, args: &[String], union: Opt
     };
     let now = clock::now();
     let scope = flag(&fields, "project");
+    let today = crate::custodyserve::Today::of(record.root());
+    let scope = scope.map(|p| today.name(p));
     let fig = snapshot_record(record, routed, now, span as f64, scope);
     let scope_name = scope.unwrap_or("all projects");
     if switch(&fields, "json") {
@@ -277,12 +281,12 @@ fn block(scope: &str, fig: &Figures, span: f64) -> String {
         String::new()
     };
     let lf_part = if fig.closes_look_first > 0 {
-        format!(" (look-first {})", fig.closes_look_first)
+        format!(", and {} more that must be looked at first", fig.closes_look_first)
     } else {
         String::new()
     };
     let mut out = format!(
-        "fab task burn — {scope} — since {word}\nopen {}\nopened {word}: {}\nended {word}: {} (self-closes {}, expert-closes {}, look owed {}{ev_part})\ncloses waiting on lead {word}: {}{lf_part} · ends opened again {word}: {}",
+        "fab task burn — {scope} — since {word}\nopen {}\nopened {word}: {}\nended {word}: {} (self-closes {}, expert-closes {}, look owed {}{ev_part})\ncloses waiting on lead {word}: {} waiting{lf_part} · ends opened again {word}: {}",
         fig.open,
         fig.opened,
         fig.ended,

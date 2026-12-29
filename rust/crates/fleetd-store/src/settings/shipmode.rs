@@ -31,9 +31,10 @@ use super::val::{self, Value};
 pub const MODE_KEY: &str = "ship.mode_by_project";
 pub const CARVE_KEY: &str = "ship.carveouts_by_project";
 pub const DEFAULT_CARVE_KEY: &str = "ship.fast_carveouts";
-pub const HOURS_KEY: &str = "ship.fast_default_hours";
+/// Default duration in hours for `fleet ship mode set ... fast` when `--hours` is omitted.
+const FAST_DEFAULT_HOURS: f64 = 72.0;
 /// Maximum duration in hours allowed for `fleet ship mode set ... fast --hours N`.
-const FAST_HOURS_MAX: f64 = 8760.0;
+pub const FAST_HOURS_MAX: f64 = 8760.0;
 pub const FAIL_RC: i32 = 2;
 pub const LOCK: &str = "ship-mode.lock";
 const MODES: [&str; 2] = ["gated", "fast"];
@@ -189,10 +190,6 @@ impl Reader<'_> {
         Ok(value)
     }
 
-    fn number(&self, key: &str) -> Result<f64, String> {
-        val::as_f64(&self.trusted(key)?).ok_or_else(|| format!("{key} is not a number"))
-    }
-
     /// None when `project` may carry a mode word, else why not.
     pub fn known(&self, project: &str) -> Option<String> {
         if !is_name(project) {
@@ -299,10 +296,7 @@ pub fn set_mode(reader: &Reader<'_>, project: &str, mode: &str, because: Option<
     }
     let mut expires = None;
     if mode == "fast" {
-        let hours = match hours.map_or_else(|| reader.number(HOURS_KEY), Ok) {
-            Ok(h) => h,
-            Err(why) => return refused(1, why),
-        };
+        let hours = hours.unwrap_or(FAST_DEFAULT_HOURS);
         let upper = FAST_HOURS_MAX;
         if !(hours.is_finite() && hours > 0.0 && hours <= upper) {
             return (2, vec![format!("{head}: --hours must be a positive number <= {}, not {}", upper as i64,

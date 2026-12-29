@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,88 +70,6 @@ static METER_CACHE: OnceLock<Mutex<MeterCache>> = OnceLock::new();
 
 fn meter_cache() -> &'static Mutex<MeterCache> {
     METER_CACHE.get_or_init(Default::default)
-}
-
-pub(crate) struct ProxyUsageCacheCensus {
-    pub seats: usize,
-    pub seats_bound: usize,
-    pub seats_bytes: u64,
-    pub configs: usize,
-    pub configs_bound: usize,
-    pub configs_bytes: u64,
-    pub auth_files: usize,
-    pub auth_bound: usize,
-    pub auth_bytes: u64,
-}
-
-/// Process-wide heap census snapshot for `proxyusage`'s bounded stat-keyed file caches.
-pub(crate) fn proxy_usage_cache_census() -> ProxyUsageCacheCensus {
-    let Some(lock) = METER_CACHE.get() else {
-        return ProxyUsageCacheCensus {
-            seats: 0,
-            seats_bound: SEAT_CACHE_MAX,
-            seats_bytes: 0,
-            configs: 0,
-            configs_bound: CONFIG_CACHE_MAX,
-            configs_bytes: 0,
-            auth_files: 0,
-            auth_bound: AUTH_CACHE_MAX,
-            auth_bytes: 0,
-        };
-    };
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let seats_bytes = (guard.seats.len() as u64).saturating_mul(256);
-    let configs_bytes = (guard.configs.len() as u64).saturating_mul(192);
-    let auth_bytes = (guard.auth_files.len() as u64).saturating_mul(192);
-    ProxyUsageCacheCensus {
-        seats: guard.seats.len(),
-        seats_bound: SEAT_CACHE_MAX,
-        seats_bytes,
-        configs: guard.configs.len(),
-        configs_bound: CONFIG_CACHE_MAX,
-        configs_bytes,
-        auth_files: guard.auth_files.len(),
-        auth_bound: AUTH_CACHE_MAX,
-        auth_bytes,
-    }
-}
-
-/// The meter the front runs now, held weakly: `ProxyUsageMeter` is moved into its ticker thread's `Arc` and no
-/// `FrontCaches` handle reaches it, so the census reads `seen` through this (the same reach-across-the-file shape as the
-/// process-wide `METER_CACHE` above). Overwritten on each start, so the row names the front that runs, not the first.
-static PROXY_USAGE_METER: Mutex<Option<Weak<ProxyUsageMeter>>> = Mutex::new(None);
-static NOTARY_WITNESS_CENSUS: Mutex<Option<Weak<Mutex<crate::notary::witness::WitnessLoopCensus>>>> = Mutex::new(None);
-
-/// Publish the meter this front will run, so the heap census can read its resident caches.
-pub(crate) fn publish_proxy_usage_meter(meter: &Arc<ProxyUsageMeter>) {
-    *PROXY_USAGE_METER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(meter));
-}
-
-/// The census reading of `SeatWitnessLoop::seen` and `SeatWitnessLoop::refused` held on the
-/// `fleetd-proxy-usage` thread. Defaults to zeros before the ticker starts or after it stops.
-pub(crate) fn notary_witness_loop_census() -> crate::notary::witness::WitnessLoopCensus {
-    let Some(slot) = NOTARY_WITNESS_CENSUS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|w| w.upgrade())
-    else {
-        return crate::notary::witness::WitnessLoopCensus::default();
-    };
-    fleetd_infra::heap::peek(&slot).map_or_default(|g| *g)
-}
-
-pub(crate) fn proxy_usage_seen_census() -> (usize, u64) {
-    let Some(meter) = PROXY_USAGE_METER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|w| w.upgrade())
-    else {
-        return (0, 0);
-    };
-    let Ok(held) = fleetd_infra::heap::peek(&meter.seen) else { return (0, 0); };
-    (held.len(), fleetd_infra::heap::bytes_of(&*held))
 }
 
 const KEEP: &[&str] = &[
@@ -810,8 +728,6 @@ impl ProxyUsageTicker {
     pub(crate) fn start(meter: Arc<ProxyUsageMeter>, global: PathBuf) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
-        let witness_census = Arc::new(Mutex::new(crate::notary::witness::WitnessLoopCensus::default()));
-        *NOTARY_WITNESS_CENSUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&witness_census));
         let handle = thread::Builder::new().name("fleetd-proxy-usage".into()).spawn(move || {
             let witness_every = Duration::from_secs(crate::notary::witness::NOTARY_WITNESS_EVERY_S);
             let mut notary_witness = crate::notary::witness::SeatWitnessLoop::default();
@@ -840,7 +756,6 @@ impl ProxyUsageTicker {
                 }
                 if wake >= next_witness {
                     let report = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || notary_witness.run_pass(&global));
-                    *witness_census.lock().unwrap_or_else(|e| e.into_inner()) = notary_witness.census_snapshot();
                     for (seat, why) in &report.errors {
                         eprintln!("notary-witness: {seat}: {why}");
                     }
@@ -858,7 +773,6 @@ impl ProxyUsageTicker {
         if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = h.join(); }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1303,12 +1217,6 @@ mod tests {
         .unwrap();
         let (accts3, _) = pool_accounts(&read_config_snap(&sc2[0].2.join("config.yaml")));
         assert!(accts3.values().any(|e| e == "updated-user@example.invalid"));
-
-        // Census must report the bounded caches.
-        let c = proxy_usage_cache_census();
-        assert!(c.seats >= 60 && c.seats_bound == SEAT_CACHE_MAX);
-        assert!(c.configs >= 1 && c.configs_bound == CONFIG_CACHE_MAX);
-        assert!(c.auth_files >= 20 && c.auth_bound == AUTH_CACHE_MAX);
 
         let _ = fs::remove_dir_all(&root);
     }

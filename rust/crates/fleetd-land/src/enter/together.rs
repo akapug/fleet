@@ -303,6 +303,14 @@ impl Before for Passed<'_> {
         }
     }
 
+    fn crosses(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
+        self.door.crosses(&merged.paths, theirs).unwrap_or_else(|| self.stands_back(merged, theirs))
+    }
+
+    fn looks_at_once(&self) -> Option<usize> {
+        self.door.looks_at_once()
+    }
+
     fn counts(&self, was: &Merged, next: &Merged, theirs: &BTreeSet<String>, strange: bool) -> bool {
         if !strange && next.paths == was.paths && next.paths.is_disjoint(theirs) && self.apart(next, theirs) {
             return true;
@@ -313,7 +321,7 @@ impl Before for Passed<'_> {
             Err(e) => e.0,
         };
         let did = words::say_pass_lost(self.change, &next.place.parent, &lost);
-        let _ = self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None });
+        let _ = self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None });
         false
     }
 
@@ -344,6 +352,10 @@ impl Before for Passed<'_> {
 
     fn behind(&self, who: &str, take_out: bool) {
         self.door.stands(self.change, Step::Behind(words::behind(who, take_out)));
+    }
+
+    fn waited(&self, who: &str, ms: u64) {
+        self.door.say_waited(self.change, who, ms);
     }
 
     fn going(&self, merged: &Merged) {
@@ -689,7 +701,7 @@ impl Door<'_> {
         let top = all.last().ok_or_else(|| Fault("nobody is left to check".into()))?;
         let at = &top.merged.place;
         let parts = self.parts_at(&at.commit)?.touched(&self.git.between(main, &at.commit).map_err(Fault)?);
-        Ok(self.asks(&top.who.change, Check::Types(parts), at))
+        Ok(self.asks(&top.who.change, Check::Types(parts.into()), at))
     }
 
     /// The type check of all of them, as one box says it, and a secret scan of each beside it. None: nobody goes in on what
@@ -880,7 +892,8 @@ impl Door<'_> {
             for one in &all[good..upto] {
                 held(&self.made).insert(one.merged.place.commit.clone(), self.made_of(one));
             }
-            let sent = self.git.push_whole(main, top);
+            let sent = self.git.push_whole(main, top, upto - good);
+            self.say_pushes();
             for one in &all[good..upto] {
                 match &sent {
                     Sent::In => group.tell(one.seat, Told::In(one.merged.clone())),
@@ -944,7 +957,9 @@ impl Door<'_> {
         let passed: Vec<Passed> = some.iter().map(|one| Passed::new(self, &one.who.change, self.made_of(one), top.clone())).collect();
         let all: Vec<(&Take, &Merged, &dyn Before)> = some.iter().zip(&passed).map(|(one, p)| (&one.who.take, &one.merged, p as &dyn Before)).collect();
         // Who waits behind a take-out or a road holds no place at the checks meanwhile: the one it waits for may need it.
-        let stood = self.git.join_all(&all, gone, &|| drop(group.2.borrow_mut().take())).map_err(Fault)?;
+        let stood = self.git.join_all(&all, gone, &|| drop(group.2.borrow_mut().take())).map_err(Fault);
+        self.say_pushes();
+        let stood = stood?;
         let Some(stood) = stood else { return Ok(None) };
         for (p, s) in passed.iter().zip(&stood) {
             if matches!(s, Stood::In(_) | Stood::Unknown(_)) {
@@ -988,8 +1003,9 @@ impl Door<'_> {
                 break;
             }
             for proof in room.take().map_or_else(|| self.others.run.run(&now), |room| room.run(&now)) {
-                let Some((_, p)) = now.iter().zip(&mut open).find(|(a, _)| a.check == proof.check && a.place == proof.place) else { continue };
+                let Some((ask, p)) = now.iter().zip(&mut open).find(|(a, _)| a.check == proof.check && a.place == proof.place) else { continue };
                 self.append(Event::Answered(proof.clone()))?;
+                self.note_put_back(ask, &proof)?;
                 **p = proof;
             }
         }

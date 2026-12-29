@@ -199,7 +199,7 @@ fn next_refill(p: &Value) -> &'static str {
 }
 
 /// The one sentence that answers "will they last".
-fn lead(pools: &[(&Value, Outlook)]) -> String {
+fn lead(pools: &[(&Value, Outlook)], more: usize) -> String {
     let name = |p: &Value| break_identities(&short_pool_name(sopt(p, "name").unwrap_or("a pool")));
     let count = |rank: u8| pools.iter().filter(|(_, o)| o.rank().0 == rank).count();
     let many = |n: usize, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
@@ -215,13 +215,18 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
             if let Some((q, first)) = pools.iter().filter(|(_, o)| o.rank().0 == 0).min_by(|a, b| out_h(&a.1).total_cmp(&out_h(&b.1))).filter(|(_, first)| out_h(first) < out_h(o)) {
                 let _ = write!(out, " {}, which only some agents spend, runs out sooner: in about {}.", name(q), hours_words(out_h(first)));
             }
-            if count(1) > 0 { let _ = write!(out, " {} empty now.", many(count(1), "pool is", "pools are")); }
+            match (count(1), more) {
+                (0, 0) => {}
+                (n, 0) => { let _ = write!(out, " {} empty now.", many(n, "pool is", "pools are")); }
+                (0, m) => { let _ = write!(out, " {} under the table {} empty now.", many(m, "pool", "pools"), if m == 1 { "is" } else { "are" }); }
+                (n, m) => { let _ = write!(out, " {n} of the pools below {} empty now, and {m} more under them.", if n == 1 { "is" } else { "are" }); }
+            }
         }
         None => match pools.iter().find(|(_, o)| o.rank().0 == 1) {
             Some((p, o)) => {
                 let _ = write!(out, "<b>{}</b> is empty now", name(p));
                 match o.refill_h { Some(h) => { let _ = write!(out, "; {} refills in {}.", next_refill(p), hours_words(h)); } None => out.push_str("; when it refills did not read.") }
-                if count(1) > 1 { let _ = write!(out, " {} pools are empty in all.", count(1)); }
+                if count(1) + more > 1 { let _ = write!(out, " {} pools are empty in all.", count(1) + more); }
             }
             None if pools.iter().any(|(_, o)| o.rank().0 == 3) => out.push_str("Every pool whose speed was read lasts until it refills."),
             None => out.push_str("No pool's speed was read, so how long they last is not known."),
@@ -277,7 +282,7 @@ fn now_tab(data: &PageData) -> String {
         Fact { label: "helpers running", value: running, note: running_note, href: "/capacity?tab=seats".into(), warn: false },
         Fact { label: "more helpers can start", value: free_lanes, note: free_note, href: "/capacity?tab=seats".into(), warn: false },
     ]) };
-    let numbers = counts + &free_beside_note(data) + r#"<p><a href="/activity?by=lanes">History of the last 48 hours</a></p>"#;
+    let numbers = counts + &free_beside_note(data) + r#"<p><a class="lone" href="/activity?by=lanes">History of the last 48 hours</a></p>"#;
     if sopt(supply, "state") != Some("ok") {
         return format!("{}{}{numbers}{}{}", unread_supply(supply), board_note(data), credit(data), beyond(data));
     }
@@ -306,7 +311,7 @@ fn now_tab(data: &PageData) -> String {
     if pools.iter().any(|(_, o)| o.flag) { why.push_str(" A free limit is only open or shut, so it has no speed."); }
     format!(
         r#"{}{}{numbers}{POOLS}<thead><tr><th>Pool</th><th>Left</th><th>Runs out in</th><th>Refills in</th><th>Will go unused</th><th>Pace</th></tr></thead><tbody>{rows}</tbody></table></div><p class="sub">Accounts {}. Refills in: when the next account of the pool refills.{why}</p>{}{}"#,
-        lead(&pools), board_note(data), esc(&age_phrase(supply, data)), beyond(data), credit(data),
+        lead(&pools, empty_beyond(data)), board_note(data), esc(&age_phrase(supply, data)), beyond(data), credit(data),
     )
 }
 
@@ -345,12 +350,17 @@ fn credit(data: &PageData) -> String {
     format!(r#"<h2>API credits</h2><p>{lead}</p><div class="scroll"><table class="cols labelled"><thead><tr><th>Agent</th><th>Left</th><th>Spent</th><th>Ends in</th></tr></thead><tbody>{lines}</tbody></table></div><p class="sub">Dollars, counted by fleet from each agent's own requests; a vendor tells it only that a key is empty.</p>"#)
 }
 
+fn empty_beyond(data: &PageData) -> usize {
+    let pools = data.facts.get("beyond").map_or(&[][..], |b| arr_field(b, "pools"));
+    pools.iter().filter(|p| fopt(p, "left_pct").is_some_and(|l| l <= 0.0)).count()
+}
+
 /// The pools the table has no row for, in one folded line that says how many of them are empty.
 fn beyond(data: &PageData) -> String {
     let pools = data.facts.get("beyond").map_or(&[][..], |b| arr_field(b, "pools"));
     let (read, unread): (Vec<&Value>, Vec<&Value>) = pools.iter().partition(|p| fopt(p, "left_pct").is_some());
     if pools.is_empty() { return String::new(); }
-    let empty = read.iter().filter(|p| fopt(p, "left_pct").is_some_and(|l| l <= 0.0)).count();
+    let empty = empty_beyond(data);
     let name = |p: &Value| break_identities(sopt(p, "name").unwrap_or("a pool"));
     let rows: String = read.iter().map(|p| format!(r#"<tr><td>{}</td><td data-l="Left">{:.0}%</td><td data-l="Refills in">{}</td></tr>"#,
         name(p), share(fopt(p, "left_pct").unwrap_or(0.0), fopt(p, "capacity_pct")), fopt(p, "reset_h").map_or_else(|| "not read".to_owned(), hours_words))).collect();
@@ -402,7 +412,7 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
     let change = |r: &Value| { let s = sopt(r, "seat").unwrap_or(""); form_link(door.filter(|_| !s.is_empty()), "cap", s, "Change") };
     let (page, nav) = crate::pages_b2::row_window(&awake, query, "page", "/capacity", SEATS_A_PAGE);
     let rows: String = page.iter().map(|r| {
-        let state = match sopt(r, "state").filter(|s| !s.is_empty()) { Some(s) => esc(fleetd_seats::state::shown(s)), None => folded("not read", &format!("<p class=\"sub\">{}</p>", esc(sopt(r, "state_why").unwrap_or("no reason was given")))) };
+        let state = match sopt(r, "state").filter(|s| !s.is_empty()) { Some(s) => esc(crate::pages_people_trace::state_shown(s, r)), None => folded("not read", &format!("<p class=\"sub\">{}</p>", esc(sopt(r, "state_why").unwrap_or("no reason was given")))) };
         let source = sopt(r, "cap_source").filter(|s| !s.is_empty()).map_or_else(String::new, |s| format!("<p class=\"sub\">{}</p>", esc(s)));
         let limit = match r.get("cap").and_then(Value::as_u64) {
             Some(n) => folded(&n.to_string(), &source),

@@ -133,7 +133,10 @@ struct Scanner<'a, F> {
 }
 
 /// A name followed by a verb in the past tense is told of, not asked: it never wakes on its own.
-const TOLD_OF: [&str; 8] = ["ruled", "said", "asked", "answered", "wrote", "told", "reported", "read"];
+const TOLD_OF: [&str; 11] = [
+    "ruled", "said", "asked", "answered", "wrote", "told", "reported", "read", "settled",
+    "confirmed", "dropped",
+];
 
 impl<F: FnMut(&str) -> bool> Scanner<'_, F> {
     fn resolve(&mut self, tok: &str, at: bool) -> Option<String> {
@@ -252,6 +255,68 @@ impl<F: FnMut(&str) -> bool> Scanner<'_, F> {
             }
         }
     }
+
+    fn scan_waiting_on(&mut self, sent: &str) {
+        let low_sent = sent.to_ascii_lowercase();
+        if low_sent.trim_start().starts_with("seen:") {
+            return;
+        }
+        let bytes = sent.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'@' || (i > 0 && is_word_char(bytes[i - 1] as char)) {
+                i += 1;
+                continue;
+            }
+            let Some((tok, after_tok)) = take_token(&sent[i..]) else {
+                i += 1;
+                continue;
+            };
+            let before = &sent[..i];
+            i += tok.len();
+            let next_word = after_tok
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';'))
+                .split(|c: char| !is_word_char(c))
+                .next()
+                .unwrap_or("");
+            if TOLD_OF.iter().any(|past| next_word.eq_ignore_ascii_case(past)) {
+                continue;
+            }
+            let before_low = before.to_ascii_lowercase();
+            let before_words: Vec<&str> = before_low
+                .split(|c: char| !is_word_char(c))
+                .filter(|w| !w.is_empty())
+                .collect();
+            if before_words.contains(&"if") || before_words.contains(&"unless") {
+                continue;
+            }
+            let negated_wait = before_low.contains("not waiting")
+                || before_low.contains("no longer waiting")
+                || before_low.contains("was waiting")
+                || before_low.contains("were waiting")
+                || before_low.contains("already settled");
+            if negated_wait {
+                continue;
+            }
+            let wait_before = before_low.contains("awaiting")
+                || before_low.contains("waiting on")
+                || before_low.contains("waiting for")
+                || before_low.contains("waits on")
+                || before_low.contains("waits for")
+                || before_low.contains("blocked on");
+            let for_seat_to = before_words.last().copied() == Some("for")
+                && next_word.eq_ignore_ascii_case("to");
+            let verdict_after = after_tok
+                .to_ascii_lowercase()
+                .split(|c: char| !is_word_char(c))
+                .filter(|w| !w.is_empty())
+                .take(6)
+                .any(|w| matches!(w, "verdict" | "decision" | "ruling" | "disposition" | "approval"));
+            if wait_before || for_seat_to || verdict_after {
+                self.push(tok, true);
+            }
+        }
+    }
 }
 
 /// Extract distinct roster seats (other than `author`) that `text` asks a question of, in order of appearance.
@@ -283,6 +348,7 @@ pub fn targets<F: FnMut(&str) -> bool>(
             scan.scan_lead_tags(sent);
             scan.scan_ask_words(sent);
             if has_question_mark(sent) { scan.scan_question(sent); }
+            scan.scan_waiting_on(sent);
         }
     }
     // Rule B named its addressee: those alone are asked, and a name only told of wakes nobody.
@@ -299,30 +365,193 @@ fn snippet_of(note: &str) -> String {
     names::clip(&flat, 220)
 }
 
-/// Notify every known roster seat that `note` asks a question of on `id`, once each, wired
-/// through the existing `fleet chat` machine DM path (`handoff::post_keyed_next`).
-pub(crate) fn notify_targets(
+pub(crate) fn notify_comment(
     t: &crate::Tasks,
     roster: &dyn Roster,
+    row: &crate::record::Row,
     id: &str,
     by: &str,
     note: &str,
+    machine: bool,
 ) -> Vec<String> {
     let aliases = fleetd_seats::record::current_names(t.root());
     let asked = targets(note, by, &aliases, |cand| roster.known(cand) == Some(true));
-    if asked.is_empty() { return Vec::new(); }
     let snippet = snippet_of(note);
-    let next_cmd = format!("fab task comment {id} '<your answer>'");
-    asked
+    let mut lines: Vec<String> = if asked.is_empty() {
+        Vec::new()
+    } else {
+        let next_cmd = format!("fab task comment {id} '<your answer>'");
+        asked
+            .iter()
+            .map(|target| {
+                let digest = fleetd_infra::crypto::sha256_hex(
+                    format!("{id}\0{}\0{}\0{}", by.to_ascii_lowercase(), target, note.trim()).as_bytes(),
+                );
+                let key = format!("task-comment-ask:{id}:{target}:{}", &digest[..16]);
+                let body = format!(
+                    "[ACT] {id}: {by} asked you in a comment: \"{snippet}\" \u{2014} answer with: {next_cmd}"
+                );
+                crate::handoff::post_keyed_next(t, target, &body, &key, Some(&next_cmd))
+            })
+            .collect()
+    };
+    lines.extend(tell_workers_of_comment(t, row, id, by, &snippet, machine, &aliases, &asked));
+    lines
+}
+
+/// Highest non-beacon delivery cursor byte offset for `owner` in `room` across seat-wide and
+/// session-scoped cursors; `0` when unread. Keying owner comment notices to `(id, read_off)`
+/// collapses multiple comments in a row into one unread DM line while still delivering a fresh
+/// notice after the owner reads the earlier one.
+fn owner_read_off(store: &fleetd_chat::store::ChatStore, room: &str, owner: &str) -> i64 {
+    let want_room = fleetd_chat::store::slug(room);
+    let want_seat = fleetd_chat::store::seat_key(owner);
+    let Ok(entries) = std::fs::read_dir(fleetd_chat::cursor::cursor_dir(store)) else {
+        return 0;
+    };
+    let mut best: i64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(parsed) = fleetd_chat::cursor::parse_cursor_path(&path) else {
+            continue;
+        };
+        if parsed.beacon || parsed.room != want_room || parsed.seat_key != want_seat {
+            continue;
+        }
+        if let (Some(cur), None) = fleetd_chat::cursor::checked(
+            store,
+            room,
+            owner,
+            parsed.session_key.as_deref(),
+            false,
+        ) {
+            if let Some(off) = cur.get("off").and_then(serde_json::Value::as_i64) {
+                best = best.max(off);
+            }
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tell_workers_of_comment(
+    t: &crate::Tasks,
+    row: &crate::record::Row,
+    id: &str,
+    by: &str,
+    snippet: &str,
+    machine: bool,
+    aliases: &BTreeMap<String, String>,
+    already_asked: &[String],
+) -> Vec<String> {
+    if machine || crate::record::closed(row) {
+        return Vec::new();
+    }
+    let store = t.chat_store();
+    let settings = store.settings();
+    if fleetd_chat::store::is_service_name(&settings, by) {
+        return Vec::new();
+    }
+    let mut recipients: Vec<(String, bool)> = Vec::new();
+    let already_covered = |recipients: &[(String, bool)], seat: &str| {
+        let seat = seat.trim();
+        seat.is_empty()
+            || seat.eq_ignore_ascii_case("unowned")
+            || fleetd_chat::store::is_service_name(&settings, seat)
+            || fleetd_bones::seat_passes::lifecycle::same_seat(seat, by, aliases)
+            || already_asked
+                .iter()
+                .any(|target| fleetd_bones::seat_passes::lifecycle::same_seat(seat, target, aliases))
+            || recipients
+                .iter()
+                .any(|(have, _)| fleetd_bones::seat_passes::lifecycle::same_seat(have, seat, aliases))
+    };
+    let push_recipient = |recipients: &mut Vec<(String, bool)>, seat: &str, is_owner: bool| {
+        if already_covered(recipients, seat) {
+            return;
+        }
+        let trimmed = seat.trim();
+        let target = aliases
+            .get(&trimmed.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or(trimmed);
+        if recipients
+            .iter()
+            .any(|(have, _)| fleetd_bones::seat_passes::lifecycle::same_seat(have, target, aliases))
+        {
+            return;
+        }
+        recipients.push((target.to_owned(), is_owner));
+    };
+
+    push_recipient(&mut recipients, crate::record::owner_of(row), true);
+
+    let now = crate::clock::now();
+    if let Ok(grants) = crate::custody::read_grants_raw_arc(t.root()) {
+        if !grants.is_empty() {
+            let mut cache = crate::resident::lanefill::StandingLaneCache::default();
+            for (_, holder) in crate::resident::lanefill::blocking_lanes_for_row(t.root(), &grants, now, id, None, &mut cache) {
+                push_recipient(&mut recipients, &holder, false);
+            }
+        }
+    }
+
+    // 3a. Every seat with a living headless helper pane on `id`.
+    let front = t.root().join("fleetd-front");
+    let state_root = if front.join("headless").is_dir() { front.as_path() } else { t.root() };
+    if let Ok(snap) = fleetd_seats::duty::HeadlessSnapshot::read(t.root(), state_root) {
+        for helper in snap.helpers(None) {
+            if crate::record::normalize_id(&helper.row).as_deref() == Some(id) {
+                push_recipient(&mut recipients, &helper.seat, false);
+            }
+        }
+    }
+
+    // 3b. Every seat with a running in-app helper on `id` (from its fresh stopguard-slots memo).
+    let vals = crate::resident::values_arc(t.root());
+    let slots = crate::lane_census::slots_dir(t.root(), &vals);
+    if let Ok(entries) = std::fs::read_dir(&slots) {
+        let mut seats: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let fname = entry.file_name();
+                let stem = fname.to_str()?.strip_prefix("stopguard-slots-")?.strip_suffix(".json")?;
+                if stem.is_empty() { return None; }
+                let seat = fleetd_infra::filecache::read_bounded(&entry.path(), 65_536)
+                    .ok()
+                    .and_then(|bytes| fleetd_infra::json::decode::<serde_json::Value>(&bytes).ok())
+                    .and_then(|v| v.get("seat").and_then(serde_json::Value::as_str).map(str::to_owned))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| stem.to_owned());
+                Some(seat)
+            })
+            .collect();
+        seats.sort();
+        for seat in seats {
+            if already_covered(&recipients, &seat) {
+                continue;
+            }
+            if crate::lane_census::living_in_app_helper_rows(t.root(), &seat, now, None)
+                .is_ok_and(|rows| rows.iter().any(|k| fleetd_infra::helperplaces::split_row_key(k).0 == id))
+            {
+                push_recipient(&mut recipients, &seat, false);
+            }
+        }
+    }
+
+    let next_cmd = format!("fab task show {id}");
+    let body = format!("[FYI] {id}: {by} commented: \"{snippet}\" \u{2014} read with: {next_cmd}");
+    recipients
         .into_iter()
-        .map(|target| {
-            let digest = fleetd_infra::crypto::sha256_hex(
-                format!("{id}\0{}\0{}\0{}", by.to_ascii_lowercase(), target, note.trim()).as_bytes(),
-            );
-            let key = format!("task-comment-ask:{id}:{target}:{}", &digest[..16]);
-            let body = format!(
-                "[ACT] {id}: {by} asked you in a comment: \"{snippet}\" \u{2014} answer with: {next_cmd}"
-            );
+        .map(|(target, is_owner)| {
+            let raw_room = fleetd_chat::store::dm_room(&target);
+            let room = store.resolve_dm_target(&raw_room).unwrap_or(raw_room);
+            let off = owner_read_off(&store, &room, &target);
+            let key = if is_owner {
+                format!("task-comment-owner:{id}:{off}")
+            } else {
+                format!("task-comment-worker:{id}:{}:{off}", target.to_ascii_lowercase())
+            };
             crate::handoff::post_keyed_next(t, &target, &body, &key, Some(&next_cmd))
         })
         .collect()
@@ -354,6 +583,10 @@ mod tests {
             ("seat-qwen", "@seat-codex [FYI] @lead-claude-next [ACT] confirm.", &["lead-claude-next"]),
             ("seat-expert", "Asked of seat-land: does the engine stop after the first refusal?", &["seat-land"]),
             ("seat-neon", "Should we ship this today, seat-codex?", &["seat-codex"]),
+            ("seat-neon", "- ASK_OWNER (5, 1 line each for @lead-claude-next to tell the owner):", &["lead-claude-next"]),
+            ("seat-neon", "Row stays open solely for the 5 items awaiting the owner's answers via @lead-claude-next.", &["lead-claude-next"]),
+            ("seat-neon", "Remaining to close: (1) @lead-claude-next / owner verdict on the 5 items.", &["lead-claude-next"]),
+            ("seat-neon", "Waiting on @seat-expert before closing.", &["seat-expert"]),
         ] {
             assert_eq!(targets(text, by, &none, known(&roster)), want, "({by}, {text:?})");
         }
@@ -369,6 +602,9 @@ mod tests {
             ("seat-neon", "Audited before asking seat-expert to recount."),
             ("seat-expert", "when to ask: if moving fails, ask seat-land."),
             ("seat-qwen", "Check https://example.test/?seat-neon=1 for details."),
+            ("seat-qwen", "Read by @seat-codex."),
+            ("seat-qwen", "SEEN: @lead-claude-next settled the waiting edits."),
+            ("seat-qwen", "@seat-expert ruled at 3:05 AM PT that the gate stays."),
         ] {
             assert!(targets(text, by, &none, known(&roster)).is_empty(), "expected no target for ({by}, {text:?})");
         }

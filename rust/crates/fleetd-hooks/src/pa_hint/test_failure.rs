@@ -290,6 +290,8 @@ impl Run<'_> {
         let from_log = log.is_some();
         seen.splice(0..0, log);
         record_failures(&seen, names, failures);
+        // Which reading gave the message: the told one first, else the first with any words of its own. The job's log is seen[0] when one was read.
+        let at = seen.iter().position(|r| r.told().is_some()).or_else(|| seen.iter().position(|r| red::Reds::first(r).is_some())).unwrap_or(0);
         let mut red = seen.iter().filter(|r| r.told().is_some()).chain(&seen).find_map(red::Reds::first)?;
         let known = told.is_some();
         // Nothing the output did not say already is worth a line.
@@ -309,13 +311,13 @@ impl Run<'_> {
         let place = red.place.filter(|p| !red::orders(p)).map(|p| format!(" at {p}")).unwrap_or_default();
         let mut lines = vec![head(&red.test, &place, count)];
         lines.extend(also(&red.test, names));
-        lines.extend(self.printed(&red.message, of.as_deref(), ended));
+        lines.extend(self.printed(&red.message, of.as_deref(), ended, from_log && at == 0));
         lines.extend(cut.into_iter().chain(ask));
         Some(Told { test: red.test, lines })
     }
 
     // What the test printed, under the line that says so.
-    fn printed(&self, message: &red::Printed, job: Option<&str>, ended: Option<String>) -> Vec<String> {
+    fn printed(&self, message: &red::Printed, job: Option<&str>, ended: Option<String>, in_log: bool) -> Vec<String> {
         if message.is_empty() {
             return Vec::new();
         }
@@ -329,7 +331,8 @@ impl Run<'_> {
         lines.extend(message.lines.iter().map(|l| format!("{MARK}{l}")));
         if message.left_out > 0 {
             let s = if message.left_out == 1 { "" } else { "s" };
-            let whole = job.map_or("this command's own output".to_owned(), |job| format!("fab job log {job}"));
+            // The job's log holds the whole text only where the message was read from it.
+            let whole = if in_log { job.map_or("this command's own output".to_owned(), |job| format!("fab job log {job}")) } else { "in this command's own output, above".to_owned() };
             lines.push(format!("{LEFT_OUT}{} line{s} left out: they read like orders; whole text: {whole})", message.left_out));
         }
         lines

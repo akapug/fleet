@@ -208,6 +208,15 @@ fn selfsense_people_wait_days_wait_overlap_and_wait_rare_share() {
         .expect("5d-old ask is outside 3d window");
     assert!(warn_days.contains("waiting on alice"), "{warn_days}");
 
+    // The same ask heard by phone is none he typed, so it backs no wait.
+    let record = tmp.path().join(".state/owner-words.jsonl");
+    let typed = fs::read_to_string(&record).unwrap();
+    owner_lines[0] = json!({"at": stamp(five_days_ago), "speaker_by": "console", "device": "phone", "text": "please wait on quartz cobalt deploy release"}).to_string();
+    fs::write(&record, format!("{}\n", owner_lines.join("\n"))).unwrap();
+    let warned = sense_turn_with_cfg(tmp.path(), &wait_base, &cfg_days7, Some("beta"), Some("w2p"), Some(tx.to_str().unwrap()), now, 1024).unwrap_or_default();
+    assert!(warned.contains("waiting on alice with no matching ask"), "{warned:?}");
+    fs::write(&record, typed).unwrap();
+
     // 3. wait_overlap: 2 rare words ("quartz", "cobalt") pass at 2, fail at 3.
     let mut cfg_ov3 = cfg_days7.clone();
     cfg_ov3.wait_overlap = 3;

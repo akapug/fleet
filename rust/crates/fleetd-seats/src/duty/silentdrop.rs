@@ -14,14 +14,6 @@ type Finding = Map<String, Value>;
 /// A delivery of one alert row: Ok(true) when the chat post landed, Ok(false) when it returned no receipt, Err on a failed post.
 pub type DropPoster = Arc<dyn Fn(&Finding) -> Result<bool, String> + Send + Sync>;
 
-fn int_of(v: Option<&Value>, default: i64) -> i64 {
-    match v {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(default),
-        Some(Value::Bool(b)) => i64::from(*b),
-        _ => default,
-    }
-}
-
 fn epoch(ts: Option<&Value>) -> Option<f64> {
     let text = ts?.as_str()?;
     fleetd_infra::time::UtcTimestamp::parse_iso_utc(text).map(|t| t.as_unix_f64())
@@ -79,13 +71,13 @@ const DROP_LATCH_S: f64 = 900.0;
 /// Number of drop instants retained across alert episodes in silent_drop.json.
 const DROP_INSTANTS_KEPT: i64 = 10;
 
-fn scan(duty: &SeatsDuty, seats: &[String], settings: &Map<String, Value>, now: f64, census: &crate::census::Census) -> (Vec<Finding>, Vec<Value>) {
+fn scan(duty: &SeatsDuty, seats: &[String], _settings: &Map<String, Value>, now: f64, census: &crate::census::Census) -> (Vec<Finding>, Vec<Value>) {
     let mut found = Vec::new();
     let mut blind = Vec::new();
     let recent = DROP_RECENT_S;
     let count = DROP_RECENT_LINES;
     let lookahead = DROP_LOOKAHEAD;
-    let limit = int_of(settings.get("seats.transcript_tail_bytes"), 262_144).max(1) as u64;
+    let limit = crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT;
     let reg = duty.register();
     for seat in seats {
         let record = match reg.get_map(seat) {

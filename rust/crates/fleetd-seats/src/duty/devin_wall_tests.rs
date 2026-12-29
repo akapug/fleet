@@ -79,7 +79,7 @@ impl World {
         fs::write(global.join("settings.json"), json!({
             "bones.seathealth.wall_door": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
             // No limit word of its own: a live estate sets none, so the pane is read by the shipped one.
-            "seats.pane_tail_lines": 40, "seats.wall_regex": "",
+            "seats.wall_regex": "",
             "seats.wall_regex_by_harness": [], "seats.hook_recent_s": 300, "seats.pane_list_max_age_s": 0,
         }).to_string()).unwrap();
         if let Some(money) = money { fs::write(global.join(".state/money-readers.json"), money.to_string()).unwrap(); }
@@ -309,20 +309,12 @@ fn fresh_daily() -> Value {
     snapshot
 }
 
-fn configure(world: &World, key: &str, value: Value) {
-    let path = world.duty.global_dir.join("settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings[key] = value;
-    fs::write(path, settings.to_string()).unwrap();
-}
-
 #[test]
 fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     use crate::{wake::{read, Reader}, walldoor::{self, Door, Seams}};
     let world = World::new(DSFLASH, Some(fresh_daily()));
-    configure(&world, "bones.seathealth.dated_wait_grace_s", json!(37));
     let global = &world.duty.global_dir;
-    let until = DAILY_0800 + 37.0;
+    let until = DAILY_0800 + 60.0;
     let lines = world.pass(T0);
     let Reader::Read(rest) = read::rest_record(global, SEAT) else { panic!("missing REST: {lines:?}") };
     assert_eq!((rest.by.as_str(), rest.until), (walldoor::BY, Some(until)));
@@ -357,7 +349,7 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
 
 #[test]
 fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
-    for (key, value) in [("/measured_at", json!(T0 - 121.0)), ("/measured_at", json!(T0 + 1.0)),
+    for (key, value) in [("/measured_at", json!(T0 - 3601.0)), ("/measured_at", json!(T0 + 1.0)),
         ("/measured_at", Value::Null), ("/seats", json!(["another"])), ("/families", json!(["another"])),
         ("/windows/0/source", json!("estimated")), ("/windows/0/used_percent", json!(99)),
         ("/windows/0/reset_at", json!(T0)), ("no_seats", Value::Null), ("two_windows", Value::Null), ("duplicate", Value::Null)] {
@@ -375,7 +367,6 @@ fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
             *snapshot["readings"][0].pointer_mut(key).unwrap() = value;
         }
         let world = World::new(DSFLASH, Some(snapshot));
-        configure(&world, "moneyread.interval_s", json!(60));
         let lines = world.pass(T0);
         assert_eq!(world.entry(), Value::Null, "{key}: {lines:?}");
         assert!(!crate::walldoor::Door::new(&world.duty.global_dir).owed().unwrap().contains_key(SEAT), "{key}");
@@ -408,22 +399,19 @@ fn timeless_devin_retries_the_same_page_after_the_meter_or_door_recovers() {
 
 #[test]
 fn timeless_devin_page_respects_manual_rest_and_door_policy() {
-    use crate::{wake::{read, rest, Reader}, walldoor};
+    use crate::wake::{read, rest, Reader};
     let world = World::new(DSFLASH, Some(fresh_daily()));
     let global = &world.duty.global_dir;
     rest::mark(global, SEAT, "manual", "operator", "owner", None, T0 - 1.0).unwrap();
     world.pass(T0);
     assert!(matches!(read::rest_record(global, SEAT), Reader::Read(r) if r.by == "operator"));
-    let disabled = World::new(DSFLASH, Some(fresh_daily()));
-    configure(&disabled, walldoor::ENABLED_KEY, json!(false));
-    let lines = disabled.pass(T0);
-    assert!(matches!(read::rest_record(&disabled.duty.global_dir, SEAT), Reader::Absent), "wall_door=false: {lines:?}");
-    assert!(disabled.entry().is_null() || disabled.entry().get("owed_turn").is_some(), "{lines:?}");
 
-    let high_min = World::new(DSFLASH, Some(fresh_daily()));
-    configure(&high_min, walldoor::MIN_KEY, json!(86400));
-    let lines = high_min.pass(T0);
-    assert_eq!(high_min.entry()["hold"], json!("watch"), "below min_s enters watch-only without cover/reroute: {lines:?}");
+    let mut short_snap = money(&["devin-shared"], T0 + 600.0);
+    short_snap["readings"][0]["measured_at"] = json!(T0 - 30.0);
+    short_snap["readings"][0]["seats"] = json!(["devin-shared"]);
+    let short_wall = World::new(DSFLASH, Some(short_snap));
+    let lines = short_wall.pass(T0);
+    assert_eq!(short_wall.entry()["hold"], json!("watch"), "below min_s enters watch-only without cover/reroute: {lines:?}");
 }
 
 /// (3b) The timeless daily quota wall parks on the meter's reset, and only on it.

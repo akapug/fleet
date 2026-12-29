@@ -159,14 +159,13 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "inbox_latch", phase: Phase::After, args: &[("path", Arg::Text), ("ids", Arg::Json), ("seat", Arg::Text), ("session", Arg::TextOrNull), ("whole", Arg::Json)] },
     OpSpec { op: "sensorgate_log", phase: Phase::After, args: &[("row", Arg::Json)] },
     OpSpec { op: "sessionstart_join", phase: Phase::After, args: &[("seat", Arg::Text), ("session", Arg::Text), ("request", Arg::Json)] },
-    OpSpec { op: "sessionstart_boundary", phase: Phase::After, args: &[("session", Arg::Text), ("source", Arg::TextOrNull), ("pane", Arg::TextOrNull), ("epoch", Arg::Json), ("resume", Arg::Json)] },
+    OpSpec { op: "sessionstart_boundary", phase: Phase::After, args: &[("session", Arg::Text), ("source", Arg::TextOrNull), ("pane", Arg::TextOrNull), ("epoch", Arg::Json), ("resume", Arg::Json), ("page_reservation", Arg::TextOrAbsent)] },
     OpSpec { op: "keep_goal_cursor", phase: Phase::After, args: &[("session", Arg::Text), ("cursor", Arg::Json)] },
     OpSpec { op: "consume_nag", phase: Phase::After, args: &[("session", Arg::Text), ("dev", Arg::Int), ("ino", Arg::Int), ("size", Arg::Int), ("mtime_ns", Arg::Int)] },
     OpSpec { op: "commit_skill_receipt", phase: Phase::After, args: &[("session", Arg::Text), ("identity", Arg::Text), ("skills", Arg::Texts)] },
     OpSpec { op: "intent_append", phase: Phase::After, args: &[("text", Arg::Text), ("session", Arg::TextOrNull)] },
     OpSpec { op: "friction_record", phase: Phase::After, args: &[("guard", Arg::Text), ("reason", Arg::Text), ("session", Arg::TextOrNull), ("facts", Arg::Json), ("kind", Arg::TextOrAbsent)] },
     OpSpec { op: "spawn_reservation", phase: Phase::After, args: &[("id", Arg::Text)] },
-    OpSpec { op: "keeper_nag_mark", phase: Phase::After, args: &[("seat", Arg::Text), ("session", Arg::Text), ("count", Arg::Int)] },
     // A pane send's custody: the text a seat typed and left for a later Enter, and the submit that drops it (`draft` is
     // the box an Enter rests on, else null). The chain writes both with its verdict (crate::panecustody::commit).
     OpSpec { op: "panecustody_record", phase: Phase::After, args: &[("seat", Arg::Text), ("pane", Arg::Text), ("text", Arg::Text)] },
@@ -191,7 +190,6 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "powercompact_consume", phase: Phase::After, args: &[("session", Arg::Text), ("key", Arg::Text), ("holder", Arg::Text)] },
     // A SessionStart(compact) fold's score row, written as its one terminal row once the answer reached the seat.
     OpSpec { op: "powercompact_score", phase: Phase::After, args: &[("row", Arg::Json), ("transcript", Arg::Text)] },
-    OpSpec { op: "powercompact_incident", phase: Phase::After, args: &[("session", Arg::Text), ("epoch", Arg::Text), ("attempt", Arg::Text), ("witness_sha", Arg::Text), ("seat", Arg::Text)] },
     OpSpec { op: "answer_held", phase: Phase::After, args: &[("file", Arg::Text), ("said", Arg::Json)] },
     OpSpec { op: "powercompact_rules", phase: Phase::After, args: &[("session", Arg::Text), ("rules", Arg::Json), ("generation", Arg::Int), ("first_turn", Arg::Json)] },
     OpSpec { op: "turn_door", phase: Phase::After, args: &[("chat_dir", Arg::Text), ("latch", Arg::Text), ("cursor", Arg::Json), ("verb", Arg::Text), ("message", Arg::Json), ("seat", Arg::Text), ("session", Arg::Text)] },

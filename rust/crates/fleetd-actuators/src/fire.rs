@@ -720,23 +720,6 @@ fn tamper_err(e: TamperError) -> (i32, String) {
     (EXIT_TAMPERED, e.to_string())
 }
 
-/// The sealed-ledger verification cache, a bounded LRU.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = Vec::new();
-    if let Some(cache) = SEALED_LEDGER_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "actuators.sealed_ledger",
-                "fire.rs:SEALED_LEDGER_CACHE",
-                "SEALED_LEDGER_CACHE_MAX",
-            )
-            .bound(SEALED_LEDGER_CACHE_MAX)
-            .read(cache, |r, held| r.entries(held.entries.len())),
-        );
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

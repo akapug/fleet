@@ -2,7 +2,6 @@
 
 use fleetd_infra::argv::{verb_parse, VerbStop};
 use fleetd_infra::duty::CliAnswer;
-use fleetd_seats::host::Settings as _;
 use fleetd_seats::now::{self, MAX_READ_BYTES};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -13,11 +12,11 @@ const USAGE: &str = "usage: fleet now capture [--session S]\n       fleet now sh
 const CAPTURE_FAILED: &str = "fleet now: capture failed (fail-open — nothing written)";
 
 /// `fleet now <show|capture|carry>` with the request's `cwd` and `session` and the caller's seat name.
-pub(crate) fn answer(global: &Path, state_root: &Path, request: &Map<String, Value>, caller: Option<&str>, args: &[String]) -> CliAnswer {
+pub(crate) fn answer(global: &Path, _state_root: &Path, request: &Map<String, Value>, caller: Option<&str>, args: &[String]) -> CliAnswer {
     let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("");
     match args.split_first() {
         Some((verb, rest)) if verb == "show" && rest.is_empty() => show(global),
-        Some((verb, rest)) if verb == "capture" => capture(global, state_root, text("session"), text("cwd"), rest),
+        Some((verb, rest)) if verb == "capture" => capture(global, text("session"), text("cwd"), rest),
         Some((verb, rest)) if verb == "carry" => carry(global, caller, rest),
         _ => usage(),
     }
@@ -31,10 +30,6 @@ fn usage() -> CliAnswer {
 /// `now capture` writes `now.md` (help asks nothing of it); `show` and `carry` read.
 pub(crate) fn writes(words: &[&str]) -> bool {
     words.get(1) == Some(&"capture") && !fleetd_infra::argv::asks_help(words)
-}
-
-fn setting(global: &Path, state_root: &Path, key: &str) -> Result<Value, String> {
-    crate::server::FleetSettings::new(global, state_root).get(key)
 }
 
 fn show(global: &Path) -> CliAnswer {
@@ -56,21 +51,17 @@ fn show(global: &Path) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-fn capture(global: &Path, state_root: &Path, ctx_session: &str, cwd: &str, rest: &[String]) -> CliAnswer {
+fn capture(global: &Path, ctx_session: &str, cwd: &str, rest: &[String]) -> CliAnswer {
     let flags = match verb_parse(rest, &["--session"], &[]) {
         Ok((words, _)) if !words.is_empty() => return usage(),
         Ok((_, flags)) => flags,
         Err(VerbStop::Usage(_)) => return usage(),
         Err(VerbStop::NotServed(word)) => return CliAnswer::refuse(2, format!("{word} is not served here")),
     };
-    let max_lines = match setting(global, state_root, "now.lines").map(|v| v.as_u64()) {
-        Ok(Some(n)) => usize::try_from(n).unwrap_or(usize::MAX),
-        Ok(None) => return CliAnswer::refuse(1, "fleet now capture: now.lines is not a whole number".into()),
-        Err(why) => return CliAnswer::refuse(1, format!("fleet now capture: {why}")),
-    };
+    const MAX_LINES: usize = 40;
     let sid = flags.get("--session").and_then(Option::as_deref).filter(|s| !s.is_empty()).unwrap_or(ctx_session);
     let project = if cwd.is_empty() { None } else { fleetd_store::ProjectLens::new(global).project_for_cwd(cwd) };
-    let Some(path) = now::capture(global, sid, cwd, project.as_deref(), max_lines) else {
+    let Some(path) = now::capture(global, sid, cwd, project.as_deref(), MAX_LINES) else {
         return CliAnswer::refuse(1, CAPTURE_FAILED.into());
     };
     CliAnswer::out(0, vec![format!("fleet now: snapshot -> {}", path.display())])

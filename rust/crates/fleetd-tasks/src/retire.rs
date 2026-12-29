@@ -744,6 +744,18 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
 /// `work.regenerable_suffixes`); anything else is a keepsake no branch holds. -> the job outputs among them, by
 /// [`crate::trash_release::outputs_in`].
 fn keepsakes(cx: &Cx, path: &Path) -> Result<BTreeMap<String, String>, Keep> {
+    let ignored = ignored_caches(cx, path)?;
+    // A fetched job output is ignored as a cache is, and this room's copy may be the only one.
+    crate::trash_release::outputs_in(cx.st, cx.state, path, path, &ignored).map_err(|why| Keep::Refused("ignored-keepsake", why))
+}
+
+pub(crate) fn shelve_outputs(cx: &Cx, root: &Path, path: &Path, head: &str) -> Result<Option<String>, Keep> {
+    let ignored = ignored_caches(cx, path)?;
+    crate::trash_release::shelve_room(cx.st, cx.state, root, path, head, &ignored).map_err(|why| Keep::Refused("ignored-keepsake", why))
+}
+
+/// git's names of the room's ignored files, NUL by NUL; refused where one is no regenerable cache.
+fn ignored_caches(cx: &Cx, path: &Path) -> Result<String, Keep> {
     let caps = &cx.st.retire;
     let ignored = cx.text(path, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
     let rows = nul_records(&ignored, "ignored inventory")?;
@@ -761,8 +773,7 @@ fn keepsakes(cx: &Cx, path: &Path) -> Result<BTreeMap<String, String>, Keep> {
             return Err(Keep::Refused("ignored-keepsake", format!("ignored files are not in git; keepsake retained: {name}")));
         }
     }
-    // A fetched job output is ignored as a cache is, and this room's copy may be the only one.
-    crate::trash_release::outputs_in(cx.st, cx.state, path, path, &ignored).map_err(|why| Keep::Refused("ignored-keepsake", why))
+    Ok(ignored)
 }
 
 /// A room's private roots, the commits only its FETCH_HEAD names, and the raw HEAD reflog and ORIG_HEAD they were read from.
@@ -943,7 +954,6 @@ const PARSED_INDEX_CACHE_CAP: usize = 16;
 struct CachedParsedIndex {
     parsed: ParsedIndex,
     digest: String,
-    approx_bytes: usize,
 }
 
 /// The last field is when it was last asked for.
@@ -953,25 +963,7 @@ static PARSED_INDEX_CACHE: OnceLock<Mutex<Vec<ParsedIndexCacheEntry>>> = OnceLoc
 
 fn parsed_index_cache() -> &'static Mutex<Vec<ParsedIndexCacheEntry>> {
     PARSED_INDEX_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.retire.parsed_index",
-                "retire.rs:PARSED_INDEX_CACHE",
-                "PARSED_INDEX_CACHE_CAP",
-            )
-            .bound(PARSED_INDEX_CACHE_CAP);
-            let Some(held) = PARSED_INDEX_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            if let Ok(mut held) = held.try_lock() {
-                held.retain(|e| e.5.elapsed() < fleetd_infra::filecache::IDLE);
-            }
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.iter().map(|(p, _, _, _, entry, _)| (p.as_os_str().len() + entry.approx_bytes + 96) as u64).sum();
-                r.entries(c.len()).bytes(bytes)
-            })])
-        });
+        fleetd_infra::heap::sweep_static(parsed_index_cache, |held| held.retain(|e| e.5.elapsed() < fleetd_infra::filecache::IDLE));
         Mutex::new(Vec::new())
     })
 }
@@ -1002,11 +994,7 @@ fn load_parsed_index_cached(
         return Ok(None);
     };
     let digest = sha256_hex(&raw);
-    let approx_bytes = parsed.names.iter().map(|s| s.capacity() + 24).sum::<usize>()
-        + parsed.skipped.iter().map(|s| s.capacity() + 24).sum::<usize>()
-        + digest.capacity()
-        + std::mem::size_of::<CachedParsedIndex>();
-    let built = Arc::new(CachedParsedIndex { parsed, digest, approx_bytes });
+    let built = Arc::new(CachedParsedIndex { parsed, digest });
     if let Some((stamp, true)) = pre {
         if fleetd_infra::filecache::settled_file(index_path) == Some((stamp, true)) {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1598,8 +1586,12 @@ pub fn retire(
 
 /// The processes in `path`: those whose cwd sits in it, and those holding a file in it open (one /proc pass, the board's census).
 pub fn occupants(path: &Path) -> Result<Option<String>, Keep> {
+    occupants_by(None, path)
+}
+
+pub fn occupants_by(caller: Option<u32>, path: &Path) -> Result<Option<String>, Keep> {
     let key = path.to_string_lossy().into_owned();
-    let census = crate::board::occupants(&[key.as_str()]);
+    let census = crate::board::occupants_by(caller, &[key.as_str()]);
     if !census.read {
         return unknown("occupancy UNKNOWN (process census unreadable)");
     }
@@ -1963,13 +1955,6 @@ mod hardening_w2_tests {
         assert!(
             homes_delta < 64 * 1024,
             "5 warm recorded_homes calls over 160 KiB of seat records read {homes_delta} B (expected < 64 KiB)"
-        );
-
-        // 3. Heap census registration for parsed index cache.
-        let registered = fleetd_infra::heap::registered();
-        assert!(
-            registered.iter().any(|r| r.owner == "tasks.retire.parsed_index"),
-            "tasks.retire.parsed_index must be registered in heap census"
         );
 
         // 4. Invalidation: mutating index changes digest; editing seat record updates homes.

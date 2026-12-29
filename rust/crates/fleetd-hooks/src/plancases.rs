@@ -11,7 +11,6 @@
 //! call is judged by (`ProductionRuleHost::judged_seat`: a Claude seat's hook is unsigned), never a path the brief can omit; runs as a
 //! native `PreToolUse` refusal in `chains.rs`, so live `classbrief.mode=fields` never downgrades it to a note.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use fleetd_chat::meld::cases::{check_not_superseded, owner_list, OpenCaseEntry};
@@ -56,7 +55,9 @@ fn brief_text(payload: &Object) -> String {
     format!("{desc}\n{prompt}")
 }
 
-fn is_build_brief(payload: &Object, settings: &BTreeMap<String, Value>) -> bool {
+const AGENT_TYPES: [&str; 2] = ["builder", "fixer"];
+
+fn is_build_brief(payload: &Object) -> bool {
     let kind = payload
         .get("tool_input")
         .and_then(Value::as_object)
@@ -64,14 +65,7 @@ fn is_build_brief(payload: &Object, settings: &BTreeMap<String, Value>) -> bool 
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if kind.is_empty() {
-        return true;
-    }
-    let configured_build = settings
-        .get("classbrief.agent_types")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(|k| k.eq_ignore_ascii_case(kind)));
-    if configured_build {
+    if kind.is_empty() || AGENT_TYPES.iter().any(|k| k.eq_ignore_ascii_case(kind)) {
         return true;
     }
     !READ_ONLY_KINDS.iter().any(|ro| ro.eq_ignore_ascii_case(kind))
@@ -129,10 +123,9 @@ fn unblock_hint(room: Option<&str>, cases_path: &str) -> String {
 pub(crate) fn refusal(
     payload: &Object,
     bindings: &Result<Vec<PlanAssignment>, String>,
-    settings: &BTreeMap<String, Value>,
 ) -> Option<String> {
     let tool = payload.get("tool_name").and_then(Value::as_str)?;
-    if !is_spawn_tool(tool) || !is_build_brief(payload, settings) {
+    if !is_spawn_tool(tool) || !is_build_brief(payload) {
         return None;
     }
     let bindings = match bindings {

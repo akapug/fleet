@@ -12,6 +12,7 @@ func TestJobWaitFailedEndsWithFailingLinesNotTheRecord(t *testing.T) {
 		"failures:\n" +
 		"---- a_runner_that_ends_fails_the_call_with_its_words stdout ----\n" +
 		"thread 'a_runner_that_ends_fails_the_call_with_its_words' (2748) panicked at src/provider/tests/hang_test.rs:149:27:\n" +
+		"\nfailures:\n    crate_mod::the_red_one\n\n" +
 		"test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
 		switch op {
@@ -36,6 +37,7 @@ func TestJobWaitFailedEndsWithFailingLinesNotTheRecord(t *testing.T) {
 	for _, want := range []string{
 		"ended: FAILED",
 		"a_runner_that_ends_fails_the_call_with_its_words ... FAILED",
+		"crate_mod::the_red_one",
 		"test result: FAILED. 2 passed; 1 failed",
 		"fab job log " + asked + " > FILE",
 	} {

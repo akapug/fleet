@@ -1,6 +1,6 @@
-//! Rides `vendorread::Pass` on a slow clock (`golimits.poll_s`, default 6 h): writes
-//! `<state>/.state/opencode-go-limits.json` at most once per `golimits.poll_s`, records model
-//! arrivals/departures and limit drops/rises, and reads a record older than `2 * golimits.poll_s`
+//! Rides `vendorread::Pass` on a slow clock ([`DEFAULT_POLL_S`], 6 h): writes
+//! `<state>/.state/opencode-go-limits.json` at most once per [`DEFAULT_POLL_S`], records model
+//! arrivals/departures and limit drops/rises, and reads a record older than `2 * DEFAULT_POLL_S`
 //! as UNKNOWN naming its age rather than a stale number.
 
 use crate::settings::Settings;
@@ -19,12 +19,9 @@ pub fn record_path(root: &Path) -> PathBuf {
     root.join(".state").join(RECORD_NAME)
 }
 
-/// Configured `golimits.poll_s` in seconds (default 21600, bounds 300..=604800).
-pub fn poll_s(s: &Settings) -> f64 {
-    s.number("golimits.poll_s")
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_POLL_S)
-        .clamp(300.0, 604_800.0)
+/// Slow-clock OpenCode Go limits poll cadence in seconds (6 h).
+pub fn poll_s(_s: &Settings) -> f64 {
+    DEFAULT_POLL_S
 }
 
 fn num_val(v: Option<&Value>) -> Value {
@@ -133,7 +130,7 @@ pub fn changes(before: Option<&Value>, after: &Value) -> Vec<Value> {
     out
 }
 
-/// Read the held record at `now`. A record older than `2 * golimits.poll_s` returns `(Some(rec), Some(why))`
+/// Read the held record at `now`. A record older than `2 * DEFAULT_POLL_S` returns `(Some(rec), Some(why))`
 /// naming its age and the twice-poll bound so readers show UNKNOWN rather than a stale number.
 pub fn read(root: &Path, s: &Settings, now: f64) -> (Option<Value>, Option<String>) {
     let path = record_path(root);
@@ -166,7 +163,7 @@ pub fn read(root: &Path, s: &Settings, now: f64) -> (Option<Value>, Option<Strin
         return (
             Some(rec),
             Some(format!(
-                "the last opencode-go limits read is {:.0}s old (twice golimits.poll_s {:.0}s)",
+                "the last opencode-go limits read is {:.0}s old (twice the poll interval {:.0}s)",
                 age, limit
             )),
         );
@@ -185,7 +182,7 @@ pub fn monthly_limits(rec: Option<&Value>, plan: &str) -> std::collections::BTre
         .collect()
 }
 
-/// Slow-clock tick: skips fetching while the held record's age is under `golimits.poll_s`.
+/// Slow-clock tick: skips fetching while the held record's age is under [`DEFAULT_POLL_S`].
 /// A fetch failure preserves the held record untouched and returns the reason.
 pub fn tick(
     root: &Path,
@@ -296,15 +293,10 @@ mod tests {
         p
     }
 
-    fn settings_with_poll(root: &Path, poll: i64) -> Settings {
-        std::fs::write(root.join("settings.json"), json!({"golimits.poll_s": poll}).to_string()).unwrap();
-        Settings::load(root).unwrap()
-    }
-
     #[test]
     fn golimits_poll_s_controls_slow_clock_and_stale_threshold() {
         let root = tmp_root("poll");
-        let s = settings_with_poll(&root, 600);
+        let s = Settings::empty();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&calls);
         let opener = move |req: &Request<'_>| -> Result<(u16, Vec<u8>), String> {
@@ -324,25 +316,25 @@ mod tests {
         assert!(why.is_none() && rec.is_some() && ch.len() == 1 && ch[0]["kind"] == "arrived", "ch={ch:?} why={why:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // 2. Within golimits.poll_s (600s), a second tick skips fetching.
-        let (_, _, why2) = tick(&root, &s, t0 + 300.0, &opener);
+        // 2. Within DEFAULT_POLL_S (21600s), a second tick skips fetching.
+        let (_, _, why2) = tick(&root, &s, t0 + 10_000.0, &opener);
         assert!(why2.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "must not re-fetch inside golimits.poll_s");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "must not re-fetch inside DEFAULT_POLL_S");
 
-        // 3. Past golimits.poll_s (600s), tick fetches again and detects the dropped limit.
-        let (_, ch3, why3) = tick(&root, &s, t0 + 601.0, &opener);
+        // 3. Past DEFAULT_POLL_S (21600s), tick fetches again and detects the dropped limit.
+        let (_, ch3, why3) = tick(&root, &s, t0 + 21_601.0, &opener);
         assert!(why3.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "must re-fetch once golimits.poll_s elapsed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "must re-fetch once DEFAULT_POLL_S elapsed");
         assert_eq!(ch3.len(), 1);
         assert_eq!(ch3[0]["kind"], "dropped");
 
-        // 4. Read inside 2 * poll_s (1200s) is fresh; past 2 * poll_s reads UNKNOWN naming age.
-        let (fresh, fresh_why) = read(&root, &s, t0 + 601.0 + 1199.0);
+        // 4. Read inside 2 * DEFAULT_POLL_S (43200s) is fresh; past 2 * DEFAULT_POLL_S reads UNKNOWN naming age.
+        let (fresh, fresh_why) = read(&root, &s, t0 + 21_601.0 + 43_199.0);
         assert!(fresh.is_some() && fresh_why.is_none());
-        let (stale, stale_why) = read(&root, &s, t0 + 601.0 + 1201.0);
+        let (stale, stale_why) = read(&root, &s, t0 + 21_601.0 + 43_201.0);
         assert!(stale.is_some());
-        let w = stale_why.expect("record past 2 * golimits.poll_s must read UNKNOWN");
-        assert!(w.contains("twice golimits.poll_s 1200s"), "{w}");
+        let w = stale_why.expect("record past 2 * DEFAULT_POLL_S must read UNKNOWN");
+        assert!(w.contains("twice the poll interval 43200s"), "{w}");
         let rendered = lines(stale.as_ref(), Some(&w));
         assert!(rendered.iter().any(|l| l.contains("UNKNOWN")), "{rendered:?}");
 

@@ -103,7 +103,7 @@ impl ProductionRuleHost {
             let spawns = call.payload().get("tool_name").and_then(Value::as_str).is_some_and(crate::plancases::is_spawn_tool);
             if let Some(seat) = spawns.then(|| self.judged_seat(call)).flatten() {
                 let bindings = self.resolve_plan_bindings(&seat, call.payload().get("cwd").and_then(Value::as_str));
-                if let Some(refusal) = crate::plancases::refusal(call.payload(), &bindings, &self.config.settings).and_then(|r| stands(PLAN_CASES, r)) {
+                if let Some(refusal) = crate::plancases::refusal(call.payload(), &bindings).and_then(|r| stands(PLAN_CASES, r)) {
                     return Ok(Ok(self.refused_call(call, call_id, PLAN_CASES, Verdict::Refuse { reason: refusal }, Vec::new(), turned.into_inner())));
                 }
             }
@@ -277,9 +277,6 @@ impl ProductionRuleHost {
                 return Err(err);
             }
         };
-        if let Some(rec) = call.stop_reads() {
-            stop_outcome_reads(rec, &answers);
-        }
         let mut owner_passes = owner_pass.passes;
         let mut answers = answers;
         if event == Event::UserPromptSubmit {
@@ -433,7 +430,7 @@ impl ProductionRuleHost {
         let mut stop_halt: Option<String> = None;
         match event {
             Event::UserPromptSubmit => {
-                crate::editcheck::sweep(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), false);
+                crate::editcheck::sweep_with(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), false, self.config.edit_check);
                 let prompt = call.payload().get("prompt").and_then(Value::as_str).unwrap_or("");
                 let bg_held = crate::settle::prompt::bg_result(prompt)
                     && matches!(judgment.verdict, Verdict::Allow { .. })
@@ -600,6 +597,11 @@ impl ProductionRuleHost {
                     if let Some(whole) = self.monitor_truncated_owner_wake(call, prompt, rendered_seat.as_deref()) {
                         judgment.notes.insert(0, whole);
                     }
+                    // Ahead of every lane and past every budget: his words come first.
+                    if let Some((words, moves)) = rendered.his.take() {
+                        judgment.notes.insert(0, words);
+                        after.extend(ValidatedEffect::from_value(&json!({"op": "chat_delivery_spend", "args": {"moves": moves}})));
+                    }
                     {
                         let idle_seat = rendered_seat.clone().or_else(|| self.call_seat(call));
                         let idle_chat = self.call_chat_dir(environ);
@@ -614,6 +616,7 @@ impl ProductionRuleHost {
                             idle_seat.as_deref(),
                             prompt,
                             idle_now,
+                            self.config.idle_answers_max.unwrap_or(crate::idle_answers::DEFAULT_MAX),
                         ) {
                             judgment.notes.push(line);
                         }
@@ -804,7 +807,7 @@ impl ProductionRuleHost {
                     crate::editcheck::note_tool_start(&self.config.global_dir, &self.live_settings(), call.payload());
                 }
                 if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) {
-                    crate::editcheck::observe(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload());
+                    crate::editcheck::observe_with(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), self.config.edit_check);
                 }
                 if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) && call.adapter() == Some("devin") {
                     self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
@@ -817,7 +820,7 @@ impl ProductionRuleHost {
                 }
             }
             Event::Stop => {
-                crate::editcheck::sweep(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), true);
+                crate::editcheck::sweep_with(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload(), true, self.config.edit_check);
                 let seat = self.call_seat(call);
                 let now = UtcTimestamp::now().map_or(0, |t| t.unix_parts().0);
                 let settings = self.live_settings();
@@ -843,6 +846,7 @@ impl ProductionRuleHost {
                     seat.as_deref(),
                     now as f64,
                     allowed && away_refuse.is_none(),
+                    self.config.idle_answers_max.unwrap_or(crate::idle_answers::DEFAULT_MAX),
                 );
                 if allowed {
                     let stop_refuse = away_refuse.or_else(|| match idle_action {
@@ -874,10 +878,9 @@ impl ProductionRuleHost {
                 if !headless {
                     let mut rules_judgment = Judgment { verdict: Verdict::Allow { updated_input: None }, notes: Vec::new() };
                     let pinned = self.enrich_subagent_start(call, &mut rules_judgment)?;
-                    let settings = self.live_settings();
                     let harness = call.adapter().unwrap_or(crate::answer_limit::CLAUDE);
                     let used_utf16 = |notes: &[String]| -> usize { notes.iter().map(|n| n.encode_utf16().count() + 2).sum() };
-                    let lead_room = crate::answer_limit::limit(&settings, harness)
+                    let lead_room = crate::answer_limit::limit(self.config.answer_max_chars, harness)
                         .map(|lim| lim.saturating_sub(used_utf16(&judgment.notes) + used_utf16(&rules_judgment.notes) + 512));
                     staged_notes.extend(rules_judgment.notes);
                     let told = crate::history::told_again(call.payload(), self.carry_chars(call, crate::history::LEAD_CHARS), self.carry_chars(call, crate::history::BRIEF_CHARS));

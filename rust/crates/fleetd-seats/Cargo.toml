@@ -3,7 +3,7 @@ name = "fleetd-seats"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Duty 2 (current, MAP.md): seats, identity, sessions/fold. One crate, one owner."
+description = "Duty 2 (fleet, MAP.md): seats, identity, sessions/fold. One crate, one owner."
 autotests = false
 
 [dependencies]

@@ -16,15 +16,18 @@ const LABEL_CHARS: usize = 120;
 #[derive(Default)]
 pub(crate) struct LiveNode {
     samples: usize,
+    /// The claim of the jobs sampled: what `busy` is the use of.
+    sampled_claimed: u64,
     busy: f64,
     young_jobs: usize,
     young_claimed: u64,
 }
 
 impl LiveNode {
-    pub(crate) fn observe(&mut self, cores: f64) {
+    pub(crate) fn observe(&mut self, claimed_cores: u64, cores: f64) {
         if cores.is_finite() && cores >= 0.0 {
             self.samples += 1;
+            self.sampled_claimed = self.sampled_claimed.saturating_add(claimed_cores);
             self.busy += cores;
         }
     }
@@ -98,20 +101,14 @@ impl LiveMeter {
         });
         self.alarm |= red;
         let state = if used.is_some() { "LIVE" } else { "UNKNOWN" };
-        let (young_jobs, young_claimed, mature_jobs, mature_claimed, mature_used) =
-            if live.young_jobs <= jobs && live.young_claimed <= held {
-                let m_jobs = jobs - live.young_jobs;
-                let m_claimed = held - live.young_claimed;
-                let m_used = (m_jobs > 0 && live.samples == m_jobs && live.busy.is_finite()).then_some(live.busy);
-                (live.young_jobs, live.young_claimed, m_jobs, m_claimed, m_used)
-            } else {
-                (0, 0, jobs, held, None)
-            };
+        // The mature half is the jobs that have a reading; one without (a docker launch, a gap) is in neither half, so its
+        // claim is the node's claim less both, and it blinds no other job.
+        let mature_used = (live.samples > 0 && live.busy.is_finite()).then_some(live.busy);
         self.nodes.push(json!({
             "node": host, "executor": executor, "jobs": jobs, "state": state,
             "claimed": {"cores": held}, "used": {"cores": used}, "busy_samples": live.samples,
-            "mature_jobs": mature_jobs, "mature_claimed_cores": mature_claimed, "mature_used_cores": mature_used,
-            "young_jobs": young_jobs, "young_claimed_cores": young_claimed,
+            "mature_jobs": live.samples, "mature_claimed_cores": live.sampled_claimed, "mature_used_cores": mature_used,
+            "young_jobs": live.young_jobs, "young_claimed_cores": live.young_claimed,
         }));
         self.lines.push(match used {
             Some(busy) => {
@@ -373,12 +370,12 @@ mod tests {
             meter.node("n1", NODE_EXECUTOR, 2, 8, live);
             meter.finish("all", 0)
         };
-        live.observe(1.0);
+        live.observe(4, 1.0);
         let partial = read(&live, &json!(2));
         assert_eq!(partial["state"], "UNKNOWN");
         assert_eq!(partial["nodes"][0]["busy_samples"], 1);
         assert_eq!(partial.pointer("/nodes/0/used/cores"), Some(&Value::Null));
-        live.observe(0.0); // Measured zero counts; an absent sample above did not.
+        live.observe(4, 0.0); // Measured zero counts; an absent sample above did not.
         let full = read(&live, &json!(2));
         assert_eq!(full["nodes"][0]["used"]["cores"], 1.0);
         assert_eq!(full["live_core_alarm"], true);
@@ -395,7 +392,7 @@ mod tests {
         for (last, expected) in [(0.2, "UNKNOWN"), (0.19, "RED"), (0.21, "UNKNOWN")] {
             for observations in [[0.7, 0.6, last], [0.7, last, 0.6], [last, 0.6, 0.7]] {
                 let mut live = LiveNode::default();
-                for cores in observations { live.observe(cores); }
+                for cores in observations { live.observe(1, cores); }
                 let mut meter = LiveMeter::new(|_| None);
                 meter.node("n1", NODE_EXECUTOR, observations.len(), 3, &live);
                 let report = meter.finish("all", 0);
@@ -418,15 +415,15 @@ mod tests {
     }
 
     #[test]
-    fn live_meter_emits_mature_node_usage_only_without_non_young_faults_and_classifies_queue() {
+    fn live_meter_emits_mature_node_usage_of_the_jobs_it_read_and_classifies_queue() {
         // Mixed mature (2 metered) + young (1 warming) => mature_used_cores populated, state stays UNKNOWN.
         let mut live_ok = LiveNode::default();
-        live_ok.observe(6.0);
-        live_ok.observe(4.0);
+        live_ok.observe(8, 6.0);
+        live_ok.observe(8, 4.0);
         live_ok.observe_young(8);
-        // Mixed mature (2 expected, only 1 metered => 1 non-young fault) + young (1) => mature_used_cores MUST be null.
+        // One of two mature jobs has no reading: the other is still read, on its own claim.
         let mut live_fault = LiveNode::default();
-        live_fault.observe(6.0);
+        live_fault.observe(8, 6.0);
         live_fault.observe_young(8);
 
         let mut meter = LiveMeter::new(|_| None);
@@ -448,9 +445,10 @@ mod tests {
         assert_eq!(n_ok["young_claimed_cores"], 8);
 
         let n_fault = &doc["nodes"][1];
-        assert_eq!(n_fault["mature_jobs"], 2);
+        assert_eq!(n_fault["mature_jobs"], 1);
         assert_eq!(n_fault["busy_samples"], 1);
-        assert_eq!(n_fault["mature_used_cores"], Value::Null);
+        assert_eq!(n_fault["mature_claimed_cores"], 8);
+        assert_eq!(n_fault["mature_used_cores"], 6.0);
 
         let q = &doc["queue"];
         assert_eq!(q["count"], 21);

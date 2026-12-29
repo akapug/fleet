@@ -32,7 +32,7 @@ use crate::address;
 use crate::deafwake::SENDER;
 use crate::names::{canonical, recipient_matches};
 use crate::owedindex::{self, Query};
-use crate::pending::{epoch, recipients, roster_keys, Fault, Owe, ASK_CLOSE};
+use crate::pending::{epoch, recipients, seat_keys, Fault, Owe, ASK_CLOSE};
 use crate::render::truthy;
 use crate::roster;
 use crate::settings::Settings;
@@ -702,8 +702,7 @@ fn compute_clocks(
                             let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
                             crate::deliverable::hold_row(settings, &owe.row, &owe.room, &names)
                                 || (crate::look::restarting(store, &shown)
-                                    && !crate::needs_act::owner_message(&owe.row, settings)
-                                    && !crate::look::direct_order(store, settings, &shown, &owe.row, now))
+                                    && !crate::look::passes_restart(store, settings, &shown, &owe.row, now))
                         };
                         if !hold {
                             let room_slug = room.get_or_insert_with(|| slug(&owe.room));
@@ -829,10 +828,7 @@ fn compute_clocks_swept(
                 if !eligible {
                     continue;
                 }
-                if crate::look::restarting(store, &shown)
-                    && !crate::needs_act::owner_message(&row, settings)
-                    && !crate::look::direct_order(store, settings, &shown, &row, now)
-                {
+                if crate::look::restarting(store, &shown) && !crate::look::passes_restart(store, settings, &shown, &row, now) {
                     continue;
                 }
                 if reached_row(store, (&owe.room, owe.dev, owe.ino, owe.end), &row, &shown, &mut caches) {
@@ -954,7 +950,7 @@ fn read_with_roster(
     seams: Option<&dyn crate::deafwake::Seams>,
 ) -> (Clocks, std::sync::Arc<Map<String, Value>>) {
     let (rows, _) = roster::roster_checked_shared(store);
-    let keys = roster_keys(&rows);
+    let keys = seat_keys(store, &rows);
     let mut faults: Vec<Fault> = Vec::new();
     if sender.is_none() {
         if let Some(latch) = latched {
@@ -1092,7 +1088,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             done.baseline += 1;
             continue;
         }
-        let held_s = settings.int("chat.pair_fyi_wake_window_s") as f64;
+        let held_s = crate::doorbell::PAIR_FYI_WAKE_WINDOW_S;
         if item["age_s"].as_f64().is_some_and(|age| age < held_s) && parked(seat) && !owners.iter().any(|o| o.eq_ignore_ascii_case(from))
             && crate::doorbell::load(store, seat).is_ok_and(|st| st.unrung.iter().any(|e| truthy(e.get("fyi")) && e.get("id").and_then(Value::as_str) == Some(id)))
         {
@@ -1484,7 +1480,7 @@ mod tests {
 
     fn reference_read_full(store: &ChatStore, settings: &Settings, sender: &str, now: f64) -> Clocks {
         let (rows, _) = roster::roster_checked_shared(store);
-        let keys = roster_keys(&rows);
+        let keys = seat_keys(store, &rows);
         let names: BTreeSet<String> = keys.keys().cloned().collect();
         let mut faults = Vec::new();
         let owes = owedindex::query_batch(store, &[Query::To { names, only_from_fold: None }], &mut faults)
@@ -1786,7 +1782,7 @@ mod tests {
 
     fn reference_sweep_full(store: &ChatStore, settings: &Settings, latch: &Map<String, Value>, now: f64) -> Clocks {
         let (rows, _) = roster::roster_checked_shared(store);
-        let keys = roster_keys(&rows);
+        let keys = seat_keys(store, &rows);
         let names: BTreeSet<String> = keys.keys().cloned().collect();
         let mut faults = Vec::new();
         let owes = owedindex::query_batch(store, &[Query::To { names, only_from_fold: None }], &mut faults)

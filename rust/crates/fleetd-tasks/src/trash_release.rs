@@ -515,22 +515,6 @@ static SAME_BYTES_CACHE: OnceLock<Mutex<Vec<SameBytesEntry>>> = OnceLock::new();
 
 fn same_bytes_cache() -> &'static Mutex<Vec<SameBytesEntry>> {
     SAME_BYTES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.trash_release.same_bytes",
-                "trash_release.rs:SAME_BYTES_CACHE",
-                "SAME_BYTES_CACHE_CAP",
-            )
-            .bound(SAME_BYTES_CACHE_CAP);
-            let Some(held) = SAME_BYTES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes = (c.len() * std::mem::size_of::<SameBytesEntry>()) as u64;
-                r.entries(c.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -702,32 +686,62 @@ fn move_output(from: &Path, to: &Path) -> std::io::Result<()> {
 /// rename on the same filesystem, with [`OUTPUTS_RECORD`] beside them, written first: each one's path, job, size and sha256.
 /// One that does not read back with that sha256 goes back and the room keeps. A room with one that lies in no job's folder, is
 /// no plain file or has a name that does not read keeps them all. -> what was done, or (`live` false) what would be.
-// writes: fleet's own
 fn shelve(p: &Proof, loose: &[PathBuf], live: bool) -> Result<String, String> {
     let entry = Path::new(&p.entry);
-    let worktree = entry.join("worktree");
+    let shelf = entry.parent().ok_or("the entry lies in no trash")?.join(SHELF);
+    let at = Shelving { entry: &p.entry, worktree: entry.join("worktree"), room: &p.room, repo: &p.repo, head: &p.head, shelf, at_s: (p.read_at_ns / 1_000_000_000) as i64, ino: p.ids[0].1 };
+    shelve_at(&at, loose, live)
+}
+
+/// [`shelve`] of a room that is removed without the trash (`retire::shelve_outputs`), onto the shelf of the trash it would
+/// have gone to. -> None where the store holds every output it has.
+pub(crate) fn shelve_room(settings: &Settings, global: &Path, root: &Path, path: &Path, head: &str, ignored: &str) -> Result<Option<String>, String> {
+    let (_, loose) = outputs_split(settings, global, path, path, ignored)?;
+    if loose.is_empty() {
+        return Ok(None);
+    }
+    let (room, repo) = (path.display().to_string(), root.display().to_string());
+    let at = Shelving { entry: &room, worktree: path.to_path_buf(), room: &room, repo: &repo, head, shelf: crate::workgc::shelf_of(path, settings)?,
+        at_s: crate::clock::now() as i64, ino: std::fs::metadata(path).map_err(|e| format!("the room does not read ({e})"))?.ino() };
+    shelve_at(&at, &loose, true).map(Some)
+}
+
+/// The checkout whose outputs are shelved, and where to.
+struct Shelving<'a> {
+    entry: &'a str,
+    worktree: PathBuf,
+    room: &'a str,
+    repo: &'a str,
+    head: &'a str,
+    shelf: PathBuf,
+    at_s: i64,
+    ino: u64,
+}
+
+// writes: fleet's own
+fn shelve_at(p: &Shelving, loose: &[PathBuf], live: bool) -> Result<String, String> {
+    let (worktree, shelf) = (&p.worktree, &p.shelf);
     let (mut files, mut total) = (Vec::new(), 0u64);
     for shown in loose {
         let from = worktree.join(shown);
         let md = std::fs::symlink_metadata(&from).ok().filter(|md| md.is_file());
         let (Some(md), Some(job), Some(path)) = (md, job_of(shown), shown.to_str()) else {
-            return Err(not_held(&worktree, shown));
+            return Err(not_held(worktree, shown));
         };
         let sha256 = if live { digest(&from).map_err(|e| format!("a job output only it holds does not read: {path} ({e})"))? } else { String::new() };
         total += md.len();
         files.push(json!({"path": path, "job": job, "bytes": md.len(), "sha256": sha256}));
     }
-    let shelf = entry.parent().ok_or("the entry lies in no trash")?.join(SHELF);
     let said = format!("; {} job output(s) only it held ({total} bytes) {}", files.len(), if live { "kept in " } else { "would be kept in " });
     if !live {
         return Ok(said + &shelf.to_string_lossy());
     }
-    let now = fleetd_infra::time::UtcTimestamp::from_unix_parts((p.read_at_ns / 1_000_000_000) as i64, 0).ok_or("the clock does not read")?;
+    let now = fleetd_infra::time::UtcTimestamp::from_unix_parts(p.at_s, 0).ok_or("the clock does not read")?;
     // The checkout's inode tells apart two rooms of one second; a folder that is there already is an error, never written into.
-    let unit = shelf.join(format!("{}-{}", now.format_utc_seconds().replace(['-', ':'], ""), p.ids[0].1));
+    let unit = shelf.join(format!("{}-{}", now.format_utc_seconds().replace(['-', ':'], ""), p.ino));
     let failed = |what: &str, e: String| format!("the job outputs only it holds stay in it: {what} ({e})");
-    std::fs::create_dir_all(&shelf).map_err(|e| failed("no folder for them", e.to_string()))?;
-    plain_dir(&shelf)?;
+    std::fs::create_dir_all(shelf).map_err(|e| failed("no folder for them", e.to_string()))?;
+    plain_dir(shelf)?;
     std::fs::create_dir(&unit).map_err(|e| failed("no folder for them", e.to_string()))?;
     let record = |rows: &[Value]| {
         let data = json!({"entry": p.entry, "room": p.room, "repo": p.repo, "head": p.head, "files": rows}).to_string();
@@ -1184,13 +1198,6 @@ mod tests {
         assert!(
             warm_delta < 64 * 1024,
             "warm settled same_bytes over 4 MiB pair read {warm_delta} B (expected < 64 KiB)"
-        );
-
-        // 3. Heap census registration.
-        let registered = fleetd_infra::heap::registered();
-        assert!(
-            registered.iter().any(|r| r.owner == "tasks.trash_release.same_bytes"),
-            "tasks.trash_release.same_bytes must be registered in heap census"
         );
 
         // 4. Fail-closed on 1-byte mutation (same length) and symlink swap.

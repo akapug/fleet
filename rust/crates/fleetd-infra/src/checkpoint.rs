@@ -76,6 +76,16 @@ pub fn save(path: &Path, stamp: &str, cursors: &[Cursor], payload: &[u8]) -> Res
 }
 
 pub fn load(path: &Path) -> Result<Checkpoint, String> {
+    load_of(path, None)
+}
+
+/// [`load`] of a checkpoint that `stamp` wrote. One of another stamp is refused by its header, its payload unread: a
+/// checkpoint that cannot be used costs a page, not its size.
+pub fn load_stamped(path: &Path, stamp: &str) -> Result<Checkpoint, String> {
+    load_of(path, Some(stamp))
+}
+
+fn load_of(path: &Path, stamp: Option<&str>) -> Result<Checkpoint, String> {
     let file = match open_no_follow(path, OpenOptions::new().read(true), true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("no checkpoint".into()),
@@ -100,6 +110,9 @@ pub fn load(path: &Path) -> Result<Checkpoint, String> {
     let obj = header.as_object().ok_or("the checkpoint is another format")?;
     if obj.get("format").and_then(Value::as_u64) != Some(FORMAT) {
         return Err("the checkpoint is another format".into());
+    }
+    if stamp.is_some_and(|want| obj.get("stamp").and_then(Value::as_str) != Some(want)) {
+        return Err("the checkpoint is of another stamp".into());
     }
     let size = obj.get("payload_bytes").and_then(Value::as_u64).ok_or("the checkpoint names no payload size")?;
     let want = obj.get("payload_sha256").and_then(Value::as_str).ok_or("the checkpoint names no payload sha256")?;

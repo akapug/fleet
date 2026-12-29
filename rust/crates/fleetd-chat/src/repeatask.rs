@@ -1,5 +1,5 @@
 //! WHAT COUNTS. A row is a candidate when its sender is a program — not a roster seat (rename aliases included), not an
-//! owner name (`needs_act::owner_names`), not a `chat.repeat_ask_skip` word (default `voice-front`, the owner-voice
+//! owner name (`needs_act::owner_names`), not a `REPEAT_ASK_SKIP` word (`voice-front`, the owner-voice
 //! relay phase 1 excluded) — and it names nobody: no ack/react/ambient mark, no `[ACT]`/`[ASK]` tag in its first 400
 //! characters, no `dm`/`rfrom`/`addressees` stamp or `@mention` resolving to a seat (`needs_act::mentions_any`), no
 //! bare seat name with word edges (`bare_names` — program rows name their seats without an `@`), and it
@@ -14,24 +14,24 @@
 //!
 //! THE STREAK. Per `(sender, kind, subject)`: the count of unanswered bad rows, their ids (16 kept), the first and
 //! latest id,
-//! the room last seen in, `asked`/`asked_at`. A row gap past `chat.repeat_ask_window_s` (7 d) starts a new episode.
-//! At `chat.repeat_ask_n` (2) unanswered rows the sweep checks the streak's ids against the answers seen so far
+//! the room last seen in, `asked`/`asked_at`. A row gap past `REPEAT_ASK_WINDOW_S` (7 d) starts a new episode.
+//! At `REPEAT_ASK_N` (2) unanswered rows the sweep checks the streak's ids against the answers seen so far
 //! (`pending::answer_of` ids, kept only while a live streak names them): an answered streak resets instead of asking;
 //! otherwise ONE keyed machine row `[ACT]` goes to the row's room, addressed to the one who keeps the program or a path the
 //! row names (fleetd-seats realms.rs), falling back to the lead of the room's project and then `seats.integrator_seat`
 //! (lead.rs's paging order). `asked` latches until
-//! a clear marker, an answer, or the window ends — and a clear/answer only re-arms it once `chat.repeat_ask_rearm_s`
+//! a clear marker, an answer, or the window ends — and a clear/answer only re-arms it once `REPEAT_ASK_REARM_S`
 //! (24 h) has passed since the ask, so one episode pages once.
 //!
-//! FRESHNESS. Two gates keep a backlog from paging seats: a row older than `chat.repeat_ask_window_s` when the pass
-//! reaches it never counts, and a streak whose newest row is older than `chat.repeat_ask_fresh_s` (6 h) keeps its
-//! count but does not ask — live rows fold seconds after they post, so only a replay or long-dealt-with news can
-//! trip it, and the next fresh row asks.
+//! FRESHNESS. Two gates keep a backlog from paging seats: a row older than `REPEAT_ASK_WINDOW_S` when the pass
+//! reaches it never counts, and a streak whose newest row is older than `REPEAT_ASK_FRESH_S` (6 h) keeps its count
+//! but does not ask — live rows fold seconds after they post, so only a replay or long-dealt-with news can trip it,
+//! and the next fresh row asks.
 //!
-//! COOLDOWN. `chat.repeat_ask_cooldown_s` (24 h) bounds one program's paging of one keeper: a streak that earns its
-//! ask inside the span of the program's last ask to that keeper latches `asked` without posting or recording, so a
-//! sweep program whose digest subjects keep churning cannot page the same seat all window. The suppressed episode
-//! re-arms on the same clear/answer/window rules as a posted one; 0 lifts the bound.
+//! COOLDOWN. A 24 h cooldown (`REPEAT_ASK_COOLDOWN_S`) bounds one program's paging of one keeper: a streak that
+//! earns its ask inside the span of the program's last ask to that keeper latches `asked` without posting or
+//! recording, so a sweep program whose digest subjects keep churning cannot page the same seat all window. The
+//! suppressed episode re-arms on the same clear/answer/window rules as a posted one; 0 lifts the bound.
 //!
 //! READS. Each pass stats every public room log and streams only bytes appended past the latch's `(dev, ino, off)`
 //! via `open_no_follow` (0 B read on unchanged rooms, O(appended) on grown rooms, never polluting `chat.rows.hold`);
@@ -445,7 +445,7 @@ struct State {
     fps: BTreeMap<(String, String, String), Fingerprint>,
     /// answer-target row id -> the answering row's ts (kept only while a live !asked streak names it).
     answered: BTreeMap<String, f64>,
-    /// (sender, owner) -> the `now` of the program's last ask to that keeper: the chat.repeat_ask_cooldown_s bound.
+    /// (sender, owner) -> the `now` of the program's last ask to that keeper: the 24 h cooldown bound.
     cool: BTreeMap<(String, String), f64>,
     /// Row ids already folded (rotation replay guard), oldest first.
     seen: VecDeque<String>,
@@ -814,20 +814,31 @@ fn read_room_delta(path: &Path, prior: Option<(u64, u64, u64)>) -> Option<RoomDe
     Some(RoomDelta { dev, ino, rows })
 }
 
+const REPEAT_ASK_N: usize = 2;
+const REPEAT_ASK_WINDOW_S: f64 = 604_800.0;
+const REPEAT_ASK_FRESH_S: f64 = 21_600.0;
+const REPEAT_ASK_REARM_S: f64 = 86_400.0;
+const REPEAT_ASK_SKIP: &[&str] = &["voice-front"];
+
 /// twice-answered streak earns. Baseline on the first pass (no latch): the logs are marked read through their current
 /// ends and nothing is counted, so a new front never floods the fleet with its backlog.
+const REPEAT_ASK_COOLDOWN_S: f64 = 86_400.0;
+
 pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64) -> Result<Swept, String> {
+    sweep_with_cooldown(store, settings, root, now, REPEAT_ASK_COOLDOWN_S)
+}
+
+fn sweep_with_cooldown(store: &ChatStore, settings: &Settings, root: &Path, now: f64, cooldown_s: f64) -> Result<Swept, String> {
     use fleetd_infra::settings_spec::repeat_ask as spec;
     let mut out = Swept::default();
     if !settings.spec_bool(&spec::ENABLED) {
         return Ok(out);
     }
-    let n_repeat = settings.spec_int(&spec::N).max(1) as usize;
-    let window_s = settings.spec_int(&spec::WINDOW_S).max(60) as f64;
-    let fresh_s = settings.spec_int(&spec::FRESH_S).max(0) as f64;
-    let rearm_s = settings.spec_int(&spec::REARM_S).max(0) as f64;
-    let cooldown_s = settings.spec_int(&spec::COOLDOWN_S).max(0) as f64;
-    let skip: HashSet<String> = settings.spec_words(&spec::SKIP).iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    let n_repeat = REPEAT_ASK_N;
+    let window_s = REPEAT_ASK_WINDOW_S;
+    let fresh_s = REPEAT_ASK_FRESH_S;
+    let rearm_s = REPEAT_ASK_REARM_S;
+    let skip: HashSet<String> = REPEAT_ASK_SKIP.iter().map(|s| (*s).to_owned()).collect();
 
     let path = latch_path(root);
     let Some(mut state) = load_latch(&path)? else {
@@ -1003,7 +1014,7 @@ fn fold_bad(
         }
         return false;
     }
-    // The ask is about NOW: a streak whose newest row is older than chat.repeat_ask_fresh_s is a backlog replay or
+    // The ask is about NOW: a streak whose newest row is older than REPEAT_ASK_FRESH_S is a backlog replay or
     // news that has had its chance, not live noise — the count keeps, but nothing pages (a fresh row later asks).
     // 0 lifts the gate. Live rows fold seconds after they post, so this never fires in normal operation.
     if fresh_s > 0.0 && now - ep > fresh_s {
@@ -1011,7 +1022,7 @@ fn fold_bad(
     }
     let from = row.get("from").and_then(Value::as_str).unwrap_or("").trim().to_owned();
     let (owner, why) = owner_for(store, settings, room, &from, row_text(row), now);
-    // One program pages one keeper once per chat.repeat_ask_cooldown_s: inside the span the streak still latches
+    // One program pages one keeper once per cooldown span: inside the span the streak still latches
     // asked — the keeper was already told, and a churn of distinct subjects cannot page it all window. The episode
     // re-arms on the same clear/answer/window rules as a posted one, so nothing bursts when the span ends.
     let cool_key = (sender.clone(), owner.clone().unwrap_or_default());
@@ -1262,16 +1273,16 @@ mod tests {
         assert!(acts(&store, "ops").is_empty());
     }
 
-    /// A clear marker resets the count; inside chat.repeat_ask_rearm_s the ask stays latched (one episode pages once),
+    /// A clear marker resets the count; inside REPEAT_ASK_REARM_S the ask stays latched (one episode pages once),
     /// past it the next repeat asks again.
     #[test]
     fn a_clear_rearms_the_ask_only_after_the_window() {
         let (scratch, store, _settings) = setup_store("rearm");
         // Rearm semantics in isolation: lift the per-keeper cooldown so only the rearm window decides.
-        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false, "chat.repeat_ask_cooldown_s": 0}));
+        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false}));
         let path = store.room_path("ops");
         std::fs::write(&path, line("n-0", "chat", T0, "room opens")).unwrap();
-        let pass = |now: f64| sweep(&store, &settings, &scratch.0, now).unwrap();
+        let pass = |now: f64| sweep_with_cooldown(&store, &settings, &scratch.0, now, 0.0).unwrap();
         pass(NOW);
 
         append(&path, &[bad("b-1", "2026-12-24T21:00:00Z"), bad("b-2", "2026-12-24T22:00:00Z")]);
@@ -1326,7 +1337,7 @@ mod tests {
         assert!(acts(&store, "ops").is_empty());
     }
 
-    /// A gap past chat.repeat_ask_window_s starts a new episode: last week's outage is not this week's. The pass
+    /// A gap past REPEAT_ASK_WINDOW_S starts a new episode: last week's outage is not this week's. The pass
     /// runs at a now near each row's own time — the age and fresh gates read the row's epoch against it.
     #[test]
     fn the_window_starts_a_new_episode() {
@@ -1353,18 +1364,18 @@ mod tests {
     fn kind_and_subject_keep_different_news_apart() {
         let (scratch, store, _settings) = setup_store("kinds");
         // This test is about subjects never merging, not the per-keeper rate bound: lift the cooldown so
-        // each subject's own ask is visible (chat.repeat_ask_cooldown_s's own test covers the bound).
-        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false, "chat.repeat_ask_cooldown_s": 0}));
+        // each subject's own ask is visible (the cooldown test below covers the bound).
+        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false}));
         let path = store.room_path("ops");
         std::fs::write(&path, line("n-0", "chat", T0, "room opens")).unwrap();
-        let pass = |now: f64| sweep(&store, &settings, &scratch.0, now).unwrap();
+        let pass = |now: f64| sweep_with_cooldown(&store, &settings, &scratch.0, now, 0.0).unwrap();
         pass(NOW);
 
         append(
             &path,
             &[
-                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demojc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
-                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demojc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
+                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demokc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
+                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demokc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
                 line("r-3", "stale-bot", "2026-12-24T21:10:00Z", "fleet stale sweep: 2 row(s) untouched past 3d (no owner recorded)\n  alpha/16 139d \"stale title one\"\n  beta/3 133d \"stale title two\""),
                 line("r-4", "stale-bot", "2026-12-24T21:15:00Z", "fleet stale sweep: 1 row(s) untouched past 3d (no owner recorded)\n  hub/7 140d \"another stale title\""),
                 line("r-5", "stale-bot", "2026-12-24T21:20:00Z", "fleet stale sweep: 0 row(s) untouched past 3d\n  1 row(s) whose number stands in a commit on the trunk"),
@@ -1420,10 +1431,10 @@ mod tests {
         let (scratch, store, _settings) = setup_store("subjects");
         // Subject-splitting in isolation: the per-keeper cooldown would hold node-b's ask behind node-a's
         // (same program, same keeper), so lift it here; the bound has its own test below.
-        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false, "chat.repeat_ask_cooldown_s": 0}));
+        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false}));
         let path = store.room_path("ops");
         std::fs::write(&path, line("n-0", "chat", T0, "room opens")).unwrap();
-        let pass = |now: f64| sweep(&store, &settings, &scratch.0, now).unwrap();
+        let pass = |now: f64| sweep_with_cooldown(&store, &settings, &scratch.0, now, 0.0).unwrap();
         pass(NOW);
 
         append(
@@ -1561,7 +1572,7 @@ mod tests {
         assert_eq!(out3.counted, 2, "truncated/replaced room must restart at 0 and count both rows: {out3:?}");
     }
 
-    /// chat.repeat_ask_cooldown_s: one program pages one keeper once per span. A second SUBJECT of the same
+    /// Per-keeper cooldown: one program pages one keeper once per span. A second SUBJECT of the same
     /// program inside the span latches asked without posting — the keeper was already told, and a sweep's churn
     /// of distinct subjects cannot page it all window. The suppressed episode does not burst when the span ends,
     /// a different program is not held, and a new subject after the span asks again.
@@ -1570,10 +1581,10 @@ mod tests {
     #[test]
     fn cooldown_holds_one_program_to_one_ask_per_keeper() {
         let (scratch, store, _settings) = setup_store("cool");
-        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false, "chat.repeat_ask_cooldown_s": 3600}));
+        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": false}));
         let path = store.room_path("ops");
         std::fs::write(&path, line("n-0", "chat", T0, "room opens")).unwrap();
-        let pass = |now: f64| sweep(&store, &settings, &scratch.0, now).unwrap();
+        let pass = |now: f64| sweep_with_cooldown(&store, &settings, &scratch.0, now, 3600.0).unwrap();
         pass(NOW);
 
         // node-a UNRESTED twice asks; node-b UNRESTED twice inside the hour is the same program paging the
@@ -1637,10 +1648,10 @@ mod tests {
     #[test]
     fn cooldown_shadow_records_nothing_for_a_held_ask() {
         let (scratch, store, _settings) = setup_store("coolshadow");
-        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": true, "chat.repeat_ask_cooldown_s": 3600}));
+        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": true}));
         let path = store.room_path("ops");
         std::fs::write(&path, line("n-0", "chat", T0, "room opens")).unwrap();
-        let pass = |now: f64| sweep(&store, &settings, &scratch.0, now).unwrap();
+        let pass = |now: f64| sweep_with_cooldown(&store, &settings, &scratch.0, now, 3600.0).unwrap();
         pass(NOW);
 
         append(

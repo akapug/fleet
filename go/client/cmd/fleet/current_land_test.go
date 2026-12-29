@@ -171,7 +171,7 @@ func TestALandEnterWaitsOutNoAnswerYetAndKeepsBecause(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	out := serveLandService([]string{"enter", "--because", "asked by fleet-demonc-qwen-2"}, routeCall{verb: "fleet land", socket: path})
+	out := serveLandService([]string{"enter", "--because", "asked by fleet-demoqc-qwen-2"}, routeCall{verb: "fleet land", socket: path})
 	w.Close()
 	os.Stderr = oldErr
 	var stderrBuf [4096]byte
@@ -201,7 +201,7 @@ func TestALandEnterWaitsOutNoAnswerYetAndKeepsBecause(t *testing.T) {
 		for _, word := range words {
 			joined += " " + word.(string)
 		}
-		if !strings.Contains(joined, "--because asked by fleet-demonc-qwen-2") {
+		if !strings.Contains(joined, "--because asked by fleet-demoqc-qwen-2") {
 			t.Fatalf("try %d lost --because: %v", i, words)
 		}
 	}

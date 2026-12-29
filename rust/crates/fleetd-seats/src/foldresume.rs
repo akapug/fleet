@@ -916,16 +916,6 @@ fn refuse_held(verbs: &dyn Verbs, seat: &str) -> Result<(), Error> {
     }
 }
 
-/// The seat's hook counters for `session` (state.py `counters_path`): `<global>/.state/reflex-state/<key>/counters.json`.
-fn counters_path(global_dir: &Path, session: &str) -> PathBuf {
-    let key: String = session
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(80)
-        .collect();
-    global_dir.join(".state").join("reflex-state").join(key).join("counters.json")
-}
-
 pub fn continue_pane(
     verbs: &dyn Verbs,
     seat: &str,
@@ -937,7 +927,7 @@ pub fn continue_pane(
         return Err(Error::refused("the destination is not a different session ID"));
     }
     let _custody = record::enter_custody(&verbs.chat_dir(), seat)?;
-    let counters = counters_path(&verbs.global_dir(), session);
+    let counters = crate::gather::counters_path(&verbs.global_dir(), session);
     let runtime = counters.with_file_name("runtime-session.json");
     let ready = || -> Result<(), String> {
         if let Some(why) = admit() {

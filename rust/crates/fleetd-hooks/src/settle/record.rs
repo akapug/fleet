@@ -94,26 +94,8 @@ pub(super) fn field(map: &Map<String, Value>, key: &str) -> String {
     map.get(key).filter(|v| truthy(v)).map(py_str).unwrap_or_default()
 }
 
-// Per thread, not per process: libtest runs fleetd-hooks unit tests in parallel, so sibling
-// settle::record tests must not inflate or zero another test's exact shell_read/rtext_dump counts.
-#[cfg(test)]
-thread_local! {
-    static TEST_SHELL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_RTEXT_DUMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn test_take_counts() -> (usize, usize) {
-    (
-        TEST_SHELL_READS.with(|c| c.replace(0)),
-        TEST_RTEXT_DUMPS.with(|c| c.replace(0)),
-    )
-}
-
 /// `record._commands`: the local commands the shell reader sees, `judge.max_depth` deep.
 pub(super) fn commands(env: &Env<'_>, cmd: &str) -> Vec<shell::Command> {
-    #[cfg(test)]
-    TEST_SHELL_READS.with(|c| c.set(c.get() + 1));
     let depth = env.setting("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
     shell::read(cmd, None, &BTreeMap::new(), depth).commands.into_iter().filter(|c| c.origin != "remote").collect()
 }
@@ -454,28 +436,6 @@ fn worktree_root_gen(cache_root: &str) -> u64 {
 fn worktree_dirty_cache() -> &'static Mutex<BTreeMap<WorktreeCacheKey, WorktreeDirtyEntry>> {
     static CACHE: OnceLock<Mutex<BTreeMap<WorktreeCacheKey, WorktreeDirtyEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "hooks.settle.worktree_dirty_cache",
-                "settle/record.rs:WORKTREE_DIRTY_CACHE",
-                "bounded per-worktree git_dirty cache",
-            )
-            .bound(WORKTREE_DIRTY_CACHE_MAX);
-            let Some(cache) = CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(cache, |r, map| {
-                let bytes: u64 = map
-                    .iter()
-                    .map(|((root, bin), e)| {
-                        160 + root.capacity() as u64
-                            + bin.as_ref().map_or(0, |b| b.as_os_str().len() as u64)
-                            + e.stat_key.head_bytes.capacity() as u64
-                    })
-                    .sum();
-                r.entries(map.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(BTreeMap::new())
     })
 }
@@ -1053,11 +1013,7 @@ pub(crate) fn event_exit(payload: &Map<String, Value>, resp: Option<&Value>, fai
 pub(super) fn rtext(payload: &Map<String, Value>, resp: Option<&Value>, failed: bool) -> String {
     let mut text = match resp {
         Some(Value::String(s)) => s.clone(),
-        Some(v) => {
-            #[cfg(test)]
-            TEST_RTEXT_DUMPS.with(|c| c.set(c.get() + 1));
-            pyjson::dumps_spaced(&PyJson::from(v))
-        }
+        Some(v) => pyjson::dumps_spaced(&PyJson::from(v)),
         None => String::new(),
     };
     if failed {
@@ -2357,11 +2313,6 @@ mod dirty_cache_tests {
             "mutation in repo-b during repo-a's probe must not poison repo-a's readonly cache"
         );
 
-        let registered = fleetd_infra::heap::registered();
-        assert!(
-            registered.iter().any(|r| r.owner == "hooks.settle.worktree_dirty_cache" && r.bound.is_some()),
-            "hooks.settle.worktree_dirty_cache must be registered with finite bound"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 

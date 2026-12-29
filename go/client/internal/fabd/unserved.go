@@ -11,7 +11,7 @@ const SubmitFieldsClosed = "submit-fields-closed/1"
 
 // closedFields are the job.submit fields only a SubmitFieldsClosed fabd is sent, each with the flag that asks it.
 var closedFields = [][2]string{
-	{"control", "--control"}, {"cache_results", "--cache-results"}, {"rerun_since", "--rerun-since"}, {"state", "--state"},
+	{"state", "--state"},
 }
 
 // unserved is the refusal for a job.submit request that asks what the fabd that answered ack (this connection's hello)
@@ -22,7 +22,7 @@ func unserved(request proto.Request, ack map[string]any) *Refused {
 	}
 	var asked []string
 	for _, pair := range closedFields {
-		if v, ok := request.Fields[pair[0]]; ok && v != nil && (pair[0] != "cache_results" || v != false) {
+		if v, ok := request.Fields[pair[0]]; ok && v != nil {
 			asked = append(asked, pair[1])
 		}
 	}

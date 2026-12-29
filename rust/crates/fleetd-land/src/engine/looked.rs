@@ -55,7 +55,7 @@ fn test_id() -> TestId {
     TestId::try_from(["pkg", "suite", "t1"].map(String::from)).unwrap()
 }
 fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
-    let touched = crate::kinds::Touched { paths: BTreeSet::from([path.to_owned()]), ..Default::default() };
+    let touched = crate::kinds::Touched { paths: [path.to_owned()].into(), ..Default::default() };
     Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None }
 }
 
@@ -237,7 +237,7 @@ impl Enter for Main {
     }
     fn undo_unless(&self, change: &ChangeId, _: &Oid, because: &Because, _: bool, cure: &Cure) -> Result<Option<Entered>, Fault> {
         if self.at_push.is_some_and(|(name, _)| name.ends_with("~4")) || self.pending.swap(false, Ordering::SeqCst) {
-            let coming = Since { change: self.at_push.map(|(name, _)| ChangeId(name.into())), commit: oid(4), paths: BTreeSet::new() };
+            let coming = Since { change: self.at_push.map(|(name, _)| ChangeId(name.into())), commit: oid(4), paths: Default::default() };
             assert!((cure.stops)(&oid(4), &[coming]));
             return Ok(None);
         }

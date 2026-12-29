@@ -41,8 +41,6 @@ const SEEN_TTL: Duration = Duration::from_secs(7 * 86400);
 const REPEAT_WINDOW_TURNS: i64 = 8;
 const SUBS_KEEP: usize = 16;
 const REPLAY_AGE_S: f64 = 3600.0;
-/// The moment ledger's rotation point: 5 MiB, rotating to `.1` as the inject ledger does.
-const MOMENT_LEDGER_DEFAULT_MAX: u64 = 5 * 1024 * 1024;
 const LEDGER_PROTOCOL: i64 = 1;
 const LEDGER_WRITER: &str = "fleetd";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -623,8 +621,6 @@ fn signatures(prompt: &str) -> Vec<String> {
     out
 }
 
-
-
 // ---------- the seen state ----------
 
 struct SeenState {
@@ -843,10 +839,6 @@ impl Drop for HintReservation {
 }
 
 impl PendingHints {
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("hooks.pending_hints", "settle/prompt.rs:PendingHints::0", "in-flight hint reservations")
-            .read(&self.0, |r, s| r.of(s.len(), s))
-    }
 
     pub(crate) fn reserve(&self, dir: &Path, payload: &Map<String, Value>, note: &str) -> Option<HintReservation> {
         let sid = payload.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
@@ -995,8 +987,8 @@ impl HeardPinned {
 }
 
 /// When unchanged pinned advice is said again: after `turns` prompts that are no machine notice
-/// (`inject.pinned_redeliver_every_turns`), at the latest after `notices` machine notices
-/// (`inject.pinned_redeliver_every_notices`), so a seat that lives on notices alone still hears it.
+/// (`turns` turns), at the latest after `notices` machine notices,
+/// so a seat that lives on notices alone still hears it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cadence {
     pub(crate) turns: usize,
@@ -1480,8 +1472,6 @@ pub struct Rendered {
     pub fired_pinned: Vec<String>,
     pub fired_jit: Vec<String>,
     pub fired_reflex: Vec<String>,
-    /// Final delivered contextual notes `(candidate_id, normalized_note)` offered to the relevance observer.
-    pub score_candidates: Vec<(String, String)>,
     pub withheld_budget: Vec<String>,
     pub withheld_cap: Vec<String>,
     pub withheld_cooled: Vec<String>,
@@ -1499,6 +1489,8 @@ pub struct Rendered {
     pub(crate) state_owes: Option<String>,
     /// Characters the passive-ending posture line ran past `hooktext.posture_line_chars`, if any (never truncates).
     pub posture_over_budget: Option<usize>,
+    /// The owner's unread words this prompt says, and the moves that mark them shown.
+    pub his: Option<(String, Vec<Value>)>,
     /// Delivered JIT entries `(typed_id, score, content_fp)` recorded into `seen.fired` / `seen.fps` after the answer leaves.
     pub(crate) jit_delivered: Vec<(String, f64, String)>,
     /// Staged ghost-tip pilot log/trace/follow-up payload settled once the answer has left (`ghosttip::settle_after`).
@@ -1541,11 +1533,6 @@ impl Rendered {
                     "fired_pinned": self.fired_pinned,
                     "fired_jit": self.fired_jit,
                     "fired_reflex": self.fired_reflex,
-                    "score_candidates": self
-                        .score_candidates
-                        .iter()
-                        .map(|(id, note)| json!([id, note]))
-                        .collect::<Vec<_>>(),
                     "withheld_budget": self.withheld_budget,
                     "withheld_cap": self.withheld_cap,
                     "withheld_cooled": self.withheld_cooled,
@@ -1611,22 +1598,6 @@ impl Rendered {
             fired_pinned: strings(r.get("fired_pinned")),
             fired_jit: strings(r.get("fired_jit")),
             fired_reflex: strings(r.get("fired_reflex")),
-            score_candidates: r
-                .get("score_candidates")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            let pair = item.as_array()?;
-                            if pair.len() == 2 {
-                                Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
             withheld_budget: strings(r.get("withheld_budget")),
             withheld_cap: strings(r.get("withheld_cap")),
             withheld_cooled: strings(r.get("withheld_cooled")),
@@ -1634,6 +1605,7 @@ impl Rendered {
             in_context: n("in_context"),
             posture_ending: r.get("posture_ending").filter(|v| ending_pair(v)).cloned(),
             posture_over_budget: None,
+            his: None,
             ending: None,
             ending_short: None,
             posture_notice: text(r.get("posture_notice")),
@@ -1811,24 +1783,6 @@ fn put_prompt_census_cache(
         .put(path, stamp, PromptCensusVal { probe, turns, df }, cost);
 }
 
-/// Process-wide heap census reading for the bounded stat-keyed `prompt-census.json` cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let base = Reading::new(
-        "hooks.settle.prompt_census",
-        "settle/prompt.rs:PROMPT_CENSUS_CACHE",
-        "PROMPT_CENSUS_CACHE_CAP (16) stat+probe-keyed prompt-census.json cache",
-    )
-    .bound(PROMPT_CENSUS_CACHE_CAP);
-    match PROMPT_CENSUS_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| {
-            r.entries(held.len())
-                .bytes(held.shallow_bytes().saturating_add(held.total_bytes()) as u64)
-        })],
-        None => vec![base.entries(0).bytes(0)],
-    }
-}
-
 /// Read `(turns, df)` for `prompt-census.json` using the bounded stat+probe cache when valid
 /// under `prompt-census.json.lock`, falling back to full [`census_read`] on any miss or mismatch.
 ///
@@ -1922,19 +1876,8 @@ pub(crate) fn now_iso() -> String {
 // ---------- the settlement ----------
 
 pub fn record(env: &Env<'_>, s: &Settlement) {
-    let _ = record_observed(env, env.settings, s, None);
-}
-
-/// Like [`record`], also preparing an optional slow-lane relevance observation ticket when contextual
-/// notes (`jit` or `reflex`) were delivered.
-pub(crate) fn record_observed(
-    env: &Env<'_>,
-    live_settings: &BTreeMap<String, Value>,
-    s: &Settlement,
-    observer: Option<&std::sync::Arc<crate::fireobserve::FireObserver>>,
-) -> Option<crate::fireobserve::Ticket> {
     if s.event != crate::Event::UserPromptSubmit || blocks(&s.action, s.exit) {
-        return None;
+        return;
     }
     let began = Instant::now();
     let field = |k: &str| s.payload.get(k).and_then(Value::as_str).unwrap_or("");
@@ -1967,7 +1910,7 @@ pub(crate) fn record_observed(
     let cap = if fast_path {
         0
     } else {
-        let flat = arrival_cap(arrival.kind, &setting);
+        let flat = arrival_cap(arrival.kind);
         if matches!(arrival.kind, TYPED | PEER | AGENT_MSG | HANDBACK) && flat > 0 {
             crate::inject_format::seat_prose_budget(env.global_dir, env.settings, words, rendered.seat.as_deref())
                 .map_or(flat, |n| i64::try_from(n).unwrap_or(i64::MAX))
@@ -2043,29 +1986,6 @@ pub(crate) fn record_observed(
             "reflex": rendered.fired_reflex,
         }),
     );
-    let has_contextual = !rendered.fired_jit.is_empty() || !rendered.fired_reflex.is_empty();
-    let observe_ticket = if has_contextual {
-        observer.and_then(|obs| {
-            let candidates = rendered
-                .score_candidates
-                .iter()
-                .map(|(id, note)| crate::fireobserve::ScoreCandidate {
-                    id: id.clone(),
-                    note: note.clone(),
-                })
-                .collect();
-            let (cr, ticket) = obs.prepare(
-                crate::fireobserve::observe_enabled(live_settings),
-                &attempt,
-                prompt,
-                candidates,
-            );
-            row.insert("contextual_relevance".into(), cr);
-            ticket
-        })
-    } else {
-        None
-    };
     row.insert("writer".into(), json!(LEDGER_WRITER));
     row.insert("_fleet_inject_ledger".into(), json!({"protocol": LEDGER_PROTOCOL, "attempt": attempt}));
 
@@ -2136,27 +2056,6 @@ pub(crate) fn record_observed(
         record_census(&state_dir, &arrival.substance);
     }
 
-    // 3. The moment ledger: one row per moment the arrival names.
-    let mut data = String::new();
-    for route in &moments {
-        let mut m = json!({
-            "v": 1, "ts": ts, "hook": "UserPromptSubmit", "arrival": arrival.kind, "timed_out": false,
-            "fast_path": fast_path, "route": route, "outcome": "silent", "ids": [],
-        });
-        if !session.is_empty() {
-            m["session"] = json!(session);
-            m["turn"] = json!(turn);
-        }
-        if let Some(p) = &project {
-            m["project"] = json!(p);
-        }
-        data.push_str(&m.to_string());
-        data.push('\n');
-    }
-    if !data.is_empty() {
-        append_rotating(&env.global_dir.join(".state").join("moment-ledger.jsonl"), data.as_bytes(), MOMENT_LEDGER_DEFAULT_MAX, None);
-    }
-
     if !fast_path {
         super::firelog::record(
             env,
@@ -2177,13 +2076,11 @@ pub(crate) fn record_observed(
             },
         );
     }
-    observe_ticket
 }
 
-fn arrival_cap<'a>(kind: &str, setting: &dyn Fn(&str) -> Option<&'a Value>) -> i64 {
-    let dial = |key: &str| setting(key).and_then(Value::as_i64).unwrap_or(5500);
+fn arrival_cap(kind: &str) -> i64 {
     match kind {
-        TYPED => dial("inject.arrival_cap"),
+        TYPED => 5500,
         PEER | AGENT_MSG | HANDBACK => ARRIVAL_CAP_PEER,
         BG_RESULT | EXPIRED => 200,
         MACHINE => 150,
@@ -2308,7 +2205,7 @@ pub(crate) fn record_agy_wake_static_quieted(
 
 /// Record a suppressed opening `agy:PreInvocation` wake: append a zero-byte `arrival: "agy-wake"` audit
 /// row with `in_context` to `<global>/.state/inject-ledger.jsonl`, and advance the per-context turn counter
-/// when `advance_turn` is true (`inject.pinned_redeliver_every_turns > 0`).
+/// when `advance_turn` is true (`pinned_redeliver_every_turns > 0`).
 pub(crate) fn record_agy_wake_suppressed(rec: &AgyWakeRecord<'_>, advance_turn: bool) {
     let (_, admitted, candidates, project) = rec.wake;
     let ts = now_iso();
@@ -2444,7 +2341,6 @@ mod hardening_w4_tests {
             at: 1_800_000_000.0,
             after: Vec::new(),
             friction: super::super::friction::Tally::default(),
-            reads: None,
             chat_name: None,
             chat_dir: None,
             canonical: None,

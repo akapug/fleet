@@ -230,7 +230,6 @@ struct RosterSeats {
     why: Option<String>,
 }
 
-fleetd_infra::heap_size!(RosterSeats; names, why);
 
 /// Entry cap on [`ROSTER_HOLD`]: one estate in production, up to 256 distinct roots in parallel test suites.
 const ROSTER_HOLD_CAP: usize = 256;
@@ -349,9 +348,6 @@ pub struct ActivityCache {
     services: HashMap<String, HashMap<String, u64>>,
 }
 
-fleetd_infra::heap_opaque!(FileState);
-fleetd_infra::heap_size!(BucketCell; scores);
-fleetd_infra::heap_size!(ActivityCache; files, cells, ids, services);
 
 /// Bounded LRU entry cap on [`ACTIVITY_HOLD`]: one estate in production, generous for parallel test suites.
 const ACTIVITY_HOLD_CAP: usize = 128;
@@ -360,29 +356,6 @@ static ACTIVITY_HOLD: OnceLock<crate::statkey::StatCache<Arc<ActivityCache>>> = 
 
 fn activity_hold() -> &'static crate::statkey::StatCache<Arc<ActivityCache>> {
     ACTIVITY_HOLD.get_or_init(|| crate::statkey::StatCache::with_cap(ACTIVITY_HOLD_CAP))
-}
-
-/// Bounded activity roster and parsed-cache stat holds for the front's heap census.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::HeapSize;
-    let mut out = Vec::new();
-    if let Some(held) = ROSTER_HOLD.get() {
-        out.push(held.census_reading(
-            "chat.activity.roster",
-            "activity.rs:ROSTER_HOLD",
-            "ROSTER_HOLD_CAP",
-            |v| v.heap_bytes(),
-        ));
-    }
-    if let Some(held) = ACTIVITY_HOLD.get() {
-        out.push(held.census_reading(
-            "chat.activity.cache",
-            "activity.rs:ACTIVITY_HOLD",
-            "ACTIVITY_HOLD_CAP",
-            |v| v.heap_bytes(),
-        ));
-    }
-    out
 }
 
 impl ActivityCache {
@@ -948,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_caches_refuse_symlinks_skip_unchanged_rewrite_invalidate_and_register_census() {
+    fn activity_caches_refuse_symlinks_skip_unchanged_rewrite_and_invalidate() {
         let root = std::env::temp_dir().join(format!("fleet-activity-qc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let chat_dir = root.join("chat");
@@ -1019,15 +992,6 @@ mod tests {
         let (sym_loaded, sym_cold) = ActivityCache::load(&cache);
         assert!(sym_cold && !sym_loaded.ids.contains_key("external-marker"), "symlinked cache must fail closed to cold");
 
-        // 6. Both activity stat caches must appear in fleetd_chat::heap_census() with explicit bounds.
-        let readings = crate::heap_census();
-        for want in ["chat.activity.roster", "chat.activity.cache"] {
-            let r = readings
-                .iter()
-                .find(|r| r.owner == want)
-                .unwrap_or_else(|| panic!("missing {want} in heap_census: {readings:?}"));
-            assert!(r.bound.is_some(), "{want} must report an explicit bound: {r:?}");
-        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

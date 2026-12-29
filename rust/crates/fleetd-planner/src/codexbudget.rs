@@ -1327,7 +1327,7 @@ impl Budget {
                "gauges": [], "binding_gauge": null, "reset_credits": reset_credits})
     }
 
-    fn probe(&self, s: &Settings, acct: &CensusRow, now: f64, ceiling: f64) -> Value {
+    fn probe(&self, _s: &Settings, acct: &CensusRow, now: f64, ceiling: f64) -> Value {
         if acct.unread {
             return Self::unknown_row(acct, "unreadable-file",
                 format!("pooled file {} could not be read or parsed, so the account it holds is UNKNOWN; this census is NOT a complete one", acct.file), None, None);
@@ -1335,7 +1335,7 @@ impl Budget {
         let Some(token) = acct.access_token.as_deref().filter(|t| !t.is_empty()) else {
             return Self::unknown_row(acct, "no-credentials", "pooled record carries no access token".into(), None, None);
         };
-        let data = match (self.fetch)(&s.text("codexbudget.usage_url"), token, acct.account_id.as_deref(), PROBE_TIMEOUT_S) {
+        let data = match (self.fetch)(crate::codexautoreset::USAGE_URL, token, acct.account_id.as_deref(), PROBE_TIMEOUT_S) {
             FetchReply::HttpError(401 | 403) => return Self::unknown_row(acct, "needs_reauth",
                 "pooled access token rejected; the proxy refreshes its own copy, codex refreshes the home's; re-pool with `fleet codex pool <name>`".into(), None, None),
             FetchReply::HttpError(code) => return Self::unknown_row(acct, &format!("http_{code}"), format!("usage endpoint answered http_{code}"), None, None),
@@ -1499,7 +1499,7 @@ impl Budget {
         let (policies, pool_policy) = match policy(&self.root, &s) {
             Ok(p) => (Ok(()), p),
             Err(why) => (Err(why), json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
-                                          "wall_min_hours": s.get("capacity_pool.wall_min_hours")})),
+                                          "wall_min_hours": crate::publisher::WALL_MIN_HOURS})),
         };
         let ceiling = 90.0;
         let (accounts, census) = self.census(&s, &policies, now);

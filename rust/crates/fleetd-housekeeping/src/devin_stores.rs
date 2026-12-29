@@ -14,7 +14,7 @@
 //!    sessions); anything else stays shut and alerts both seats loudly. - A dry look (`apply` off) names every
 //!    conversation the next real clean would take, store by store. - After an unfinished run that made a backup
 //!    copy, retries back off 24h and cap at 3 unfinished copies in 30d. - On any failed check, alerts
-//!    `demobc` and `fleet-demoxc-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
+//!    `demobc` and `fleet-demobd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
 //!    whether the store remains shut). No backup copy is ever removed.
 
 use crate::devin_clean::{self, CleanFailure, CleanOutcome};
@@ -42,7 +42,7 @@ const CLEAN_IDLE_DAYS: f64 = 30.0;
 pub const CLEAN_EVERY_DAYS: &str = "devin.stores.clean_every_days";
 
 /// Seats paged when any check fails during the monthly clean.
-const FAIL_TELL_SEATS: [&str; 2] = ["demobc", "fleet-demoxc-expert"];
+const FAIL_TELL_SEATS: [&str; 2] = ["demobc", "fleet-demobd-expert"];
 /// Decimal bytes in the GB the bar and the lines read.
 const GB: f64 = 1_000_000_000.0;
 /// Seconds in a day.
@@ -483,7 +483,7 @@ fn run_monthly_clean(
                 recent.len()
             ));
             if !already_told {
-                let room = settings.text("gcloop.room");
+                let room = crate::settings::GCLOOP_ROOM;
                 let mentions = fail_mentions();
                 let in_window = |field: &str| {
                     rec.get(field)
@@ -516,7 +516,7 @@ fn run_monthly_clean(
                 let text = format!(
                     "{mentions} {STEP}: monthly clean of {key} stopped after {MAX_UNFINISHED_COPIES} unfinished backup copies in 30 days; no more copies will be made this month until inspected. {tail}"
                 );
-                if post(&room, &text).is_ok() {
+                if post(room, &text).is_ok() {
                     rec.insert("cap_told_at".into(), json!(now));
                     got.acts.push((key.clone(), format!("told {mentions}: stopped after {MAX_UNFINISHED_COPIES} unfinished copies")));
                 }
@@ -612,9 +612,9 @@ fn run_monthly_clean(
                         done.backup_dir.display()
                     );
                     got.lines.push(format!("{STEP}: monthly clean {}: {note}", store_path.display()));
-                    let room = settings.text("gcloop.room");
+                    let room = crate::settings::GCLOOP_ROOM;
                     let mentions = fail_mentions();
-                    let _ = post(&room, &format!("{mentions} {STEP}: monthly clean of {key}: {note}."));
+                    let _ = post(room, &format!("{mentions} {STEP}: monthly clean of {key}: {note}."));
                 } else {
                     let s = if done.deleted == 1 { "" } else { "s" };
                     got.lines.push(format!(
@@ -658,11 +658,11 @@ fn fail_mentions() -> String {
     FAIL_TELL_SEATS.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Tell both `demobc` and `fleet-demoxc-expert` truthfully on any failed monthly-clean check
+/// Tell both `demobc` and `fleet-demobd-expert` truthfully on any failed monthly-clean check
 /// (distinguishing pre-COMMIT vs post-COMMIT and whether the store remains shut).
 #[allow(clippy::too_many_arguments)]
 fn tell_clean_failure(
-    settings: &Settings,
+    _settings: &Settings,
     key: &str,
     fail: &CleanFailure,
     now: f64,
@@ -704,7 +704,7 @@ fn tell_clean_failure(
     }
 
     if !same_recent {
-        let room = settings.text("gcloop.room");
+        let room = crate::settings::GCLOOP_ROOM;
         let mentions = fail_mentions();
         let bk_str = fail
             .backup_dir
@@ -727,7 +727,7 @@ fn tell_clean_failure(
             (None, false) => "Nothing was deleted; no backup was removed.".to_owned(),
         };
         let text = format!("{mentions} {STEP}: monthly clean of {key} failed at {}: {}. {tail}", fail.stage, fail.why);
-        match post(&room, &text) {
+        match post(room, &text) {
             Ok(()) => {
                 rec.insert("last_error_told_at".into(), json!(now));
                 got.acts.push((key.to_owned(), format!("told {mentions}: monthly clean failed at {}", fail.stage)));
@@ -754,7 +754,7 @@ fn tell(
     post: &dyn Fn(&str, &str) -> Result<(), String>,
     got: &mut Got,
 ) -> bool {
-    let room = settings.text("gcloop.room");
+    let room = crate::settings::GCLOOP_ROOM;
     let over = if gb(c.bytes) >= alarm_gb { format!("{:.2} GB >= {alarm_gb:.1} GB", gb(c.bytes)) } else { format!("{} dead >= {dead_alarm}", c.dead) };
     let claims: Vec<&str> = c.claims.iter().map(|cl| cl.seat.as_str()).collect();
     let by = if claims.is_empty() { String::new() } else { format!("; claimed by {}", claims.join(", ")) };
@@ -769,7 +769,7 @@ fn tell(
         Some(lead) => (format!("@{lead} {body}"), format!("@{lead}")),
         None => (body, "no seat lead resolved".to_owned()),
     };
-    match post(&room, &text) {
+    match post(room, &text) {
         Ok(()) => {
             got.acts.push((c.path.to_string_lossy().into_owned(), format!("{who} told: {over}")));
             got.lines.push(format!("{STEP}: {who} told about {}", c.path.to_string_lossy()));

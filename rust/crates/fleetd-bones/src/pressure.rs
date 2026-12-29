@@ -76,13 +76,17 @@ const MEMORY_RING_H: f64 = 6.0;
 const MEMORY_RING_MAX_BYTES: u64 = 2_097_152;
 /// Target percent of max bytes kept when trimming the memory ring.
 const MEMORY_RING_TRIM_TO_PCT: u64 = 75;
+/// Seconds between CPU core-pressure samples.
+const CORES_SAMPLE_S: f64 = 5.0;
+/// Seconds between memory-ring samples.
+const MEMORY_SAMPLE_S: f64 = 10.0;
+
+const MEMORY_TOP: usize = 5;
 
 impl PressureSettings {
     pub fn read(values: &Map<String, Value>) -> Result<PressureSettings, String> {
         let get = |key: &str| value(values, key);
-        let num = |key: &str| get(key).map(|v| v.as_f64().unwrap_or_default());
         let flag = |key: &str| get(key).map(|v| v.as_bool().unwrap_or_default());
-        let count = |key: &str| get(key).map(|v| v.as_u64().unwrap_or_default());
         let busy = CORES_BUSY_PCT;
         Ok(PressureSettings {
             enabled: flag("bones.pressure.enabled")?,
@@ -93,9 +97,9 @@ impl PressureSettings {
                 clear: CORES_CLEAR_PCT.min(busy),
                 clear_s: CORES_CLEAR_S,
             },
-            cores_sample_s: num("pressurewatch.cores_sample_s")?,
-            memory_sample_s: num("bones.pressure.memory_sample_s")?,
-            memory_top: count("bones.pressure.memory_top")? as usize,
+            cores_sample_s: CORES_SAMPLE_S,
+            memory_sample_s: MEMORY_SAMPLE_S,
+            memory_top: MEMORY_TOP,
             memory_ring_h: MEMORY_RING_H,
             memory_ring_max_bytes: MEMORY_RING_MAX_BYTES,
             memory_ring_trim_to_pct: MEMORY_RING_TRIM_TO_PCT,
@@ -298,7 +302,7 @@ fn page_size(proc: &Path) -> Option<u64> {
 }
 
 /// Decode Linux `st_dev` into `(major, minor)` matching `<sys/sysmacros.h>` without `libc`.
-fn dev_major_minor(dev: u64) -> (u64, u64) {
+pub fn dev_major_minor(dev: u64) -> (u64, u64) {
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     (major, minor)
@@ -335,7 +339,7 @@ fn path_is_cgroup2(path: &Path, cache: &mut Option<(u64, bool)>) -> bool {
     is_cg2
 }
 
-fn is_slice_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
+pub fn is_slice_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
     name.and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".slice"))
 }
 
@@ -343,6 +347,8 @@ pub struct Pressure {
     pub state_dir: PathBuf,
     pub roots: Roots,
     pub fleet: Option<PathBuf>,
+    pub cores_sample_s: Option<f64>,
+    pub memory_sample_s: Option<f64>,
     /// The ring's row count, known only from a trim's one read.
     ring_rows: Option<u64>,
     page: Option<u64>,
@@ -354,7 +360,7 @@ pub struct Pressure {
 impl Pressure {
     pub fn new(state_root: &Path, roots: Roots, fleet: Option<PathBuf>) -> Pressure {
         let page = page_size(Path::new("/proc"));
-        Pressure { state_dir: state_root.join(".state"), roots, fleet, ring_rows: None, page, cgroup2_cache: None, report: Map::new() }
+        Pressure { state_dir: state_root.join(".state"), roots, fleet, cores_sample_s: None, memory_sample_s: None, ring_rows: None, page, cgroup2_cache: None, report: Map::new() }
     }
 
     // -- the cores arm ------------------------------------------------------------------------------------------------
@@ -738,12 +744,12 @@ impl Body for Tick {
         };
         let mut p = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let (every, outcome) = match self.arm {
-            Arm::Cores => (s.cores_sample_s, match p.cores_tick(now, &s) {
+            Arm::Cores => (p.cores_sample_s.unwrap_or(s.cores_sample_s), match p.cores_tick(now, &s) {
                 Ok(_) if p.report.get("cores").is_some_and(Value::is_object) => Outcome::Changed,
                 Ok(_) => Outcome::Unchanged,
                 Err(e) => Outcome::Failed(format!("the cores record did not write: {e}")),
             }),
-            Arm::Memory => (s.memory_sample_s, match p.memory_tick(now, &s) {
+            Arm::Memory => (p.memory_sample_s.unwrap_or(s.memory_sample_s), match p.memory_tick(now, &s) {
                 Some(_) if p.report.get("memory").is_some_and(Value::is_object) => Outcome::Changed,
                 _ => Outcome::Unchanged,
             }),
@@ -760,10 +766,12 @@ pub fn mount(bones: &Bones, roots: Roots) -> Result<Held, String> {
 /// Mount both ticks over `pressure` (a test hands its own roots and slice).
 pub fn mount_with(bones: &Bones, pressure: Pressure) -> Result<Held, String> {
     let s = PressureSettings::load(bones.state_root())?;
+    let cores_every = pressure.cores_sample_s.unwrap_or(s.cores_sample_s);
+    let mem_every = pressure.memory_sample_s.unwrap_or(s.memory_sample_s);
     let held: Held = Arc::new(Mutex::new(pressure));
     for (id, arm, every, doc) in [
-        (CORES_TICK, Arm::Cores, s.cores_sample_s, "the host's busy cores, stepped into .state/pressure-watch-cores.json"),
-        (MEMORY_TICK, Arm::Memory, s.memory_sample_s, "agents.slice's memory, its events and its top processes, one row into .state/memory-ring.jsonl"),
+        (CORES_TICK, Arm::Cores, cores_every, "the host's busy cores, stepped into .state/pressure-watch-cores.json"),
+        (MEMORY_TICK, Arm::Memory, mem_every, "agents.slice's memory, its events and its top processes, one row into .state/memory-ring.jsonl"),
     ] {
         let body = Tick { arm, held: Arc::clone(&held), state_root: bones.state_root().to_path_buf(), cached: None };
         bones.mount(id, Mount { inputs: Vec::new(), due_in: Some(safe_duration_secs(every)), at_start: false, doc: doc.into(), body: Box::new(body) })?;

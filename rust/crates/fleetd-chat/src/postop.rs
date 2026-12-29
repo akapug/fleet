@@ -71,7 +71,7 @@ pub const MAX_ROOM_NAME_LEN: usize = 64;
 /// variable or room-read dump into a truncated junk room.
 pub fn validate_room_name(raw: &str) -> Result<(), String> {
     let body = raw.strip_prefix('#').unwrap_or(raw);
-    let (prefix, _) = crate::names::scrub_cut(raw, 64);
+    let prefix = crate::names::clip(&crate::render::launder(raw), 64);
     let shown = prefix.replace(['\r', '\n', '\t'], " ");
     if body.is_empty() {
         return Err(format!(
@@ -487,10 +487,14 @@ fn pop_foreign(args: &mut Words) -> R<Option<Map<String, Value>>> {
 }
 
 impl Poster<'_> {
-    fn positional_room(&self, word: Option<&str>, label: &str, room_named: bool) -> R<Option<String>> {
+    fn positional_room(&self, word: Option<&str>, label: &str, room_named: bool, body_elsewhere: bool) -> R<Option<String>> {
         let Some(word) = word.filter(|w| !w.is_empty() && !w.starts_with('-')) else { return Ok(None) };
-        if !self.store.room_path(word).exists() {
+        let resolved = crate::roomname::key(self.settings, word);
+        if !self.store.room_path(&resolved).exists() {
             return Ok(None);
+        }
+        if body_elsewhere && !room_named {
+            return Ok(Some(resolved));
         }
         let q = crate::locate::py_quote(word);
         let mut refusal = format!(
@@ -514,13 +518,13 @@ impl Poster<'_> {
             match value {
                 Some(v) if !v.is_empty() && !v.starts_with('-') => {
                     validate_room_name(&v).map_err(no)?;
-                    out.room = Some(v.strip_prefix('#').unwrap_or(&v).to_string());
+                    out.room = Some(crate::roomname::key(self.settings, v.strip_prefix('#').unwrap_or(&v)));
                 }
                 other => {
                     let got = other
                         .filter(|v| !v.is_empty())
                         .map(|v| {
-                            let (prefix, _) = crate::names::scrub_cut(&v, 64);
+                            let prefix = crate::names::clip(&crate::render::launder(&v), 64);
                             format!(" — got {}", repr(&prefix.replace(['\r', '\n', '\t'], " ")))
                         })
                         .unwrap_or_default();
@@ -593,6 +597,14 @@ impl Poster<'_> {
             return Err(no(format!("fleet chat: a post states ONE basis — {} — and this one gave {}, so nothing was sent.", all.join(" | "), bases.len())));
         }
         out.basis = bases.pop();
+        let body_elsewhere = args.has("--stdin") || args.has("--body-file") || args.is(1, &["--"])
+            || (body.is_none() && args.0.len() == 2 && args.at(1).is_some_and(|w| w.trim().contains(char::is_whitespace)));
+        if out.dm.is_none() && !args.is(0, &["--"]) {
+            if let Some(word) = self.positional_room(args.at(0), verb, room_named, body_elsewhere)? {
+                out.room = Some(word);
+                args.0.remove(0);
+            }
+        }
         let escaped = args.at(0) == Some("--") && !args.0[0].1;
         let literal = escaped && args.has("--stdin");
         out.stdin = args.has("--stdin") && !literal;
@@ -601,19 +613,14 @@ impl Poster<'_> {
                 args.0.remove(i);
             }
         }
+        // Before the body-flag check: an unknown leading flag starts the "body", and it is the fault to name.
+        refuse_leading_flags(&mut args, 0, &POST_KNOWN, "post", &post_flag_usage(), true)?;
         if !escaped && !literal {
             // --body-file still refuses here: its value is a PATH, and a trailing path cannot be told from body text.
             for flag in ["--body-file", "--stdin"] {
                 if args.has(flag) {
                     return Err(no(format!("fleet chat: {flag} appeared AFTER the body began, so it would either be sent as text or silently eaten — nothing was sent. Put options before the message, or write \u{60}--\u{60} before the body to send the token literally.")));
                 }
-            }
-        }
-        refuse_leading_flags(&mut args, 0, &POST_KNOWN, "post", &post_flag_usage(), true)?;
-        if !escaped && out.dm.is_none() {
-            if let Some(word) = self.positional_room(args.at(0), verb, room_named)? {
-                out.room = Some(word);
-                args.0.remove(0);
             }
         }
         let positional = args.joined(0).trim().to_string();
@@ -1189,7 +1196,7 @@ impl Poster<'_> {
     }
 
     fn same_words_refusal(&self, row: &Map<String, Value>, target: &str) -> Option<String> {
-        let window = self.settings.number(DUP_SEND_WINDOW);
+        let window = self.store.dup_send_window_s;
         if window <= 0.0 {
             return None;
         }
@@ -1293,7 +1300,7 @@ impl Poster<'_> {
             validate_room_name(&room).map_err(no)?;
         }
         if to.is_none()
-            && address::broadcast(&text, self.settings.flag("wake.broadcast_lead_only"), false)
+            && address::broadcast(&text, true, false)
             && got.basis.is_none()
             && !self.settings.flag("chat.lean")
         {
@@ -1931,6 +1938,12 @@ impl Poster<'_> {
                     continue;
                 }
             }
+            if let Some(to) = crate::look::moving(self.store, &name) {
+                if name.to_lowercase() != sender && !crate::look::passes_restart(self.store, self.settings, &name, row, now) {
+                    out.push(format!("fleet chat: @{} is moving to {}: this message waits for the move and reaches it once it has started there; the post was written.", launder(&name), launder(&to)));
+                    continue;
+                }
+            }
             if let Some(line) = self.held_line(&name, now) {
                 out.push(format!("{line} No pane wake typed."));
                 continue;
@@ -2263,7 +2276,7 @@ impl Poster<'_> {
             }
             return (vec![format!("fleet chat [dm] {line}"), format!("fleet chat: id {id}")], notes);
         }
-        let mut lines = vec![format!("fleet chat [{room}] {line}")];
+        let mut lines = vec![format!("fleet chat [{}] {line}", crate::roomname::shown(self.settings, room))];
         lines.extend(disclosure(row));
         let mut notes = Vec::new();
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
@@ -2514,9 +2527,6 @@ const RESEND_TAIL_BYTES: u64 = 64 * 1024;
 /// How long words of the owner a seat passed on are not passed on to the same place again: as long as he may take to answer.
 const RELAYED_WINDOW_S: f64 = 1800.0;
 
-/// The setting that bounds how long a resend of the same words to the same place is refused (`Poster::resend_refusal`).
-const DUP_SEND_WINDOW: &str = "chat.dup_send_window_s";
-
 /// `seat`'s rows in the room file `path`, newest first, each with its time, read from the file's last `bytes`.
 /// An unreadable file reads as no rows. A cut first line (start > 0) is no row; serde refuses it and the scan moves on.
 pub(crate) fn rows_from(path: &std::path::Path, seat: &str, bytes: u64) -> Vec<(Value, f64)> {
@@ -2713,6 +2723,28 @@ mod tests {
     }
 
     #[test]
+    fn a_job_to_a_moving_seat_is_told_to_wait_and_a_stop_is_not() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-move-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let (store, settings, wake) = poster(&dir);
+        let seats = store.global_dir.join("seats");
+        std::fs::create_dir_all(&seats).unwrap();
+        std::fs::write(seats.join("mover.json"), br#"{"seat":"mover","worktree":"/w/first"}"#).unwrap();
+        std::fs::write(seats.join("mover.relaunch.queued"), br#"{"seat":"mover","args":["mover","--cwd","/w/second"]}"#).unwrap();
+        let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
+        let notes = |text: &str| {
+            let mut m = Map::new();
+            m.insert("from".into(), Value::String("a".into()));
+            m.insert("text".into(), Value::String(text.into()));
+            m.insert("dm".into(), Value::String("mover".into()));
+            p.wake_notes(&m, None)
+        };
+        let job = notes("[ACT] @mover fix it");
+        assert!(job.len() == 1 && job[0].contains("is moving to /w/second") && job[0].contains("waits for the move"), "{job:?}");
+        assert!(!notes("@mover STOP").iter().any(|n| n.contains("waits for the move")), "a stop is never held");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_rested_addressee_is_told_held_and_an_unreadable_rest_unknown() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-rest-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
@@ -2747,7 +2779,7 @@ mod tests {
         // Real time, as `wake_notes` reads it: the record's `until` is measured against the pass's own clock.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let mark = |until: f64| json!({"topic": "fleetd front", "sid": "sid", "until": until});
-        let stopped = json!({"by": "fleet-demoxc-expert", "at": "2026-12-25T20:38:03Z"});
+        let stopped = json!({"by": "fleet-demobd-expert", "at": "2026-12-25T20:38:03Z"});
         // The last three are the controls: each must read exactly as it did before.
         for (seat, expert, stop) in [
             ("expert-sleeping", Some(mark(now - 3600.0)), Some(stopped.clone())),
@@ -2952,9 +2984,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-resend-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
         std::fs::write(dir.join("chat").join(".roster.json"), json!({"a": {}, "seat-c": {}}).to_string()).unwrap();
-        let (store, settings, wake) = poster(&dir);
+        let (mut store, settings, wake) = poster(&dir);
         let mut p = Poster::new(&store, &settings, &wake, me());
-        assert_eq!(settings.number(DUP_SEND_WINDOW), 30.0, "the shipped window");
+        assert_eq!(store.dup_send_window_s, 30.0, "the shipped window");
         let now = epoch_now();
         let sent = |room: &str, id: &str, text: &str, ago: f64| {
             let path = store.room_path(room);
@@ -2988,8 +3020,8 @@ mod tests {
         assert_eq!(p.same_words_refusal(&relayed("his line", "p2"), "relay"), None, "he typed it anew");
         assert_eq!(p.same_words_refusal(&relayed("his line, and the ipad too", "p1"), "relay"), None, "other words");
         assert_eq!(p.same_words_refusal(&relayed("his old line", "p0"), "relay"), None, "past the half hour");
-        std::fs::write(dir.join("settings.json"), json!({DUP_SEND_WINDOW: 0}).to_string()).unwrap();
-        assert_eq!(settings.number(DUP_SEND_WINDOW), 0.0, "the override reads");
+        store.dup_send_window_s = 0.0;
+        let mut p = Poster::new(&store, &settings, &wake, me());
         p.prepare("post", &w(&["the gate is green at the lane tip"]), None, "ops", "aa00000000b6", None).expect("0 turns the guard off");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3248,6 +3280,7 @@ mod tests {
     fn parse_reads_cli_flags_and_keeps_a_body_flag_as_text() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-parse-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
+        std::fs::create_dir_all(store.room_path("hall")).unwrap();
         let mut p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
         let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let got = p.parse("post", &w(&["--room", "ops", "use", "--room", "x", "here"]), None).unwrap();
@@ -3267,6 +3300,18 @@ mod tests {
         let said = p.parse("post", &two, Some("the pipe")).unwrap_err().text;
         assert!(said.contains("ONE body"), "{two:?}: {said}");
         assert!(p.parse("post", &w(&["ops"]), Some("the pipe")).unwrap_err().text.contains("ONE body"));
+        let got = p.parse("post", &w(&["hall", "--stdin"]), Some("the pipe")).unwrap();
+        assert_eq!((got.room.as_deref(), got.text.as_str(), got.stdin), (Some("hall"), "the pipe", true));
+        let got = p.parse("post", &w(&["hall", "--", "literal words"]), None).unwrap();
+        assert_eq!((got.room.as_deref(), got.text.as_str()), (Some("hall"), "literal words"));
+        let got = p.parse("post", &w(&["hall", "the whole text"]), None).unwrap();
+        assert_eq!((got.room.as_deref(), got.text.as_str()), (Some("hall"), "the whole text"));
+        let loose = w(&["hall", "loose", "words"]);
+        let said = p.parse("post", &loose, None).unwrap_err().text;
+        assert!(said.contains("LEADING positional word"), "{loose:?}: {said}");
+        let twice = w(&["--room", "hall", "hall"]);
+        let said = p.parse("post", &twice, None).unwrap_err().text;
+        assert!(said.contains("LEADING positional word"), "{twice:?}: {said}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3390,18 +3435,18 @@ mod tests {
             &store,
             &settings,
             &wake,
-            Caller { name: "demojd-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
+            Caller { name: "demold-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
         );
         // The token is the one the read printed: built by the renderer, not typed by hand.
-        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demonc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
+        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demoqc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
         let label = crate::render::helper_sender_label(&row).expect("a helper row prints its label");
-        assert_eq!(label, "fleet-demonc-qwen-2/helper/5fc57022ded8");
+        assert_eq!(label, "fleet-demoqc-qwen-2/helper/5fc57022ded8");
         let refusal = p
             .prepare("dm", &[label.clone(), "the parser edge case is fixed".into()], None, "ops", "aa00000000d1", None)
             .expect_err("a dm to a helper's label is refused");
         let said = refusal.text.clone();
         assert!(
-            said.contains("Tell fleet-demonc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
+            said.contains("Tell fleet-demoqc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
             "the refusal must name the way that works, got: {said}"
         );
         assert!(!said.contains("lane slot"), "a helper label is not a lane slot, got: {said}");
@@ -3417,7 +3462,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-helperdm-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
         let (store, settings, wake) = poster(&dir);
-        let seat = "democd-claude";
+        let seat = "demofd-claude";
         let (caller_id, to_id) = ("a7c8f414a791", "a9a96f9beb97cbad5");
         let seed = [0x42u8; 32];
         let pk = crypto::hex_encode(&crypto::ed25519_public_key(&seed));

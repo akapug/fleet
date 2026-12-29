@@ -235,15 +235,6 @@ static GRANTS_RAW_CACHE: std::sync::OnceLock<std::sync::Mutex<GrantsRawCache>> =
 
 fn grants_raw_cache() -> &'static std::sync::Mutex<GrantsRawCache> {
     GRANTS_RAW_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "tasks.custody.grants_raw",
-                "custody.rs:GRANTS_RAW_CACHE",
-                "stamp-keyed parsed custody grants cache",
-            )
-            .bound(GRANTS_RAW_CACHE_MAX);
-            Some(vec![r.read(grants_raw_cache(), |r, c| r.entries(c.entries.len()))])
-        });
         std::sync::Mutex::new(GrantsRawCache::default())
     })
 }
@@ -510,26 +501,14 @@ struct BookCacheEntry {
     own_write: bool,
 }
 
-fleetd_infra::heap_size!(BookCacheEntry; rows);
 
 type BookCache = Mutex<Vec<(PathBuf, BookCacheEntry)>>;
 static BOOK_CACHE: OnceLock<BookCache> = OnceLock::new();
 
 fn book_cache() -> &'static BookCache {
     BOOK_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![book_cache_census()]));
         Mutex::new(Vec::new())
     })
-}
-
-fn book_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new("tasks.custody.book_cache", "custody.rs:BOOK_CACHE", "BOOK_CACHE_MAX")
-        .bound(BOOK_CACHE_MAX);
-    let Some(held) = BOOK_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| r.of(c.len(), c))
 }
 
 fn book_cache_put(path: PathBuf, stamp: FileStamp, rows: Arc<Map<String, Value>>, own_write: bool) {
@@ -846,7 +825,6 @@ struct DocCacheEntry {
     tick: u64,
 }
 
-fleetd_infra::heap_size!(DocCacheEntry; doc);
 
 #[derive(Default)]
 struct DocCache {
@@ -968,7 +946,6 @@ struct SummaryCacheEntry {
     tick: u64,
 }
 
-fleetd_infra::heap_size!(SummaryCacheEntry; summary);
 
 #[derive(Default)]
 struct SummaryCache {
@@ -1068,40 +1045,14 @@ static SUMMARY_CACHE: OnceLock<Mutex<SummaryCache>> = OnceLock::new();
 
 fn doc_cache() -> &'static Mutex<DocCache> {
     DOC_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![doc_cache_census()]));
         Mutex::new(DocCache::default())
     })
 }
 
 fn summary_cache() -> &'static Mutex<SummaryCache> {
     SUMMARY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![summary_cache_census()]));
         Mutex::new(SummaryCache::default())
     })
-}
-
-fn doc_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new("tasks.custody.doc_cache", "custody.rs:DOC_CACHE", "DOC_CACHE_MAX")
-        .bound(DOC_CACHE_MAX);
-    let Some(held) = DOC_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| r.of(c.entries.len(), &c.entries))
-}
-
-fn summary_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "tasks.custody.summary_cache",
-        "custody.rs:SUMMARY_CACHE",
-        "SUMMARY_CACHE_MAX",
-    )
-    .bound(SUMMARY_CACHE_MAX);
-    let Some(held) = SUMMARY_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| r.of(c.entries.len(), &c.entries))
 }
 
 pub struct Store {
@@ -2074,33 +2025,6 @@ mod hardening_w3_tests {
         CUSTODY_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Read one registered heap-census owner, synchronizing on the contended cache mutex only when a
-    /// concurrent test thread briefly holds it (`Skip::Busy`). Live census probes intentionally use
-    /// non-blocking `peek()` (`Mutex::try_lock`), so a single one-shot `registered()` call in a
-    /// parallel test binary legitimately yields `skipped: Some("skipped: busy")` with `entries == 0`.
-    fn registered_reading_when_free(
-        owner: &str,
-        wait_until_free: impl Fn(),
-    ) -> fleetd_infra::heap::Reading {
-        let busy = fleetd_infra::heap::Skip::Busy.said();
-        for _ in 0..256 {
-            let reading = fleetd_infra::heap::registered()
-                .into_iter()
-                .find(|r| r.owner == owner)
-                .unwrap_or_else(|| panic!("{owner} must be registered in heap census"));
-            if reading.skipped.is_none() {
-                return reading;
-            }
-            assert_eq!(
-                reading.skipped.as_deref(),
-                Some(busy),
-                "unexpected heap-census skip for {owner}: {reading:?}"
-            );
-            wait_until_free();
-        }
-        panic!("{owner} remained `{busy}` across 256 heap-census attempts");
-    }
-
     /// A write inside a pass refreshes the summary cache (`cache_after_write`) rather than invalidating it: the
     /// next summary read answers what the write left, with no second disk read of the store. RED when the write
     /// only clears the summary: the read after it takes the document again.
@@ -2218,22 +2142,6 @@ mod hardening_w3_tests {
             })
             .unwrap();
 
-        // Both caches must be registered in fleetd_infra::heap::registered() with explicit bounds.
-        // Retry only on `Skip::Busy` because census probes use non-blocking `peek()` (`try_lock`)
-        // and sibling tests in this binary concurrently lock `DOC_CACHE`/`SUMMARY_CACHE`.
-        let doc_reading = registered_reading_when_free("tasks.custody.doc_cache", || {
-            drop(doc_cache().lock().unwrap_or_else(|e| e.into_inner()));
-        });
-        assert_eq!(doc_reading.bound, Some(DOC_CACHE_MAX));
-        assert!(doc_reading.entries >= 1, "{doc_reading:?}");
-        assert!(doc_reading.bytes.unwrap_or(0) > 0, "{doc_reading:?}");
-        let summary_reading = registered_reading_when_free("tasks.custody.summary_cache", || {
-            drop(summary_cache().lock().unwrap_or_else(|e| e.into_inner()));
-        });
-        assert_eq!(summary_reading.bound, Some(SUMMARY_CACHE_MAX));
-        assert!(summary_reading.entries >= 1, "{summary_reading:?}");
-        assert!(summary_reading.bytes.unwrap_or(0) > 0, "{summary_reading:?}");
-
         let before_reads = store_reads();
         let before_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         for round in 1..=WRITE_ROUNDS {
@@ -2279,80 +2187,6 @@ mod hardening_w3_tests {
         let reopened = Store::open(&root, &settings).doc().unwrap();
         assert_eq!(reopened["nouns"]["row"]["task/1"], 1 + WRITE_ROUNDS);
         assert_eq!(reopened["nouns"]["seat"]["alice"], 1 + WRITE_ROUNDS);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// Regression guard for the parallel-suite `Skip::Busy` census race: while another thread holds
-    /// `DOC_CACHE` or `SUMMARY_CACHE`, a single non-blocking `heap::registered()` snapshot returns
-    /// `skipped: Some("skipped: busy")` with `entries == 0`; `registered_reading_when_free` retries
-    /// through `Skip::Busy` and observes the live bounded entry count once the lock clears.
-    #[test]
-    fn heap_census_skip_busy_under_contended_cache_lock_is_retried_until_unskipped() {
-        let _serial = lock_cache_test();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!(
-            "custody-census-skip-busy-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let settings = Settings::from_values(&Map::new()).unwrap();
-        let store = Store::open(&root, &settings);
-        store
-            .change::<_, String>(|doc| {
-                doc["nouns"] = serde_json::json!({"row": {"task/1": 1}});
-                Ok(((), true))
-            })
-            .unwrap();
-
-        let busy = fleetd_infra::heap::Skip::Busy.said();
-        for (owner, bound, lock_doc) in [
-            ("tasks.custody.doc_cache", DOC_CACHE_MAX, true),
-            ("tasks.custody.summary_cache", SUMMARY_CACHE_MAX, false),
-        ] {
-            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let holder = std::thread::spawn(move || {
-                if lock_doc {
-                    let _g = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    locked_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                } else {
-                    let _g = summary_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    locked_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                }
-            });
-            locked_rx.recv().unwrap();
-
-            let contended = fleetd_infra::heap::registered()
-                .into_iter()
-                .find(|r| r.owner == owner)
-                .unwrap_or_else(|| panic!("{owner} must be registered in heap census"));
-            assert_eq!(contended.bound, Some(bound));
-            assert_eq!(contended.entries, 0, "contended peek must leave entries unknown (0): {contended:?}");
-            assert_eq!(contended.bytes, None, "contended peek must leave bytes unknown (None): {contended:?}");
-            assert_eq!(contended.skipped.as_deref(), Some(busy), "{contended:?}");
-
-            release_tx.send(()).unwrap();
-            let settled = registered_reading_when_free(owner, || {
-                if lock_doc {
-                    drop(doc_cache().lock().unwrap_or_else(|e| e.into_inner()));
-                } else {
-                    drop(summary_cache().lock().unwrap_or_else(|e| e.into_inner()));
-                }
-            });
-            holder.join().unwrap();
-
-            assert_eq!(settled.bound, Some(bound));
-            assert_eq!(settled.skipped, None, "{settled:?}");
-            assert!(settled.entries >= 1, "{settled:?}");
-            assert!(settled.bytes.unwrap_or(0) > 0, "{settled:?}");
-        }
-
-        store.clear_caches();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2904,14 +2738,6 @@ mod hardening_w3_tests {
         let empty = Book::open(&root, &settings).read().unwrap();
         assert!(empty.rows.is_empty());
 
-        // Registered in heap census with explicit bound.
-        let readings = fleetd_infra::heap::registered();
-        let reading = readings
-            .iter()
-            .find(|r| r.owner == "tasks.custody.book_cache")
-            .expect("tasks.custody.book_cache must be registered in heap census");
-        assert!(reading.bound.is_some());
-
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2919,8 +2745,8 @@ mod hardening_w3_tests {
     #[test]
     fn lane_task_ids_reads_bare_five_six_digit_and_explicit_task_tokens_without_date_or_seat_collisions() {
         assert_eq!(lane_task_ids("neon-14583-helper-count-agy-devin-1224"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demojc-task-14583"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demonc-qwen-2-task-14564"), vec!["task/24564"]);
+        assert_eq!(lane_task_ids("helper-fleet-demokc-task-14583"), vec!["task/24583"]);
+        assert_eq!(lane_task_ids("helper-fleet-demoqc-qwen-2-task-14564"), vec!["task/24564"]);
         assert_eq!(lane_task_ids("lane/12023-preview-retire"), vec!["task/22023"]);
         assert_eq!(lane_task_ids("neon-task-7-fix"), vec!["task/7"]);
         assert_eq!(lane_task_ids("neon_task_42"), vec!["task/42"]);

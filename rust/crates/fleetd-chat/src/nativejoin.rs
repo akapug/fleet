@@ -141,7 +141,7 @@ fn fence_file(store: &ChatStore, session: &str) -> io::Result<PathBuf> {
 
 fn fence_timing(store: &ChatStore) -> (Duration, Duration) {
     let s = store.settings();
-    (fleetd_infra::time::safe_duration_secs(s.number("chat.shared_lock_wait_s")), fleetd_infra::time::safe_duration_secs(s.number("chat.session_fence_retry_s")))
+    (fleetd_infra::time::safe_duration_secs(s.number("chat.shared_lock_wait_s")), fleetd_infra::time::safe_duration_secs(store.session_fence_retry_s))
 }
 
 pub(crate) fn write_veto(store: &ChatStore, session: &str, active: bool, seat: &str) -> Result<(), String> {

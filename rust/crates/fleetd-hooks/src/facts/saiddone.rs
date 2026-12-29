@@ -31,22 +31,20 @@ struct Acts {
     chars: usize,
 }
 
+/// Delegation tool names that count as starting a promise (formerly `saiddone.delegate_tools`).
+const SAIDDONE_DELEGATE_TOOLS: &[&str] = &["Agent", "Task", "SendMessage"];
 /// Direct-edit tool names that count as starting a promise (formerly `saiddone.do_tools`).
 const SAIDDONE_DO_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// Leading characters of an act's text kept for promise matching (formerly `saiddone.act_chars`).
 const SAIDDONE_ACT_CHARS: usize = 1200;
 
 impl Acts {
-    fn of(settings: &BTreeMap<String, Value>) -> Self {
-        let mut tools: Vec<String> = settings
-            .get("saiddone.delegate_tools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
+    fn shipped() -> Self {
+        let tools = SAIDDONE_DELEGATE_TOOLS
+            .iter()
+            .chain(SAIDDONE_DO_TOOLS.iter())
+            .map(|s| (*s).to_string())
             .collect();
-        tools.extend(SAIDDONE_DO_TOOLS.iter().map(|s| (*s).to_string()));
         Self { tools, chars: SAIDDONE_ACT_CHARS }
     }
 }
@@ -84,7 +82,7 @@ pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
     let (Some(path_str), Some(scan)) = (args.get("path").and_then(Value::as_str), args.get("scan_bytes").and_then(Value::as_i64)) else {
         return Err(want.into());
     };
-    let acts = (args.get("whole") != Some(&Value::Bool(true))).then(|| Acts::of(&ctx.settings));
+    let acts = (args.get("whole") != Some(&Value::Bool(true))).then(Acts::shipped);
     let session = ctx.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
     let owner_ctx = Some((ctx.global_dir.as_path(), ctx.settings.as_ref(), session));
     let path = Path::new(path_str);
@@ -335,22 +333,8 @@ fn tail_slices(raw: &[u8], cut: bool) -> Vec<&[u8]> {
     body[..nl].split(|&b| b == b'\n').collect()
 }
 
-// Per thread, not per process: libtest runs fleetd-hooks unit tests in parallel, so a sibling test's
-// saiddone.turn reads must not inflate or zero another test's pyjson load count.
-#[cfg(test)]
-thread_local! {
-    static TEST_PYJSON_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn test_take_pyjson_loads() -> usize {
-    TEST_PYJSON_LOADS.with(|c| c.replace(0))
-}
-
 /// `promises._load`: one line as a dict, or none.
 fn load(raw: &[u8]) -> Option<PyJson> {
-    #[cfg(test)]
-    TEST_PYJSON_LOADS.with(|c| c.set(c.get() + 1));
     match pyjson::loads(std::str::from_utf8(raw).ok()?)? { d @ PyJson::Object(_) => Some(d), _ => None }
 }
 
@@ -984,7 +968,7 @@ mod tests {
         }
         for (text, marked, secs) in [
             ("Flash builds it, GLM reviews it, I land it, and I look for it at 19:30Z.", true, 19 * h + 30 * 60),
-            ("clockdag is live since 17:37 UTC", true, 17 * h + 37 * 60),
+            ("acme is live since 17:37 UTC", true, 17 * h + 37 * 60),
             ("at 4:30Z", true, 4 * h + 30 * 60),
             ("the last land since 06:36Z", true, 6 * h + 36 * 60),
             ("I look for it at 19:30Z.", true, 19 * h + 30 * 60),

@@ -50,8 +50,7 @@ pub const SUBMIT: &[Read] = &[
     r("resources", "server.rs", r#"params.get("resources")"#), r("placement", "server.rs", r#"params.get("placement")"#),
     // Read by the refusal that answers it, in words of its own.
     r("state", "server.rs", r#"params.get("state")"#), r("secrets", "server.rs", r#"params.get("secrets")"#), r("source", "server.rs", r#"req.extra.get("source")"#),
-    r("focus", "server.rs", r#"req.extra.get("focus")"#), r("control", "server.rs", r#"["control", "cache_results", "rerun_since"]"#),
-    r("cache_results", "server.rs", r#"["control", "cache_results", "rerun_since"]"#), r("rerun_since", "server.rs", r#"["control", "cache_results", "rerun_since"]"#),
+    r("focus", "server.rs", r#"req.extra.get("focus")"#),
     r("pair_key", "requirements.rs", r#"["pair_key", "pair_arm"]"#), r("pair_arm", "requirements.rs", r#"["pair_key", "pair_arm"]"#),
     r("placement.pair_key", "requirements.rs", r#"["pair_key", "pair_arm"]"#), r("placement.pair_arm", "requirements.rs", r#"["pair_key", "pair_arm"]"#),
     r("resources.cpu_millicores", "server.rs", r#"resources.get("cpu_millicores")"#), r("resources.cpu_min_millicores", "server.rs", r#"resources.get("cpu_min_millicores")"#),

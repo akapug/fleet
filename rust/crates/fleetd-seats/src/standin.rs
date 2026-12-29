@@ -8,8 +8,8 @@
 //! A record holds until its end, and only for the lead it was written for: another authored lead ends it.
 //!
 //! BY ITSELF ([`look`]): the first of the members a team names for it (`fleet team set P --stand-ins`) that is awake and
-//! not at its limit steps in when the lead took no turn for `seats.stand_in_after_min` while asks wait for it, and it ends
-//! with the lead's next turn. Such a record is short and renewed at each look, so it ends too when nothing looks.
+//! not at its limit steps in when the lead took no turn for `seats.stand_in_after_min` while asks wait for it, or
+//! while it is out (at rest, stopped or at its limit) and has open rows of its own; it is told of each as it comes, and ends with the lead's next turn. Such a record is short and renewed at each look, so it ends too when nothing looks.
 
 use crate::duty::{project_lead, SeatsDuty};
 use crate::record::now_epoch;
@@ -49,13 +49,23 @@ fn write(global: &Path, key: &str, record: Option<Value>, now: f64, seen: Option
     let mut doc = team::read_obj(&path(global))?.unwrap_or_default();
     if let Some((lead, held)) = seen {
         // A new lead's hand-over looks like no record at all to the old lead.
-        if project_lead(global, key)?.as_deref() != Some(lead) || team::holding(&doc, key, lead, now) != held {
+        if project_lead(global, key)?.as_deref() != Some(lead) || team::holding(global, &doc, key, lead, now).as_ref() != held {
             return Ok(false);
         }
     }
-    doc.retain(|k, r| k != key && r["until"].as_f64().is_some_and(|until| now < until));
+    // A manual hand-over can replace the mandate, never its outstanding cleanup. A stale automatic
+    // opening cannot pass an end in progress, even though team::holding correctly sees no mandate.
+    let pending = doc.get(key).and_then(|r| r.get("ending")).cloned();
+    if seen.is_some() && pending.is_some() { return Ok(false); }
+    doc.retain(|k, r| k != key && (r.get("ending").is_some() || r["until"].as_f64().is_some_and(|until| now < until)));
     doc.extend(record.map(|r| (key.to_owned(), r)));
-    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    if let Some(end) = pending { doc.entry(key).or_insert_with(|| json!({}))["ending"] = end; }
+    publish(global, &doc)
+}
+
+/// Caller holds the registry lock.
+fn publish(global: &Path, doc: &Map<String, Value>) -> Result<bool, String> {
+    let bytes = serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())?;
     match fleetd_infra::fs::replace_atomic(&path(global), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }) {
         Ok(()) | Err(fleetd_infra::fs::ReplaceError::PublishedButNotSynced(_)) => Ok(true),
         Err(fleetd_infra::fs::ReplaceError::NotPublished(e)) => Err(format!("{} was not written ({e})", path(global).display())),
@@ -145,16 +155,59 @@ pub(crate) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], manages:
 const BY: &str = "stand-in";
 const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 const KEEP_S: f64 = 900.0;
+/// The most of the lead's open rows one row to its stand-in names.
+const ROWS_NAMED: usize = 5;
 
-/// The room and the identifying words of each ask. Never infer its scope from the lead's home.
+/// The room (a row's project) and the identifying words of each ask or open row. Never infer its scope from the lead's home.
 pub type Asks = Arc<dyn Fn(&str) -> Result<Vec<(String, String)>, String> + Send + Sync>;
+
+/// (room, seat, openings): withdraws the standing rows that open so.
+pub type Settle = Arc<dyn Fn(&str, &str, &[String]) -> Result<(), String> + Send + Sync>;
+
+/// A missing or unreadable verdict proves neither readiness nor absence.
+pub type Verdict = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// What the front binds.
 pub struct Doors {
     /// `seats.stand_in_after_min`; 0: nobody steps in by itself.
     pub after_min: Arc<dyn Fn() -> f64 + Send + Sync>,
     pub asks: Asks,
-    pub awake: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    pub verdict: Verdict,
+    /// Withdraws the standing rows of a room that call `seat` in ([`opens`]), once it no longer stands in.
+    pub settle: Settle,
+}
+
+/// How the two rows [`look`] posts to its stand-in open.
+fn opens(seat: &str, lead: &str, key: &str) -> [String; 2] {
+    [format!("[ACT] @{seat} you stand in for {lead} in {key} until "), format!("[ACT] @{seat} this waits for {lead} too: ")]
+}
+
+/// Only the work left after routing has returned to the lead. No top-level `until` or `seat`:
+/// even a crash before either call leaves no mandate. Both calls can be repeated (keyed FYI, idempotent withdrawal).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Ending {
+    home: String,
+    seat: String,
+    lead: String,
+    said: String,
+    mark: String,
+}
+
+fn finish_end(duty: &SeatsDuty, doors: &Doors, key: &str, pending: &Value) -> Result<bool, String> {
+    let end: Ending = serde_json::from_value(pending.clone()).map_err(|e| format!("stand-in end did not read: {e}"))?;
+    let told = duty.room_post.as_ref().ok_or_else(|| "no room post door".to_owned())
+        .and_then(|post| post(&end.home, &end.said, &end.mark));
+    let settled = (doors.settle)(&end.home, &end.seat, &opens(&end.seat, &end.lead, key));
+    told.and(settled)?;
+    // A manual hand-over may have arrived during either call. Remove only this exact end.
+    let global = duty.fleet_global();
+    let _guard = team::registry_lock(global, team::LOCK_WAIT).map_err(|e| e.to_string())?;
+    let mut doc = team::read_obj(&path(global))?.unwrap_or_default();
+    let Some(row) = doc.get_mut(key).and_then(Value::as_object_mut) else { return Ok(false) };
+    if row.get("ending") != Some(pending) { return Ok(false) }
+    row.remove("ending");
+    if row.is_empty() { doc.remove(key); }
+    publish(global, &doc)
 }
 
 /// The newest sign in its own hooks that `seat` is at work: a tool call, or a turn that ended without an error (at its limit
@@ -166,13 +219,23 @@ fn last_turn(duty: &SeatsDuty, doors: &Doors, seat: &str, record: &Map<String, V
     [call, crate::gather::hook_turn_ended(global, session, now)].into_iter().flatten().reduce(f64::max)
 }
 
-/// Whether `seat` can answer now: awake, at no open wall, and under no rest.
-fn can(duty: &SeatsDuty, doors: &Doors, seat: &str, now: f64) -> bool {
+/// A wall or rest rules a seat out independently of its verdict.
+fn ruled_out(duty: &SeatsDuty, seat: &str, now: f64) -> bool {
     use crate::walldoor::Door;
     let global = duty.fleet_global();
-    let walled = Door::new(global).held_shared().and_then(|held| Door::open_wall_in(&held, seat, now)).is_some();
-    !walled && crate::lead::reached(global, duty.chat_dir(), seat, now).as_deref() == Some(seat) && (doors.awake)(seat)
+    Door::new(global).held_shared().and_then(|held| Door::open_wall_in(&held, seat, now)).is_some()
+        || crate::lead::reached(global, duty.chat_dir(), seat, now).as_deref() != Some(seat)
 }
+
+/// Whether `seat` is positively awake; None: its verdict was not read, which is evidence neither way.
+fn awake(duty: &SeatsDuty, doors: &Doors, seat: &str, now: f64) -> Option<bool> {
+    if ruled_out(duty, seat, now) { return Some(false) }
+    let state = (doors.verdict)(seat).filter(|state| crate::state::held(state).is_some())?;
+    Some(matches!(state.as_str(), crate::state::LISTENING | crate::state::WORKING))
+}
+
+/// A stand-in must be positively awake to step in.
+fn can(duty: &SeatsDuty, doors: &Doors, seat: &str, now: f64) -> bool { awake(duty, doors, seat, now) == Some(true) }
 
 /// One look at every project whose team names stand-ins. Ok(true): somebody stepped in, or an automatic stand-in ended.
 /// A project that does not read does not keep the others from their look.
@@ -186,53 +249,93 @@ pub fn look(duty: &SeatsDuty, doors: &Doors, now: f64) -> Result<bool, String> {
 
 fn look_at(duty: &SeatsDuty, doors: &Doors, key: &str, projects: &Map<String, Value>, policy: &team::Policy, now: f64) -> Result<bool, String> {
     let (global, after_min) = (duty.fleet_global(), (doors.after_min)());
+    let doc = team::read_obj(&path(global))?.unwrap_or_default();
+    if let Some(end) = doc.get(key).and_then(|r| r.get("ending")) {
+        return finish_end(duty, doors, key, end);
+    }
     let project = &projects[key];
     let Some(team) = team::team_at(global, key, project.get("path").and_then(Value::as_str).unwrap_or_default(), policy)? else { return Ok(false) };
     let (Some(lead), names) = (team.lead(), team.stand_ins()) else { return Ok(false) };
-    if let Some((_, _, at)) = team.wish().filter(|(_, _, at)| now - *at as f64 > team::WISH_OLD_S) {
+    let wish = if let Some((_, _, at)) = team.wish().filter(|(_, _, at)| now - *at as f64 > team::WISH_OLD_S) {
         // Once for each wish: the row is keyed by when it was written.
         let ask = format!("[ACT] What the owner wants from {key} this week was written over 7 days ago: {}. Still so? Write it again or remove it: `fleet team set {key} --expect {} --wish \"...\"|none --reason ... --apply`.", team::wish_line(global, &team).unwrap_or_default(), team.v);
-        duty.seat_tell.as_ref().map_or(Ok(()), |tell| tell(&lead, &ask, &format!("seats/team-wish/{key}@{at}")))?;
-    }
-    let held = stand_in(global, key, &lead, now)?;
-    if held.as_ref().map_or(names.is_empty(), |r| r.get("by").and_then(Value::as_str) != Some(BY)) { return Ok(false) }
+        duty.seat_tell.as_ref().map_or(Ok(()), |tell| tell(&lead, &ask, &format!("seats/team-wish/{key}@{at}")))
+    } else { Ok(()) };
+    // Failure of the unrelated wish reminder must not keep a returned lead's stand-in active.
+    let held = team::holding(global, &doc, key, &lead, now);
+    if held.as_ref().map_or(names.is_empty(), |r| r.get("by").and_then(Value::as_str) != Some(BY)) { return wish.map(|()| false) }
     let record = duty.register().get_map(&lead).map_err(|e| e.to_string())?.unwrap_or_default();
     let last = last_turn(duty, doors, &lead, &record, now);
     let home = project.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key);
-    let room = |text: &str, mark: &str| duty.room_post.as_ref().map_or(Ok(()), |post| post(home, text, mark));
+    let room = |text: &str, mark: &str| duty.room_post.as_ref().ok_or("no room post door")?(home, text, mark);
     let ended = held.is_some();
+    // What waits for the lead in this project now: an ask in a room of it, or an open row of it that is the lead's.
+    // The lead's own open rows ("task/N of LEAD") count only while it is out: one between turns gets to them itself.
+    let own = format!(" of {lead}");
+    let waiting = || -> Result<Vec<(String, String)>, String> {
+        if !team::registered_as(projects, home).is_some_and(|(k, _)| k == key) { return Ok(Vec::new()); }
+        let rooms = projects.iter().map(|(k, p)| p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(k));
+        let away = ruled_out(duty, &lead, now) || (doors.verdict)(&lead).as_deref().and_then(crate::state::held) == Some(false);
+        Ok((doors.asks)(&lead)?.into_iter().filter(|(room, ask)| {
+            (away || !ask.ends_with(&own)) && !room.starts_with("dm-") && !room.starts_with("meld-") && crate::record::room_project(room, rooms.clone()).as_deref() == Some(home)
+        }).collect())
+    };
+    let named = |asks: &[(String, String)]| {
+        let mut rows = 0;
+        let shown: Vec<_> = asks.iter().filter(|(_, ask)| { rows += usize::from(ask.ends_with(&own)); rows <= ROWS_NAMED || !ask.ends_with(&own) })
+            .map(|(room, ask)| format!("{ask} in {room}")).collect();
+        let more = asks.len() - shown.len();
+        shown.join(", ") + &if more == 0 { String::new() } else { format!(", +{more} more (fab task list --owner {lead})") }
+    };
     if let Some(held) = held {
         let time = |k: &str| held.get(k).and_then(Value::as_f64).unwrap_or(now);
         let (seat, since, until) = (held.get("seat").and_then(Value::as_str).unwrap_or_default(), time("at"), time("until"));
         let back = last.is_some_and(|turn| turn > since);
-        if !back && after_min > 0.0 && names.iter().any(|n| n == seat) && can(duty, doors, seat, now) {
-            if until - now < KEEP_S / 2.0 {
-                let mut kept = held.clone();
-                kept.insert("until".into(), json!(now + KEEP_S));
-                write(global, key, Some(Value::Object(kept)), now, Some((&lead, Some(&held))))?;
-            }
-            return Ok(false);
+        let awake = (!back && after_min > 0.0 && names.iter().any(|n| n == seat)).then(|| awake(duty, doors, seat, now));
+        // Unread is not "no": asked again, unrenewed, until its own term is nearly out; then it ends as below, and is told.
+        if awake == Some(None) && until - now > 2.0 * EVERY.as_secs_f64() { return wish.map(|()| false) }
+        if awake == Some(Some(true)) {
+            wish?;
+            let mut told: Vec<Value> = held.get("asks").and_then(Value::as_array).cloned().unwrap_or_default();
+            let new: Vec<_> = waiting()?.into_iter().filter(|(_, ask)| !told.iter().any(|t| t == ask.as_str())).collect();
+            if until - now >= KEEP_S / 2.0 && new.is_empty() { return Ok(false) }
+            let mut kept = held.clone();
+            if until - now < KEEP_S / 2.0 { kept.insert("until".into(), json!(now + KEEP_S)); }
+            // Renew and check the mandate before posting, but spend no ask until the keyed post succeeds.
+            if !write(global, key, Some(Value::Object(kept.clone())), now, Some((&lead, Some(&held))))? || new.is_empty() { return Ok(false) }
+            room(&format!("[ACT] @{seat} this waits for {lead} too: {}. Answer it for {lead}.", named(&new)), &format!("seats/stand-in/{key}@{}/{}", since as i64, new[0].1))?;
+            told.extend(new.iter().map(|(_, ask)| json!(ask)));
+            let mut delivered = kept.clone();
+            delivered.insert("asks".into(), Value::Array(told));
+            return write(global, key, Some(Value::Object(delivered)), now, Some((&lead, Some(&kept))));
         }
-        if !write(global, key, None, now, Some((&lead, Some(&held))))? { return Ok(false) }
-        let said = if back { format!("{lead} took a turn, so it answers for {key} again") } else { format!("{seat} cannot stand in for {lead} any more") };
-        room(&format!("[FYI] @{seat} {said}; you no longer stand in for it."), &format!("seats/stand-in-end/{key}@{}", since as i64))?;
+        let said = if back { format!("{lead} took a turn, so it answers for {key} again") } else if awake == Some(None) { format!("whether {seat} can stand in for {lead} has not been read") } else { format!("{seat} cannot stand in for {lead} any more") };
+        let end = json!(Ending {
+            home: home.to_owned(), seat: seat.to_owned(), lead: lead.clone(),
+            said: format!("[FYI] @{seat} {said}; you no longer stand in for it."),
+            mark: format!("seats/stand-in-end/{key}@{}", since as i64),
+        });
+        if !write(global, key, Some(json!({"ending": end})), now, Some((&lead, Some(&held))))? { return Ok(false) }
+        if !finish_end(duty, doors, key, &end)? { return Ok(false) }
     }
+    wish?;
     let Some(quiet_s) = last.map(|turn| now - turn).filter(|quiet| after_min > 0.0 && *quiet > after_min * 60.0) else { return Ok(ended) };
-    if !team::registered_as(projects, home).is_some_and(|(k, _)| k == key) { return Ok(ended); }
-    let rooms = projects.iter().map(|(k, p)| p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(k));
-    let asks: Vec<_> = (doors.asks)(&lead)?.into_iter().filter_map(|(room, ask)| {
-        if room.starts_with("dm-") || room.starts_with("meld-") { return None; }
-        (crate::record::room_project(&room, rooms.clone()).as_deref() == Some(home)).then(|| format!("{ask} in {room}"))
-    }).collect();
+    let asks = waiting()?;
     let Some(seat) = names.iter().filter(|_| !asks.is_empty()).find(|name| can(duty, doors, name, now)) else { return Ok(ended) };
-    let waiting = if asks.len() == 1 { "1 ask waits".to_owned() } else { format!("{} asks wait", asks.len()) };
-    let why = format!("{lead} took no turn for {} min and {waiting} for it", (quiet_s / 60.0) as i64);
-    let record = json!({"seat": seat, "lead": lead, "by": BY, "because": why, "at": now, "until": now + KEEP_S});
-    if !write(global, key, Some(record), now, Some((&lead, None)))? { return Ok(ended) }
+    let how_many = if asks.len() == 1 { "1 ask waits".to_owned() } else { format!("{} asks wait", asks.len()) };
+    let why = format!("{lead} took no turn for {} min and {how_many} for it", (quiet_s / 60.0) as i64);
+    let record = json!({"seat": seat, "lead": lead, "by": BY, "because": why, "at": now, "until": now + KEEP_S,
+        "asks": asks.iter().map(|(_, ask)| ask).collect::<Vec<_>>()});
+    if !write(global, key, Some(record.clone()), now, Some((&lead, None)))? { return Ok(ended) }
     let mark = format!("seats/stand-in/{key}@{}", now as i64);
-    let told = room(&format!("[ACT] @{seat} you stand in for {lead} in {key} until its next turn: {why} ({}). Answer them and hand out its work. You hold no right you did not hold before.", asks.join(", ")), &mark);
+    let told = room(&format!("[ACT] @{seat} you stand in for {lead} in {key} until its next turn: {why} ({}). Answer them and hand out its work. You hold no right you did not hold before.", named(&asks)), &mark);
+    if let Err(why) = told {
+        // Roll back only the mandate we just wrote. The next look can ask again.
+        write(global, key, None, now, Some((&lead, record.as_object())))?;
+        return Err(why);
+    }
     duty.seat_tell.as_ref().map_or(Ok(()), |tell| tell(&lead, &format!("[FYI] {seat} stands in for you in {key}: {why}. Your next turn ends it."), &mark))?;
-    told.map(|()| true)
+    Ok(true)
 }
 
 struct Look(Arc<SeatsDuty>, Doors);
@@ -240,7 +343,7 @@ struct Look(Arc<SeatsDuty>, Doors);
 impl fleetd_bones::clock::Body for Look {
     fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
         use fleetd_bones::clock::Outcome;
-        ctx.wake_in(EVERY);
+        ctx.wake_on(EVERY);
         match look(&self.0, &self.1, now_epoch()) {
             Ok(true) => Outcome::Changed,
             Ok(false) => Outcome::Unchanged,

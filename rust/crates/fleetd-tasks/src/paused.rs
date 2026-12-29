@@ -25,14 +25,12 @@ struct LaneBindingsEntry {
     path: PathBuf,
     stamp: FileStamp,
     meta: Arc<ConfigMeta>,
-    bytes: usize,
 }
 
 struct PackedLaneRefsEntry {
     path: PathBuf,
     stamp: FileStamp,
     refs: Arc<BTreeMap<String, String>>,
-    bytes: usize,
 }
 
 static LANE_BINDINGS_CACHE: OnceLock<Mutex<Vec<LaneBindingsEntry>>> = OnceLock::new();
@@ -40,44 +38,12 @@ static PACKED_LANE_REFS_CACHE: OnceLock<Mutex<Vec<PackedLaneRefsEntry>>> = OnceL
 
 fn lane_bindings_cache() -> &'static Mutex<Vec<LaneBindingsEntry>> {
     LANE_BINDINGS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.paused.lane_bindings",
-                "paused.rs:LANE_BINDINGS_CACHE",
-                "settled .git/config lane-binding and [include probe cache",
-            )
-            .bound(LANE_BINDINGS_CACHE_CAP);
-            let Some(held) = LANE_BINDINGS_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: usize = c.iter().map(|e| e.bytes).sum();
-                r.entries(c.len()).bytes(bytes as u64)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
 
 fn packed_lane_refs_cache() -> &'static Mutex<Vec<PackedLaneRefsEntry>> {
     PACKED_LANE_REFS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.paused.packed_lane_refs",
-                "paused.rs:PACKED_LANE_REFS_CACHE",
-                "settled packed-refs lane-only cache",
-            )
-            .bound(PACKED_LANE_REFS_CACHE_CAP);
-            let Some(held) = PACKED_LANE_REFS_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: usize = c.iter().map(|e| e.bytes).sum();
-                r.entries(c.len()).bytes(bytes as u64)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -572,14 +538,11 @@ fn packed_refs(common: &Path) -> Arc<BTreeMap<String, String>> {
         && stamp.settled()
         && file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == stamp)
     {
-        let bytes = path.as_os_str().len()
-            + refs.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>()
-            + 128;
         if let Ok(mut held) = packed_lane_refs_cache().lock() {
             hold_newest(
                 &mut held,
                 PACKED_LANE_REFS_CACHE_CAP,
-                PackedLaneRefsEntry { path, stamp, refs: Arc::clone(&refs), bytes },
+                PackedLaneRefsEntry { path, stamp, refs: Arc::clone(&refs) },
                 |a, b| a.path == b.path,
             );
         }
@@ -721,18 +684,11 @@ fn load_config_meta(common: &Path) -> Option<Arc<ConfigMeta>> {
     if stamp.settled()
         && file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == stamp)
     {
-        let bytes = path.as_os_str().len()
-            + parsed
-                .bindings
-                .iter()
-                .map(|(l, t)| l.len() + t.len() + 48)
-                .sum::<usize>()
-            + 128;
         if let Ok(mut held) = lane_bindings_cache().lock() {
             hold_newest(
                 &mut held,
                 LANE_BINDINGS_CACHE_CAP,
-                LaneBindingsEntry { path, stamp, meta: Arc::clone(&parsed), bytes },
+                LaneBindingsEntry { path, stamp, meta: Arc::clone(&parsed) },
                 |a, b| a.path == b.path,
             );
         }
@@ -819,7 +775,7 @@ pub(crate) fn book_with_union(
             .push(item);
     }
     let mut out = vec![format!(
-        "paused work: {} dry holder(s), {} unpushed claim(s) on {} seat(s) past bones.lanecap.claim_tip_after_s {}s, {} UNKNOWN",
+        "paused work: {} dry holder(s), {} unpushed claim(s) on {} seat(s) past {}s, {} UNKNOWN",
         holders.len(),
         stalled.len(),
         by_seat.len(),

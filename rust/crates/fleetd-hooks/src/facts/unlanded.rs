@@ -209,7 +209,7 @@ fn summary(ctx: &LiveFactContext, h: &Held, args: &Map<String, Value>, seat: Opt
     let mut settled = Settled::default();
     if let Some(path) = args.get("verdicts").and_then(Value::as_str).filter(|p| !p.is_empty()) {
         let settle: Vec<String> = strings(args, "settle").iter().map(|w| w.to_uppercase()).collect();
-        match super::read_text_with_settings(&json!(path), ctx.caps.path_read_max_bytes, &ctx.settings) {
+        match super::read_text(&json!(path), ctx.caps.path_read_max_bytes) {
             Ok(got) => match got.get("text").and_then(Value::as_str) {
                 Some(text) => settled = Settled::parse(text, &settle),
                 None => verdicts_why = json!(format!("{path}: {}", field(&got, "error"))),

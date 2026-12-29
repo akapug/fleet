@@ -56,3 +56,10 @@ func TestEveryClientParsedVerbRefusesAMadeUpFlag(t *testing.T) {
 		t.Errorf("the refusal named no nearest flag: %q", line)
 	}
 }
+
+func TestABodyFlagBeforeTheChatVerbIsToldToFollowIt(t *testing.T) {
+	out, stderr, code := runCLI(t, "", "chat", "--stdin", "post")
+	if code != 2 || !strings.Contains(stderr, "goes after the verb") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, stderr)
+	}
+}

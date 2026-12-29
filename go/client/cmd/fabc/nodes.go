@@ -110,7 +110,7 @@ const jobFlags = `job flags:
       commit lands on main or its lane's newer head holds it; --no-supersede keeps it
   --cancel-on-exit                     bounded caller: TERM/INT cancels the job (push budget, timeout N fab test)
       a job goes on waiting without its client; once it runs, it is ended after 30 minutes
-      without a client; --detach keeps it always and prints the job id alone on stdout. fab job wait JOB re-follows, fab job cancel JOB cancels
+      without a client; --detach keeps it always; its stdout's first line carries the job (fab: id=JOB ...; with --json a JSON object there). For a script take just that line: pipe stdout through sed -n 1p. fab job wait JOB re-follows, fab job cancel JOB cancels
       such a job with no --wall is bounded at 24 h
   --priority CLASS | --p0 | --research   one priority option; fabd's configured class order
   --serves NAME=VALUE                   repeatable: what the job serves (seat session lane pass sha land_base land_head);
@@ -119,7 +119,7 @@ const jobFlags = `job flags:
       placement.timing_max_load_per_thread, waiting up to placement.timing_patience_s for one
 Accepted so a command line moves over: --slots --independent-of-key.
 Not served, and refused by name before anything runs: --secret --state --volume --role --isolated-toolchain --steps
-  --only --control --cache-results --rerun-since --focus --plan --push-qualification-json --isolated-limits.
+  --only --focus --plan --push-qualification-json --isolated-limits.
 What bounds a job instead, read from the engine, not guessed: a job that names no cores grows to at most
   dispatch.unasked_max_cores; one job's memory is held under the node's job_memory_gb_max (capabilities.light);
   a job's task count is held under job.tasks_max (the per-job cgroup pids.max ceiling; 0 is no bound). Nothing
@@ -137,11 +137,11 @@ that reads none of its files.
 // verbHelp is one job verb's own page: what it runs, what it needs, and the flags.
 func verbHelp(verb string) string {
 	what := map[string]string{
-		"test": "usage: fab test [job flags] [NAME|FILE... | -- COMMAND...]\nfab test: run COMMAND on a node as a test job; it needs test names or a COMMAND.\n" +
+		"test": "usage: fab test [job flags] [NAME|FILE... | -- <cmd> [args]]\nfab test: run <cmd> on a node as a test job; it needs test names or a <cmd>.\n" +
 			"  fab test NAME|FILE...   run these tests from any folder of a checkout: a test's name, `module::`, `Class.test`\n" +
 			"  or a test file (Rust, Go, Python, shell). fab finds the crate, package and runner; a name that runs 0 tests FAILS.\n",
-		"build": "usage: fab build [job flags] [cargo build flags] [-- COMMAND...]\nfab build: run COMMAND on a node as a build job; without COMMAND, cargo build plus remaining arguments.\n",
-		"run":   "usage: fab run [job flags] -- COMMAND...\nfab run: run COMMAND on a node, as a build job (fab build is the same verb).\n",
+		"build": "usage: fab build [job flags] [cargo build flags] [-- <cmd> [args]]\nfab build: run <cmd> on a node as a build job; without one, cargo build plus remaining arguments.\n",
+		"run":   "usage: fab run [job flags] -- <cmd> [args]\nfab run: run <cmd> on a node, as a build job (fab build is the same verb).\n",
 	}[verb]
 	if what == "" {
 		return helpText

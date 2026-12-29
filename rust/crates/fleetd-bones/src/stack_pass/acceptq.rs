@@ -4,7 +4,7 @@
 //! (fleetd_infra::sockdiag::unix_listeners: UNIX_DIAG_RQLEN). One netlink dump a look; no process, no socket file opened,
 //! nothing sent to the front. `/proc/net/unix` names listeners but carries no queue depth, which is why this is netlink.
 //!
-//!   listeners   `stack.hub.accept_sockets`: socket names under the front's run directory (`<state root>/run`). A name
+//!   listeners   `ACCEPT_SOCKETS` (`fleetd.sock`, `fleetd-seat.sock`): socket names under the front's run directory (`<state root>/run`). A name
 //!   that is a symlink is read as the listener it points at, and the row is named by the listener's own file
 //!   name; two names on one listener are one row.
 //!   judge       ok while the queue is at or under `stack.hub.accept_queue_floor`. Above it, the read at least

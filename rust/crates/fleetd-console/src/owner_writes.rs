@@ -180,22 +180,20 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
-// writes: fleet's own
 fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    const ACCOUNTS_LOCK_WAIT_S: f64 = 30.0;
+    post_accounts_with_wait(store, payload, fleetd_infra::time::safe_duration_secs(ACCOUNTS_LOCK_WAIT_S))
+}
+
+// writes: fleet's own
+fn post_accounts_with_wait(store: &DecisionStore, payload: &Map<String, Value>, wait: Duration) -> WriteRes {
     let (action, id, rev) = (trim_s(payload.get("action")), trim_s(payload.get("id")), trim_s(payload.get("revision")));
     if !matches!(action, "save" | "remove") || !valid_account_id(id) {
         return Err(e400("action is save or remove, and id is the account's id (lowercase letters, digits, . _ -)"));
     }
     if rev.is_empty() { return Err(e409("the form's revision is required; reload it. Nothing was saved.", "conflict")); }
-    let settings = read_settings_map(store).unwrap_or_default();
-    let lock_wait_s = settings
-        .get("accounts.lock_wait_s")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(30.0)
-        .clamp(0.1, 600.0);
     let path = store.global_dir().join("accounts.json");
-    let _g = lock_for_wait(&path, fleetd_infra::time::safe_duration_secs(lock_wait_s))?;
+    let _g = lock_for_wait(&path, wait)?;
     let (mut rows, cur_rev, is_map) = load_accounts_doc(store).map_err(e503)?;
     if cur_rev != rev {
         return Err(e409("it changed since this form opened; reload it and make the change again. Nothing was saved.", "conflict"));
@@ -224,7 +222,7 @@ fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
                 _ => return Err(e400(format!("{k} is not a valid account field"))),
             };
             if k == "plan_policy" && !cleaned.is_null() && cleaned != Value::String(String::new()) {
-                validate_plan_policy(&cleaned, &settings)?;
+                validate_plan_policy(&cleaned)?;
             }
             patch.insert(k.clone(), cleaned);
         }
@@ -318,6 +316,10 @@ fn post_capacity_set(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
         if !(d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' && UtcTimestamp::parse_iso_utc(d).is_some()) {
             return Err(e400(format!("--until {d:?} is no YYYY-MM-DD calendar day")));
         }
+        // A limit holds to the end of its day: one already over would be saved as "set" and do nothing.
+        if UtcTimestamp::parse_iso_utc(d).is_some_and(|t| t.unix_parts().0 + 86_400 <= now_epoch()) {
+            return Err(e400("That day is past. Pick today or a later day."));
+        }
     }
     if let Some(pr) = premise { if !valid_word_token(pr) { return Err(e400(format!("--premise {pr:?} is no canonical store id"))); } }
     // The other words ride through; the version refuses a write another settings write came before, and the form's own
@@ -335,12 +337,17 @@ fn post_capacity_set(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
             let mut w = format!("{name}={n}");
             if let Some(d) = until { w.push_str(&format!(":valid_until={d}")); }
             if let Some(p) = premise { w.push_str(&format!(":premise={p}")); }
-            words.push(w.clone());
-            format!("Set {name}'s word: {w}.")
+            words.push(w);
+            let ends = until.map_or_else(String::new, |d| format!(", until {}", crate::look::moment((UtcTimestamp::parse_iso_utc(d).map_or(0, |t| t.unix_parts().0) + 86_400) as f64)));
+            match n {
+                -1 => format!("No limit is set for {name} now{ends}."),
+                1 => format!("{name}'s limit is now 1 helper at once{ends}."),
+                _ => format!("{name}'s limit is now {n} helpers at once{ends}."),
+            }
         }
         // Nothing stood and nothing is written: the press says so, never that a word was removed.
-        None if old.is_empty() => format!("no word of {name} stands"),
-        None => format!("Removed {name}'s word; the next layer decides."),
+        None if old.is_empty() => format!("{name} had no limit of its own; nothing changed."),
+        None => format!("{name}'s own limit is taken out."),
     };
     if cap_n.is_some() || !old.is_empty() {
         let opts = SetOpts {
@@ -453,21 +460,22 @@ fn post_experts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes
     if !matches!(action, "ask" | "open" | "expire" | "rebuild" | "expire-idle") {
         return Err(e400("action is one of ask, open, expire, rebuild, expire-idle"));
     }
-    let reg_path = store.global_dir().join(".state/experts/registry.json");
     if action == "expire-idle" {
-        return edit_json_obj(store, &reg_path, |reg| {
-            let (now, ts, mut expired) = (now_epoch(), now_iso(), Vec::new());
-            for (topic, row) in reg.iter_mut() {
-                let Some(obj) = row.as_object_mut() else { continue };
-                let warm = obj.get("state").and_then(Value::as_str) == Some("warm");
-                let idle = obj.get("idle").and_then(Value::as_bool) == Some(true)
-                    || obj.get("expires_at").and_then(Value::as_i64).is_some_and(|e| e <= now);
-                if warm && idle { obj.insert("state".into(), json!("archived")); obj.insert("archived_at".into(), json!(ts)); expired.push(topic.clone()); }
-            }
-            expired.sort();
-            Ok(json!({"ok": true, "action": action, "expired": expired, "said": format!("Expired {} idle expert(s).", expired.len())}))
-        });
+        // The one idle pass over the registry this page reads, the same the clock and `fleet expert expire` use.
+        use fleetd_seats::experts;
+        let bg_host = crate::owner_reads::read_settings_map(store).map_err(e503)?.get("experts.claude_bg_host").and_then(Value::as_bool) == Some(true);
+        let expiry = experts::Expiry { idle_s: experts::IDLE_EXPIRE_S, lock_wait_s: experts::LOCK_WAIT_S, bg_host };
+        let found = experts::expire_idle(store.global_dir(), expiry, true, None, now_epoch() as f64).map_err(|e| e503(e.to_string()))?;
+        let expired: Vec<&str> = found.iter().filter(|e| e["archived"] == true).filter_map(|e| e["topic"].as_str()).collect();
+        let kept = found.len() - found.iter().filter(|e| e["archived"] == true).count();
+        let said = match (expired.len(), kept) {
+            (0, 0) => "None was idle long enough to archive.".to_owned(),
+            (n, 0) => format!("Archived {n} idle expert{}.", if n == 1 { "" } else { "s" }),
+            (n, k) => format!("Archived {n}; {k} could not be stopped and stayed."),
+        };
+        return Ok(json!({"ok": true, "action": action, "expired": expired, "said": said}));
     }
+    let reg_path = store.global_dir().join(".state/experts/registry.json");
     let topic = trim_s(payload.get("topic"));
     if topic.is_empty() || topic.len() > 200 || topic.starts_with('-') || topic.bytes().any(|b| b < 0x20) {
         return Err(e400("topic is an expert's topic: one line, never starting with - or a space"));
@@ -669,7 +677,14 @@ fn post_launch(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
 fn post_models(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_s(payload.get("action"));
     let because = plain_text(payload.get("because"), 2000).ok_or_else(|| e400("because is required"))?;
-    let word = |k: &str| Some(trim_s(payload.get(k)).to_owned()).filter(|w| valid_model_name(w)).ok_or_else(|| e400(format!("{k} is required")));
+    // A rung is free text on purpose (a seat or a family, `fleet models`), so only its shape is checked.
+    let shape = "letters, digits and . _ / @ + - only, no spaces, starting with a letter or digit";
+    let word = |k: &str| match trim_s(payload.get(k)) {
+        "" => Err(e400(format!("{} is required", if k == "word" { "a rung" } else { k }))),
+        w if valid_model_name(w) => Ok(w.to_owned()),
+        w if k == "word" => Err(e400(format!("\"{w}\" cannot be a rung. A rung is one seat, one family, council or wait-for-reset: {shape}."))),
+        w => Err(e400(format!("\"{w}\" cannot be a {k}: {shape}."))),
+    };
     let count = |k: &str, least: u64| payload.get(k).and_then(Value::as_u64).filter(|n| *n >= least).map(|n| n.to_string()).ok_or_else(|| e400(format!("{k} must be {least} or more")));
     let mut argv = match action {
         "set" => vec!["set".to_owned(), word("name")?, word("role")?],
@@ -679,7 +694,7 @@ fn post_models(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
         "tree-set" => {
             let rungs = payload.get("tree").and_then(Value::as_array).ok_or_else(|| e400("tree list is required"))?;
             let rungs = rungs.iter().map(|v| Some(trim_s(Some(v)).to_owned()).filter(|w| valid_model_name(w))).collect::<Option<Vec<_>>>();
-            [vec!["tree".to_owned(), "set".to_owned()], rungs.ok_or_else(|| e400("tree entries must be rung names"))?].concat()
+            [vec!["tree".to_owned(), "set".to_owned()], rungs.ok_or_else(|| e400(format!("Each rung is one word, with commas between them: {shape}.")))?].concat()
         }
         "tree-add" => {
             let at = payload.get("at").filter(|v| !v.is_null()).map(|_| count("at", 1)).transpose()?;
@@ -690,40 +705,60 @@ fn post_models(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     };
     argv.extend(["--because".to_owned(), because]);
     let product = settings_product(store)?;
+    // The list closes up when one is answered: the place alone would answer whatever moved into it.
+    if matches!(action, "approve" | "reject") {
+        let at = payload.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+        let row = at.and_then(|i| models::Reader { product: &product }.proposals().ok()?.into_iter().nth(i));
+        let same = |row: &val::Value| [("name", "model"), ("role", "role"), ("at", "at")].iter().all(|(sent, held)| trim_s(payload.get(*sent)) == row.get(held).and_then(val::Value::as_str).unwrap_or("").trim());
+        if trim_s(payload.get("name")).is_empty() || !row.is_some_and(|row| same(&row)) { return Err(e409("This proposal was already answered. Nothing was changed.", "stale")); }
+    }
     let (out, err, rc) = models::serve_words(&argv, &product, Some(store.owner_name()), &owner_admit(&product));
     // An approval is two writes: the second can be refused after the first stood.
     if rc != 0 && action == "approve" && !out.is_empty() { return Err(e503(format!("the approval did not complete and its role may already have changed; read Models before pressing again. {}", err.join(" ")))); }
-    if rc != 0 { return Err(verb_refused(err.join(" "))); }
+    // The command's own name in front of its reason says nothing to him.
+    if rc != 0 {
+        let why = err.join(" ");
+        return Err(verb_refused(why.split_once("REFUSED; nothing written: ").map_or_else(|| why.clone(), |(_, why)| format!("Not saved: {why}."))));
+    }
     // The verb's last line is what stands now; `unrank` ends on the writer's own.
-    let said = if action == "unrank" { format!("Unranked {}.", argv[1]) } else { format!("{}.", out.last().map_or("Saved", |l| l.trim())) };
-    Ok(json!({"ok": true, "action": action, "said": said}))
+    let last = out.last().map_or("Saved", |l| l.trim());
+    let said = match action {
+        "unrank" => format!("Unranked {}.", argv[1]),
+        // A number past the end of the ranking lands at its end; say that, or #1 looks like a mistake.
+        "rank" if !last.starts_with(&format!("#{} ", argv[2])) => format!("{last}. You asked for #{}, past the end of your ranking, so it is last.", argv[2]),
+        _ => format!("{last}."),
+    };
+    let mut answer = json!({"ok": true, "action": action, "said": said});
+    // Answered: the page is read again without the form, not with the next proposal in it.
+    if matches!(action, "approve" | "reject") { answer["at"] = json!("/models"); }
+    Ok(answer)
 }
 
-fn validate_plan_policy(policy: &Value, settings: &Map<String, Value>) -> Result<(), (u16, Value)> {
-    let max_periods = settings.get("accounts.plan_policy_max_periods").and_then(Value::as_i64).unwrap_or(32).clamp(1, 256) as usize;
-    let max_seats = settings.get("accounts.plan_policy_max_seats").and_then(Value::as_i64).unwrap_or(999).clamp(1, 1_000_000);
-    let max_weight = settings.get("accounts.plan_policy_max_weight").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(1_000_000.0).clamp(1.0, 1_000_000_000.0);
-    let max_chars = settings.get("accounts.plan_policy_text_chars").and_then(Value::as_i64).unwrap_or(300).clamp(1, 600) as usize;
+const PLAN_POLICY_MAX_PERIODS: usize = 32;
+const PLAN_POLICY_MAX_SEATS: i64 = 999;
+const PLAN_POLICY_MAX_WEIGHT: f64 = 1_000_000.0;
+const PLAN_POLICY_TEXT_CHARS: usize = 300;
 
+fn validate_plan_policy(policy: &Value) -> Result<(), (u16, Value)> {
     let check_obj = |obj: &Map<String, Value>| -> Result<(), (u16, Value)> {
         for key in ["seats", "concurrency_seats"] {
             if let Some(n) = obj.get(key).and_then(Value::as_i64) {
-                if n < 1 || n > max_seats {
-                    return Err(e400(format!("plan_policy {key}={n} exceeds accounts.plan_policy_max_seats ({max_seats})")));
+                if !(1..=PLAN_POLICY_MAX_SEATS).contains(&n) {
+                    return Err(e400(format!("plan_policy {key}={n} exceeds max seats ({PLAN_POLICY_MAX_SEATS})")));
                 }
             }
         }
         for key in ["weight", "capacity_weight", "planning_weight"] {
             if let Some(w) = obj.get(key).and_then(Value::as_f64) {
-                if !w.is_finite() || w < 0.0 || w > max_weight {
-                    return Err(e400(format!("plan_policy {key}={w} exceeds accounts.plan_policy_max_weight ({max_weight})")));
+                if !w.is_finite() || !(0.0..=PLAN_POLICY_MAX_WEIGHT).contains(&w) {
+                    return Err(e400(format!("plan_policy {key}={w} exceeds max weight ({PLAN_POLICY_MAX_WEIGHT})")));
                 }
             }
         }
         for key in ["plan_class", "class", "quote", "owner_quote", "citation"] {
             if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                if s.chars().count() > max_chars {
-                    return Err(e400(format!("plan_policy {key} length exceeds accounts.plan_policy_text_chars ({max_chars})")));
+                if s.chars().count() > PLAN_POLICY_TEXT_CHARS {
+                    return Err(e400(format!("plan_policy {key} length exceeds max text chars ({PLAN_POLICY_TEXT_CHARS})")));
                 }
             }
         }
@@ -733,8 +768,8 @@ fn validate_plan_policy(policy: &Value, settings: &Map<String, Value>) -> Result
     if let Some(obj) = policy.as_object() {
         check_obj(obj)?;
         if let Some(periods) = obj.get("periods").and_then(Value::as_array) {
-            if periods.len() > max_periods {
-                return Err(e400(format!("plan_policy has {} periods, exceeding accounts.plan_policy_max_periods ({max_periods})", periods.len())));
+            if periods.len() > PLAN_POLICY_MAX_PERIODS {
+                return Err(e400(format!("plan_policy has {} periods, exceeding max periods ({PLAN_POLICY_MAX_PERIODS})", periods.len())));
             }
             for item in periods {
                 if let Some(pobj) = item.as_object() {
@@ -743,8 +778,8 @@ fn validate_plan_policy(policy: &Value, settings: &Map<String, Value>) -> Result
             }
         }
     } else if let Some(arr) = policy.as_array() {
-        if arr.len() > max_periods {
-            return Err(e400(format!("plan_policy has {} periods, exceeding accounts.plan_policy_max_periods ({max_periods})", arr.len())));
+        if arr.len() > PLAN_POLICY_MAX_PERIODS {
+            return Err(e400(format!("plan_policy has {} periods, exceeding max periods ({PLAN_POLICY_MAX_PERIODS})", arr.len())));
         }
         for item in arr {
             if let Some(pobj) = item.as_object() {
@@ -773,13 +808,6 @@ mod account_settings_tests {
     #[test]
     fn post_accounts_honours_lock_wait_s_and_plan_policy_bounds() {
         let (dir, store) = tmp_store("bounds");
-        fs::write(store.global_dir().join("settings.json"), json!({
-            "accounts.lock_wait_s": 0.1,
-            "accounts.plan_policy_max_periods": 2,
-            "accounts.plan_policy_max_seats": 4,
-            "accounts.plan_policy_max_weight": 10.0,
-            "accounts.plan_policy_text_chars": 8
-        }).to_string()).unwrap();
 
         let (_, rev) = load_accounts_state(&store).unwrap();
         let make_payload = |pp: Value| {
@@ -795,37 +823,38 @@ mod account_settings_tests {
             m
         };
 
-        // Exceeds max_periods
-        let err = post_accounts(&store, &make_payload(json!({"periods": [{}, {}, {}]}))).unwrap_err();
+        // Exceeds max periods
+        let too_many_periods = vec![json!({}); PLAN_POLICY_MAX_PERIODS + 1];
+        let err = post_accounts(&store, &make_payload(json!({"periods": too_many_periods}))).unwrap_err();
         assert_eq!(err.0, 400);
-        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_max_periods"));
+        assert!(err.1["error"].as_str().unwrap().contains("max periods"));
 
-        // Exceeds max_seats
-        let err = post_accounts(&store, &make_payload(json!({"seats": 5}))).unwrap_err();
+        // Exceeds max seats
+        let err = post_accounts(&store, &make_payload(json!({"seats": PLAN_POLICY_MAX_SEATS + 1}))).unwrap_err();
         assert_eq!(err.0, 400);
-        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_max_seats"));
+        assert!(err.1["error"].as_str().unwrap().contains("max seats"));
 
-        // Exceeds max_weight
-        let err = post_accounts(&store, &make_payload(json!({"weight": 11.5}))).unwrap_err();
+        // Exceeds max weight
+        let err = post_accounts(&store, &make_payload(json!({"weight": PLAN_POLICY_MAX_WEIGHT + 1.0}))).unwrap_err();
         assert_eq!(err.0, 400);
-        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_max_weight"));
+        assert!(err.1["error"].as_str().unwrap().contains("max weight"));
 
-        // Exceeds text_chars
-        let err = post_accounts(&store, &make_payload(json!({"citation": "123456789"}))).unwrap_err();
+        // Exceeds text chars
+        let err = post_accounts(&store, &make_payload(json!({"citation": "x".repeat(PLAN_POLICY_TEXT_CHARS + 1)}))).unwrap_err();
         assert_eq!(err.0, 400);
-        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_text_chars"));
+        assert!(err.1["error"].as_str().unwrap().contains("max text chars"));
 
         // Within all bounds succeeds
-        let ok = post_accounts(&store, &make_payload(json!({"periods": [{"seats": 4, "weight": 10.0, "citation": "12345678"}]}))).unwrap();
+        let ok = post_accounts(&store, &make_payload(json!({"periods": [{"seats": PLAN_POLICY_MAX_SEATS, "weight": PLAN_POLICY_MAX_WEIGHT, "citation": "x".repeat(PLAN_POLICY_TEXT_CHARS)}]}))).unwrap();
         assert_eq!(ok["ok"], json!(true));
 
-        // Lock wait respects accounts.lock_wait_s (0.1s -> refuses 503 under held lock)
+        // Lock wait respects timeout (0.1s -> refuses 503 under held lock)
         let lock_file = PathBuf::from(format!("{}.lock", store.global_dir().join("accounts.json").display()));
         let _held = LockGuard::exclusive_until(&lock_file, Instant::now() + Duration::from_secs(1), LOCK_POLL).unwrap();
         let (_, rev2) = load_accounts_state(&store).unwrap();
         let mut p2 = make_payload(json!({"seats": 2}));
         p2.insert("revision".into(), json!(rev2));
-        let busy = post_accounts(&store, &p2).unwrap_err();
+        let busy = post_accounts_with_wait(&store, &p2, Duration::from_millis(100)).unwrap_err();
         assert_eq!(busy.0, 503);
 
         let _ = fs::remove_dir_all(&dir);

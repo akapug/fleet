@@ -671,11 +671,7 @@ fn read_witness_defaults(root: &Path, setting: Option<&Lookup>) -> WitnessDefaul
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    let port = get("notary.witness_port")
-        .and_then(|v| fleetd_store::settings::val::as_i64(&v))
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(DEFAULT_SSH_PORT);
+    let port = DEFAULT_SSH_PORT;
     let login = text("notary.witness_login").unwrap_or_else(|| DEFAULT_WITNESS_LOGIN.to_owned());
     let expand_opt = |k: &str| text(k).map(|s| super::expand(&s, &fleet_home));
     let client_root = lookup
@@ -2102,15 +2098,6 @@ enum WarmAttempt {
 /// Maximum seats tracked in `SeatWitnessLoop::refused`.
 pub(crate) const REFUSED_GAP_CAP: usize = 512;
 
-/// Heap census reading for [`SeatWitnessLoop`]'s two resident maps (`seen` and `refused`).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct WitnessLoopCensus {
-    pub seen_entries: usize,
-    pub seen_bytes: u64,
-    pub refused_entries: usize,
-    pub refused_bytes: u64,
-}
-
 fn file_mtime_ns(meta: &std::fs::Metadata) -> i128 {
     #[cfg(unix)]
     {
@@ -2178,39 +2165,6 @@ pub struct SeatWitnessLoop {
 }
 
 impl SeatWitnessLoop {
-    /// Snapshot entry counts and owned heap bytes of `seen` and `refused` for the front's heap census.
-    pub(crate) fn census_snapshot(&self) -> WitnessLoopCensus {
-        let seen_table = self
-            .seen
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(String, WitnessCursor)>() + 1);
-        let seen_inner = self.seen.iter().fold(0usize, |acc, (k, v)| {
-            acc.saturating_add(k.capacity())
-                .saturating_add(v.log_id.capacity())
-                .saturating_add(v.box_pk.capacity())
-        });
-        let refused_table = self
-            .refused
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(String, RefusedGap)>() + 1);
-        let refused_inner = self.refused.iter().fold(0usize, |acc, (k, v)| {
-            let kind_b = match &v.kind {
-                RefusedKind::OpenLogGap { .. } => 0,
-                RefusedKind::ClosedSegment(seg) => seg.seg_path.as_os_str().len(),
-            };
-            acc.saturating_add(k.capacity())
-                .saturating_add(v.log_id.capacity())
-                .saturating_add(v.why.capacity())
-                .saturating_add(kind_b)
-        });
-        WitnessLoopCensus {
-            seen_entries: self.seen.len(),
-            seen_bytes: seen_table.saturating_add(seen_inner) as u64,
-            refused_entries: self.refused.len(),
-            refused_bytes: refused_table.saturating_add(refused_inner) as u64,
-        }
-    }
-
     fn process_seat_warm(
         &mut self,
         seats_dir: &Path,
@@ -2852,23 +2806,6 @@ fn check_rows_log(rows: &[Value], log_id: &str) -> Result<(), String> {
 }
 
 impl Witnesses {
-    pub(super) fn census(&self) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{bytes_of, peek, Reading};
-        let reading = Reading::new("front.notary.witnesses", "notary/witness.rs:Witnesses::held", "one held cursor per witness scope");
-        match peek(&self.held) {
-            Ok(held) => {
-                let mut total = (held.capacity() * (std::mem::size_of::<(Scope, Held)>() + 1)) as u64;
-                for ((a, b, c, d, e), h) in held.iter() {
-                    total = total.saturating_add((a.capacity() + b.capacity() + c.capacity() + d.capacity() + e.capacity()) as u64);
-                    for v in [&h.first, &h.last, &h.pk, &h.id, &h.scope].into_iter().flatten() {
-                        total = total.saturating_add(bytes_of(v));
-                    }
-                }
-                reading.entries(held.len()).bytes(total)
-            }
-            Err(why) => reading.skipped(why),
-        }
-    }
 
     pub fn rows(&self, root: &str, log_id: &str, every: bool, pages: usize, budget: Duration) -> Result<Rows, String> {
         self.rows_with_lookup(root, log_id, every, pages, budget, None)
@@ -3059,7 +2996,6 @@ pub fn witness_every(fabd: &dyn Fabd, base: &Map<String, Value>, budget: Duratio
     }
     Err(CallError::Invalid("the witness answered more than 100000 pages".into()))
 }
-
 
 /// A witness row as the check reads it.
 pub fn py(rows: &[Value]) -> Vec<PyJson> {

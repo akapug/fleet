@@ -11,14 +11,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The fold child's data bound in bytes (RLIMIT_DATA), and the bound the front's guard holds a source's fold to.
 pub const MEMORY_KEY: &str = "compaction.fold_child_memory_bytes";
 /// Measured bytes of a fold's working set per byte of its source.
-pub const RATIO_KEY: &str = "compaction.fold_working_set_ratio";
+const WORKING_SET_RATIO_DEFAULT: f64 = 6.0;
+/// Label in fold-bound refusal prose for the fixed working-set ratio (`WORKING_SET_RATIO`).
+const RATIO_LABEL: &str = "fold working-set ratio";
 const CHILD_TIMEOUT_S: u64 = 1800;
 /// `compaction.fold_source_tail_bytes`: the tail window an over-bound fold reads instead of its whole source (0 keeps
 /// an over-bound source refused).
 pub const TAIL_WINDOW_KEY: &str = "compaction.fold_source_tail_bytes";
 pub const RECEIPT_KEY: &str = "compaction.fold_receipt_wait_s";
-pub const KEEP_KEY: &str = "compaction.fold_files_keep_s";
-const KEEP_S_DEFAULT: f64 = 172800.0;
+/// Seconds a finished fold's work dir under `<fleet global>/.state/folds/<session>/`
+/// (the fold before placement, a `.refused` fold, a `--from` check's prepared file) is kept after nothing in it changed.
+pub const KEEP_S_DEFAULT: f64 = 172_800.0;
 const LEGACY_COPY: &str = "source-copy.jsonl";
 const KEEP_RECORDS: usize = 64;
 const MAX_JOB_BYTES: u64 = 4 * 1024 * 1024;
@@ -50,10 +53,7 @@ impl Limits {
         if !(memory >= 1.0 && memory <= u64::MAX as f64) {
             return Err(format!("{MEMORY_KEY} must be a positive byte count (got {memory})"));
         }
-        let ratio = num(RATIO_KEY)?;
-        if !ratio.is_finite() || ratio <= 0.0 {
-            return Err(format!("{RATIO_KEY} must be positive (got {ratio})"));
-        }
+        let ratio = WORKING_SET_RATIO_DEFAULT;
         let timeout = Duration::from_secs(CHILD_TIMEOUT_S);
         let wait = num(RECEIPT_KEY)?;
         let receipt_wait = if wait.is_finite() && wait >= 0.0 {
@@ -81,7 +81,7 @@ impl Limits {
     pub fn window(&self, source_bytes: u64) -> Result<ReadWindow, String> {
         if !self.working_set_ratio.is_finite() || self.working_set_ratio <= 0.0 {
             return Err(format!(
-                "working_set_over_bound: {RATIO_KEY} is not a finite positive number ({})",
+                "working_set_over_bound: {RATIO_LABEL} is not a finite positive number ({})",
                 self.working_set_ratio
             ));
         }
@@ -100,7 +100,7 @@ impl Limits {
             String::new()
         };
         Err(format!(
-            "working_set_over_bound: the source is {source_bytes} bytes and its fold needs about {} bytes ({RATIO_KEY} {}), \
+            "working_set_over_bound: the source is {source_bytes} bytes and its fold needs about {} bytes ({RATIO_LABEL} {}), \
              over {MEMORY_KEY} {}{tail_why}",
             need.round() as u64,
             self.working_set_ratio,
@@ -171,8 +171,6 @@ fn tail(s: &str, n: usize) -> String {
 #[derive(Clone, Debug)]
 pub struct Jobs {
     dir: PathBuf,
-    /// The fleet global dir: the settings reader's home (`<global>/settings.json`), for [`KEEP_KEY`] the work-dir sweep reads.
-    global: PathBuf,
 }
 
 /// Why a job did not start.
@@ -204,7 +202,6 @@ impl Jobs {
     pub fn at(global_dir: &Path) -> Jobs {
         Jobs {
             dir: global_dir.join(".state").join("folds").join("jobs"),
-            global: global_dir.to_path_buf(),
         }
     }
 
@@ -328,11 +325,7 @@ impl Jobs {
     }
 
     fn keep_s(&self) -> f64 {
-        crate::duty::read_settings_map(&self.global)
-            .ok()
-            .and_then(|m| m.get(KEEP_KEY).and_then(Value::as_f64))
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(KEEP_S_DEFAULT)
+        KEEP_S_DEFAULT
     }
 
     fn sweep_work_dirs(&self) {
@@ -480,7 +473,6 @@ mod hardening_tests {
     fn base_settings() -> MapSettings {
         let mut m = BTreeMap::new();
         m.insert(MEMORY_KEY.to_owned(), json!(1024 * 1024));
-        m.insert(RATIO_KEY.to_owned(), json!(2.0));
         m.insert(RECEIPT_KEY.to_owned(), json!(5.0));
         m.insert(TAIL_WINDOW_KEY.to_owned(), json!(0));
         MapSettings(m)
@@ -493,7 +485,6 @@ mod hardening_tests {
         let global = root.join("global");
         let jobs = Jobs::at(&global);
         std::fs::create_dir_all(&jobs.dir).unwrap();
-        std::fs::write(global.join("settings.json"), json!({"compaction.fold_files_keep_s": 300}).to_string()).unwrap();
 
         let session = global.join(".state").join("folds").join("66666666-6666-4666-8666-666666666666");
         let running = session.join("20261209T000000Z-aaaabbbb");
@@ -501,8 +492,8 @@ mod hardening_tests {
         for d in [&running, &idle] {
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join("fold.jsonl"), "{}\n").unwrap();
-            // Age the dir and its one file well past keep_s=300.
-            let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+            // Age the dir and its one file well past KEEP_S_DEFAULT (172800s).
+            let old = SystemTime::now() - std::time::Duration::from_secs(KEEP_S_DEFAULT as u64 + 3600);
             for p in [d.clone(), d.join("fold.jsonl")] {
                 std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
             }

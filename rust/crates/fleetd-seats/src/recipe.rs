@@ -652,12 +652,15 @@ pub fn hook_host(harness: &str, record: Option<&serde_json::Map<String, serde_js
 }
 
 /// The names a seat's beacon recipe (`beacons.arm_recipes`, [`crate::wake::waiters::beacon_arm`]) is looked up by, most
-/// specific first: its family's (`agy`, `morph-kimi`, `claude-native`), then its harness (`vendor-cli`, `claude-proxy`).
+/// specific first: its harness with its role for a lead or an expert (`claude-native/lead`), its family's (`agy`, `morph-kimi`, `claude-native`), then its harness (`vendor-cli`, `claude-proxy`).
 pub fn arm_names(record: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     let mut names: Vec<String> = program_row(record).map(|f| f.name).filter(|n| !n.is_empty()).map(str::to_owned).into_iter().collect();
     if let Some(harness) = record.get("harness").and_then(serde_json::Value::as_str).filter(|h| !h.is_empty()) {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(harness)) {
             names.push(harness.to_owned());
+        }
+        if let Some(role) = crate::keycheck::role_word(record).filter(|r| matches!(r.as_str(), "lead" | "expert")) {
+            names.insert(0, format!("{harness}/{role}"));
         }
     }
     names
@@ -969,6 +972,8 @@ pub struct Start {
     pub helpers: Option<String>,
     /// Why this start runs in another permission mode than the fleet's own word (start/permission.rs), for its answer and log.
     pub mode_said: Option<String>,
+    /// The line runs in `dontAsk` with fleet's own rule list, which the MCP projection may add its browser's rules to.
+    pub own_rules: bool,
     /// The selector in the actual command after any one-off override.
     pub antigravity_model: Option<String>,
     /// A headless Claude helper that takes its order as its second prompt ([`Start::order_second`]).
@@ -2120,7 +2125,7 @@ pub const MODELS_BY_NAME_KEY: &str = "seat.models_by_name";
 pub const MODEL_WINDOW_SUFFIX_KEY: &str = "seat.model_window_suffix";
 pub const PROXY_EXTRA_MODELS_KEY: &str = "proxy.config_extra_models";
 pub const SEAT_WINDOWS_KEY: &str = "compaction.seat_windows";
-pub const WINDOW_CAP_KEY: &str = "seat.window_cap";
+pub const WINDOW_CAP_TOKENS: i64 = 4_000_000;
 pub const MIN_WINDOW_TOKENS: i64 = 100_000;
 
 /// The one env name a per-seat window writes (`window.py` `WINDOW_ENV`); never `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
@@ -2447,12 +2452,16 @@ pub fn zone_of(record: &serde_json::Map<String, serde_json::Value>, zones: &[Str
     crate::health::vendor_zone(cli, zones)
 }
 
-pub fn dismiss_key(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings) -> Result<Option<String>, Error> {
+/// Shipped dismiss keys for modal vendor CLIs (`<cli>=<key>`).
+const VENDOR_CLI_DISMISS_KEYS: &[&str] = &["opencode=esc"];
+
+pub fn dismiss_key(record: &serde_json::Map<String, serde_json::Value>, _settings: &dyn Settings) -> Result<Option<String>, Error> {
     let Some(fam) = program_row(record).filter(|f| f.wall_dialog.is_some()) else { return Ok(None); };
-    match record.get("cli").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or(fam.cli) {
-        Some(cli) => keyed(settings, "seats.vendor_cli_dismiss_key", cli),
-        None => Ok(None),
-    }
+    let Some(cli) = record.get("cli").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or(fam.cli) else { return Ok(None); };
+    Ok(VENDOR_CLI_DISMISS_KEYS.iter().find_map(|w| {
+        let (k, v) = w.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(cli).then(|| v.trim().to_owned()).filter(|s| !s.is_empty())
+    }))
 }
 
 /// The pane line regex a seat's CLI prints when a turn finishes (`Family::turn_end`), or None.
@@ -2466,12 +2475,17 @@ pub fn turn_end(record: &serde_json::Map<String, serde_json::Value>) -> Option<&
 /// `~/.local/opt/opencode-<ver>/opencode`, so a fresh install runs the binary where it was put, never a hand-made link.
 pub const VENDOR_BIN_KEY: &str = "seats.vendor_cli_bin";
 
+/// Shipped allowance read commands per catalog vendor CLI (`usage_cmd`), with [`SLOTS`] filled.
+pub const VENDOR_CLI_USAGE_CMDS: &[(&str, &str)] = &[(
+    "grok",
+    r#"timeout 60 grok usage --json 2>/dev/null | python3 -I -c 'import datetime as d,json,sys;u=json.load(sys.stdin);r=d.datetime.fromisoformat(u["resetsAt"].replace("Z","+00:00"));m=max(0,int((r-d.datetime.now(d.timezone.utc)).total_seconds()//60));print("%d%% used, resets in %dh %dm"%(u["usedPercent"],m//60,m%60))'"#,
+)];
+
 pub const VENDOR_CLI_KEYS: &[(&str, &str, bool)] = &[
     ("agent_cmd", "seats.vendor_cli_cmd", true),
     ("require_cmd", "seats.vendor_cli_login_check", true),
     ("login_hint", "seats.vendor_cli_login_hint", false),
     ("limit_regex", "seats.vendor_cli_limit_regex", false),
-    ("usage_cmd", "seats.vendor_cli_usage_cmd", true),
 ];
 
 pub const SLOTS: &[&str] = &["model", "repo", "worktree", "room", "seatdir", "globaldir", "bin"];
@@ -2564,6 +2578,11 @@ pub fn catalog(
         }
         if let Some(value) = keyed(settings, key, &cli)? {
             out.insert((*field).into(), Value::String(if *shell { fill_slots(&value, &values) } else { value }));
+        }
+    }
+    if text("usage_cmd").is_none() {
+        if let Some((_, cmd)) = VENDOR_CLI_USAGE_CMDS.iter().find(|(k, _)| *k == cli) {
+            out.insert("usage_cmd".into(), Value::String(fill_slots(cmd, &values)));
         }
     }
     Ok(out)

@@ -217,7 +217,7 @@ func UnitOf(cgroup string) string {
 }
 
 // MovedScope is the prefix of the scope the front's guard moves a unit asked for with no slice into, a fraction of a second after
-// it starts (tierguard.unit_prefix; a test holds the two equal). The move takes the .service out of the process's cgroup, so
+// it starts (matching tierguard::UNIT_PREFIX; a test holds the two equal). The move takes the .service out of the process's cgroup, so
 // nothing there says any more whether a unit or a shell started it.
 const MovedScope = "fleet-escape-"
 

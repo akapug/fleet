@@ -150,7 +150,7 @@ func init() {
 		"up":             {help: asked(helpText), run: func(a []string) int { return cmdPower("up", a) }},
 		"want":           {help: asked(helpText), run: cmdWant},
 		"job":            {help: asked(jobHelp + "\n"), run: cmdJob},
-		"kill":           {help: asked(jobHelp + "\n"), run: func(a []string) int { return cmdOldForm("cancel", a) }},
+		"kill":           {help: asked(jobHelp + "\n"), run: func(a []string) int { return cmdOldForm("kill", a) }},
 		"artifacts":      {help: asked(jobHelp + "\n"), run: func(a []string) int { return cmdOldForm("artifacts", a) }},
 		"nodes":          {help: asked(nodesUsage), run: cmdNodes},
 		"trunk":          {help: asked(trunkUsage), run: func(a []string) int { return cmdWorkflow("trunk", a) }},
@@ -416,17 +416,6 @@ func cmdJS(verb string, argv []string) int {
 
 // ------------------------------------------------------------- test / build
 
-func cargoTestFlag(flag string) bool {
-	switch flag {
-	case "-p", "-F", "-q", "-v", "-j", "--package", "--lib", "--bins", "--bin", "--example", "--examples",
-		"--test", "--bench", "--benches", "--all-targets", "--all-features", "--no-default-features", "--features",
-		"--no-run", "--release", "--offline", "--locked", "--frozen", "--manifest-path", "--target", "--target-dir",
-		"--config", "--profile", "--jobs", "--quiet", "--workspace", "--exclude", "--force-update", "--documented":
-		return true
-	}
-	return false
-}
-
 func refTestFlag(flag string) bool {
 	switch flag {
 	case "--rev", "--sha", "--commit":
@@ -437,33 +426,25 @@ func refTestFlag(flag string) bool {
 
 func unknownTestArgs(argv, command []string, defaultKind string) string {
 	msg := "fab: unknown argument(s): " + strings.Join(argv, " ")
-	cargo, filters := []string{}, []string{}
-	want := "" // the cargo flag whose value comes next, emptied once that value is taken
-	for _, word := range argv {
-		switch {
-		case cargoTestFlag(word):
-			cargo, want = append(cargo, word), word
-		case want != "" && !strings.HasPrefix(word, "-"):
-			cargo, want = append(cargo, word), ""
-		default:
-			want = ""
-			filters = append(filters, word)
+	if call, flag := byname.CargoCall(argv, command); defaultKind == "TEST" && call != "" {
+		why := "cargo is a command, so it goes after `--`."
+		if flag != "" {
+			why = flag + " is cargo's own, and cargo's flags belong to the COMMAND."
+			if _, filter, ok := strings.Cut(call, "cargo test "); ok && strings.Contains(" "+filter, " -- ") {
+				why += " The test name is a filter, not a cargo flag."
+			}
 		}
-	}
-	if defaultKind == "TEST" && len(cargo) > 0 {
-		run, sentence := cargo, " is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n"
-		if len(filters) > 0 {
-			run = append(append(cargo, "--"), filters...)
-			sentence = " is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n"
-		}
-		return msg + ":\n  " + cargo[0] + sentence + "  fab test --repo . -- cargo test " + strings.Join(run, " ")
+		return msg + ":\n  " + why + " This is the call that works:\n  " + call
 	}
 	if len(command) > 0 || strings.HasPrefix(argv[0], "-") {
 		if defaultKind == "TEST" && refTestFlag(argv[0]) {
 			return msg + ":\n  " + argv[0] + " is not a flag here: the commit a job ships is --ref. This is the call that works:\n" +
 				"  fab test --repo . --ref SHA -- COMMAND"
 		}
-		return msg
+		if defaultKind == "TEST" && (argv[0] == "--env" || strings.HasPrefix(argv[0], "--env=")) {
+			return msg + ":\n  --env is not a flag here: set it in the command, after `--`:\n  fab test --repo . -- env A=1 COMMAND"
+		}
+		return msg + " (fab test --help names the flags)"
 	}
 	// No cargo flag anywhere: a word of this machine's own, or a python module. Say the command after `--`.
 	noFlags, looksPython := true, false
@@ -627,11 +608,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	least, cores, err := coresRange(cores)
+	least, cores, err := fabd.CoresRange(cores)
 	if err != nil {
 		return die(err.Error())
 	}
-	ceilingLeast, ceiling, err := coresRange(ceiling)
+	ceilingLeast, ceiling, err := fabd.CoresRange(ceiling)
 	if err != nil {
 		return die(err.Error())
 	}
@@ -661,7 +642,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	expanded := []string{}
 	for _, word := range argv {
 		name, value, hasValue := strings.Cut(word, "=")
-		if hasValue && (name == "--priority" || name == "--control" || name == "--rerun-since") {
+		if hasValue && name == "--priority" {
 			expanded = append(expanded, name, value)
 		} else {
 			expanded = append(expanded, word)
@@ -715,14 +696,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if research {
 		priority, priorityFound = "research", true
 	}
-	control, controlFound, argv, err := take(argv, "--control")
-	if err != nil {
-		return die(err.Error())
-	}
-	rerunSince, rerunFound, argv, err := take(argv, "--rerun-since")
-	if err != nil {
-		return die(err.Error())
-	}
 	pushJSON, pushFound, argv, err := take(argv, "--push-qualification-json")
 	if err != nil {
 		return die(err.Error())
@@ -733,8 +706,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 			return die("fab: --push-qualification-json needs a JSON scope object")
 		}
 	}
-	cacheResults, argv := flag(argv, "--cache-results")
-	cacheResults = cacheResults || observed
 	focus, argv := flag(argv, "--focus")
 	plan, argv := flag(argv, "--plan")
 	_, argv = flag(argv, "--independent-of-key") // no key is shared unless asked for
@@ -906,13 +877,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	} else {
 		repoDir = ""
 	}
-	if (cacheResults || rerunFound || pushFound) && !controlFound {
+	if pushFound {
 		dirt, err := fabd.Git(repoDir, "status", "--porcelain", "--untracked-files=normal")
 		if err != nil {
 			return die(err.Error())
 		}
 		if dirt != "" {
-			return die("fab: native observations/push qualification require a clean committed checkout (or --control main)")
+			return die("fab: push qualification requires a clean committed checkout")
 		}
 	}
 	var tip, tree string
@@ -942,8 +913,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if treePin != "" && treePin != tree {
 		return die(fmt.Sprintf("fab: this snapshot's tree is %s, and --tree names %s", tree, treePin))
 	}
-	// --control runs main, not this tree.
-	if !controlFound && repoDir != "" {
+	if repoDir != "" {
 		if why := missingTestTarget(repoDir, tree, command); why != "" {
 			return die(why)
 		}
@@ -1045,12 +1015,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if serves != nil {
 		fields["serves"] = serves
 	}
-	if controlFound {
-		fields["control"] = control
-	}
-	if cacheResults {
-		fields["cache_results"] = true
-	}
 	if pushFound {
 		fields["push_qualification"] = pushQualification
 	}
@@ -1059,16 +1023,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	}
 	if plan {
 		fields["dry_run"] = true
-	}
-	if rerunFound {
-		since, err := fabd.CommitOf(repoDir, rerunSince)
-		if err != nil {
-			return die(err.Error())
-		}
-		if _, err := fabd.ShipSource(binding, repoDir, project, repoID, since, say); err != nil {
-			return classifyTestErr(err, key)
-		}
-		fields["rerun_since"] = since
 	}
 	if len(carry) > 0 {
 		rows := make([]any, len(carry))
@@ -1285,7 +1239,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 		return code
 	}
-	if fabd.RunnerDialect() {
+	if fabd.RunnerDialect() && !(asJSON && detach) {
 		lines = &fabd.RunnerLines{JobID: jobID, Tip: tip, W: os.Stdout}
 		see = lines.See
 	}
@@ -1417,19 +1371,6 @@ var (
 	expectNode  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	expectSpeed = regexp.MustCompile(`^(?:\d+(?:\.\d*)?|\.\d+)$`)
 )
-
-func coresRange(word string) (int, string, error) {
-	low, high, ranged := strings.Cut(word, ":")
-	if !ranged {
-		return 0, word, nil
-	}
-	lo, lerr := strconv.Atoi(low)
-	hi, herr := strconv.Atoi(high)
-	if lerr != nil || herr != nil || lo < 1 || lo > hi {
-		return 0, "", fmt.Errorf("fab: --cores MIN:MAX needs whole numbers with 1 <= MIN <= MAX (got %q)", word)
-	}
-	return lo, high, nil
-}
 
 func testResources(cores, memory, scratch, wall string) (map[string]any, error) {
 	resources := map[string]any{}
@@ -1602,11 +1543,18 @@ const jobHelp = `usage: fab job VERB JOB [--project P]
                                    1 s sample and the busiest one's threads
 fab status lists job ids.`
 
-// jobEnding is one line of a followed job: its state word, then how it ended (exit code, failure class, fabd's reason).
+// jobEnding is one line of a followed job: its state word, what it ran on, then how it ended (exit code, failure class,
+// fabd's reason).
 func jobEnding(job string, rec map[string]any) string {
 	line := "job " + job + " ended: " + fabd.Str(rec["state"])
 	if red := fabd.Str(rec["tests_red"]); red != "" {
 		line += ", " + red
+	}
+	if box := fabd.Str(rec["node"]); box != "" {
+		line += ", on " + box
+	}
+	if tree := fabd.Str(rec["tree"]); tree != "" {
+		line += ", tree " + tree[:min(12, len(tree))]
 	}
 	code, exited := fabd.NumIntOK(rec["exit_code"])
 	if exited && code >= 0 {
@@ -1644,7 +1592,21 @@ func printFailingLines(binding *fabd.Binding, project, job string) {
 	if err := fabd.LastLines(binding, project, job, 60, &buf); err != nil {
 		return
 	}
+	inFailuresBlock := false
 	for _, line := range strings.Split(buf.String(), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "failures:" {
+			inFailuresBlock = true
+			fmt.Println(line)
+			continue
+		}
+		if inFailuresBlock {
+			if strings.HasPrefix(line, "    ") && len(strings.Fields(trimmed)) == 1 {
+				fmt.Println(line)
+				continue
+			}
+			inFailuresBlock = false
+		}
 		if isFailingLine(line) {
 			fmt.Println(line)
 		}
@@ -1816,7 +1778,7 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		} else {
 			fabd.StampJobListIDs(jobs)
 		}
-		errf("job list: project %s", project)
+		errf("job list: project %s", fabd.CurrentName(project))
 		if asJSON {
 			doc := map[string]any{"jobs": jobs, "next_before": reply["next_before"]}
 			if held, cut := reply["held_since"]; cut {
@@ -2009,7 +1971,7 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		var nothing *fabd.Unchanged
 		switch {
 		case waitCancel && errors.As(err, &nothing):
-			fmt.Println(nothing.Line) // an ended job's cancel is the one no-op line (unchanged.py); its end is still read
+			return die("fab: job " + job + " had already ended; nothing was stopped")
 		case err != nil:
 			return classifyJobErr(err)
 		default:

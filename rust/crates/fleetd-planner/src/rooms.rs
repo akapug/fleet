@@ -691,7 +691,16 @@ fn group_lines(meters: &[&crate::pools::Pool], s: &crate::settings::Settings, no
             };
             let note = p.room.get("last_good_note").and_then(Value::as_str).map_or_else(String::new, |s| format!(" ({s})"));
             let reset = p.reset_h.map_or_else(|| "reset UNKNOWN".to_owned(), |h| format!("resets in {}", age_dh(h * 3600.0)));
-            format!("{who} {left}{note}, {reset}")
+            let five = p.remaining_pct.filter(|l| *l > 0.0)
+                .and_then(|_| p.room.get("five_hour").and_then(num).filter(|f| (0.0..=1.0).contains(f)))
+                .map_or_else(String::new, |f| {
+                    let pct = (f * 1000.0).round() / 10.0;
+                    match p.room.get("five_resets_at").and_then(num).filter(|t| *t > now) {
+                        Some(at) => format!(" (5h {}% left, resets in {})", g(pct), age_hm(at - now)),
+                        None => format!(" (5h {}% left)", g(pct)),
+                    }
+                });
+            format!("{who} {left}{note}, {reset}{five}")
         }).collect();
         let read: Vec<f64> = ps.iter().filter(|p| p.quota_known).filter_map(|p| p.remaining_pct).collect();
         let whole = if read.len() == ps.len() {
@@ -896,7 +905,7 @@ fn row_text(r: &Value, fig: &Value, now: f64, sized: bool) -> String {
     if let Some(ex) = r["excluded"].as_str() {
         facts.push(format!("out: {ex}"));
     } else if r["takeable"] == false && state != "walled" {
-        facts.push(format!("out: {}", r["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("cannot take a seat")));
+        facts.push(format!("out: {}", r["why"].as_str().filter(|w| !w.is_empty()).unwrap_or(crate::publisher::kernel::NO_REASON)));
     }
     let recent: Vec<String> = r["taken"].as_array().into_iter().flatten()
         .filter(|t| t["kind"] != "implied" && num(&t["at"]).is_some_and(|at| now - at <= DAY_S))

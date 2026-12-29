@@ -34,16 +34,8 @@ export const descriptor: RungDescriptor = {
     "payload:tool_input",
     "payload:session_id",
     "payload:agent_id",
-    "setting:door.read_only_flags",
-    "setting:doors.cmd_runners",
-    "setting:doors.cmd_option_values",
-    "setting:doors.cmd_prefix_words",
-    "setting:doors.brief_head_words",
     "setting:doors.brief_kinds",
-    "setting:doors.change_cones",
-    "setting:door.foreground_rules",
     "setting:door.line_bytes",
-    "setting:door.lines_per_call",
     "setting:judge.rungs",
     "pane.tables",
     "door.store_routes",
@@ -397,9 +389,21 @@ function editRoutes(tool: string, path: string | null, editRouteNames: readonly 
   return out;
 }
 
-function optionValues(host: Host): { [prog: string]: { [opt: string]: boolean } } {
+const READ_ONLY_FLAGS: readonly string[] = ["--help", "--dry-run"];
+const CMD_RUNNERS: readonly string[] = ["npx", "pnpx", "bunx", "uvx"];
+const CMD_OPTION_VALUES: readonly string[] = [
+  "fleet:--project|--repo|--client-root|--key|--generation",
+  "fab:--project|--repo|--client-root|--key|--generation",
+  "git:-c|-C|--git-dir|--work-tree|--namespace|--exec-path",
+  "sudo:-u|-g|-h|-p|-C|-T|-r|-t|-U",
+  "systemctl:-t|--type|-H|--host|-M|--machine|-n|--lines|-o|--output|-p|--property|--state|--signal",
+  "timeout:-k|--kill-after|-s|--signal",
+  "make:-C|-f|--file|-j|--jobs|-I",
+];
+
+function optionValues(): { [prog: string]: { [opt: string]: boolean } } {
   const table: { [prog: string]: { [opt: string]: boolean } } = {};
-  for (const row of strList(host.fact("setting", "doors.cmd_option_values"))) {
+  for (const row of CMD_OPTION_VALUES) {
     const sep = row.indexOf(":");
     if (sep < 0) continue;
     const prog = row.slice(0, sep).trim().toLowerCase();
@@ -465,12 +469,12 @@ function verbRoutes(
 
 function shellRoutes(host: Host, knownRoutes: { readonly [route: string]: boolean }): [string, string][] {
   const runners: { [r: string]: boolean } = {};
-  for (const r of strList(host.fact("setting", "doors.cmd_runners"))) {
+  for (const r of CMD_RUNNERS) {
     runners[r.toLowerCase()] = true;
   }
-  const values = optionValues(host);
-  const depth = Math.max(1, pyInt(host.fact("setting", "doors.cmd_prefix_words"), "doors.cmd_prefix_words"));
-  const readOnlyFlags = strList(host.fact("setting", "door.read_only_flags"));
+  const values = optionValues();
+  const depth = 6;
+  const readOnlyFlags = READ_ONLY_FLAGS;
   const parsed = host.fact("shell.parse");
   const out: [string, string][] = [];
   const seenPairs: { [key: string]: boolean } = {};
@@ -579,7 +583,7 @@ function splitWords(text: string): string[] {
 }
 
 function briefOf(tool: string, inputs: { readonly [key: string]: Json }, host: Host): [string, string][] {
-  const leading = pyInt(host.fact("setting", "doors.brief_head_words"), "doors.brief_head_words");
+  const leading = 12;
   let routes: [string, string][];
   let text: string;
   if (tool === "SendMessage") {
@@ -596,11 +600,25 @@ function briefOf(tool: string, inputs: { readonly [key: string]: Json }, host: H
   const hasRead = routes.some((r) => r[0] === "act.brief.read");
   const hasBuild = routes.some((r) => r[0] === "act.brief.build");
   const readOnly = hasRead && !hasBuild;
-  if (!readOnly && namesCone(text, strList(host.fact("setting", "doors.change_cones")))) {
+  if (!readOnly && namesCone(text, CHANGE_CONES)) {
     routes.push(["act.brief.change", "a change brief"]);
   }
   return routes;
 }
+
+const CHANGE_CONES: string[] = [
+  "fleetd/hooks", "fleetd/chatread", "fleetd/seats", "fleetd/defaults.d",
+  "fleetd/bones/seatwake", "fleetd/capacity", "fleetd/capboard",
+  "fleetd/console_capacity", "fleetd/lanecap", "fleetd/capwords",
+  "fleetd/capwordvalues", "fleetd/foldcheckpoint", "fleetd/foldknobs",
+  "fleetd/burnfold", "fleetd/modulesfold", "fleetd/poolfold",
+  "fleetd/prunefold", "fleetd/searchfold", "fleetd/sessionfold",
+  "fleetd/standupfold", "fleetd/landmeter", "fleetd/landops",
+  "fleetd/landprojverb", "fleetd/landreliability", "fleetd/projectlands",
+  "fleetd/workread_landed", "fleetd/releasehealth", "land/",
+  "scripts/deploy.py", "scripts/node_release.py", "scripts/release_census.py",
+  "scripts/seat_config.py",
+];
 
 function utf8(cp: number): number {
   return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
@@ -697,8 +715,9 @@ export function judge(facts: Facts, host: Host): Verdict {
   }
   if (fetched.status === "unreadable") return { kind: "cannot_decide", why: "not_moved:door.store_unreadable" };
 
+  const FOREGROUND_RULES: readonly string[] = ["long-tool-calls-run-in-background"];
   const foreground: { [id: string]: boolean } = {};
-  for (const id of strList(host.fact("setting", "door.foreground_rules"))) {
+  for (const id of FOREGROUND_RULES) {
     foreground[id] = true;
   }
 
@@ -733,7 +752,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   }
 
   const cap = pyInt(host.fact("setting", "door.line_bytes"), "door.line_bytes");
-  const most = pyInt(host.fact("setting", "door.lines_per_call"), "door.lines_per_call");
+  const most = 2;
   const rawSid = host.fact("payload", "session_id");
   const sid = typeof rawSid === "string" ? rawSid.trim() : "";
   const rawAgent = host.fact("payload", "agent_id");

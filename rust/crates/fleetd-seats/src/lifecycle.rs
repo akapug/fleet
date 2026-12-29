@@ -511,11 +511,6 @@ impl Liveness {
             | Liveness::Unknown { why } => why,
         }
     }
-
-    /// Is this seat definitely not running? Only `NotRunning` answers true; `Unknown` does not.
-    pub fn definitely_not_running(&self) -> bool {
-        matches!(self, Liveness::NotRunning { .. })
-    }
 }
 
 /// The pane's liveness as a host answered it: live, proven gone, or a host that would not answer.

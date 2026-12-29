@@ -72,7 +72,7 @@ pub fn lag_words(behind_by: Option<u64>, behind_s: Option<f64>) -> String {
 /// with nothing queued, so the ask did not move it and a person should.
 pub fn harness_badge(seat: &str, reading: Option<&Value>, now: f64, bound: LagBound) -> (&'static str, String) {
     let Some(reading) = reading.filter(|r| r.is_object()) else {
-        return ("yellow", format!("no harness reading: the seat-harness pass ({}) has not read it, or {} leaves its family out", harnessver::LOOK_KEY, harnessver::FAMILIES_KEY));
+        return ("yellow", format!("no harness reading: the seat-harness pass (900 s) has not read it, or {} leaves its family out", harnessver::FAMILIES_KEY));
     };
     let word = |k: &str| reading.get(k).and_then(Value::as_str).unwrap_or("UNKNOWN").to_owned();
     match reading.get("behind").and_then(Value::as_bool) {

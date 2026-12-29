@@ -23,7 +23,7 @@
 //! A CLI with no word, a family the record does not bind and a Devin seat with no config home get nothing written, and no
 //! guide ever goes in the owner's own rules file, whichever seat's home it is in.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -48,7 +48,7 @@ pub const VENDOR_GUIDE_KEY: &str = "seats.vendor_cli_guide_file";
 pub const CLAUDE_GUIDE: &str = "rules/fleet-seat-guide.md";
 /// The constitution a start points at, and the most characters of its page one a start prints whole.
 pub const CONSTITUTION_PATH_KEY: &str = "chat.join_constitution_path";
-pub const CONSTITUTION_CHARS_KEY: &str = "chat.join_constitution_chars";
+pub const CONSTITUTION_CHARS_DEFAULT: usize = 5000;
 /// The guide slot that holds page one, for a program that reads no context from its session start.
 pub const PAGE_ONE_SLOT: &str = "constitution_page_one";
 /// The programs whose shipped guides name [`PAGE_ONE_SLOT`]: their guide file outlives a compaction, so no start gives them
@@ -373,8 +373,7 @@ fn page_one_slot(settings: &Map<String, Value>, global: &Path) -> String {
     if word.is_empty() { return String::new(); }
     let user_home = global.parent().and_then(Path::parent).unwrap_or(global);
     let path = crate::home::expand_tilde(&word.replace("{global}", &global.to_string_lossy()), user_home);
-    let max = settings.get(CONSTITUTION_CHARS_KEY).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-    constitution_page_one(&path, max).unwrap_or_default()
+    constitution_page_one(&path, CONSTITUTION_CHARS_DEFAULT).unwrap_or_default()
 }
 
 fn pinned_rule_tag(entry_type: &str, confidence: f64) -> String {
@@ -426,51 +425,39 @@ struct CachedPinnedFile {
     stamp: FileStamp,
     default_type: &'static str,
     parsed: Option<CachedAlwaysRow>,
+    /// It calls itself always-on, whatever `parsed` made of it.
+    always: bool,
 }
 
 #[derive(Default)]
 struct PinnedRulesCache {
     tick: u64,
     entries: HashMap<PathBuf, CachedPinnedFile>,
+    /// Files the last front found not to call themselves always-on, by [`file_mark`].
+    without_rule: HashSet<u64>,
+}
+
+/// One number for a file and its state.
+fn file_mark(path: &Path, stamp: &FileStamp) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut h = DefaultHasher::new();
+    (path, stamp).hash(&mut h);
+    h.finish()
+}
+
+pub fn files_without_rule() -> Vec<u64> {
+    let Ok(g) = pinned_rules_cache().lock() else { return Vec::new() };
+    g.entries.iter().filter(|(_, e)| !e.always).map(|(path, e)| file_mark(path, &e.stamp)).collect()
+}
+
+pub fn hold_files_without_rule(marks: Vec<u64>) {
+    if let Ok(mut g) = pinned_rules_cache().lock() { g.without_rule = marks.into_iter().take(PINNED_RULES_CACHE_MAX).collect(); }
 }
 
 static PINNED_RULES_CACHE: OnceLock<Mutex<PinnedRulesCache>> = OnceLock::new();
 
 fn pinned_rules_cache() -> &'static Mutex<PinnedRulesCache> {
     PINNED_RULES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.guide.pinned_rules",
-                "guide.rs:PINNED_RULES_CACHE",
-                "stat-keyed store markdown always-on frontmatter cache",
-            )
-            .bound(PINNED_RULES_CACHE_MAX);
-            let Some(held) = PINNED_RULES_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|(p, e)| {
-                        let row_b = e.parsed.as_ref().map_or(0, |a| {
-                            a.row.id.len()
-                                + a.row.entry_type.len()
-                                + a.row.statement.len()
-                                + a.row.gloss.len()
-                                + a.row.status.len()
-                                + a.row.stamp.len()
-                                + a.valid_until.as_ref().map_or(0, String::len)
-                                + a.supersedes.iter().map(|s| s.len() + 24).sum::<usize>()
-                                + 160
-                        });
-                        (p.as_os_str().len() + row_b + 96) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(PinnedRulesCache::default())
     })
 }
@@ -512,8 +499,14 @@ fn cached_always_row(path: &Path, default_type: &'static str) -> Option<CachedAl
             }
         }
     }
-    let raw = read_store_md_no_cache(path)?;
-    let parsed = std::str::from_utf8(&raw).ok().and_then(|t| parse_always_row_raw(t, default_type));
+    let (parsed, always) = if settled && cache.lock().is_ok_and(|g| g.without_rule.contains(&file_mark(path, &stamp))) {
+        (None, false)
+    } else {
+        let raw = read_store_md_no_cache(path)?;
+        let text = String::from_utf8_lossy(&raw);
+        let always = text.lines().any(|l| l.trim_start().starts_with("load_class:") && l.contains("always"));
+        (std::str::from_utf8(&raw).ok().and_then(|t| parse_always_row_raw(t, default_type)), always)
+    };
     if settled && FileStamp::of_file(path) == Some(stamp) {
         if let Ok(mut g) = cache.lock() {
             if !g.entries.contains_key(path) {
@@ -528,7 +521,7 @@ fn cached_always_row(path: &Path, default_type: &'static str) -> Option<CachedAl
             let tick = g.tick;
             g.entries.insert(
                 path.to_path_buf(),
-                CachedPinnedFile { tick, stamp, default_type, parsed: parsed.clone() },
+                CachedPinnedFile { tick, stamp, default_type, parsed: parsed.clone(), always },
             );
         }
     }

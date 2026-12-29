@@ -124,7 +124,7 @@ pub struct Since {
     /// None: it came past the door.
     pub change: Option<ChangeId>,
     pub commit: Oid,
-    pub paths: BTreeSet<String>,
+    pub paths: crate::kinds::Names,
 }
 
 /// What a take-out for a test is held against at its push: the head its test was last seen red on, and whether what main has
@@ -162,6 +162,12 @@ pub trait Enter: Send + Sync {
     /// The landing by which main has this commit. None: it is a commit of main's own line, which is nobody's change, or main
     /// has it not. An `Enter` around another one passes this on.
     fn brought(&self, _tip: &Oid) -> Result<Option<Landed>, Fault> {
+        Ok(None)
+    }
+    /// How `older` stands to the newer commit `tip`. None: `tip` does not hold it. Some(None): main has `older` already.
+    /// Some(Some): main has not, and whether both change main alike, so that a reading of `older` counts for `tip`. An
+    /// `Enter` around another one passes this on.
+    fn under_tip(&self, _older: &Oid, _tip: &Oid) -> Result<Option<Option<bool>>, Fault> {
         Ok(None)
     }
     /// What this commit of a branch holds, and main lacks because it went out after the branch had handed it in: its newer

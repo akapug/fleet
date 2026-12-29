@@ -100,14 +100,6 @@ pub trait Duty: Send + Sync {
     fn warm(&self) -> bool {
         true
     }
-    /// The duty's long-lived in-memory structures, each with its entries, heap bytes and bound (the heap census the front
-    /// writes every `fleetd.heap_census_s`). A duty that holds nothing between calls reports nothing. A reading takes
-    /// the structure's lock only as long as it counts, and a heavy walk runs on the census thread, never a caller's.
-    #[cfg(unix)]
-    fn census(&self) -> Vec<crate::heap::Reading> {
-        Vec::new()
-    }
-
     /// The concrete duty, for a composition that binds one duty's own reader into another surface: the console's Work
     /// page reads duty 8's one task record through it, never a second fold of the same ledger. None lends nothing.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

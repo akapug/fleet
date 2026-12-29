@@ -66,7 +66,6 @@ fn over_the_fake_kernel(env: &Env) {
     let settings = env.root.join("_global/settings.json");
     let mut map: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     map["seat_availability.cgroup_root"] = json!(env.root.join("cg"));
-    map["proxy.freeze_verify_s"] = json!(0.1);
     fs::write(&settings, map.to_string()).unwrap();
 }
 
@@ -125,6 +124,7 @@ fn front_holds(env: &Env) -> String {
     let spec = FrontSpec {
         seat: "me".into(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: env.root.clone(),
         state_root: env.root.join("_global/fleetd-front"), chat_dir: env.root.join("chat"), settings: Default::default(), release_root: None,
+        max_wait_s: None, reprobe_s: None, follow_s: None, follow_settle_s: None, follow_spread_s: None,
     };
     match (NativeFreezer { proc_root: env.root.join("proc") }).freeze(&spec, now + 600.0, crate::freezer::WALL_HOLD_REASON, now) {
         Ok(Some(_)) => "froze".to_owned(),

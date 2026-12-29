@@ -43,7 +43,7 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         "take" => take_tab(data, query),
         // One task was asked for: his list of changes to take out stays on Work's own first tab, one press away.
         _ if !qv(query, "task").is_empty() || !qv(query, "force").is_empty() =>
-            format!("{}{}", if crate::veto::draw_section(&data.facts, door).is_empty() { "" } else { r#"<p><a href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default, &health)),
+            format!("{}{}", if crate::veto::draw_section(&data.facts, door).is_empty() { "" } else { r#"<p><a class="lone" href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default, &health)),
         _ => format!("{}{}", crate::veto::draw_section(&data.facts, door), now_tab(rows, door, work_default, &health)),
     };
     let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
@@ -113,8 +113,13 @@ fn dead_parts_line(facts: &Map<String, Value>) -> String {
     match dp.get("state").and_then(Value::as_str) {
         Some("ok") => {
             let count = dp.get("count").and_then(Value::as_u64).unwrap_or(0);
-            let lines: u64 = dp.get("largest").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("lines").and_then(Value::as_u64)).sum();
-            let size = if lines > 0 { format!(", {lines} lines in the largest of them") } else { String::new() };
+            let sizes: Vec<u64> = dp.get("largest").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|p| p.get("lines").and_then(Value::as_u64)).filter(|l| *l > 0).collect();
+            let size = match sizes.len() {
+                0 => String::new(),
+                1 => format!(", the largest has {} lines", crate::rainbow_compact::grouped(sizes[0])),
+                n => format!(", the largest {n} hold {} lines together", crate::rainbow_compact::grouped(sizes.iter().sum())),
+            };
             let head = dp.get("head").and_then(Value::as_str).map(|h| format!(", judged at {}", h.chars().take(12).collect::<String>())).unwrap_or_default();
             format!(r#"<p class="sub">{count} parts of fleet's code are never run{size}{head}.</p>"#)
         }
@@ -192,7 +197,7 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str, health: &str)
     // Beside the tasks where there is room for both; a phone has the tab instead (console_supply.css .aside).
     let projects = by_project(rows);
     let first = &projects[..projects.len().min(PROJECTS_SHOWN)];
-    let rest = match projects.len() - first.len() { 0 => String::new(), n => format!(r#"<p class="sub"><a href="/work?tab=byproject">{n} more project{}</a></p>"#, if n == 1 { "" } else { "s" }) };
+    let rest = match projects.len() - first.len() { 0 => String::new(), n => format!(r#"<p class="sub"><a class="lone" href="/work?tab=byproject">{n} more project{}</a></p>"#, if n == 1 { "" } else { "s" }) };
     format!(r#"{numbers}<div class="two"><div>{urgent_html}</div><div class="aside"><h2>Projects with open tasks <small>{}</small></h2>{}{rest}</div></div>"#, projects.len(), projects_table(first))
 }
 
@@ -528,8 +533,17 @@ mod dead_parts_line_tests {
         );
         let line = dead_parts_line(&facts);
         assert!(line.contains("186 parts"), "{line}");
-        assert!(line.contains("269 lines in the largest of them"), "{line}");
+        assert!(line.contains("the largest has 269 lines"), "{line}");
         assert!(line.contains("judged at 1f004207c7df"), "{line}");
+        let mut two = Map::new();
+        two.insert(
+            "dead_parts".to_owned(),
+            json!({"state": "ok", "count": 139, "head": "1f004207c7df6011abc6d982136102a8f2d16f99",
+                   "largest": [{"file": "scripts/voice-ten-turns", "kind": "script", "line": 1, "lines": 269, "name": "voice-ten-turns"},
+                               {"file": "src/other", "kind": "crate", "line": 1, "lines": 31, "name": "other"}]}),
+        );
+        let two = dead_parts_line(&two);
+        assert!(two.contains("the largest 2 hold 300 lines together"), "{two}");
         // A reading with no head still reads: the count stands, and only the head is left out.
         facts.insert(
             "dead_parts".to_owned(),

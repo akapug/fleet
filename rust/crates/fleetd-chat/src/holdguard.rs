@@ -775,7 +775,7 @@ mod tests {
         // Prose and the meld's own words stay prose.
         for body in [
             format!("@example-project-codex [STANDING] Taking SPLIT finding (1) myself on the lane now at {TIP}"),
-            format!("Clockdag/145: SPLIT {TIP}, on what the member sees"),
+            format!("Acme/145: SPLIT {TIP}, on what the member sees"),
             "MELD OUTCOME: SPLIT | BAR: keep main green | FINDINGS: none | TIP: design | NEXT: follow up".to_string(),
             // owed_d9_kinds' close: the epoch in the meld tag is no sha the verdict is on.
             "@bob [MELD e:1797009260] MELD OUTCOME: SPLIT | BAR: keep main green | FINDINGS: none | TIP: design | NEXT: follow up [DONE]".to_string(),

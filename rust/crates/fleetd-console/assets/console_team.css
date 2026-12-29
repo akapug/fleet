@@ -1,0 +1,13 @@
+/* The Team tab: a chain drawn by indents, one line down each level. A card is one press, to its agent's page. */
+.sheet .tm{max-width:72rem;margin-top:10px}.sheet .tm p{margin:2px 0;font-size:var(--t-sm);overflow-wrap:anywhere}.sheet .tm .tm-you{font-size:var(--t-base)}
+.tm ul{list-style:none;margin:0 0 0 5px;padding:0 0 0 11px;border-left:1px solid var(--line2)}.tm li{max-width:none;margin:0}
+.tm i{font-style:normal;color:var(--mut);font-weight:400}.tm .on{color:var(--ok)}.tm .warn{color:var(--warn)}
+.tm-c{position:relative;margin:6px 0;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.tm-c .n{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 10px}.sheet .tm-c .n{font-size:var(--t-base)}.tm :is(.n,.tm-r) b a{text-decoration:none}
+.tm-c .n a::after{content:"";position:absolute;inset:0}.tm-c :is(details,.tm-talk,p:not(.n) a,button,form){position:relative}.tm-c:hover{border-color:var(--accent)}
+.sheet .tm-c .pl{color:var(--mut)}.tm-c .ar{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.sheet .tm-c details{margin:0}:is(.tm-c,.tm-r) summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
+.tm-h{padding-top:8px;font-size:var(--t-sm);font-weight:600}.sheet .tm-r{margin:4px 0}.sheet .tm-r summary:has(small){line-height:1.5}
+.tm-talk article{margin:6px 0;padding:4px 8px;border-left:3px solid var(--line2)}.tm-talk .mine{border-color:var(--accent)}.tm-talk .meta{font-size:var(--t-sm);color:var(--mut)}.tm-talk .txt{white-space:pre-wrap;overflow-wrap:anywhere}.tm-talk :is(.whole,.reply){display:none}
+.tm-w{margin:8px 0;padding:7px 10px;border-left:3px solid var(--accent)}.tm-w ol{margin:0;padding-left:1.3em;font-size:var(--t-sm)}.tm-w li{max-width:none;margin:2px 0;overflow-wrap:anywhere}
+@media (max-width:760px){.tm>ul{margin-left:0;padding-left:8px}.tm ul ul{border:0;margin:0;padding:0}.tm ul ul:not(.tm-g){padding-left:6px}}
+@media (min-width:900px){.tm-g{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px;align-items:start}.tm-g>:is(.tm-h,.tm-f){grid-column:1/-1}}

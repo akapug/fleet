@@ -359,16 +359,65 @@ $fab_out"
 # compared — symlinks and `..` settled, so a folder that is not that folder is no matter what its words say. Only a local
 # path counts: an ssh, https or scp-like remote is every other remote, exactly as today.
 if [ -n "$land_mains" ]; then
+  # Resolve symlinks and `..` portably: fast-path GNU `realpath -m`, else peel non-existent tail segments (failing closed
+  # on `..` or dangling symlinks) and resolve the existing prefix via BSD `realpath --` or `cd -P && pwd -P`.
+  fab_resolve() {
+    fab_p=$1
+    if realpath -m -- "$fab_p" 2>/dev/null; then
+      return 0
+    fi
+    fab_tail=
+    while [ ! -e "$fab_p" ]; do
+      [ -L "$fab_p" ] && return 1
+      case "$fab_p" in
+        /|.) return 1 ;;
+      esac
+      fab_seg=${fab_p##*/}
+      case "$fab_seg" in
+        ''|.)
+          fab_p=${fab_p%/*}
+          [ -n "$fab_p" ] || fab_p=/
+          continue
+          ;;
+        ..) return 1 ;;
+      esac
+      fab_tail="/$fab_seg$fab_tail"
+      case "$fab_p" in
+        */*)
+          fab_p=${fab_p%/*}
+          [ -n "$fab_p" ] || fab_p=/
+          ;;
+        *) fab_p=. ;;
+      esac
+    done
+    fab_base=$(realpath -- "$fab_p" 2>/dev/null) || {
+      if [ -d "$fab_p" ]; then
+        fab_base=$(cd -P -- "$fab_p" 2>/dev/null && pwd -P) || return 1
+      else
+        [ -L "$fab_p" ] && return 1
+        fab_dir=${fab_p%/*}
+        [ "$fab_dir" != "$fab_p" ] || fab_dir=.
+        [ -n "$fab_dir" ] || fab_dir=/
+        fab_base=$(cd -P -- "$fab_dir" 2>/dev/null && pwd -P) || return 1
+        fab_base="${fab_base%/}/${fab_p##*/}"
+      fi
+    }
+    if [ -z "$fab_tail" ]; then
+      printf '%s\n' "$fab_base"
+    else
+      printf '%s%s\n' "${fab_base%/}" "$fab_tail"
+    fi
+  }
   fab_remote=$2
   fab_remote=${fab_remote#file://}
   case "$fab_remote" in
     /*|./|*/*)
-      fab_real=$(realpath -m -- "$fab_remote" 2>/dev/null) || fab_real=
+      fab_real=$(fab_resolve "$fab_remote") || fab_real=
       case "$fab_real" in
         "$land_mains"/*)
           # The landing system goes on to the scan: its engine pushes there through this hook, from its own clone beside that
           # folder, and fleet land enter first asks this hook by a dry run from the author's folder.
-          fab_from=$(git rev-parse --absolute-git-dir 2>/dev/null) && fab_from=$(realpath -m -- "$fab_from" 2>/dev/null) || fab_from=
+          fab_from=$(git rev-parse --absolute-git-dir 2>/dev/null) && fab_from=$(fab_resolve "$fab_from") || fab_from=
           case "${@ONLY_ASKS@:-}:$fab_from" in
             1:*|*:"${land_mains%/*}"/*) ;;
             *)

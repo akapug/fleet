@@ -141,7 +141,7 @@ impl Way<'_> {
             if !backs.is_empty() {
                 let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because, b.read_first, b.file.as_str()))));
                 // fail-open-allow: the author reads one line less
-                let _ = self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None });
+                let _ = self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None });
             }
             backs
         })
@@ -257,7 +257,7 @@ impl Way<'_> {
             self.proof_asked.store(true, Ordering::SeqCst);
         }
         if let Some(c) = self.change {
-            self.door.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_proof_again(c, end, &tests), ended: None })?;
+            self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_proof_again(c, end, &tests), ended: None })?;
         }
         Ok(said)
     }

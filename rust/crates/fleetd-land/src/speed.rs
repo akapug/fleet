@@ -85,12 +85,12 @@ impl SpeedState {
         match &entry.event {
             Event::Landed(l) if l.undoes.is_none() => {
                 if let Some(asked) = asked_at_ms {
-                    let min = at_ms.saturating_sub(asked) as f64 / 60_000.0;
+                    let min = at_ms.saturating_sub(asked).saturating_sub(l.reader_ms) as f64 / 60_000.0;
                     self.ask_to_main.push_back((at_ms, min));
                     prune(&mut self.ask_to_main, at_ms, LAND_WINDOW, |s| s.0);
                 }
             }
-            Event::Beat { part, round, did, ended } => {
+            Event::Beat { part, round, did, ended, .. } => {
                 if let Some(ver) = did.strip_prefix(BUILT_FROM).map(str::trim).filter(|v| !v.is_empty()) {
                     if self.versions.last().is_none_or(|(_, last)| last != ver) {
                         if self.versions.len() >= VERSIONS_CAP {
@@ -145,14 +145,6 @@ impl SpeedState {
         }
     }
 
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>()
-            + self.ask_to_main.capacity() * std::mem::size_of::<(u64, f64)>()
-            + self.rounds.capacity() * std::mem::size_of::<(u64, f64, u64)>()
-            + self.red_to_out.capacity() * std::mem::size_of::<(u64, f64)>()
-            + self.versions.capacity() * std::mem::size_of::<(u64, String)>()
-            + self.versions.iter().map(|(_, v)| v.capacity()).sum::<usize>()) as u64
-    }
 }
 
 fn prune<T>(samples: &mut VecDeque<T>, now_ms: u64, keep_min: usize, at: fn(&T) -> u64) {

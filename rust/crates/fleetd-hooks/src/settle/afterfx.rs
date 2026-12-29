@@ -1,6 +1,5 @@
 //! WHAT THE WIRE CARRIES. Everything [`Settlement`] needs to re-run once, minus what cannot cross a
-//! restart: `friction` (already committed with the answer) and `reads`' live taps (the ledger line
-//! needs only the kept facts and the cut flag, [`super::stopreads::ReadsRec::wire`]).
+//! restart: `friction` (already committed with the answer).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -142,8 +141,7 @@ pub fn retention_s(_settings: &BTreeMap<String, Value>) -> f64 {
     EFFECTS_JOURNAL_RETENTION_S.max(RETRY_HORIZON_S)
 }
 
-/// One settlement as the journal carries it: every field [`Settlement`] needs to run once, with
-/// `reads` reduced to the ledger line's inputs ([`super::stopreads::ReadsRec::wire`]).
+/// One settlement as the journal carries it: every field [`Settlement`] needs to run once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Wire {
     pub call_id: String,
@@ -159,8 +157,6 @@ pub struct Wire {
     pub chat_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reads: Option<WireReads>,
     /// The natively joined caller's canonical session (main's Settlement.canonical), so a replay notes the same pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<String>,
@@ -168,13 +164,6 @@ pub struct Wire {
     /// settlement keeps them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_notes: Vec<String>,
-}
-
-/// The Stop reads record's durable half: the kept facts and the cut flag `stopreads::line` reads.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireReads {
-    pub facts: BTreeMap<String, Value>,
-    pub cut: bool,
 }
 
 /// `Settlement` -> its journal form.
@@ -193,10 +182,6 @@ pub fn to_wire(s: &Settlement) -> Wire {
         chat_dir: s.chat_dir.clone(),
         canonical: s.canonical.clone(),
         held_notes: s.held_notes.clone(),
-        reads: s.reads.as_deref().map(|rec| {
-            let (facts, cut) = rec.wire();
-            WireReads { facts, cut }
-        }),
     }
 }
 
@@ -218,9 +203,6 @@ pub fn from_wire(w: &Wire) -> Option<Settlement> {
         at: w.at,
         after: w.after.clone(),
         friction: Default::default(),
-        reads: w.reads.as_ref().map(|r| {
-            Arc::new(super::stopreads::ReadsRec::from_wire(r.facts.clone(), r.cut))
-        }),
         chat_name: w.chat_name.clone(),
         chat_dir: w.chat_dir.clone(),
         canonical: w.canonical.clone(),
@@ -988,7 +970,7 @@ impl CompactIndex {
         self.set_open_row(key, slot, line_no_nl);
     }
 
-    /// Approximate heap bytes owned by this index (for `HooksDuty::census`).
+    /// Approximate heap bytes owned by this index.
     pub fn approx_bytes(&self) -> usize {
         let chunks_cap: usize = self.chunks.iter().map(Vec::capacity).sum();
         let open_bytes: usize = self
@@ -2347,7 +2329,6 @@ mod tests {
             at: 1.0,
             after: Vec::new(),
             friction: Default::default(),
-            reads: None,
             chat_name: None,
             chat_dir: None,
             canonical: None,

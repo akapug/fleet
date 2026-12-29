@@ -737,7 +737,7 @@ fn find_executable(program: &OsStr) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_run_for_slice(slice: &str) -> Result<PathBuf, &'static str> {
+pub fn systemd_run_for_slice(slice: &str) -> Result<PathBuf, &'static str> {
     use std::os::unix::fs::FileTypeExt;
     if slice.is_empty() {
         return Err("empty_slice");
@@ -915,7 +915,7 @@ fn read_check_io_receipt(path: &Path) -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(target_os = "linux")]
-fn stop_transient_unit(unit: &str, stop_wait: Duration) {
+pub fn stop_transient_unit(unit: &str, stop_wait: Duration) {
     let Some(systemctl) = find_executable(OsStr::new("systemctl")) else {
         return;
     };
@@ -1568,6 +1568,7 @@ mod tests {
         }
         let host = crate::nofile::current().unwrap();
         if !crate::nofile::is_infinity(host.hard) && host.hard <= 1024 {
+            crate::not_run_here!("needs a hard limit above 1024 open files");
             return;
         }
         let out = Command::new("/bin/sh")

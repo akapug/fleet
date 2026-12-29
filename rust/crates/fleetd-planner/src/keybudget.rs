@@ -17,8 +17,7 @@ pub(crate) const AXES_MAX_AGE_S: f64 = 2100.0;
 /// The budgets over the board's seats (`(seat, record)`), read at `now`; `fold` is the board's minutes fold, None when the
 /// ledger is not there.
 pub fn read(root: &Path, s: &Settings, seats: &[(String, Option<Value>)], fold: Option<&Value>, now: f64) -> Value {
-    let window_min = s.number("proxy429.window_min").filter(|n| *n >= 1.0 && n.fract() == 0.0)
-        .map_or(crate::proxy429::DEFAULT_WINDOW_MIN, |n| n as i64);
+    let window_min = crate::proxy429::DEFAULT_WINDOW_MIN;
     let seats_root = s.path(root, "planner.seats_dir");
     let names: Vec<String> = seats.iter().map(|(n, _)| n.clone()).collect();
     let counts = crate::proxy429::read_many(root, &names, now, window_min);
@@ -77,7 +76,7 @@ unknown and its refusal is not provably this pool's"}));
                "read": read, "of": entries.len(), "axes": axes})
     }).collect();
     json!({"window_min": window_min, "pools": pools, "unattributed": unattributed, "why": null,
-           "source": format!("{} over proxy429.window_min, the minutes fold over proxyusage.axes_window_min", crate::proxy429::LEDGER)})
+           "source": format!("{} over {window_min}m, the minutes fold over proxyusage.axes_window_min", crate::proxy429::LEDGER)})
 }
 
 /// The folder a seat's proxy runs in, or None (see the module doc).

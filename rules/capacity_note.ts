@@ -17,9 +17,9 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "seat.of", "setting:stack.hold_seats", "setting:stack.hold_reads_board", "setting:inject.state_wait_ms",
+    "seat.of", "setting:stack.hold_seats", "setting:stack.hold_reads_board",
     "setting:stack.hold_spawns", "stack.board", "stack.current", "stack.phrase", "stack.layer_index", "stack.named_layers",
-    "payload:tool_input", "capacity.read", "capacity.line", "setting:capacity.pair_read_agents",
+    "payload:tool_input", "capacity.read", "capacity.line",
     "setting:lane_ledger.spawn_note", "lane.spawn_lines",
   ],
 };
@@ -125,17 +125,6 @@ function setting(host: Host, key: string, fallback: Json): Json {
   return value === null ? fallback : value;
 }
 
-/** Python's float() of a setting value; anything it cannot read raises. */
-function pyFloat(value: Json): number {
-  if (typeof value === "number") return value;
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "string") {
-    const text = strip(value).replace(/_/g, "");
-    if (/^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(text)) return Number(text);
-  }
-  throw new TypeError("could not convert to float: " + JSON.stringify(value));
-}
-
 function codePoints(text: string, end: number): string {
   return Array.from(text).slice(0, end).join("");
 }
@@ -190,12 +179,7 @@ function lowestBroken(host: Host): Map | null {
   if (board !== null && "raised" in board) return null;
   let got: StackRead | null = board;
   if (got === null) {
-    let wait: number;
-    try {
-      wait = pyFloat(setting(host, "inject.state_wait_ms", 5)) / 1000.0;
-    } catch {
-      return null;
-    }
+    const wait = 0.005;
     got = host.fact("stack.current", wait);
     if (got !== null && "raised" in got) return null;
   }
@@ -223,7 +207,7 @@ function stackCheck(host: Host, seat: string | null): [Verdict | null, string | 
     return [null, "[fleet stack] " + phrase + ". Everything above layer " + n + " rests on it (setting stack.hold_spawns is off)."];
   }
   const kind = said(input["subagent_type"]);
-  const readAgents = setting(host, "capacity.pair_read_agents", READ_AGENTS);
+  const readAgents = READ_AGENTS;
   if (within(kind, readAgents) || READS_ONLY.test(briefText(input))) {
     return [null, "[fleet stack] " + phrase + ". This spawn is read-only (" + (within(kind, readAgents) ? "kind " + kind : "its brief says so") + "), so it is not held: a read or a search " +
       "changes nothing that exists. Work that changes something still owes `LAYER: <the layer this work is in: hub, fab, land, live, " +

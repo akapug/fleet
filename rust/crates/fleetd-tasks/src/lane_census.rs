@@ -1,7 +1,8 @@
 
 use crate::record::normalize_id;
-use crate::settings::{number, text};
+use crate::settings::number;
 use fleetd_infra::fs::{self, open_no_follow};
+use fleetd_seats::agyledger;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
@@ -17,19 +18,6 @@ static CLAUDE_CENSUS: OnceLock<Mutex<HashMap<PathBuf, fleetd_seats::helperdoor::
 
 fn bound_claude_censuses() -> &'static Mutex<HashMap<PathBuf, fleetd_seats::helperdoor::SubagentCensus>> {
     CLAUDE_CENSUS.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.lane_census.claude_census",
-                "lane_census.rs:CLAUDE_CENSUS",
-                "resident-bound incremental Claude subagent census per global root",
-            )
-            .bound(BOUND_CLAUDE_CENSUS_MAX);
-            let Some(held) = CLAUDE_CENSUS.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(HashMap::new())
     })
 }
@@ -76,7 +64,7 @@ pub struct Knobs {
     pub stop_statuses: Vec<String>,
     /// `<note>` substring meaning the agent paused for its own background work (empty = off).
     pub waiting_marker: String,
-    /// `subagent_cap.interrupt_marker`: leading text of an interrupted child's last `user` record (empty = off).
+    /// Leading text of an interrupted child's last `user` record (empty = off).
     pub interrupt_marker: String,
     /// Max trailing bytes of the parent transcript searched for stop envelopes.
     pub notify_window_bytes: u64,
@@ -103,12 +91,12 @@ impl Knobs {
             show_s: ENDED_SHOW_MIN * 60.0,
             first_commit_s: FIRST_COMMIT_MIN * 60.0,
             lane_types: LANE_AGENT_TYPES.iter().map(|s| (*s).to_owned()).collect(),
-            worktree_pattern: text(v, "lane_ledger.worktree_pattern", "-wt[/-]")?,
+            worktree_pattern: "-wt[/-]".to_owned(),
             git_timeout_s: GIT_TIMEOUT_S,
             read_cache_bytes: bytes("lane_ledger.read_cache_bytes", READ_CACHE_BYTES as f64, 0.0, 1_073_741_824.0)?,
             stop_statuses: fleetd_seats::helperdoor::DEFAULT_STOP_STATUSES.iter().map(|s| (*s).to_owned()).collect(),
             waiting_marker: fleetd_seats::helperdoor::DEFAULT_WAITING_MARKER.to_owned(),
-            interrupt_marker: text(v, "subagent_cap.interrupt_marker", fleetd_seats::helperdoor::INTERRUPTED)?,
+            interrupt_marker: fleetd_infra::SUBAGENT_INTERRUPT_MARKER.to_owned(),
             notify_window_bytes: fleetd_seats::helperdoor::DEFAULT_NOTIFY_WINDOW_BYTES,
             count_budget_s: number(
                 v,
@@ -157,7 +145,7 @@ fn memo_state(
             return Ok(MemoState::Mismatch);
         }
         match at {
-            Some(at) if (0.0..memo_s).contains(&(now - at)) => Ok(MemoState::Fresh(subagents.cloned())),
+            Some(at) if memo_fresh(now - at, memo_s) => Ok(MemoState::Fresh(subagents.cloned())),
             other => Ok(MemoState::Stale(other)),
         }
     };
@@ -228,6 +216,12 @@ fn memo_state(
     eval(seat_lower.as_deref(), v_ok, at, subagents.as_ref())
 }
 
+/// Whether a free-slots memo of this age is fresh. A pass takes its clock once, so a memo written while it runs reads a
+/// little below zero and is as new as one can be; one a minute or more ahead is a fault.
+pub fn memo_fresh(age_s: f64, memo_s: f64) -> bool {
+    age_s > -60.0 && age_s < memo_s
+}
+
 /// Settled (racy-clean >= 2s old) regular memo files are stat-cached in `KEPT` by `(dev, ino, len, mode, mtime, ctime, max_bytes)`
 /// so unchanged ticks read 0 bytes while fresh writes, deletions, symlinks, oversize files, and corrupt JSON always
 /// invalidate or fail closed immediately. Staleness (`now - at < memo_s`) is evaluated dynamically on every call.
@@ -247,9 +241,9 @@ pub fn session_from_memo(
 /// Trailer injected by fleet hooks beneath a subagent's brief listing unrelated historical commits.
 const FLEET_TRAILER: &str = "[fleet wrote the lines below, not your caller]";
 
-pub fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> PathBuf {
-    let dir = vals
-        .get("planner.slots_dir")
+/// The folder a seat's free-slots memo lives in: `planner.slots_dir` when it names one (absolute stands as typed, relative resolves under `global`), else `global/.state`.
+pub fn slots_dir(global: &Path, vals: &Map<String, Value>) -> PathBuf {
+    vals.get("planner.slots_dir")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -257,8 +251,11 @@ pub fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> 
             let path = PathBuf::from(p);
             if path.is_absolute() { path } else { global.join(path) }
         })
-        .unwrap_or_else(|| global.join(".state"));
-    slots_memo_file(&dir, seat)
+        .unwrap_or_else(|| global.join(".state"))
+}
+
+pub fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> PathBuf {
+    slots_memo_file(&slots_dir(global, vals), seat)
 }
 
 pub fn slots_memo_file(dir: &Path, seat: &str) -> PathBuf {
@@ -527,15 +524,6 @@ struct AgyChildCache {
 fn agy_child_cache() -> &'static Mutex<AgyChildCache> {
     static CACHE: std::sync::OnceLock<Mutex<AgyChildCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "tasks.lane_census.agy_child_head",
-                "lane_census.rs:AGY_CHILD_HEAD_CACHE",
-                "proof-verified AGY child descriptor and byte-0 brief cache",
-            )
-            .bound(AGY_CHILD_HEAD_CACHE_MAX * 2);
-            Some(vec![r.read(agy_child_cache(), |r, c| r.entries(c.descs.len() + c.heads.len()))])
-        });
         Mutex::new(AgyChildCache::default())
     })
 }
@@ -862,7 +850,8 @@ pub fn running_helper_rows(
         let mut seen = std::collections::BTreeSet::new();
         let mut stack = vec![(parent.to_path_buf(), parent_dir.to_path_buf(), 0usize)];
         while let Some((cur_tx, cur_dir, depth)) = stack.pop() {
-            let ids = agy_ids_kept(&cur_tx, k)
+            let ids = agyledger::read(&cur_tx, None)
+                .map(|ledger| ledger.ids)
                 .map_err(|why| format!("the agy subagent transcripts did not read ({why})"))?;
             for cid in ids {
                 if !seen.insert(cid.clone()) {
@@ -968,6 +957,8 @@ pub fn seat_rows(
         Ok(p) => p,
         Err(why) => return (Vec::new(), Some(why)),
     };
+    // `running` walks the same folders: they are listed once for both.
+    let _listed = fleetd_infra::transcript::list_once();
     let found = match transcripts(&sess, now, k) {
         Ok(found) => found,
         Err(why) => return (Vec::new(), Some(why)),
@@ -1054,7 +1045,7 @@ fn compile_pattern(pattern: &str) -> Result<Option<fleetd_infra::regex::Regex>, 
     }
     fleetd_infra::regex::python(pattern)
         .map(Some)
-        .map_err(|e| format!("lane_ledger.worktree_pattern did not compile ({e})"))
+        .map_err(|e| format!("worktree_pattern did not compile ({e})"))
 }
 
 fn session_dir(payload: &Value) -> Option<PathBuf> {
@@ -1150,8 +1141,6 @@ fn agy_verdict(parent_dir: &Path, cid: &str, child: &Path, st: &std::fs::Metadat
     agy_is_running_kept(child, st, k)
 }
 
-const AGY_MAX_BYTES: u64 = 16 << 20;
-const AGY_PROOF_BYTES: u64 = 64;
 const AGY_KILL_MAX_BYTES: u64 = 16_384;
 
 fn agy_killed_read(meta: &Path) -> Option<bool> {
@@ -1285,8 +1274,8 @@ fn agy_with_running(
     if k.read_cache_bytes == 0 {
         forget_kept_under(brain.unwrap_or(parent));
     }
-    let ids = match agy_ids_kept(parent, k) {
-        Ok(ids) => ids,
+    let ids = match agyledger::read(parent, None) {
+        Ok(ledger) => ledger.ids,
         Err(why) => {
             return (
                 Vec::new(),
@@ -1350,156 +1339,6 @@ fn agy_with_running(
     (out, None)
 }
 
-/// The text of an agy record that IS a spawn, or None for one that only quotes an envelope: agy answers
-/// `invoke_subagent` with a `GENERIC` record that opens on the envelope, below its own time stamps and its note of
-/// a hook's change. A command's output or a file view that shows a transcript carries the same words further in.
-pub fn agy_spawn_text(rec: &Value) -> Option<&str> {
-    let content = rec.get("content").and_then(Value::as_str).filter(|_| rec.get("type").and_then(Value::as_str) == Some("GENERIC"))?;
-    let own = ["Created At:", "Completed At:", "A pre-tool hook changed the arguments of this tool call"];
-    let first = content.lines().find(|l| !l.trim().is_empty() && !own.iter().any(|p| l.starts_with(p)))?;
-    first.starts_with("Created the following subagent:").then_some(content)
-}
-
-const AGY_SPAWN_NEEDLE: &[u8] = b"Created the following subagent:";
-/// Upper bound on a single cold streaming pass of an AGY parent transcript: beyond this size,
-/// seek to the trailing `AGY_MAX_BYTES` window so pathological multi-GiB files stay bounded.
-const AGY_STREAM_MAX_BYTES: u64 = 512 << 20;
-
-fn scan_agy_line(line: &[u8], ids: &mut Vec<String>) {
-    if !line.windows(AGY_SPAWN_NEEDLE.len()).any(|w| w == AGY_SPAWN_NEEDLE) {
-        return;
-    }
-    let Ok(rec) = fleetd_infra::json::decode::<Value>(line) else {
-        return;
-    };
-    let Some(content) = agy_spawn_text(&rec) else {
-        return;
-    };
-    for cid in conversation_ids(content) {
-        if !ids.contains(&cid) {
-            ids.push(cid);
-        }
-    }
-}
-
-/// Stream complete JSONL lines from `file` starting at `start_off`, returning the byte offset past the last
-/// newline scanned (so an incomplete trailing line is re-read once finished).
-fn stream_agy_ids(file: &mut std::fs::File, start_off: u64, skip_first_partial: bool, ids: &mut Vec<String>) -> io::Result<u64> {
-    use io::BufRead;
-    file.seek(SeekFrom::Start(start_off))?;
-    let mut rdr = io::BufReader::with_capacity(64 * 1024, file);
-    let mut buf = Vec::new();
-    let mut pos = start_off;
-    let mut cursor = start_off;
-    let mut first = skip_first_partial;
-    loop {
-        buf.clear();
-        let n = rdr.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let ended_nl = buf.ends_with(b"\n");
-        if first {
-            first = false;
-            pos = pos.saturating_add(n as u64);
-            if ended_nl {
-                cursor = pos;
-            }
-            continue;
-        }
-        scan_agy_line(&buf, ids);
-        pos = pos.saturating_add(n as u64);
-        if ended_nl {
-            cursor = pos;
-        }
-    }
-    Ok(cursor)
-}
-
-fn read_proof(file: &mut std::fs::File, end: u64) -> io::Result<Vec<u8>> {
-    let start = end.saturating_sub(AGY_PROOF_BYTES);
-    let len = (end - start) as usize;
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buf)?;
-    }
-    Ok(buf)
-}
-
-/// Read an AGY parent transcript's spawned child conversation IDs incrementally through `KEPT` (bounded by
-/// `lane_ledger.read_cache_bytes`). An unchanged transcript reads 0 bytes; an appended transcript reads only the
-/// bytes gained since the last whole line. Streams line-by-line so long-lived AGY transcripts (>16 MiB) are
-/// scanned accurately without holding the whole file in memory or silently returning empty.
-fn agy_ids_kept(path: &Path, k: &Knobs) -> io::Result<Vec<String>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut file = match open_no_follow(path, &mut opts, true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let len = meta.len();
-    let cap = k.read_cache_bytes;
-    if cap == 0 {
-        let mut ids = Vec::new();
-        let (start, skip_first) = if len > AGY_STREAM_MAX_BYTES {
-            (len.saturating_sub(AGY_MAX_BYTES), true)
-        } else {
-            (0, false)
-        };
-        let _ = stream_agy_ids(&mut file, start, skip_first, &mut ids)?;
-        return Ok(ids);
-    }
-    let ident = Ident::of(&meta);
-    let prior = kept(cap, |c| c.hit_agy(path, ident));
-    if let Some(AgyHit::Exact(ids)) = prior {
-        return Ok(ids);
-    }
-    let (start_off, skip_first, mut ids) = match prior {
-        Some(AgyHit::Append { cursor, proof, ids })
-            if cursor <= len
-                && read_proof(&mut file, cursor).ok().as_deref() == Some(proof.as_slice()) =>
-        {
-            (cursor, false, ids)
-        }
-        _ if len > AGY_STREAM_MAX_BYTES => (len.saturating_sub(AGY_MAX_BYTES), true, Vec::new()),
-        _ => (0u64, false, Vec::new()),
-    };
-    let cursor = stream_agy_ids(&mut file, start_off, skip_first, &mut ids)?;
-    let proof = read_proof(&mut file, cursor).unwrap_or_default();
-    let out = ids.clone();
-    kept(cap, |c| c.keep_agy(path, ident, cursor, proof, ids, cap));
-    Ok(out)
-}
-
-fn conversation_ids(content: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let key = "\"conversationId\"";
-    let mut rest = content;
-    while let Some(at) = rest.find(key) {
-        rest = &rest[at + key.len()..];
-        let after = rest.trim_start().trim_start_matches(':').trim_start();
-        let Some(after) = after.strip_prefix('"') else {
-            continue;
-        };
-        let end = after.find('"').unwrap_or(0);
-        let id = &after[..end];
-        if !id.is_empty()
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            out.push(id.to_owned());
-        }
-    }
-    out
-}
-
 struct Found {
     id: String,
     path: PathBuf,
@@ -1535,8 +1374,8 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
     let mut seen = BTreeMap::new();
     let mut out = Vec::new();
     for (folder, prefix) in folders {
-        let rd = match std::fs::read_dir(&folder) {
-            Ok(rd) => rd,
+        let files = match fleetd_infra::transcript::agent_files(&folder, None) {
+            Ok(files) => files,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 return Err(format!(
@@ -1545,41 +1384,10 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
                 ))
             }
         };
-        let mut by_id: BTreeMap<String, (PathBuf, std::fs::Metadata, bool)> = BTreeMap::new();
-        for e in rd {
-            let e = e.map_err(|err| {
-                format!(
-                    "the session's subagent folder did not read ({}): {err}",
-                    folder.display()
-                )
-            })?;
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(stem) = fleetd_infra::transcript::stem(&name).and_then(|s| s.strip_prefix("agent-")) else {
-                continue;
-            };
-            let packed = name.ends_with(".zst");
-            let meta = match e.metadata() {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(format!(
-                        "the session's subagent folder did not read ({}): {err}",
-                        e.path().display()
-                    ))
-                }
-            };
-            if now - mtime_of(&meta) >= k.live_max_age_s {
+        for fleetd_infra::transcript::AgentFile { id, path, meta } in files.iter() {
+            if now - mtime_of(meta) >= k.live_max_age_s {
                 continue;
             }
-            let id = format!("{prefix}{stem}");
-            match by_id.get(&id) {
-                Some((_, _, false)) if packed => continue,
-                _ => {
-                    by_id.insert(id, (e.path(), meta, packed));
-                }
-            }
-        }
-        for (id, (path, meta, _)) in by_id {
             let ident = if meta.ino() == 0 {
                 path.to_string_lossy().into_owned()
             } else {
@@ -1589,7 +1397,7 @@ fn transcripts(sess: &Path, now: f64, k: &Knobs) -> Result<Vec<Found>, String> {
                 continue;
             }
             seen.insert(ident, ());
-            out.push(Found { id, path, meta });
+            out.push(Found { id: format!("{prefix}{id}"), path: path.clone(), meta: meta.clone() });
         }
     }
     Ok(out)
@@ -1910,30 +1718,6 @@ impl MemoCached {
     }
 }
 
-struct AgyEntry {
-    ident: Ident,
-    cursor: u64,
-    proof: Vec<u8>,
-    ids: Vec<String>,
-    weight: usize,
-    used: u64,
-}
-
-impl AgyEntry {
-    fn reweigh(&mut self, path: &Path) -> usize {
-        self.weight = ENTRY_OVERHEAD
-            + path.as_os_str().len()
-            + self.proof.len()
-            + self.ids.iter().map(|s| s.len() + 24).sum::<usize>();
-        self.weight
-    }
-}
-
-enum AgyHit {
-    Exact(Vec<String>),
-    Append { cursor: u64, proof: Vec<u8>, ids: Vec<String> },
-}
-
 struct AgyFlagEntry {
     ident: Ident,
     bound: u64,
@@ -1954,7 +1738,6 @@ enum EvictKind {
     Entry,
     Agent,
     Memo,
-    Agy,
     AgyFlag,
 }
 
@@ -1963,39 +1746,12 @@ struct Kept {
     entries: HashMap<PathBuf, Entry>,
     agents: HashMap<PathBuf, AgentEntry>,
     memos: HashMap<PathBuf, MemoCached>,
-    agy: HashMap<PathBuf, AgyEntry>,
     agy_flags: HashMap<PathBuf, AgyFlagEntry>,
     bytes: usize,
     clock: u64,
 }
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
-
-/// Heap census reading for the bounded lane-census transcript cache (`lane_ledger.read_cache_bytes`).
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{peek, Reading};
-    let base = Reading::new(
-        "tasks.lane_census.kept",
-        "lane_census.rs:KEPT",
-        "lane_ledger.read_cache_bytes",
-    )
-    .bound_bytes(READ_CACHE_BYTES);
-    match peek(&KEPT) {
-        Ok(held) => match held.as_ref() {
-            Some(c) => vec![base
-                .entries(
-                    c.entries.len()
-                        + c.agents.len()
-                        + c.memos.len()
-                        + c.agy.len()
-                        + c.agy_flags.len(),
-                )
-                .bytes(c.bytes as u64)],
-            None => vec![base.entries(0).bytes(0)],
-        },
-        Err(why) => vec![base.skipped(why)],
-    }
-}
 
 /// `f` over the kept reads, trimmed to `cap` bytes first, so a lowered `lane_ledger.read_cache_bytes` holds at the next
 /// read, never only at the next keep. A cap of 0 never comes here: it reads around the cache (`forget_kept`).
@@ -2066,12 +1822,10 @@ fn forget_kept_under(scope: &Path) {
     c.entries.retain(|p, _| !p.starts_with(scope));
     c.agents.retain(|p, _| !p.starts_with(scope));
     c.memos.retain(|p, _| !p.starts_with(scope));
-    c.agy.retain(|p, _| !p.starts_with(scope));
     c.agy_flags.retain(|p, _| !p.starts_with(scope));
     c.bytes = c.entries.values().map(|e| e.weight).sum::<usize>()
         + c.agents.values().map(|e| e.weight).sum::<usize>()
         + c.memos.values().map(|e| e.weight).sum::<usize>()
-        + c.agy.values().map(|e| e.weight).sum::<usize>()
         + c.agy_flags.values().map(|e| e.weight).sum::<usize>();
 }
 
@@ -2107,7 +1861,6 @@ impl Kept {
                 self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Entry, p.clone())),
                 self.agents.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Agent, p.clone())),
                 self.memos.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Memo, p.clone())),
-                self.agy.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Agy, p.clone())),
                 self.agy_flags.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::AgyFlag, p.clone())),
             ]
             .into_iter()
@@ -2120,7 +1873,6 @@ impl Kept {
                 EvictKind::Entry => self.entries.remove(&path).map(|e| e.weight),
                 EvictKind::Agent => self.agents.remove(&path).map(|e| e.weight),
                 EvictKind::Memo => self.memos.remove(&path).map(|e| e.weight),
-                EvictKind::Agy => self.agy.remove(&path).map(|e| e.weight),
                 EvictKind::AgyFlag => self.agy_flags.remove(&path).map(|e| e.weight),
             };
             if let Some(w) = gone {
@@ -2151,42 +1903,6 @@ impl Kept {
         e.ident = ident;
         e.bound = bound;
         e.flag = flag;
-        e.used = clock;
-        let after = e.reweigh(path);
-        self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
-        self.trim(cap);
-    }
-
-    fn hit_agy(&mut self, path: &Path, ident: Ident) -> Option<AgyHit> {
-        self.clock += 1;
-        let clock = self.clock;
-        let e = self.agy.get_mut(path)?;
-        e.used = clock;
-        if e.ident == ident {
-            Some(AgyHit::Exact(e.ids.clone()))
-        } else if e.ident.0[0] == ident.0[0] && e.ident.0[1] == ident.0[1] {
-            Some(AgyHit::Append { cursor: e.cursor, proof: e.proof.clone(), ids: e.ids.clone() })
-        } else {
-            None
-        }
-    }
-
-    fn keep_agy(&mut self, path: &Path, ident: Ident, cursor: u64, proof: Vec<u8>, ids: Vec<String>, cap: u64) {
-        self.clock += 1;
-        let clock = self.clock;
-        let e = self.agy.entry(path.to_path_buf()).or_insert_with(|| AgyEntry {
-            ident,
-            cursor: 0,
-            proof: Vec::new(),
-            ids: Vec::new(),
-            weight: 0,
-            used: 0,
-        });
-        let before = e.weight;
-        e.ident = ident;
-        e.cursor = cursor;
-        e.proof = proof;
-        e.ids = ids;
         e.used = clock;
         let after = e.reweigh(path);
         self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
@@ -4524,11 +4240,11 @@ mod hardening_tests {
         assert_eq!(living_both_2, rows_both_2, "living_in_app_helper_rows and running_helper_rows must agree after bg completion");
 
         // Expired deadline (`subagent_cap.count_budget_s = 0.0`) holds parent-stopped helper (`h_pts`) instead of dropping it,
-        // and custom `subagent_cap.interrupt_marker = ""` disables interrupt reading (`h_int` holds).
+        // and an empty `interrupt_marker` disables interrupt reading (`h_int` holds).
         let mut s_zero = Map::new();
         s_zero.insert("subagent_cap.count_budget_s".into(), json!(0.0));
-        s_zero.insert("subagent_cap.interrupt_marker".into(), json!(""));
-        let k_zero = Knobs::of(&s_zero).unwrap();
+        let mut k_zero = Knobs::of(&s_zero).unwrap();
+        k_zero.interrupt_marker = String::new();
         let held_zero: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k_zero, None).unwrap().into_keys().collect();
         assert!(held_zero.contains("task/1533603"), "0s budget must fail safe (hold h_pts): {held_zero:?}");
         assert!(held_zero.contains("task/1533602"), "empty interrupt_marker must disable interrupt stop (hold h_int): {held_zero:?}");

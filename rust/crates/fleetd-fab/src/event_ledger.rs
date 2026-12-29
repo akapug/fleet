@@ -154,10 +154,6 @@ fn append_unlocked_inner(path: &Path, row: &Value, opts: AppendOptions, fab_home
     Ok(())
 }
 
-/// Append one JSONL event while caller holds sibling lock, returning `(appended, refusal_reason)`.
-pub fn append_unlocked_checked(path: &Path, row: &Value, opts: AppendOptions, fab_home: Option<&Path>) -> (bool, Option<String>) {
-    res_pair(append_unlocked_inner(path, row, opts, fab_home))
-}
 
 fn append_checked_inner(path: &Path, row: &Value, opts: AppendOptions, fab_home: Option<&Path>) -> Result<(), String> {
     let abs = prepare_ledger(path, true, fab_home)?;

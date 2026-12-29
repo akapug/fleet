@@ -25,6 +25,12 @@ It needs Claude Code 2.1.312 or later. A Claude seat added with `fleet seat add`
 fleet settings set carry.plugin_dir '~/.fleet/_global/artifacts/fleet/runtime/live/plugins/fleet-carry' --because "keep my words"
 ```
 
+### On a Team or Enterprise plan
+
+There the plugin loads and does nothing. Claude Code runs its own `cc-plugin-sec-default` first, which keeps plugins a person installed away from compactions, and it says so in the conversation: `fleet-carry: its session.compact hook was skipped`. Fleet's own hook still gives the newest of the person's words back and names the file with all of them. The old skill texts and the recent turns stay as Claude Code leaves them.
+
+Only the organization's managed settings can change this, with `prependPlugins`. That list also decides whether the protection runs at all, so it is the organization owner's choice.
+
 ## Settings
 
 | Setting | What it limits |

@@ -6,12 +6,23 @@ exclude = ["patched"]
 
 [patch.crates-io]
 rquickjs-sys = { path = "patched/rquickjs-sys" }
+serde_json = { path = "patched/serde_json" }
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license = "AGPL-3.0-only"
 
+# Test and dev builds carry no debug info and no symbol names ([profile.dev] below). A panic still prints its
+# file:line; for a backtrace's names and lines set CARGO_PROFILE_DEV_STRIP=none
+# CARGO_PROFILE_DEV_DEBUG=line-tables-only for that run. With full debuginfo one workspace test build was a 60-114
+# GB target: past fab's warm-slot cap, so every land gate built cold, and its writes held nodes out of placement
+# (one node I/O-stalled, another under its hot-disk floor). The lints clippy judges the workspace with (cargo
+# clippy --all-targets -- -D warnings). A per-file check that reads this table, as the edit-time check does,
+# judges an edited.rs file with those same lints. Without it 61 of 70 landings refused for their types had lints
+# alone, and a check cost as much core time (26 with, 33 without).
+[workspace.metadata.check]
+clippy = "-D warnings"
 
 # What a package's tests need of the node they run on, as KIND=VALUE requirements its probe must measure (a Python test
 # module's FAB_NEEDS, for a Cargo package). fabd adds them to a job that may run the package's tests: a cargo test that
@@ -27,9 +38,11 @@ fleetd-fab = ["host_fact=user_slice_cpu"]
 fleetd-infra = ["host_fact=unix_sock_diag"]
 
 # Line tables were a fifth of every test program. Test programs are most of what a build node's drive takes. No
-# strip: a backtrace's function names are worth more than their bytes.
+# symbol names either: linking 20 test programs writes 2.26 GB, not 3.78. Lost: function names in RUST_BACKTRACE
+# and gdb (a panic keeps file:line); CARGO_PROFILE_DEV_STRIP=none gives them back for one run.
 [profile.dev]
 debug = 0
+strip = "symbols"
 
 # The hosted rules run on QuickJS's C engine against a CPU wall (hooks.rulehost.wall_budget_us, 50 ms) set for the
 # optimized engine the front ships. Unoptimized, the same rule ran 4-7x slower, so a test build judged rule cost

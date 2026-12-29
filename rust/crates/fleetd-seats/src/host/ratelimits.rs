@@ -23,42 +23,6 @@ fn identity_cache() -> &'static Mutex<Vec<IdentityCacheEntry>> {
     CACHE.get_or_init(Default::default)
 }
 
-fn identity_value_bytes(val: &IdentityValue) -> usize {
-    use fleetd_infra::heap::HeapSize;
-    match val {
-        None => 0,
-        Some((email, block)) => {
-            email.capacity()
-                + block
-                    .iter()
-                    .map(|(k, v)| k.capacity() + v.heap_bytes() + std::mem::size_of::<(String, Value)>())
-                    .sum::<usize>()
-        }
-    }
-}
-
-/// Heap census reading for the bounded stat-stamped Claude identity cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{peek, HeapSize, Reading};
-    let reading = Reading::new(
-        "seats.host.ratelimits.identity",
-        "host/ratelimits.rs:IDENTITY_CACHE",
-        "IDENTITY_CACHE_CAP",
-    )
-    .bound(IDENTITY_CACHE_CAP);
-    match peek(identity_cache()) {
-        Ok(held) => {
-            let bytes: usize = held.capacity() * std::mem::size_of::<IdentityCacheEntry>()
-                + held
-                    .iter()
-                    .map(|(p, _, _, v)| p.heap_bytes() + identity_value_bytes(v))
-                    .sum::<usize>();
-            vec![reading.entries(held.len()).bytes(bytes as u64)]
-        }
-        Err(why) => vec![reading.skipped(why)],
-    }
-}
-
 pub const ACCOUNT_JSON: &str = "oauth-account.json";
 pub const CLAUDE_JSON: &str = ".claude.json";
 /// The Claude login file beside an account home's identity file; only its plan word and expiry field are read.

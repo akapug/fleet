@@ -502,6 +502,10 @@ where
     })
 }
 
+struct VoiceStops(Arc<Console>);
+
+impl Drop for VoiceStops { fn drop(&mut self) { self.0.voice_stops(); } }
+
 /// Start serving `console` on an already-bound `TcpListener` (so port 0 can be resolved before
 /// constructing `Console`). Stops cleanly when the returned handle is stopped or dropped.
 pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: ListenerKind) -> io::Result<HttpServerHandle> {
@@ -513,8 +517,10 @@ pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: Li
         console.warm_on_start();
     }
     let metrics = Arc::clone(console.metrics());
+    // It goes with the last worker, before the handle's `stop` returns: the process may end without dropping the console.
+    let voice = (kind == ListenerKind::Loopback).then(|| VoiceStops(Arc::clone(&console)));
     serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
-        move |mut s, _ip, closing, serving_port| { if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(&mut s, peer, kind, closing, serving_port); } },
+        move |mut s, _ip, closing, serving_port| { let _ = &voice; if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(&mut s, peer, kind, closing, serving_port); } },
         move |s, _ip| {
             metrics.note_listener_refusal();
             let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);

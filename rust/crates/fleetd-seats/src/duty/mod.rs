@@ -48,7 +48,7 @@ mod composers;
 mod desk;
 mod downup;
 mod expertwake;
-mod helpers;
+mod ownrecord;
 mod silentdrop;
 mod folding;
 mod guestdoor;
@@ -95,7 +95,7 @@ use std::path::{Path, PathBuf};
 use enrolment::seat_add;
 #[cfg(test)]
 use folding::switch_resume;
-pub use guestdoor::STARTED as GUEST_STARTED;
+pub use guestdoor::{is_guest, STARTED as GUEST_STARTED};
 pub(crate) use guestdoor::{gate_node, elsewhere, guest_of, SESSIONS_KEY as GUEST_SESSIONS_KEY};
 pub use folding::{HostOf, seat_fold_undo_on};
 pub use composers::seat_composers_on;
@@ -132,16 +132,16 @@ use roster::{
 pub use settings::{account_question_off, role_trait_rows, converge_harness_keys, harness_drift, converge_hook_homes, converge_seat_config, pane_census};
 pub(crate) use observations::{FactPass, is_remote_node, proven_ended};
 pub use expertwake::{open_for_alarm, sleep_ended_experts, OPEN_UNTIL};
-pub(crate) use settings::{DutyHostSettings, FileSettings, expert_knobs, fleet_setting, own_setting, read_settings_cached, read_settings_map, shipped_defaults, shipped_num, start_settings_map};
+pub(crate) use settings::{DutyHostSettings, FileSettings, expert_knobs, fleet_setting, own_setting, read_settings_cached, read_settings_map, shipped_defaults, start_settings_map};
 pub(crate) use settings::hook_settings;
 use settings::{
-    fab_setting, pane_host_setting, positive_int_val, read_setting, read_settings_file, seat_env_words, setting_words, setting_words_of
+    fab_setting, pane_host_setting, positive_int_val, read_setting, read_settings_file, seat_env_words, setting_words
 };
 pub(crate) use settings::skills_hub_dir;
 pub use start::{
     ALREADY_LIVE, FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, HelperTarget, SeatEffort, owed_session_title, resolve_seat_effort, start_writes,
     launch_headless_helper, READING_ROW, HeadlessHelper, HeadlessSnapshot, headless_helper_alive, headless_helper_owners, headless_helpers, headless_helpers_of,
-    helper_lane, helper_row, helper_worked, helper_brought, project_repo_from_global, room_changed_at, room_changed_at_kept
+    ROW_INELIGIBLE_NOT_STARTING, SEAT_HELD_NOT_STARTING, helper_lane, helper_row, helper_worked, helper_brought, project_repo_from_global, room_changed_at, room_changed_at_kept
 };
 pub(crate) use start::{GuideRender, project_mcp, render_guide_with};
 pub use start::project_key_from_global;
@@ -177,19 +177,6 @@ static SURFACE_PROC_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedProcSu
 
 fn surface_proc_cache() -> &'static std::sync::Mutex<Vec<CachedProcSurface>> {
     SURFACE_PROC_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.duty.surface_proc_cache",
-                "fleetd-seats/src/duty/mod.rs:SURFACE_PROC_CACHE",
-                "bounded (pid, starttime) release surface cache for stack-fab",
-            )
-            .bound(SURFACE_PROC_CACHE_CAP);
-            let Some(held) = SURFACE_PROC_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         std::sync::Mutex::new(Vec::new())
     })
 }
@@ -240,19 +227,6 @@ static SURFACE_CFG_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedCfgSurf
 
 fn surface_cfg_cache() -> &'static std::sync::Mutex<Vec<CachedCfgSurface>> {
     SURFACE_CFG_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.duty.surface_cfg_cache",
-                "fleetd-seats/src/duty/mod.rs:SURFACE_CFG_CACHE",
-                "stat-keyed hook config release surface cache for stack-fab",
-            )
-            .bound(SURFACE_CFG_CACHE_CAP);
-            let Some(held) = SURFACE_CFG_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         std::sync::Mutex::new(Vec::new())
     })
 }
@@ -362,7 +336,6 @@ pub struct HelpersOwed {
 pub type HelpersFn = std::sync::Arc<dyn Fn(&str, &Map<String, Value>) -> Option<HelpersOwed> + Send + Sync>;
 
 pub use silentdrop::{seat_silent_drop_on, DropPoster};
-pub use helpers::{seat_helper_on, HelperAckFn};
 pub type SeatCheckFn = std::sync::Arc<dyn Fn(&str) -> Value + Send + Sync>;
 /// The late-bound cell a `seat check` reader arrives in: the front binds it after the console is built, and every
 /// sibling shares the one binding.
@@ -426,7 +399,20 @@ pub(super) struct VerdictCache {
     pub(super) entries: std::collections::HashMap<String, (std::time::Instant, Result<String, String>)>,
 }
 
+/// Optional per-duty timing overrides for tests needing short waits without sleeping.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DutyTimings {
+    pub start_confirm_s: Option<f64>,
+    pub pane_busy_s: Option<f64>,
+    pub relaunch_draft_wait_s: Option<f64>,
+    pub relaunch_now_exit_s: Option<f64>,
+    pub relaunch_now_look_s: Option<f64>,
+    pub wall_continue_retry_s: Option<i64>,
+}
+
 pub struct SeatsDuty {
+    /// Per-duty timing overrides (all `None` in production -> shipped defaults).
+    pub timings: DutyTimings,
     global_dir: PathBuf,
     state_root: PathBuf,
     chat_dir: Option<PathBuf>,
@@ -507,8 +493,6 @@ pub struct SeatsDuty {
     seat_word: Option<SeatWordFn>,
     /// `fleet seat silent-drop`'s chat alert poster, bound by the front; unbound, a post fails and stays owed.
     drop_poster: Option<DropPoster>,
-    /// `fleet seat helper done`'s chat ack seam, bound by the front; unbound, `done` records without acking.
-    helper_ack: Option<HelperAckFn>,
     /// `fleet expert build`'s two seed readers, bound by the front (fleetd-chat and fleetd-tasks both sit above this
     /// crate, so each reader is injected and named nowhere here). Unbound, the flag refuses by name with nothing
     /// written rather than seeding nothing. Both live in one cell because both are bound at the same point: the
@@ -549,6 +533,8 @@ pub struct SeatsDuty {
     /// Host-side T3 waiters, one per seat. `fleet seat supervise --apply` arms them: T3 ends the in-pane waiter with
     /// the agent, so the waiter lives on this duty.
     t3_waiters: std::sync::Mutex<BTreeMap<String, crate::host::t3_waiter::HostWaiterHandle>>,
+    /// Test override for the cgroup freeze/thaw kernel settle wait (`None` uses [`crate::freezer::FREEZE_VERIFY_S`]).
+    pub freeze_verify_s: Option<f64>,
 }
 
 /// A keyed machine row into a room the fleet chat door carries: (room, text, key).
@@ -564,6 +550,7 @@ type HostFn = std::sync::Arc<dyn Fn(Option<&str>) -> Result<Box<dyn crate::host:
 impl SeatsDuty {
     pub fn new(global_dir: &Path, state_root: &Path, chat_dir: Option<PathBuf>) -> SeatsDuty {
         SeatsDuty {
+            timings: DutyTimings::default(),
             global_dir: global_dir.to_path_buf(),
             state_root: state_root.to_path_buf(),
             chat_dir,
@@ -608,7 +595,6 @@ impl SeatsDuty {
             lead_handoff: None,
             seat_word: None,
             drop_poster: None,
-            helper_ack: None,
             seeds: std::sync::Arc::new(std::sync::OnceLock::new()),
             expert_chat: std::sync::Arc::new(std::sync::OnceLock::new()),
             open_rows: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -627,6 +613,7 @@ impl SeatsDuty {
             room_post: None,
             lane_rows: None,
             t3_waiters: std::sync::Mutex::default(),
+            freeze_verify_s: None,
         }
     }
     /// Bind what runs a fold job (a test's in-process runner); unbound, [`crate::foldjob::child_runner`].
@@ -649,6 +636,7 @@ impl SeatsDuty {
     pub fn background_census(&self) -> Option<&crate::foldswitch::Censuses> { self.background_census.as_ref() }
     fn sibling(&self) -> SeatsDuty {
         SeatsDuty {
+            timings: self.timings,
             global_dir: self.global_dir.clone(),
             state_root: self.state_root.clone(),
             chat_dir: self.chat_dir.clone(),
@@ -693,7 +681,6 @@ impl SeatsDuty {
             lead_handoff: self.lead_handoff.clone(),
             seat_word: self.seat_word.clone(),
             drop_poster: self.drop_poster.clone(),
-            helper_ack: self.helper_ack.clone(),
             seeds: Arc::clone(&self.seeds),
             expert_chat: Arc::clone(&self.expert_chat),
             open_rows: Arc::clone(&self.open_rows),
@@ -712,8 +699,17 @@ impl SeatsDuty {
             lane_rows: self.lane_rows.clone(),
             panequota_run: self.panequota_run.clone(),
             t3_waiters: std::sync::Mutex::default(),
+            freeze_verify_s: self.freeze_verify_s,
         }
     }
+    pub(super) fn relaunch_bounds(&self, hs: &dyn crate::host::Settings) -> Result<crate::relaunchstop::Bounds, crate::host::HostError> {
+        let mut bounds = crate::relaunchstop::Bounds::read(hs)?;
+        if let Some(v) = self.timings.relaunch_draft_wait_s { bounds.draft_wait_s = v; }
+        if let Some(v) = self.timings.relaunch_now_exit_s { bounds.exit_s = v; }
+        if let Some(v) = self.timings.relaunch_now_look_s { bounds.look_s = v; }
+        Ok(bounds)
+    }
+
     /// The duty's one pane watch queue (the seat waker's boot pass shares it).
     pub(crate) fn watches(&self) -> Arc<crate::panewake_watches::WatchQueue> { Arc::clone(&self.watches) }
     /// Seat-health's mass crash, handed to the seat waker ([`Self::take_mass_crashes`]).
@@ -819,8 +815,6 @@ impl SeatsDuty {
     /// `seat silent-drop` bound to the chat store's keyed machine row (the front's composition); unbound, a post fails
     /// and stays owed (never latches).
     pub fn with_drop_poster(mut self, poster: DropPoster) -> Self { self.drop_poster = Some(poster); self }
-    /// `seat helper done` bound to the chat ack op (the front's composition); unbound, `done` records without acking.
-    pub fn with_helper_ack(mut self, ack: HelperAckFn) -> Self { self.helper_ack = Some(ack); self }
     /// Bind `fleet expert build`'s two seed readers on a duty already composed (the front, once the chat store and the
     /// task fold both exist). First binding wins; a second is ignored, as the readers are one per front.
     pub fn bind_seed_readers(&self, rows: crate::experts::SeedRowReader, tasks: crate::experts::SeedTaskReader) {
@@ -1380,10 +1374,9 @@ impl SeatsDuty {
         out
     }
     pub fn holder_liveness_board(&self, claims: &[(String, String, Option<String>)]) -> Result<Vec<(String, &'static str, String)>, String> {
-        if let Some(Value::Bool(false)) = read_setting(&self.global_dir, "seats.native_live_state") { return Err("seats.native_live_state is off".to_owned()); }
         let (census, register) = (self.walk_census_cached(), self.register());
         let pass = std::cell::RefCell::new(FactPass::new(&self.global_dir, &self.state_root));
-        crate::census::holder_liveness_board(&census, claims, |holder| match self.resolve_record(&register, holder) {
+        crate::census::holder_liveness_board(&census, claims, |holder| match self.resolve_now(&register, holder) {
             Ok(None) => Ok(None),
             Ok(Some((bound, rec))) => Ok(Some(holder_liveness_facts_with_proc(holder, &bound, &rec, &census, self.sources(), &mut pass.borrow_mut()))),
             Err(err) => Err(format!("the register did not read: {err}")),
@@ -1577,40 +1570,6 @@ impl Duty for SeatsDuty {
 
     fn serving(&self) { rehome::take_over_fleet_home(self); }
 
-    /// Duty 2's resident memory: the wall turns' told walls, and the proxy-follow latch.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::Reading;
-        // A wall turn holding its lock is not waited on.
-        let mut out = Vec::new();
-        out.push(Reading::new("seats.walls", "duty.rs:SeatsDuty::walls", "seat register").read(&self.walls, |r, walls| {
-            r.entries(walls.notified.len()).bytes(fleetd_infra::heap::bytes_of(&walls.notified))
-        }));
-        out.push(Reading::new("seats.record_cache", "duty.rs:SeatsDuty::seat_records", "seat register")
-            .bound(wall::RECORD_CACHE_CAP)
-            .read(&self.seat_records, |r, cache| cache.fill_reading(r)));
-        out.push(Reading::new("seats.named_env_cache", "duty.rs:SeatsDuty::named_env", "owned /proc pids")
-            .bound(crate::census::NAMED_ENV_CACHE_CAP)
-            .read(&self.named_env, |r, cache| cache.fill_reading(r)));
-        let census_reading = Reading::new("seats.census_cache", "duty.rs:SeatsDuty::census_cache", "short-TTL /proc census")
-            .bound(crate::census_cache::CENSUS_CACHE_CAP);
-        out.push(if self.proc_root == Path::new("/proc") {
-            crate::census_cache::shared_proc_reading(census_reading)
-        } else {
-            census_reading.read(&self.census_cache, |r, cache| cache.fill_reading(r))
-        });
-        out.push(Reading::new("seats.verdict_cache", "duty.rs:SeatsDuty::verdict_cache", "short-TTL per-seat verdicts")
-            .bound(VERDICT_CACHE_CAP)
-            .read(&self.verdict_cache, |r, cache| {
-                let bytes: usize = cache.entries.iter().map(|(k, (_, v))| {
-                    k.capacity()
-                        + match v { Ok(s) | Err(s) => s.capacity() }
-                        + std::mem::size_of::<(String, (std::time::Instant, Result<String, String>))>()
-                }).sum();
-                r.entries(cache.entries.len()).bytes(bytes as u64).estimate()
-            }));
-        out.push(Reading::new("seats.proxy_aside", "home.rs:ProxyFollowLatch::aside", "seats").read(&self.proxy_aside, |_, latch| latch.census()));
-        out
-    }
     /// [`OPS`]: `seats.list`, the identity writes, `team.read` and `seat.restore`; every other route op duty 2 owns is
     /// still `serve: not_implemented`.
     fn ops(&self) -> &[&'static str] { &OPS }
@@ -1678,7 +1637,7 @@ impl Duty for SeatsDuty {
             (Some("skills"), _) => Ok(skills_verb(self, call, &words[1..]).to_value()),
             (Some("watch"), _) => Ok(watch::answer(&self.global_dir, call.request, &words[1..])),
             (Some("session"), Some("experts")) => {
-                Ok(as_help(&words, crate::experts::serve_session(&self.expert_ctx(call), &words[2..], &crate::experts::resolve_claude)).to_value())
+                Ok(as_help(&words, crate::experts::serve_session(&self.expert_ctx(call), &words[2..])).to_value())
             }
             (Some("session"), _) => {
                 Ok(as_help(&words, crate::session_cli::serve(&self.global_dir, &self.state_root, &words[1..])).to_value())
@@ -2081,14 +2040,9 @@ mod vendor_cli_dismiss_defaults {
         std::fs::create_dir_all(&global).expect("temp global");
         let settings = DutyRecipeSettings { global: &global };
         assert_eq!(
-            settings.setting("seats.vendor_cli_dismiss_key"),
-            Lookup::Value(serde_json::json!(["opencode=esc"])),
-            "an unset seats.vendor_cli_dismiss_key must read exactly the shipped default"
-        );
-        assert_eq!(
-            settings.setting("seats.vendor_cli_dismiss_settle_s"),
-            Lookup::Value(serde_json::json!(3)),
-            "an unset seats.vendor_cli_dismiss_settle_s must read exactly 3 s"
+            settings.setting("seats.vendor_reset_zone"),
+            Lookup::Value(serde_json::json!(["zai=Asia/Shanghai", "opencode=local"])),
+            "an unset seats.vendor_reset_zone must read exactly the shipped default"
         );
         let _ = std::fs::remove_dir_all(&global);
     }
@@ -2100,17 +2054,13 @@ mod vendor_cli_dismiss_defaults {
         std::fs::create_dir_all(&global).expect("temp global");
         std::fs::write(
             global.join("settings.json"),
-            r#"{"seats.vendor_cli_dismiss_key":["opencode=ctrl+x"],"seats.vendor_cli_dismiss_settle_s":1.5}"#,
+            r#"{"seats.vendor_reset_zone":["opencode=UTC"]}"#,
         )
         .expect("write settings.json");
         let settings = DutyRecipeSettings { global: &global };
         assert_eq!(
-            settings.setting("seats.vendor_cli_dismiss_key"),
-            Lookup::Value(serde_json::json!(["opencode=ctrl+x"]))
-        );
-        assert_eq!(
-            settings.setting("seats.vendor_cli_dismiss_settle_s"),
-            Lookup::Value(serde_json::json!(1.5))
+            settings.setting("seats.vendor_reset_zone"),
+            Lookup::Value(serde_json::json!(["zai=Asia/Shanghai", "opencode=UTC"]))
         );
         let _ = std::fs::remove_dir_all(&global);
     }
@@ -2412,6 +2362,48 @@ mod relaunch_tests {
         panes: Arc<Mutex<Vec<PaneInfo>>>,
     }
 
+    // danger: refusal: the duty rejects a catalogued Antigravity session or sends its next open down a Claude fork.
+    #[test]
+    fn expert_registration_uses_the_catalog_harness_but_retirement_stays_claude() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = Env::new("expert-catalog", "", false, false, json!({}));
+        let global = env.root.join("_global");
+        let cv = env.root.join("cv");
+        let catalog = json!([
+            {"id":"abcdef-agy", "harness":"antigravity"}, {"id":"abcdef-other", "harness":"other"},
+            {"id":"orphan-full", "harness":"agy"}, {"id":"native-full", "harness":"claude"},
+            {"id":"legacy-full"}, {"id":"broken-full", "harness":42}
+        ]);
+        fs::write(&cv, format!("#!/bin/sh\n[ \"$1 $2\" = '--frozen ls' ] || exit 2\nprintf '%s\\n' '{catalog}'\n")).unwrap();
+        fs::set_permissions(&cv, fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = global.join("settings.json");
+        let mut knobs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        knobs["sessions.cv_exe"] = json!(cv);
+        fs::write(settings, knobs.to_string()).unwrap();
+        let seats = global.join("fleetd-front/seats");
+        fs::write(seats.join("agy.json"), json!({"seat":"agy", "session":"abcdef-agy", "harness":"vendor-cli", "cli":"agy"}).to_string()).unwrap();
+        fs::write(seats.join("native.json"), json!({"seat":"native", "session":"native-full", "harness":"claude-native"}).to_string()).unwrap();
+        let register = |sid| env.words(&["session", "experts", "--register", sid, "--domain", "fleet"]);
+        for sid in ["abcdef-agy", "orphan", "native"] {
+            let (rc, text) = register(sid);
+            assert_eq!(rc, 0, "{text}");
+        }
+        for sid in ["abcdef", "abcde", "abcdef-other", "broken"] { assert_ne!(register(sid).0, 0, "{sid}"); }
+        let table = crate::experts::read(&global).unwrap();
+        assert_eq!(table.len(), 3);
+        for sid in ["abcdef-agy", "orphan-full"] {
+            assert_eq!(table[sid]["harness"], "antigravity");
+            assert!(crate::experts::is_agy_row(table[sid].as_object().unwrap()));
+        }
+        assert_eq!(table["native-full"]["harness"], "claude");
+        let retire = |to| env.words(&["session", "experts", "--retire", "native", "--to", to]);
+        assert_ne!(retire("orphan").0, 0);
+        assert!(crate::experts::read(&global).unwrap()["native-full"].get("retired").is_none());
+        let (rc, text) = retire("legacy");
+        assert_eq!(rc, 0, "{text}");
+        assert_eq!(crate::experts::read(&global).unwrap()["native-full"]["successor"], "legacy-full");
+    }
+
     impl Env {
         /// A devin seat `me` whose old process (pid 888, leader 100) runs in `pane-1`, with `draft` in its box.
         fn new(tag: &str, draft: &str, exits: bool, closes: bool, settings: Value) -> Env {
@@ -2426,9 +2418,8 @@ mod relaunch_tests {
                 fs::create_dir_all(dir).unwrap();
             }
             let mut map = json!({
-                "seats.relaunch_draft_wait_s": 0.5, "seats.relaunch_now_settle_s": 0, "seats.relaunch_now_exit_s": 1,
-                "seats.relaunch_now_look_s": 0.1, "seats.presence_settle_s": 0.1,
-                "seats.start_confirm_s": 0, "seats.pane_cpu_quota_pct": [],
+                "seats.relaunch_now_settle_s": 0, "seats.presence_settle_s": 0.1,
+                "seats.pane_cpu_quota_pct": [],
                 "compaction.fold_receipt_wait_s": 25
             });
             for (k, v) in settings.as_object().unwrap() {
@@ -2460,6 +2451,14 @@ mod relaunch_tests {
             let listed = Arc::clone(&panes);
             let mut duty = SeatsDuty::new(&global, &state_root, None)
                 .with_runtime(proc_root, Arc::new(move |_| read.lock().unwrap().clone()), Arc::new(move || Ok(listed.lock().unwrap().clone())));
+            duty.timings = super::DutyTimings {
+                start_confirm_s: Some(0.0),
+                pane_busy_s: None,
+                relaunch_draft_wait_s: Some(0.5),
+                relaunch_now_exit_s: Some(1.0),
+                relaunch_now_look_s: Some(0.1),
+                wall_continue_retry_s: None,
+            };
             duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
             Env { root, duty, host, census, panes }
         }
@@ -2630,7 +2629,8 @@ mod relaunch_tests {
     #[test]
     fn resume_and_relaunch_of_a_claude_seat_carry_the_standard_mcp_set_and_its_own_key() {
         use std::os::unix::fs::PermissionsExt;
-        let env = Env::new("mcp-proj", "", false, true, json!({"seats.start_confirm_s": 20.0}));
+        let mut env = Env::new("mcp-proj", "", false, true, json!({}));
+        env.duty.timings.start_confirm_s = Some(20.0);
         fs::remove_dir_all(&env.host.old_proc).unwrap();
         *env.census.lock().unwrap() = Census::default();
         let global = env.root.join("_global");
@@ -2725,7 +2725,8 @@ mod relaunch_tests {
     /// EVERY HARNESS'S START PUBLISHES WHO IT IS.
     #[test]
     fn vendor_and_pi_starts_publish_their_session_started_by_and_team_role() {
-        let env = Env::new("vendor-publish", "", false, true, json!({"seats.start_confirm_s": 0.2, "seats.start_confirm_poll_s": 0.05}));
+        let mut env = Env::new("vendor-publish", "", false, true, json!({}));
+        env.duty.timings.start_confirm_s = Some(0.2);
         fs::remove_dir_all(&env.host.old_proc).unwrap();
         *env.census.lock().unwrap() = Census::default();
         let global = env.root.join("_global");
@@ -2935,7 +2936,6 @@ mod relaunch_tests {
         }
     }
 
-
     /// G4 POWER CUT, UNATTENDED: three seats of three types (claude-native, claude-proxy, devin vendor-cli) die with the box, and a fourth was closed before it.
     #[test]
     fn the_boot_tick_brings_back_exactly_the_pre_boot_seats_a_power_cut_killed() {
@@ -3075,7 +3075,7 @@ mod relaunch_tests {
         };
         let mut env = Env::new(name, "", false, true, json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true,
             "fleet_wake.resume_tries_per_boot": if twice { 1 } else { 2 }, "seats.live_set_every_s": 1, "seats.reattach_orphans": false, "fleet_wake.boot_settle_s": 1, "fleet_wake.proxy_wait_s": 0.1,
-            "seats.proxy_probe_s": 2, "seats.proxy_start_wait_s": 15.0, "seats.proxy_exe": "/opt/proxy", "servicetier.slice": "fleet.slice"}));
+            "seats.proxy_exe": "/opt/proxy", "servicetier.slice": "fleet.slice"}));
         let manager_said = Arc::new(Manager::default());
         env.duty.proxy_units = Some(manager_said.clone());
         let panes_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -3608,7 +3608,7 @@ mod relaunch_tests {
             let started: Vec<String> = env.host.seen.lock().unwrap().starts.iter().map(|s| s.seat.clone()).collect();
             assert_eq!(started, vec!["cl".to_owned()], "{pass}: only the member read live comes back: {said}");
             let line = said.lines().find(|l| l.starts_with("old: ")).unwrap_or_else(|| panic!("{pass}: no line for old: {said}"));
-            assert!(line.starts_with("old: Skip - ") && line.contains(&format!("carried forward, last live {six_days_ago}, past seats.live_set_carry_s (86400 s)")),
+            assert!(line.starts_with("old: Skip - ") && line.contains(&format!("carried forward, last live {six_days_ago}, more than 86400 s ago")),
                     "{pass}: the stale member is listed as skipped with why: {line}");
         }
     }
@@ -3803,6 +3803,12 @@ mod relaunch_tests {
         assert_eq!(ev.iter().filter(|e| e.starts_with("start")).count(), 1, "{ev:?}");
         assert!(text.contains("started handle=pane-new") && text.contains("its rest ended"), "{text}");
         assert!(matches!(rest_record(&global, "me"), Reader::Read(r) if r.ended.is_some()), "the resume ended the close's rest");
+        let env = stopped("close-start");
+        let global = env.root.join("_global");
+        let shut = Map::from_iter([(rest::CLOSED.to_owned(), json!({"pane": "pane-1"}))]);
+        rest::mark_with(&global, "me", "done today", "lead", "owner", None, crate::record::now_epoch(), shut).unwrap();
+        let (rc, text) = env.seat(&["start", "me", "--no-first-turn"]);
+        assert!(rc == 0 && text.contains("its rest ended") && matches!(rest_record(&global, "me"), Reader::Read(r) if r.ended.is_some()), "{rc} {text}");
     }
 
     /// A Mac's process reader: a table it asks the system for, with no /proc behind it. `None` is a table that will not list.
@@ -4068,7 +4074,6 @@ mod relaunch_tests {
         assert!(env.old_alive() && text.contains("typed:"), "{text}");
     }
 
-
     #[test]
     fn relaunch_now_ends_the_old_process_before_it_starts_the_new_one() {
         let env = Env::new("now-live", "", true, false, json!({}));
@@ -4087,7 +4092,8 @@ mod relaunch_tests {
     /// A WRITE ANSWERS BEFORE ITS HANDLER DEADLINE.
     #[test]
     fn relaunch_now_answers_before_its_deadline_and_starts_the_seat_after() {
-        let env = Env::new("bydeadline", "", false, false, json!({"seats.relaunch_now_exit_s": 60}));
+        let mut env = Env::new("bydeadline", "", false, false, json!({}));
+        env.duty.timings.relaunch_now_exit_s = Some(60.0);
         // Leave `old_proc` alive across the 1s call deadline: returning `rc == 0` with "relaunch started"
         // while `old_proc` still exists proves the handler answered before its deadline instead of waiting 60s.
         let (rc, text) = env.words_by(&["seat", "relaunch", "me", "--now", "slow stop"], None, Duration::from_secs(1));
@@ -4135,7 +4141,8 @@ mod relaunch_tests {
     /// to match `relaunchstop::ended` (`stat_info`).
     #[test]
     fn relaunch_now_start_old_alive_agrees_with_stat_removal_before_dir_rmdir() {
-        let env = Env::new("bydeadline-stat-race", "", false, false, json!({"seats.relaunch_now_exit_s": 60}));
+        let mut env = Env::new("bydeadline-stat-race", "", false, false, json!({}));
+        env.duty.timings.relaunch_now_exit_s = Some(60.0);
         let (rc, text) = env.words_by(&["seat", "relaunch", "me", "--now", "slow stop"], None, Duration::from_secs(1));
         assert_eq!(rc, 0, "{text}");
         assert!(
@@ -4167,7 +4174,7 @@ mod relaunch_tests {
         assert!(log.contains("ended after its request was answered: rc 0"), "{log}");
     }
 
-    /// GUARD (2): a box holding a person's draft is waited out for `seats.relaunch_draft_wait_s`, then refused naming
+    /// GUARD (2): a box holding a person's draft is waited out for the draft wait, then refused naming
     /// the draft; no Escape, no exit, no Ctrl+U, no start, the draft left exactly as it was and the old process running.
     #[test]
     fn relaunch_now_refuses_a_held_draft_after_the_wait_and_types_nothing_over_it() {
@@ -4175,7 +4182,7 @@ mod relaunch_tests {
         let (rc, text) = env.relaunch(&["--now"]);
         let ev = env.events();
         assert_eq!(rc, 1, "{text} {ev:?}");
-        assert!(text.contains(DRAFT) && text.contains("seats.relaunch_draft_wait_s"), "the refusal names the draft and its bound: {text}");
+        assert!(text.contains(DRAFT) && text.contains("relaunch draft wait"), "the refusal names the draft and its bound: {text}");
         assert!(index(&ev, "send \"\\u{1b}\"").is_none(), "no Escape: {ev:?}");
         assert!(!ev.iter().any(|e| e.contains("/exit")), "no exit: {ev:?}");
         assert!(!ev.iter().any(|e| e.contains("\\u{15}")), "no Ctrl+U: {ev:?}");
@@ -4187,7 +4194,8 @@ mod relaunch_tests {
     /// GUARD (3): an empty box relaunches normally (the control for (2)).
     #[test]
     fn relaunch_now_with_an_empty_box_relaunches_normally() {
-        let env = Env::new("now-empty", "", true, false, json!({"seats.relaunch_draft_wait_s": 120}));
+        let mut env = Env::new("now-empty", "", true, false, json!({}));
+        env.duty.timings.relaunch_draft_wait_s = Some(120.0);
         let (rc, text) = env.relaunch(&["--now"]);
         assert_eq!(rc, 0, "{text} {:?}", env.events());
         let draft_reads = env.host.seen.lock().unwrap().draft_calls;
@@ -4196,14 +4204,14 @@ mod relaunch_tests {
         assert!(env.events().contains(&"start old_alive=false".to_owned()), "{:?}", env.events());
     }
 
-    /// A process that does not end within `seats.relaunch_now_exit_s` is refused naming its pid; nothing is started.
+    /// A process that does not end within the relaunch exit wait is refused naming its pid; nothing is started.
     #[test]
     fn relaunch_now_refuses_naming_the_pid_when_the_old_process_will_not_exit() {
         let env = Env::new("now-stuck", "", false, false, json!({}));
         let (rc, text) = env.relaunch(&["--now"]);
         let ev = env.events();
         assert_eq!(rc, 1, "{text} {ev:?}");
-        assert!(text.contains(&format!("pid {OLD_PID}")) && text.contains("seats.relaunch_now_exit_s"), "{text}");
+        assert!(text.contains(&format!("pid {OLD_PID}")) && text.contains("still running after"), "{text}");
         assert!(index(&ev, "start").is_none(), "never a second process: {ev:?}");
     }
 
@@ -4886,12 +4894,12 @@ mod relaunch_tests {
         }
         // One restart, one beginning and one asker: the intent carries the typed queue's.
         let resident = crate::wake::relaunch::current_resident(&env.duty.proc_root);
-        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demoxc-expert", "t", "h", "/exit", &Default::default(), false);
+        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demobd-expert", "t", "h", "/exit", &Default::default(), false);
         doc.insert(crate::relaunchqueue::TYPED_AT.into(), json!(now - 65.0));
         crate::relaunchqueue::write(&records, "me", &doc).unwrap();
         let intent = crate::wake::relaunch::write_intent(&records, "me", &[], "seat-wake", false, &resident).unwrap();
         crate::relaunchqueue::remove(&records, "me");
-        let first = format!("it is restarting since {}, asked by fleet-demoxc-expert", crate::record::epoch_ts(now - 65.0).unwrap());
+        let first = format!("it is restarting since {}, asked by fleet-demobd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
         let (rc, text) = env.seat(&["state", "me"]);
         assert!(rc == 0 && text.contains(&first), "{first}: {text}");
         // The start is made and took both away (8:12:49 to 8:12:58 PM: Unknown, "seen in chat 101 s ago"): until the new
@@ -4912,7 +4920,7 @@ mod relaunch_tests {
         ] {
             env.duty.register().update_map("me", |rec| {
                 rec.insert("started_at".into(), json!(now - ago));
-                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demoxc-expert", "started": now - ago}));
+                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demobd-expert", "started": now - ago}));
                 if answers {
                     rec.insert("harness".into(), json!("claude-native"));
                     rec.insert("config_home".into(), json!(home.to_str().unwrap()));
@@ -4988,6 +4996,9 @@ mod relaunch_tests {
         let (v, _) = env.duty.verdict("me").unwrap();
         assert!(v.state == crate::state::UNKNOWN && v.reason.contains("seen in chat"), "{}: {}", v.state, v.reason);
         // The same seat named a guest runs on another computer: no process of it here is neither a crash nor unknown.
+        let gates = env.root.join("remote-seat/gates");
+        fs::create_dir_all(&gates).unwrap();
+        fs::write(gates.join("me.json"), "{}").unwrap();
         let path = env.root.join("_global/settings.json");
         let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         settings["seats.guest_sessions"] = json!(["me=3"]);
@@ -5001,8 +5012,6 @@ mod relaunch_tests {
         // The computer the fleet keeps for it is its gate file's `run.node`, the file the wake command reads, named by
         // `seat where` and by the reason every reader of the verdict reads (the capacity board's live word comes from
         // the same classifier).
-        let gates = env.root.join("remote-seat/gates");
-        fs::create_dir_all(&gates).unwrap();
         fs::write(gates.join("me.json"), json!({"run": {"node": "node-a"}}).to_string()).unwrap();
         let (v, _) = env.duty.verdict("me").unwrap();
         assert!(v.reason.contains("runs on node-a;") && v.reason.contains("it has no window there"), "{}: {}", v.state, v.reason);
@@ -5064,7 +5073,8 @@ mod relaunch_tests {
 
     #[test]
     fn a_relaunched_pi_seat_gets_its_first_turn_typed_and_ends_listening() {
-        let env = pi("pi-listen", json!({"seats.pane_busy_s": 0.05, "beacons.rearm_verify_s": 20}));
+        let mut env = pi("pi-listen", json!({"beacons.rearm_verify_s": 20}));
+        env.duty.timings.pane_busy_s = Some(0.05);
         turn_ended(&env);
         let (rc, text) = env.relaunch(&["--now"]);
         assert_eq!(rc, 0, "{text} {:?}", env.events());
@@ -5088,14 +5098,15 @@ mod relaunch_tests {
     #[test]
     fn a_start_answers_its_clis_resume_directory_question_once() {
         let asks = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
-        let knobs = json!({"seats.pane_busy_s": 0.05, "seats.blocking_prompt_watch_s": 0.2,
+        let knobs = json!({"seats.blocking_prompt_watch_s": 0.2,
                            "seats.blocking_prompts": ["Resume this session from which directory? => 3 enter"]});
         for (words, screen, answered) in [
             (&["resume", "me", "--no-first-turn"][..], asks, true),
             (&["relaunch", "me", "--no-drain", "--no-first-turn"][..], asks, true),
             (&["resume", "me", "--no-first-turn"][..], "devin> ready\n", false),
         ] {
-            let env = Env::new("cli-prompt", "", false, true, knobs.clone());
+            let mut env = Env::new("cli-prompt", "", false, true, knobs.clone());
+            env.duty.timings.pane_busy_s = Some(0.05);
             fs::remove_dir_all(&env.host.old_proc).unwrap();
             *env.census.lock().unwrap() = Census::default();
             env.host.seen.lock().unwrap().screen = screen.to_owned();
@@ -5134,7 +5145,7 @@ mod relaunch_tests {
     fn a_start_after_a_rehome_answers_claude_codes_account_question() {
         let page = " This session belongs to another account\n\n Started as    another account\n Logged in as  seat-x@example.com\n\n \u{276f} Exit Claude Code\n   Change login\n   Copy to seat-x@example.com and continue\n\n enter to confirm \u{b7} esc to exit\n";
         let drifted: &str = &page.replace("Copy to seat-x@example.com and continue", "Share with seat-x@example.com");
-        let knobs = |never: &Value, order: &[&str], row: &str| json!({"seats.pane_busy_s": 0.05, "seats.blocking_prompt_watch_s": 0.2, "autoswitch.account_copy_never": never,
+        let knobs = |never: &Value, order: &[&str], row: &str| json!({"seats.blocking_prompt_watch_s": 0.2, "autoswitch.account_copy_never": never,
             "switchrule.fallback_order": order, "seats.blocking_prompts": [row]});
         let both: &[&str] = &["seat-a@example.com", "seat-x@example.com"];
         let named = "This session belongs to another account";
@@ -5150,7 +5161,8 @@ mod relaunch_tests {
             (&["resume", "me", "--no-first-turn"][..], true, json!("project-x"), both, named, page, "did not read (autoswitch.account_copy_never); nothing copied"),
             (&["resume", "me", "--no-first-turn"][..], false, json!([]), both, named, page, "no home a rehome moved it from"),
         ] {
-            let env = Env::new("account-copy", "", false, true, knobs(&never, order, row));
+            let mut env = Env::new("account-copy", "", false, true, knobs(&never, order, row));
+            env.duty.timings.pane_busy_s = Some(0.05);
             fs::remove_dir_all(&env.host.old_proc).unwrap();
             *env.census.lock().unwrap() = Census::default();
             let (old, new) = (env.root.join("home-a"), env.root.join("home-b"));
@@ -5782,7 +5794,7 @@ mod relaunch_tests {
             + &notice("kept", "stopped");
         let env = Env::claude("watches", &history);
         let record = json!({"config_home": env.root.join("cfg"), "started_at": now - 3_600}).as_object().unwrap().clone();
-        let said = super::relaunch::stopped_timers(&record, SID, &serde_json::Map::new(), None).unwrap_or_default();
+        let said = super::relaunch::stopped_timers(&record, SID, None).unwrap_or_default();
         for want in ["- Monitor {\"command\":\"WATCH-PERSISTENT\"", "WATCH-WITHIN-ITS-TIMEOUT", "- Bash {\"command\":\"SHELL-RUNNING\""] { assert!(said.contains(want), "{want}: {said}"); }
         for gone in ["EARLIER-PROCESS", "TIMED-OUT", "chat wait", "STOPPED-BY-THE-SEAT", "SHELL-COMPLETED"] { assert!(!said.contains(gone), "{gone}: {said}"); }
         // A plain resume says it too, not only a relaunch.
@@ -5826,7 +5838,7 @@ mod relaunch_tests {
             + &carry(&["r0"], now - 90);
         let env = Env::claude("one-shots", &history);
         let record = json!({"config_home": env.root.join("cfg")}).as_object().unwrap().clone();
-        let said = |bound: u64| super::relaunch::stopped_timers(&record, SID, json!({"seats.relaunch_timers_tail_bytes": bound}).as_object().unwrap(), None).unwrap_or_default();
+        let said = |bound: u64| super::relaunch::stopped_timers_with_bound(&record, SID, bound, None).unwrap_or_default();
         let all = said(1 << 30);
         let (armed, missed) = all.split_once("MISSED").unwrap_or((&all, ""));
         assert!(armed.contains("KEPT-RECURRING") && armed.contains("ONE-SHOT-AHEAD"), "{all}");
@@ -6189,7 +6201,7 @@ mod relaunch_tests {
 
     /// Sibling of the queued dialog: `--now` confirms the exit dialog its `/exit` opens on the dialog's option through
     /// the key door; a plain Enter into it, now a named seats.blocking_prompts question, is refused, and `--now` would
-    /// wait out seats.relaunch_now_exit_s and refuse with the old process still running.
+    /// wait out the relaunch exit wait and refuse with the old process still running.
     #[test]
     fn a_now_relaunch_confirms_the_exit_dialog_through_the_key_door() {
         let env = Env::claude("now-dialog", &quiet_session());
@@ -6404,7 +6416,7 @@ mod relaunch_tests {
         assert!(timers.iter().any(|t| t.id == "fb_99" && t.prompt == "FALLBACK-JOB"), "fallback job missing: {timers:?}");
         assert!(timers.iter().any(|t| t.id == "tur_13" && t.prompt == "TUR-JOB"), "toolUseResult job missing: {timers:?}");
         let record = json!({"config_home": env.root.join("cfg"), "started_at": now - 3_600}).as_object().unwrap().clone();
-        let said = super::relaunch::stopped_timers(&record, SID, &serde_json::Map::new(), None).unwrap_or_default();
+        let said = super::relaunch::stopped_timers(&record, SID, None).unwrap_or_default();
         assert!(said.contains("FALLBACK-JOB") && said.contains("TUR-JOB") && said.contains("LIVE-BG-CMD"), "{said}");
         assert!(!said.contains("DONE-BG-CMD"), "completed watch must not be named: {said}");
 
@@ -6419,14 +6431,6 @@ mod relaunch_tests {
             got_heap < 32 * 1024,
             "projected timer_records heap must stay < 32 KiB on >2 MiB noisy transcript (got {got_heap} B)"
         );
-
-        // Heap census must carry a real byte bound (not hardcoded rows * 256).
-        let census = fleetd_infra::heap::registered();
-        let reading = census
-            .into_iter()
-            .find(|r| r.owner == "seats.relaunch.timers")
-            .expect("seats.relaunch.timers census reading");
-        assert!(reading.bound_bytes.is_some(), "seats.relaunch.timers must declare bound_bytes: {reading:?}");
 
         let _ = fs::remove_dir_all(&env.root);
     }
@@ -6740,7 +6744,7 @@ mod relaunch_tests {
             let mut r = rec("sleeping");
             // The sleeping expert: its goal ended and its seat was stopped on purpose.
             r["expert"] = json!({"topic": "fleetd front", "sid": SID, "until": now - 3600.0});
-            r["stopped"] = json!({"by": "fleet-demoxc-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
+            r["stopped"] = json!({"by": "fleet-demobd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
             r
         });
         let proc_of = |pid: i32, comm: &str| {
@@ -7334,7 +7338,8 @@ mod relaunch_tests {
 
     /// An opencode seat `oc` on its recorded session, whose process table is the real walk over this estate's /proc.
     fn opencode_on_a_real_walk(tag: &str) -> Env {
-        let mut env = Env::new(tag, "", false, true, json!({"seats.start_confirm_s": 0.2, "seats.start_confirm_poll_s": 0.05}));
+        let mut env = Env::new(tag, "", false, true, json!({}));
+        env.duty.timings.start_confirm_s = Some(0.2);
         opencode_seat(&env, "oc", Some("ses_0123456789abcdef01234567"));
         fs::remove_dir_all(&env.host.old_proc).unwrap();
         env.duty.census_fn = None;
@@ -7388,41 +7393,31 @@ mod relaunch_tests {
             "actors": {"a1": {"actor_id": "a1", "canonical_name": "cur-a", "aliases": ["mid-a", "first-a"]},
                        "a2": {"actor_id": "a2", "canonical_name": "cur-b", "aliases": ["old-b"]},
                        "a3": {"actor_id": "a3", "canonical_name": "cur-c", "aliases": ["old-c"]}}});
-        // The files are the setting's, never a built-in list: the test names its own three.
-        let mut settings: Value = serde_json::from_slice(&fs::read(global.join("settings.json")).unwrap()).unwrap();
-        settings["seats.rename_keyed_state_files"] = json!(["powercompact/optin-seats.json", "planpace-targets.json", "seat-harness.json"]);
-        fs::write(global.join("settings.json"), settings.to_string()).unwrap();
         fs::write(crate::record::lineage_path(&global), doc.to_string()).unwrap();
         let st = global.join(".state");
         fs::create_dir_all(st.join("powercompact")).unwrap();
-        let files = [
-            ("powercompact/optin-seats.json", json!({"first-a": {"n": 1}, "old-b": true, "old-c": true, "cur-c": false, "keep": 3})),
-            ("planpace-targets.json", json!({"mid-a": 7, "cur-a": 9})),
-            ("seat-harness.json", json!(["old-b", "keep"])),
-        ];
-        for (rel, v) in &files { fs::write(st.join(rel), v.to_string()).unwrap(); }
-        let read = |rel: &str| -> Value { serde_json::from_slice(&fs::read(st.join(rel)).unwrap()).unwrap() };
-        let before: Vec<Value> = files.iter().map(|(r, _)| read(r)).collect();
-        let backups = || fs::read_dir(&st).unwrap().chain(fs::read_dir(st.join("powercompact")).unwrap())
+        let rel = "powercompact/optin-seats.json";
+        let before = json!({"first-a": {"n": 1}, "mid-a": 7, "old-b": true, "old-c": true, "cur-c": false, "keep": 3});
+        fs::write(st.join(rel), before.to_string()).unwrap();
+        let read = || -> Value { serde_json::from_slice(&fs::read(st.join(rel)).unwrap()).unwrap() };
+        let backups = || fs::read_dir(st.join("powercompact")).unwrap()
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".pre-migrate-keyed")).count();
 
         let (rc, dry) = env.words(&["seat", "rename", "--migrate-keyed"]);
         assert_eq!(rc, 0, "{dry}");
         assert!(dry.contains("first-a -> cur-a") && dry.contains("old-b -> cur-b"), "{dry}");
-        assert!(dry.contains("would DROP 1: mid-a (cur-a already has one)") && dry.contains("would DROP 1: old-c (cur-c already has one)"), "{dry}");
-        assert_eq!((files.iter().map(|(r, _)| read(r)).collect::<Vec<_>>(), backups()), (before, 0), "a dry run changes nothing");
+        assert!(dry.contains("mid-a (cur-a already has one)") && dry.contains("old-c (cur-c already has one)"), "{dry}");
+        assert_eq!((read(), backups()), (before.clone(), 0), "a dry run changes nothing");
 
         let (rc, applied) = env.words(&["seat", "rename", "--migrate-keyed", "--apply"]);
         assert_eq!(rc, 0, "{applied}");
-        assert_eq!(read("powercompact/optin-seats.json"), json!({"cur-a": {"n": 1}, "cur-b": true, "cur-c": false, "keep": 3}));
-        assert_eq!(read("planpace-targets.json"), json!({"cur-a": 9}));
-        assert_eq!(read("seat-harness.json"), json!(["cur-b", "keep"]));
-        assert_eq!(backups(), 3, "{applied}");
-        let bak: Value = serde_json::from_slice(&fs::read(st.join("planpace-targets.json.pre-migrate-keyed")).unwrap()).unwrap();
-        assert_eq!(bak, json!({"mid-a": 7, "cur-a": 9}));
+        assert_eq!(read(), json!({"cur-a": {"n": 1}, "cur-b": true, "cur-c": false, "keep": 3}));
+        assert_eq!(backups(), 1, "{applied}");
+        let bak: Value = serde_json::from_slice(&fs::read(st.join("powercompact/optin-seats.json.pre-migrate-keyed")).unwrap()).unwrap();
+        assert_eq!(bak, before);
 
         let (rc, again) = env.words(&["seat", "rename", "--migrate-keyed", "--apply"]);
-        assert_eq!((rc, backups()), (0, 3), "{again}");
+        assert_eq!((rc, backups()), (0, 1), "{again}");
         assert!(again.contains("no seat-keyed file names a former name") && !again.contains("wrote"), "{again}");
     }
 
@@ -8008,10 +8003,7 @@ mod relaunch_tests {
         assert!((stamp - started).abs() < 1.0, "ts and started_at must name one instant: {stamp} vs {started}");
         assert_eq!(rec.get("started_by").and_then(Value::as_str), Some("relaunch"), "{rec:?}");
     }
-
 }
-
-
 
 #[cfg(test)]
 mod wall_turns_lock_tests {
@@ -8040,8 +8032,7 @@ mod wall_turns_lock_tests {
         let now = RESET + 40.0;
         fs::write(global.join("settings.json"), serde_json::to_vec(&json!({
             "seats.integrator_seat": "boss",
-            "seats.pane_host": "headless",
-            "seats.wall_continue_max_misses": 1
+            "seats.pane_host": "headless"
         })).unwrap()).unwrap();
         let log_path = panes_dir.join("pane_1.log");
         fs::write(&log_path, "Free usage limit reached · resets 6pm (UTC)\n").unwrap();
@@ -8143,9 +8134,7 @@ mod settings_cache_rchar_tests {
         let pad = "a".repeat(45_000);
         let initial = json!({
             "seats.hook_recent_s": 300,
-            "seats.idle_owing_s": 600,
             "seats.beaconless_grace_s": 180,
-            "seats.pane_tail_lines": 40,
             "seats.vendor_cli_model": ["agy=gemini-pro"],
             "_pad": pad,
         });
@@ -8234,7 +8223,7 @@ mod settings_cache_rchar_tests {
         fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o000)).unwrap();
         assert!(read_settings_map(&root).is_err(), "chmod 0000 settings.json must error, not return stale cache");
         assert!(
-            (DutyHostSettings { global: &root, state_root: &root }).get("seats.pane_tail_lines").is_err(),
+            (DutyHostSettings { global: &root, state_root: &root }).get("seats.beaconless_grace_s").is_err(),
             "DutyHostSettings must error on chmod 0000 settings.json"
         );
         assert!(
@@ -8249,14 +8238,14 @@ mod settings_cache_rchar_tests {
         fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).unwrap();
         let updated = json!({
             "seats.hook_recent_s": 777,
-            "seats.pane_tail_lines": 99,
+            "seats.beaconless_grace_s": 99,
             "seats.vendor_cli_model": ["agy=gemini-next"],
             "_pad": pad,
         });
         fs::write(&settings_path, serde_json::to_vec(&updated).unwrap()).unwrap();
         assert_eq!(read_setting(&root, "seats.hook_recent_s"), Some(json!(777)));
         assert_eq!(
-            (DutyHostSettings { global: &root, state_root: &root }).get("seats.pane_tail_lines").unwrap(),
+            (DutyHostSettings { global: &root, state_root: &root }).get("seats.beaconless_grace_s").unwrap(),
             json!(99)
         );
         // The new word, merged by word over the shipped list: the other CLIs keep theirs.
@@ -8575,7 +8564,6 @@ mod orca_screen_cache_on_the_duty_path {
         assert_eq!(again, Some(Vec::new()), "second render via ~/ is already current");
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }
 
 // Last in the file: the ledger's route reader stops at the first test module, so one declared above the duty's impl hides it.

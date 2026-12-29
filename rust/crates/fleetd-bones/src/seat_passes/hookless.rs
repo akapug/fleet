@@ -24,13 +24,9 @@ pub struct DispatchPartition {
     pub unaged: Vec<String>,
 }
 
-/// Read `"hookless.row_stale_factor"` from bones `Settings` (default 3, clamped `>= 1`).
-pub fn row_stale_factor(settings: &crate::settings::Settings) -> i64 {
-    settings
-        .value("hookless.row_stale_factor")
-        .as_i64()
-        .filter(|n| *n >= 1)
-        .unwrap_or(ROW_STALE_FACTOR)
+/// Return the hookless dispatch row stale factor (`ROW_STALE_FACTOR`).
+pub fn row_stale_factor(_settings: &crate::settings::Settings) -> i64 {
+    ROW_STALE_FACTOR
 }
 
 fn parse_deadline_s(val: Option<&Value>) -> Option<i64> {
@@ -102,13 +98,7 @@ pub fn stale_dispatch_queue(
 mod tests {
     use super::*;
     use crate::settings::Settings;
-    use serde_json::{json, Map};
-
-    fn settings_with_factor(factor: i64) -> Settings {
-        let mut map = Map::new();
-        map.insert("hookless.row_stale_factor".into(), json!(factor));
-        Settings::from_values(map).expect("valid hookless.row_stale_factor")
-    }
+    use serde_json::json;
 
     #[test]
     fn exact_boundary_is_stale_at_factor_3_and_running_at_factor_4() {
@@ -159,9 +149,7 @@ mod tests {
         assert!(at3.unaged.is_empty());
 
         // Factor = 4: 3000 < 4000, so the boundary row is still running.
-        let s4 = settings_with_factor(4);
-        assert_eq!(row_stale_factor(&s4), 4);
-        let at4 = stale_dispatch_queue(&rows, "hookless-seat", now, &s4);
+        let at4 = dispatch_rows(&rows, "hookless-seat", now, 4);
         assert_eq!(
             at4.running,
             BTreeSet::from(["dispatch:lane-edge".to_owned(), "dispatch:lane-fresh".to_owned()])
@@ -212,16 +200,5 @@ mod tests {
         assert_eq!(got.unaged[0], "a dispatch row has no readable stamp");
         assert_eq!(got.unaged[1], "a dispatch row has no usable deadline");
         assert_eq!(got.unaged[2], "a dispatch row has no usable deadline");
-    }
-
-    #[test]
-    fn settings_rejects_out_of_range_hookless_row_stale_factor() {
-        let mut bad0 = Map::new();
-        bad0.insert("hookless.row_stale_factor".into(), json!(0));
-        assert!(Settings::from_values(bad0).is_err());
-
-        let mut bad101 = Map::new();
-        bad101.insert("hookless.row_stale_factor".into(), json!(101));
-        assert!(Settings::from_values(bad101).is_err());
     }
 }

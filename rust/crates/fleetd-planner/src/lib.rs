@@ -10,12 +10,10 @@
 // The common capacity record's pool rows are one json! each (publisher::kernel), past the default macro depth.
 #![recursion_limit = "256"]
 
-#[cfg(test)]
-#[path = "../../../testsupport/census_row.rs"]
-mod census_row;
 mod agentcost;
 pub use agentcost::stated_kind;
 mod helperresults;
+mod transcriptrow;
 pub mod accounts;
 pub mod apicredit;
 pub mod agymeter;
@@ -29,13 +27,11 @@ pub mod census;
 pub mod ceilings;
 pub mod capverbs;
 pub mod clock;
-pub mod codemode;
 pub mod codexbudget;
 pub mod codexautoreset;
 pub mod contextcost;
 pub mod codexstore;
 pub mod codexverbs;
-pub mod costplan;
 pub mod creds;
 pub(crate) use fleetd_seats::devinlive as devin;
 pub mod doorb;
@@ -54,7 +50,6 @@ pub mod looptest;
 pub mod modes;
 pub mod moneyread;
 pub mod orcaread;
-pub mod overrides;
 pub mod offboard;
 pub mod offpeak;
 pub mod plan;
@@ -113,10 +108,10 @@ pub type RunningReader =
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "planner, capacity, creds, quota";
 
-pub const VERBS: [&str; 22] = [
+pub const VERBS: [&str; 20] = [
     "accounts", "accounts names", "accounts short", "accounts store",
     "autoswitch", "burn", "capacity", "codex capacity", "codex list", "codex pool", "codex pooled", "codex unpool", "creds",
-    "offpeak", "q context-cost", "q cost", "q cost-plan", "q family-lanes", "q overrides", "q width",
+    "offpeak", "q context-cost", "q cost", "q family-lanes", "q width",
     "plan", "q compat fleet plan",
 ];
 
@@ -164,7 +159,6 @@ pub struct Planner {
     kicker: Arc<autoswitch::Kicker>,
     agentcost: Arc<std::sync::Mutex<agentcost::Reading>>,
     contextcost: std::sync::Mutex<contextcost::Reading>,
-    costplan: costplan::Reading,
     /// The width sensor, once kept on duty 5's clock (`keep_width`): its `width.notes` fact reads through it.
     width: std::sync::OnceLock<Arc<width::Width>>,
     usage_fold: Arc<std::sync::Mutex<Option<(fleetd_infra::ledger_resume::LedgerCursor, usagefold::MinutesFold)>>>,
@@ -198,6 +192,8 @@ impl Planner {
             chat_dir: sources.chat_dir.clone(),
             sessions_dir: sources.sessions_dir.clone(),
             red: Arc::clone(&red),
+            tasks: sources.tasks.clone(),
+            lands: sources.lands.clone(),
         }));
         Planner {
             state_root: state_root.to_path_buf(),
@@ -210,7 +206,6 @@ impl Planner {
             kicker: Arc::new(autoswitch::Kicker::new()),
             agentcost: Arc::new(std::sync::Mutex::new(agentcost::Reading::new(state_root))),
             contextcost: std::sync::Mutex::new(contextcost::Reading::new(state_root)),
-            costplan: costplan::Reading::new(state_root),
             width: std::sync::OnceLock::new(),
             usage_fold: Arc::new(std::sync::Mutex::new(None)),
             go_fold: Arc::new(std::sync::Mutex::new(None)),
@@ -264,8 +259,7 @@ impl Planner {
         let seats_resident = Arc::clone(&self.resident);
         let seats_read: planlead::Seats = Arc::new(move |now: f64| {
             let held = seats_resident.held();
-            crate::reading::shared_read(&held.inputs, &held.room, now)
-                .get("seats_room").cloned().unwrap_or(Value::Null)
+            crate::reading::picker_room(&held.inputs, &held.room, now)
         });
         vec![
             (agentcost::PASS_ID, Mount {
@@ -437,20 +431,6 @@ impl Planner {
 }
 
 impl Duty for Planner {
-    /// The planner's resident folds: agent cost, context cost and the usage minutes.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{peek, Reading};
-        let mut out = vec![
-            Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s").read(&self.agentcost, |_, r| r.census()),
-            Reading::new("planner.contextcost.fold", "contextcost.rs:Reading::fold", "contextcost retain_s").read(&self.contextcost, |_, r| r.census()),
-            moneyread::gz_cache_census(),
-        ];
-        match peek(&*self.usage_fold) {
-            Ok(held) => out.extend(held.as_ref().map(|(_, fold)| fold.census())),
-            Err(why) => out.push(Reading::new("planner.usage_fold", "usagefold.rs:MinutesFold", "retained minutes").skipped(why)),
-        }
-        out
-    }
 
     fn number(&self) -> u8 {
         10
@@ -521,8 +501,6 @@ impl Duty for Planner {
             Some("q") if words.get(1).map(String::as_str) == Some("family-lanes") => {
                 familyboard::serve(&verb, &self.resident.held(), &words[2..])
             }
-            Some("q") if words.get(1).map(String::as_str) == Some("overrides") => overrides::serve(self.sources.custody.as_deref()),
-            Some("q") if words.get(1).map(String::as_str) == Some("cost-plan") => self.costplan.lines(&words[2..], now),
             _ => return Err(Refusal::new("unsupported_operation")),
         };
         // This duty's own write moves the door at once, before its answer is read.

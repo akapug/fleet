@@ -194,6 +194,7 @@ impl Duty for ReleaseDuty {
             Some("fab") if words.get(1).map(String::as_str) == Some("release") => &words[1..],
             _ => return Err(Refusal::new("unsupported_operation")),
         };
+        let release = &in_callers_folder(release, call.request.get("cwd").and_then(Value::as_str))[..];
         if let Some(run) = self.export_check.filter(|_| is_export_check(&release[1..])) {
             let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
             return Ok(run(global, &release[1..], call.left()));
@@ -210,6 +211,25 @@ impl Duty for ReleaseDuty {
         }
         Ok(serve_release_argv_as(&self.settings, release, now_secs, Proof::of_call(call.caller).as_ref()).to_value())
     }
+}
+
+/// `release export` with its repository named from the folder the call was made in: the front and its check worker run in
+/// folders of their own, where the default `.` and a relative `--repo` name no repository.
+fn in_callers_folder(release: &[String], cwd: Option<&str>) -> Vec<String> {
+    let mut out = release.to_vec();
+    let Some(cwd) = cwd.map(Path::new).filter(|c| c.is_absolute()) else { return out };
+    let Ok(ParsedReleaseCommand::ExportTree { repo, .. } | ParsedReleaseCommand::ExportNameCounts { repo, .. }) =
+        parse_release_argv(out.get(1..).unwrap_or_default())
+    else {
+        return out;
+    };
+    let repo = repo.map_or_else(|| cwd.to_owned(), |named| cwd.join(named)).to_string_lossy().into_owned();
+    match out.iter().position(|w| w == "--repo" || w.starts_with("--repo=")) {
+        Some(at) if out[at] == "--repo" => out[at + 1] = repo,
+        Some(at) => out[at] = format!("--repo={repo}"),
+        None => out.splice(2..2, ["--repo".to_owned(), repo]).for_each(drop),
+    }
+    out
 }
 
 /// Only an actual check, including `--check --all-tracked`, gets a worker. The deadline
@@ -578,9 +598,6 @@ fn execute_parsed_release(
         }
         ParsedReleaseCommand::DoorSeatUnpin { seat, actor, dry_run } => {
             RouteCommand::Door(DoorCommand::SeatUnpin { seat, actor, dry_run })
-        }
-        ParsedReleaseCommand::DoorStartRehearsal { channel, sha } => {
-            RouteCommand::Door(DoorCommand::StartRehearsal { sha, channel })
         }
         ParsedReleaseCommand::DoorGc {
             channel,

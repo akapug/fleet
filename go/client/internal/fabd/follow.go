@@ -306,7 +306,8 @@ func followViaEvery(b *Binding, project, jobID string, quiet bool, see func(map[
 			line = PyStr(state) + " " + nodeText + " (" + QueueSummary(job) + ")"
 		}
 		noteNews := false
-		if note := Str(job["placement_note"]); note != "" && note != saidNote {
+		// An ended job's note says why it was placed as it was: said now it reads as a refusal of this wait.
+		if note := Str(job["placement_note"]); !Truthy(terminal) && note != "" && note != saidNote {
 			if said := quietNote(note, quiet); said != "" {
 				errLine("job %s: %s", jobID, said)
 				noteNews = true
@@ -640,31 +641,60 @@ func LastLines(b *Binding, project, jobID string, n int, out io.Writer) error {
 }
 
 func hungTestNames(text []byte) string {
-	lines := strings.Split(string(text), "\n")
-	for _, line := range slices.Backward(lines) {
-		if name, ok := runningTestLine(line); ok {
-			return name
+	var running []string
+	for _, line := range strings.Split(string(text), "\n") {
+		name, state := standingTestLine(line)
+		switch state {
+		case lineRunning:
+			if !slices.Contains(running, name) {
+				running = append(running, name)
+			}
+		case lineEnded:
+			running = slices.DeleteFunc(running, func(kept string) bool { return kept == name })
 		}
 	}
-	return ""
+	if len(running) == 0 {
+		return ""
+	}
+	return running[len(running)-1]
 }
 
-// runningTestLine reads cargo's line for a test that has started but not ended: `test <name> ... ` with nothing after
-// the `...`. A finished test's line carries its verdict, so it is not the running one.
-func runningTestLine(line string) (string, bool) {
+// testLine says what one line of cargo's test output does to the test it names: lineSilent is about no test,
+// lineRunning leaves it running, lineEnded gives it its verdict.
+type testLine int
+
+const (
+	lineSilent testLine = iota
+	lineRunning
+	lineEnded
+)
+
+// standingTestLine reads one line of cargo's test output the way the node side already does
+// (rust/crates/fleetd-fab/src/engine.rs standing_test_name). libtest writes two shapes
+// (library/test/src/formatters/pretty.rs): `test <name> ... ` with nothing after the `...` as a test starts — but only
+// single-threaded, write_result printing it only when !is_multithreaded — and at 60 s the watchdog's
+// `test <name> has been running for over N seconds` (TEST_WARN_TIMEOUT_S), which is the only shape a parallel run
+// leaves. So a suite that hangs in parallel names its hung test by the second one alone.
+func standingTestLine(line string) (string, testLine) {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(line), "test ")
 	if !ok {
-		return "", false
+		return "", lineSilent
+	}
+	if name, _, found := strings.Cut(rest, " has been running for over "); found {
+		return strings.TrimSpace(name), lineRunning
 	}
 	name, after, found := strings.Cut(rest, "...")
 	if !found {
-		return "", false
+		return "", lineSilent // `test result: ok. ...` and the rest name no test
 	}
 	name = strings.TrimSpace(name)
-	if name == "" || strings.TrimSpace(after) != "" {
-		return "", false
+	if name == "" {
+		return "", lineSilent
 	}
-	return name, true
+	if strings.TrimSpace(after) == "" {
+		return name, lineRunning // started, no verdict yet
+	}
+	return name, lineEnded
 }
 
 // readJob is the job's record now, across a restart of fabd.

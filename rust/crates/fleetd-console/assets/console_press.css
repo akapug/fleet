@@ -23,6 +23,7 @@
 main .me+.press{display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;max-width:none;margin:-8px 0 14px;font-size:var(--t-sm);color:var(--mut)}
 main .me+.press :is(button,output){margin:0}
 main .me.out{margin:18px 0 0}
+@media (max-width:760px){main .me.out :is(a,button){display:inline-flex;align-items:center;min-height:44px;min-width:44px}}
 .asked-form{max-width:62rem;margin:0 0 20px;padding:14px 16px;border:1px solid var(--accent);border-radius:12px;background:var(--card);scroll-margin-top:calc(var(--bar) + 10px)}
 .asked-form h2:first-child,.asked-form form h2{margin:0 0 4px;font-size:var(--t-md)}
 .asked-form .note{padding:10px 0;border-top:1px solid var(--line)}.asked-form .note p{margin:0 0 4px;white-space:pre-wrap;overflow-wrap:anywhere}

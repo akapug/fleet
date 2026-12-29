@@ -221,6 +221,12 @@ pub struct Budget {
     pub why: Option<String>,
 }
 
+impl Budget {
+    pub fn is_login(&self) -> bool {
+        self.state == State::Active && self.budget.is_some() && self.why.is_none() && self.override_by.is_some() && self.weights.is_empty()
+    }
+}
+
 fn is_slug(s: &str) -> bool {
     (1..=160).contains(&s.len())
         && s.bytes()

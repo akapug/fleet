@@ -203,13 +203,15 @@ pub struct At<'a> {
 /// ask (and with it the message for the rest) back for the next pass. A page that did not leave is tried again
 /// next pass; a write that did not land fails the pass and is tried again.
 pub fn pass(root: &std::path::Path, rows: &BTreeMap<String, Arc<Map<String, Value>>>, whole: &[NotWhole], stale: &[Stale], told: &mut BTreeSet<String>, tell: &Tell, at: &At) -> Result<(Vec<String>, Vec<String>), String> {
-    let still_owed = |row_key: &str| whole.iter().any(|n| n.key() == row_key);
-    let told_rows: BTreeSet<String> = told.iter().filter_map(|key| key.strip_prefix(ASK))
-        .filter_map(|rest| rest.split_once('@').map(|(_, rows)| rows))
-        .flat_map(|rows| rows.split(',').map(str::to_owned).collect::<Vec<_>>())
+    let still_owed = |seat: &str, row_key: &str| whole.iter().any(|n| n.seat == seat && n.key() == row_key);
+    let told_pairs: BTreeSet<(String, String)> = told.iter().filter_map(|key| key.strip_prefix(ASK))
+        .filter_map(|rest| rest.split_once('@'))
+        .flat_map(|(seat, rows)| rows.split(',').map(move |row| (seat.to_owned(), row.to_owned())).collect::<Vec<_>>())
         .collect();
     let (mut sent, mut failed) = (Vec::new(), Vec::new());
-    let todo: Vec<&NotWhole> = whole.iter().filter(|n| !told_rows.contains(&n.key())).collect();
+    let todo: Vec<&NotWhole> = whole.iter()
+        .filter(|n| !told_pairs.contains(&(n.seat.clone(), n.key())))
+        .collect();
     let mut by_seat: BTreeMap<&str, Vec<&NotWhole>> = BTreeMap::new();
     for n in &todo {
         by_seat.entry(n.seat.as_str()).or_default().push(n);
@@ -237,7 +239,7 @@ pub fn pass(root: &std::path::Path, rows: &BTreeMap<String, Arc<Map<String, Valu
         failed.push(why);
     }
     told.retain(|key| key.strip_prefix(ASK).is_some_and(|rest| {
-        rest.split_once('@').is_some_and(|(_, rows)| rows.split(',').any(still_owed))
+        rest.split_once('@').is_some_and(|(seat, rows)| rows.split(',').any(|row| still_owed(seat, row)))
     }));
     if let Err(why) = persist_told(at.global, told) {
         failed.push(why);

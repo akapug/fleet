@@ -5,7 +5,7 @@ pub const TOOLS_KEY: &str = "seat.dont_ask_tools";
 pub const PROJECT_PAGES_KEY: &str = "seats.project_pages";
 /// The projected MCP server name bound to a project's own pages.
 pub const PROJECT_PAGES_SERVER: &str = "project-pages";
-/// The explicit Playwright MCP tool rules added in `dontAsk` when the seat's project has [`PROJECT_PAGES_KEY`] entries.
+/// The explicit Playwright MCP tool rules a `dontAsk` start gets with that server, never without it.
 /// Deliberately omits `browser_run_code_unsafe` (RCE in the server process), `browser_file_upload`, `browser_drop`,
 /// `browser_evaluate`, `browser_network_request`, and any wildcard `*` so new tools added by `@latest` are never auto-allowed.
 pub const PROJECT_PAGES_TOOLS: [&str; 19] = [

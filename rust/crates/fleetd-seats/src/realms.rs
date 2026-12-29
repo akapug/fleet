@@ -3,7 +3,6 @@
 use crate::lead;
 use fleetd_infra::child::QUIET_GIT;
 use fleetd_infra::filecache::{hold_newest, read_bounded};
-use fleetd_infra::heap::{register, Reading};
 use fleetd_infra::revlist_cache::{gitdirs_no_spawn, resolve_ref_sha_no_spawn};
 use fleetd_infra::seat_name::valid_name;
 use serde_json::{json, Map, Value};
@@ -97,30 +96,11 @@ struct HolderRead {
     head: String,
     keeper: Keeper,
 }
-impl fleetd_infra::heap::HeapSize for HolderRead {
-    /// The keeper's own heap (a few seat names in a `Two`) is not counted: it is small beside the repo and head.
-    fn heap_bytes(&self) -> usize {
-        self.repo.heap_bytes() + self.head.heap_bytes()
-    }
-}
 
 static HOLDER_CACHE: OnceLock<Mutex<Vec<HolderRead>>> = OnceLock::new();
 
 fn holder_cache() -> &'static Mutex<Vec<HolderRead>> {
-    HOLDER_CACHE.get_or_init(|| {
-        register(|| {
-            let r = Reading::new("seats.realms.holders", "realms.rs:HOLDER_CACHE", "settled per-HEAD holder cache")
-                .bound(HOLDER_CACHE_CAP);
-            let Some(held) = HOLDER_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, v| {
-                let bytes: u64 = v.iter().map(|e| u64::try_from(fleetd_infra::heap::HeapSize::heap_bytes(e)).unwrap_or(0)).sum();
-                r.entries(v.len()).bytes(bytes)
-            })])
-        });
-        Mutex::new(Vec::new())
-    })
+    HOLDER_CACHE.get_or_init(Default::default)
 }
 
 /// The seat the last builders of `top`'s history name: the `Fleet-Seat` trailer of the newest `HOLDER_WINDOW` commits, counted among the seats whose record names them expert or lead ([`expert_or_lead`]), the most-built of those answering (a tie says TWO, never settled here).
@@ -740,7 +720,7 @@ mod tests {
     fn a_tie_in_words_goes_to_the_seat_holding_the_last_word() {
         const LIVE: &[(&str, &str)] = &[
             ("fleet-demotb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
-            ("democd-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
+            ("demofd-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
         ];
         let who = |realms: &Realms, claims: &[Claim], ask: &str| match realms.keeper(claims, ask, None) {
             Keeper::One { seat, .. } => seat,
@@ -752,8 +732,8 @@ mod tests {
         let realms = Realms { global: &live_home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
         let claims = realms.claims();
         assert_eq!(claims.len(), 2, "the two live records must be read");
-        for (ask, seat) in [("voice models", "democd-claude"), ("voice", "fleet-demotb-claude"), ("voice call", "fleet-demotb-claude"),
-            ("voice page", "fleet-demotb-claude"), ("speech engine", "democd-claude")] {
+        for (ask, seat) in [("voice models", "demofd-claude"), ("voice", "fleet-demotb-claude"), ("voice call", "fleet-demotb-claude"),
+            ("voice page", "fleet-demotb-claude"), ("speech engine", "demofd-claude")] {
             assert_eq!(who(&realms, &claims, ask), seat, "{ask}");
         }
 
@@ -773,7 +753,7 @@ mod tests {
             "keeps-area",
             &[
                 ("fleet-demotb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
-                ("fleet-demojc", "rust/crates/fleetd-hooks | hook facts"),
+                ("fleet-demokc", "rust/crates/fleetd-hooks | hook facts"),
                 ("no-area-seat", ""),
             ],
         );
@@ -782,8 +762,8 @@ mod tests {
         assert!(realms.keeps_area("fleet-demotb-claude", "console"));
         assert!(realms.keeps_area("FLEET-DEMOTB-CLAUDE", "console"));
         assert!(realms.keeps_area("fleet-demotb-claude", "notify"));
-        assert!(realms.keeps_area("fleet-demojc", "hooks"));
-        assert!(!realms.keeps_area("fleet-demojc", "console"));
+        assert!(realms.keeps_area("fleet-demokc", "hooks"));
+        assert!(!realms.keeps_area("fleet-demokc", "console"));
         assert!(!realms.keeps_area("no-area-seat", "console"));
         assert!(!realms.keeps_area("fleet-demotb-claude", "hooks"));
         assert!(!realms.keeps_area("fleet-demotb-claude", "../console"));

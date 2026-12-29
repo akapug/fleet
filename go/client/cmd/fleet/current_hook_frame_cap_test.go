@@ -173,7 +173,7 @@ func TestCurrentHookFrameCapFortyMegabyteReadIsAnswered(t *testing.T) {
 	answeredCapped(t, got, stdin, rc, stderr)
 }
 
-// A front whose fleetd.max_frame_bytes is below the raw tool_response still gets the capped field, which fits.
+// A front whose max_frame_bytes is below the raw tool_response still gets the capped field, which fits.
 func TestCurrentHookFrameCapHonoursTheFrontsLowerSetting(t *testing.T) {
 	state, primary := frameState(t)
 	const limit = 64 << 10

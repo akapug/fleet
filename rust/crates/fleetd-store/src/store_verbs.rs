@@ -644,7 +644,7 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
                     e,
                     "routing_confidence_over_cap",
                     format!(
-                        "routing/capacity prior confidence {:.2} exceeds store.routing_confidence_cap ({:.2})",
+                        "routing/capacity prior confidence {:.2} is over {:.2}, the most a routing or capacity prior may hold",
                         e.confidence, routing_cap
                     ),
                 );

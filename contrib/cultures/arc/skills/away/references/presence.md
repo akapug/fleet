@@ -61,7 +61,7 @@ Read this when you need to know what the owner's notice does, why a turn counts 
   keeps the lead aligned. It is never his words: it never clears an owner-only
   gate (public push, money, logins, destruction), and it says UNVERIFIED-GHOST
   because the pane read cannot tell a suggestion from text he typed.
-- Each tip and what you did next go to the pilot log (`away.ghost_tip_log`).
+- Each tip and what you did next go to the pilot log (`away-ghost-tips.jsonl`).
   `predicted_next_ask` starts UNKNOWN; a later `prediction` row compares the
   tip to the first proven owner ask in that session, by prompt id. The named
   metric is exact text after case and whitespace folding, not semantic

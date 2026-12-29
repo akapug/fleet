@@ -7,13 +7,14 @@ use std::path::Path;
 
 const SKIP_FLAG: &str = "--dangerously-skip-permissions";
 
-pub const DONT_ASK_TURN_LINE: &str = "You run without permission questions: a command outside your list is refused and nobody is asked. Write ONE plain command with nothing in front of it, no variable, no `export` and no `cd`; for git that is `git add FILE`, then `git commit -m WHY`, in the folder you started in. Read a job log with `fab job log` and save it with Write. Only the owner can lift this, by accepting Claude Code's page for your home.";
+pub const DONT_ASK_TURN_LINE: &str = "You run without permission questions: a command outside your list is refused and nobody is asked. Write ONE plain command with nothing in front of it, no variable, no `export` and no `cd`; for git that is `git add FILE`, then `git commit -m WHY`, in the folder you started in. Run tests with `fab test -- COMMAND`: the same command by itself is refused. Say something in a room with `fleet chat post --room ROOM <<'EOF'`, your text on the next lines, `EOF` alone on the last one. Text that stands bare in a command is refused for its brackets and quotes, and so are backticks in double quotes: the form is refused there, not a right you lack. Text refused even so: save it with Write and post it with `--body-file FILE`. Read a job log with `fab job log` and save it with Write. Only the owner can lift this, by accepting Claude Code's page for your home.";
 
 /// What the line says, and what the start answers when the home took the bypass away.
 pub struct Mode {
     pub permission: String,
-    /// The rules `--allowedTools` carries, for `dontAsk` alone.
-    pub allowed: Vec<String>,
+    /// The rules `--allowedTools` carries, for `dontAsk` alone; None: this start gets no list of fleet's. The rules of a
+    /// project's browser come with the browser itself (`crate::projection::prepare`), so a start without it has none.
+    pub allowed: Option<Vec<String>>,
     pub said: Option<String>,
 }
 
@@ -42,7 +43,7 @@ fn strip(adopted: &mut Vec<String>) {
 pub fn resolve(seat: &str, record: &Map<String, Value>, role: Option<&str>, settings: &Map<String, Value>, home: Option<&Path>, adopted: &mut Vec<String>, caller: &[String]) -> Result<Mode, String> {
     let words = |key: &str| -> Vec<String> { settings.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
     let fleet = settings.get(PERMISSION_KEY).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(BYPASS);
-    let mut mode = Mode { permission: fleet.to_owned(), allowed: Vec::new(), said: None };
+    let mut mode = Mode { permission: fleet.to_owned(), allowed: None, said: None };
     if named(caller).is_some() { return Ok(mode); }
     // The adopted words [`super::start_args::claude_args`] keeps; after any other spelling it says the fleet's word, which wins.
     let kept = adopted.iter().any(|w| w == PERMISSION_FLAG || w == SKIP_FLAG);
@@ -62,15 +63,7 @@ pub fn resolve(seat: &str, record: &Map<String, Value>, role: Option<&str>, sett
     }
     if want == DONT_ASK {
         let project = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
-        mode.allowed = startmode::tools_for(&words(startmode::TOOLS_KEY), seat, project).map_err(|why| format!("{seat}: {why}; no session was started"))?;
-        let pages = startmode::project_pages_for(&words(startmode::PROJECT_PAGES_KEY), project).map_err(|why| format!("{seat}: {why}; no session was started"))?;
-        if !pages.is_empty() {
-            for tool in startmode::PROJECT_PAGES_TOOLS {
-                if !mode.allowed.iter().any(|t| t == tool) {
-                    mode.allowed.push(tool.to_owned());
-                }
-            }
-        }
+        mode.allowed = Some(startmode::tools_for(&words(startmode::TOOLS_KEY), seat, project).map_err(|why| format!("{seat}: {why}; no session was started"))?);
     }
     // claude_args emits the rules immediately before the mode, only when it supplies that mode itself.
     if want != own || want == DONT_ASK { strip(adopted); }

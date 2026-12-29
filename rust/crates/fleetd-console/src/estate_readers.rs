@@ -31,7 +31,7 @@ pub(crate) fn unknown_doc(name: &str, path: &Path, err: &ReadError) -> PageData 
 /// A fresh install has no producer output yet: the page says in plain words what is missing and what fills it,
 /// never a bare "not found" (README hole 5).
 /// What it says where fab was never set up.
-const NO_ROOT: &str = "fab is not set up: this box has no fab root";
+const NO_ROOT: &str = "fab, which runs fleet's builds and jobs, is not set up on this computer, so its machines and jobs are not known";
 /// What it says where no machine has written its meter; Home's Nodes tile knows it by this.
 pub(crate) const NO_MACHINES_YET: &str = "no machines yet — the utilization meter writes this once seats run";
 fn missing_doc(name: &str, path: &Path, why: &str) -> PageData { PageData::unknown(SourceReport::unknown(name, path, true, why)) }
@@ -198,6 +198,13 @@ pub(crate) fn read_document_named(store: &BackingStore, name: &str, path: PathBu
 pub(crate) fn read_jsonl_named(store: &BackingStore, name: &str, path: PathBuf) -> PageData {
     match name {
         "land ledger" => read_landed(store, path),
+        // A morning trend nobody has written yet is a page with no rows, not a fault.
+        "morning satisfaction" => {
+            let written = mtime_s(&path);
+            let mut data = rows_or(store, name, path, |p| ready_rows(name, p, 0, Vec::new()));
+            data.facts.insert("written_s".into(), json!(written));
+            data
+        }
         _ => rows_or(store, name, path, |p| unknown_fact(name, p, &ReadError::NotFound, "rows")),
     }
 }
@@ -229,8 +236,7 @@ fn read_burndown(store: &BackingStore, primary: PathBuf) -> PageData {
                 "series": series, "caption": caption,
             }))
         }
-        Ok(Some(_)) => ready_doc("burndown", &days, 0, json!({"state": "empty", "hours": 72, "open_now": 0})),
-        Ok(None) => missing_doc("burndown", &days, "no burndown yet — the burndown tick counts the task ledger's days once it has run"),
+        Ok(_) => ready_doc("burndown", &days, 0, json!({"state": "empty", "hours": 72, "open_now": 0})),
         Err(e) => unknown_doc("burndown", &days, &e),
     }
 }
@@ -388,7 +394,10 @@ fn read_lanes(store: &BackingStore, path: PathBuf) -> PageData {
                         })
                     })
                     .collect();
-                if let Some(root) = doc.as_object_mut() { root.insert("projects".into(), Value::Array(list)); }
+                if let Some(root) = doc.as_object_mut() {
+                    root.insert("projects".into(), Value::Array(list));
+                    root.insert("read_at".into(), json!(now_unix_f64()));
+                }
             }
             ready_doc("project registry", &path, bytes, doc)
         }
@@ -681,7 +690,7 @@ pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisi
             let why = census.get("unreadable").and_then(Value::as_str).map(|_| "the record of refusals does not read");
             let doc = match why {
                 Some(why) => json!({"why": why}),
-                None => json!({"checks": census["checks"]}),
+                None => json!({"checks": census["checks"], "total": census["total"]}),
             };
             (doc, bytes)
         }
@@ -700,6 +709,7 @@ pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisi
     let end = |key| product.as_ref().and_then(|p| crate::guards_page::key_end(p, key));
     doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY)});
     doc["outward"] = decisions.map_or_else(|| Value::from("this door has no card record"), |d| crate::outward::read(d).map_or_else(Value::from, Value::from));
+    doc["store_edits"] = Value::Array(crate::guards_page::read_store_edits(&store.global_dir()));
     doc["modes"] = settings.get(fleetd_infra::guardmodes::KEY).cloned().unwrap_or_else(|| json!({}));
     doc["elsewhere"] = json!(elsewhere);
     ready_doc("fleet friction", &call, bytes, doc)
@@ -737,15 +747,17 @@ fn parse_drive_pct(v: &Value) -> u64 {
         .filter(|x| x.is_finite() && *x >= 0.0).map_or(0, |f| f.round() as u64)
 }
 
+/// The vitals pass reads the disks: the fleet-vitals-collect timer (`vitals.timer_every`), or `fleet vitals collect`.
+pub(crate) const NO_DISKS_READ: &str = "No computer's disks have been read yet. The timer fleet-vitals-collect reads them every two minutes once it is installed; to read them now, run: fleet vitals collect";
+
 fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
     doc_or(store, "vitals", primary, |p| {
-        let Some(cpath) = store.user_cache_fleet().map(|d| d.join("vitals.json")) else { return missing_doc("vitals", p, "no machine vitals yet — `fleet vitals` writes this once it has read the boxes"); };
+        let Some(cpath) = store.user_cache_fleet().map(|d| d.join("vitals.json")) else { return missing_doc("vitals", p, NO_DISKS_READ); };
         match read_json_document(&cpath, store.limits().max_json_document_bytes) {
             Ok((doc, bytes)) if doc.get("boxes").is_some() => ready_doc("vitals", &cpath, bytes, doc),
             Ok((doc, bytes)) => {
                 let Some(raw_nodes) = doc.get("nodes").and_then(Value::as_array) else { return unknown_doc("vitals", &cpath, &ReadError::Shape("missing nodes array".into())); };
-                let stale_after_s = opt_doc(store, &store.global_path("settings.json")).ok().flatten()
-                    .and_then(|(s, _)| s.get("vitals.stale_after_s").and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64)))).filter(|&n| n > 0).unwrap_or(600);
+                let stale_after_s = fleetd_infra::VITALS_STALE_AFTER_S;
                 let generated = sv(&doc, "generated");
                 let age = fleetd_infra::time::UtcTimestamp::parse_rfc3339(generated).zip(fleetd_infra::time::UtcTimestamp::now()).map(|(g, n)| n.as_unix_f64() - g.as_unix_f64());
                 let (mut named, mut boxes) = (BTreeSet::new(), Vec::new());
@@ -768,7 +780,7 @@ fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
                 }
                 ready_doc("vitals", &cpath, bytes, json!({"generated": generated, "age_s": age.map_or(Value::Null, |a| json!(a as i64)), "stale": age.map_or(Value::Null, |a| Value::Bool(a > stale_after_s as f64)), "stale_after_s": stale_after_s, "unread_fab": unread_fab, "devices_error": doc["devices_error"], "boxes": boxes}))
             }
-            Err(ReadError::NotFound) => missing_doc("vitals", &cpath, "no machine vitals yet — `fleet vitals` writes this once it has read the boxes"),
+            Err(ReadError::NotFound) => missing_doc("vitals", &cpath, NO_DISKS_READ),
             Err(e) => unknown_doc("vitals", &cpath, &e),
         }
     })
@@ -806,7 +818,7 @@ fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> O
     // the web leg too (:463).
     // The two names are its TOPIC_ENVS; this crate does not link that one.
     let topic = ["FLEET_NTFY_TOPIC", "MELD_NTFY_TOPIC"].iter().find_map(|name| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()));
-    let opted_out = topic.is_some() && topic == value("notify.opt_out_word").map_or_else(|| Some("off".to_owned()), |v| v.as_str().map(str::to_owned));
+    let opted_out = topic.as_deref() == Some("off");
     let chosen = text(fleetd_infra::parts::PHONE);
     let reaches = notify && !opted_out;
     let ntfy = reaches && topic.is_some() && fleetd_infra::parts::phone_ntfy(chosen.as_deref());
@@ -1527,6 +1539,8 @@ pub(crate) fn read_experts(store: &BackingStore, dir: &Path) -> PageData {
                 .collect();
             ready_fact("experts", &path, bytes, "records", Value::Array(records))
         }
+        // Neither the folder nor the registry: no expert was ever opened, which is an answer and not a failed read.
+        Err(ReadError::NotFound) => ready_fact("experts", &path, 0, "records", Value::Array(Vec::new())),
         Err(e) => unknown_fact("experts", dir, &e, "records"),
     }
 }
@@ -2098,7 +2112,10 @@ fn read_engine_lands(store: &BackingStore, ledger: &mut LandLedger) -> Result<u6
     let mut root_ids: BTreeMap<&str, String> = BTreeMap::new();
     for project in projects {
         turn += project.turn;
-        let url = fleetd_land::project::named(&project.name, &rows).ok().map(|p| fleetd_infra::routeread::normalize_remote(&p.url));
+        // The url alone: the shipped row holds no commands, so it is not a whole project.
+        let url = rows.iter().filter_map(|r| r.split_once('=')).find(|(name, _)| name.trim() == project.name)
+            .and_then(|(_, row)| serde_json::from_str::<Value>(row.trim()).ok())
+            .and_then(|row| row["url"].as_str().map(fleetd_infra::routeread::normalize_remote));
         let root = url
             .and_then(|url| {
                 roots.iter().find(|r| {
@@ -2221,23 +2238,8 @@ static TRUNK_LANDS_CACHE: OnceLock<Mutex<TrunkLandsCache>> = OnceLock::new();
 
 fn trunk_lands_cache() -> &'static Mutex<TrunkLandsCache> {
     TRUNK_LANDS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![trunk_lands_cache_census()]));
         Mutex::new(TrunkLandsCache::default())
     })
-}
-
-fn trunk_lands_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "console.estate.trunk_lands",
-        "estate_readers.rs:TRUNK_LANDS_CACHE",
-        "TRUNK_LANDS_CACHE_MAX",
-    )
-    .bound(TRUNK_LANDS_CACHE_MAX);
-    let Some(cache) = TRUNK_LANDS_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| r.entries(st.dirs.len()).bytes(st.bytes as u64))
 }
 
 type TrunkLandsLoaded = (Arc<Vec<LandEntry>>, u64);
@@ -2467,23 +2469,8 @@ static LAND_SUMMARY_CACHE: OnceLock<Mutex<LandSummaryCache>> = OnceLock::new();
 
 fn land_summary_cache() -> &'static Mutex<LandSummaryCache> {
     LAND_SUMMARY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![land_summary_cache_census()]));
         Mutex::new(LandSummaryCache::default())
     })
-}
-
-fn land_summary_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "console.estate.land_summary",
-        "estate_readers.rs:LAND_SUMMARY_CACHE",
-        "LAND_SUMMARY_CACHE_MAX",
-    )
-    .bound(LAND_SUMMARY_CACHE_MAX);
-    let Some(cache) = LAND_SUMMARY_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
 }
 
 /// Settled stamp of an optional regular file: `Some(None)` if NotFound, `Some(Some(stamp))` if
@@ -2662,16 +2649,8 @@ static SUBJECT_CACHE: OnceLock<Mutex<SubjectCache>> = OnceLock::new();
 
 fn subject_cache() -> &'static Mutex<SubjectCache> {
     SUBJECT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![subject_cache_census()]));
         Mutex::new(SubjectCache::new())
     })
-}
-
-fn subject_cache_census() -> fleetd_infra::heap::Reading {
-    let r = fleetd_infra::heap::Reading::new("console.estate.commit_subjects", "estate_readers.rs:SUBJECT_CACHE", "SUBJECT_CACHE_MAX")
-        .bound(SUBJECT_CACHE_MAX);
-    let Some(cache) = SUBJECT_CACHE.get() else { return r.entries(0).bytes(0); };
-    r.read(cache, |r, st| r.entries(st.len()).bytes(st.iter().map(|((dir, sha), said)| (dir.as_os_str().len() + sha.len() + said.len() + std::mem::size_of::<((PathBuf, String), String)>()) as u64).sum()))
 }
 
 /// Each commit's own subject line, in one git read of those not yet kept; a land or a bare merge ("land lane/x", "Merge remote-tracking branch

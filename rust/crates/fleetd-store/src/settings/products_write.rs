@@ -92,7 +92,8 @@ pub(super) enum WordEditMode<'a> {
 /// The words override `canon` writes for `edit`: `standing`, the list it reads live, with `edit.drop` taken out and
 /// then `edit.add` appended, each word matched whole. A word to add that the list already holds, or one to drop
 /// that it does not hold, refuses by name: a write that changes nothing for a word it names is a mistake to show,
-/// never a quiet success.
+/// never a quiet success. On a keyed list a word the override stores but the list does not read (the `<word>=` that
+/// hides a shipped one) may be dropped as it is stored: that row alone leaves the override.
 fn edit_words(canon: &str, standing: &Value, mode: WordEditMode<'_>, edit: &WordEdit<'_>) -> Result<Value, String> {
     let Some(had) = val::as_list(standing) else {
         return Err(format!("{canon} reads {}, not a list of words: write it whole", val::repr_py(standing)));
@@ -119,10 +120,15 @@ fn edit_words(canon: &str, standing: &Value, mode: WordEditMode<'_>, edit: &Word
         }
     }
     let mut idle = Vec::new();
+    let mut hidden = Vec::new();
     for w in &expanded {
         let before = words.len();
         words.retain(|v| v.as_str() != Some(w.as_str()));
         if words.len() == before {
+            if matches!(&mode, WordEditMode::Keyed { raw, .. } if holds_word(raw, w)) {
+                hidden.push(w);
+                continue;
+            }
             idle.push(format!("{w} is not in {canon}"));
         }
     }
@@ -172,6 +178,10 @@ fn edit_words(canon: &str, standing: &Value, mode: WordEditMode<'_>, edit: &Word
             let base = strs(beneath);
             let mut rows = strs(raw);
             for (w, add) in expanded.iter().map(|w| (w, false)).chain(edit.add.iter().map(|w| (w, true))) {
+                if !add && hidden.contains(&w) {
+                    rows.retain(|r| r != w);
+                    continue;
+                }
                 let n = name(w);
                 let mut prior_for_who = Vec::new();
                 rows.retain(|r| {
@@ -224,6 +234,10 @@ fn edit_words(canon: &str, standing: &Value, mode: WordEditMode<'_>, edit: &Word
             Ok(Value::Array(rows.into_iter().map(Value::Str).collect()))
         }
     }
+}
+
+fn holds_word(list: &Value, word: &str) -> bool {
+    val::as_list(list).is_some_and(|words| words.iter().any(|v| v.as_str() == Some(word)))
 }
 
 /// The catalog key whose phrases mark a write's reason as temporary: such a write without `--until` is refused.
@@ -818,10 +832,10 @@ impl Product {
                 .map_err(WriteErr::AdmitDenied)?,
             (None, None, None) => (value, None),
         };
-        // For a `{add, drop}` delta override, validate, log and report the effective resolved list while storing the
-        // delta object in `settings.json` (and `_settings_until[canon].value`).
+        // A `{add, drop}` delta, or a keyed list's edited rows: validate, log and report the list the key reads, while
+        // `settings.json` (and `_settings_until[canon].value`) stores what was edited.
         let is_delta_write = catalog::delta_parts(&raw_val).is_some();
-        let new_val = if is_delta_write {
+        let new_val = if is_delta_write || (is_keyed && opts.word_edit.is_some()) {
             let beneath = word_beneath.clone().unwrap_or_else(|| self.words_beneath(canon, entry, opts.project, now));
             catalog::resolve_words_override(entry, &beneath, &raw_val)
                 .map_or_else(|| raw_val.clone(), |(resolved, _)| resolved)
@@ -926,7 +940,11 @@ impl Product {
             && opts.word_edit.is_none()
             && !is_delta_write
             && pairs.iter().find(|(k, _)| k == canon).is_some_and(|(_, v)| catalog::delta_parts(v).is_some());
-        if ends.is_none() && !opts.pin && !replacing_delta && until_iso.is_none() && (already_in_file || expected.is_some()) && val::py_eq(&old_val, &new_val) {
+        // A stored row the list does not read may leave the file while the list reads the same: still a write.
+        let unstored = is_keyed && opts.word_edit.is_some_and(|edit| {
+            raw_edit.as_ref().is_some_and(|raw| edit.drop.iter().any(|w| holds_word(raw, w) && !holds_word(&old_val, w)))
+        });
+        if ends.is_none() && !opts.pin && !replacing_delta && !unstored && until_iso.is_none() && (already_in_file || expected.is_some()) && val::py_eq(&old_val, &new_val) {
             return Ok(WriteResult::Unchanged(format!(
                 "{} settings set: {canon} is already {} in {}",
                 self.name,
@@ -1238,7 +1256,7 @@ impl Product {
     /// off-word (`<seat>=off`, fleetd_infra::seat_exemption) that carries no end of its own: not a refusal, the rule
     /// the seat doctor will hold it to.
     fn exemption_note(&self, key: &str, old: &Value, new: &Value) -> Option<String> {
-        use fleetd_infra::seat_exemption::{off_word, review_note, seat_keyed, DEFAULT_REVIEW_DAYS, REVIEW_DAYS_KEY};
+        use fleetd_infra::seat_exemption::{off_word, review_note, seat_keyed, DEFAULT_REVIEW_DAYS};
         if !seat_keyed(key) {
             return None;
         }
@@ -1253,8 +1271,7 @@ impl Product {
         if fresh.is_empty() {
             return None;
         }
-        let days = self.lookup(REVIEW_DAYS_KEY, None).and_then(|(v, _)| val::as_f64(&v)).unwrap_or(DEFAULT_REVIEW_DAYS);
-        Some(review_note(key, &fresh, days))
+        Some(review_note(key, &fresh, DEFAULT_REVIEW_DAYS))
     }
 
     /// Revert one key, multiple keys, or all overrides on host or project override.
@@ -1949,12 +1966,12 @@ mod lapse_tests {
         let file = global.join(products::CONFIG);
         fs::write(&file, r#"{
  "seats.integrator_seat": "demo-codex",
- "console.refresh_s": 300,
+ "console.port": 8181,
  "land.meter.seat": "lead-2",
  "gcloop.enabled": true,
  "_settings_until": {
   "seats.integrator_seat": {"value": "demo-codex", "until": "2026-11-29T17:00:00Z", "prior": "cred-steward-seat-next", "prior_present": true},
-  "console.refresh_s": {"value": 300, "until": 1795000000.0, "prior": null, "prior_present": false},
+  "console.port": {"value": 8181, "until": 1795000000.0, "prior": null, "prior_present": false},
   "land.meter.seat": {"value": "lead-2", "until": 1900000000.0, "prior": "lead-1", "prior_present": true}
  }
 }
@@ -1965,7 +1982,7 @@ mod lapse_tests {
         let would = product.lapse_expired(NOW, false).unwrap();
         let mut keys: Vec<&str> = would.iter().map(|l| l.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["console.refresh_s", "seats.integrator_seat"]);
+        assert_eq!(keys, ["console.port", "seats.integrator_seat"]);
         assert!(fs::read_to_string(&file).unwrap().contains("demo-codex"), "a report-only lapse writes nothing");
 
         let done = product.lapse_expired(NOW, true).unwrap();
@@ -1974,12 +1991,12 @@ mod lapse_tests {
         assert!(why.is_none());
         let doc = doc.unwrap();
         assert_eq!(doc.get("seats.integrator_seat"), Some(&Value::Str("cred-steward-seat-next".into())));
-        assert!(doc.get("console.refresh_s").is_none(), "a dose that replaced nothing leaves the file");
+        assert!(doc.get("console.port").is_none(), "a dose that replaced nothing leaves the file");
         assert_eq!(doc.get("land.meter.seat"), Some(&Value::Str("lead-2".into())), "a live dose stands");
         assert_eq!(doc.get("gcloop.enabled"), Some(&Value::Bool(true)));
         let records = doc.get(timed::RECORDS).unwrap();
         assert!(records.get("land.meter.seat").is_some() && records.get("seats.integrator_seat").is_none()
-            && records.get("console.refresh_s").is_none());
+            && records.get("console.port").is_none());
         assert_eq!(product.lookup_at("seats.integrator_seat", None, NOW).map(|(v, _)| v), read_before,
             "the lapse changes no value the store's read answers");
 

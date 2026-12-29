@@ -12,7 +12,6 @@ export const descriptor: RungDescriptor = {
     "setting:hub_load_guard.seats",
     "setting:hub_load_guard.command",
     "setting:hub_load_guard.ledger_path",
-    "setting:hub_load_guard.shell_acts",
     "payload:stop_hook_active",
     "payload:last_assistant_message",
     "payload:transcript_path",
@@ -33,6 +32,7 @@ export const descriptor: RungDescriptor = {
 const TAG = "[fleet hub-load-guard]";
 const ABSTAIN: Verdict = { kind: "abstain" };
 const SHELL_TOOLS: readonly string[] = ["Bash", "Monitor"];
+const SHELL_ACTS: readonly string[] = ["fleet chat post", "fleet chat dm"];
 // The reaper ledger the refusal names, read from hub_load_guard.ledger_path (a local override on the hub sets the
 // real path; the shipped default is neutral, no hard-coded host path). The command is tail -n 3 of that path.
 const DEFAULT_LEDGER_PATH = "~/.local/state/fleet/runaway-reaper/hub-load-ledger.tsv";
@@ -320,7 +320,7 @@ export function judge(facts: Facts, host: Host): Verdict {
     const last = host.fact("payload", "last_assistant_message");
     if (typeof last === "string" && last.trim() !== "") text = last;
   } else if (facts.tool !== null && SHELL_TOOLS.includes(facts.tool)) {
-    text = chatPostText(host, settingWords(host, "hub_load_guard.shell_acts"));
+    text = chatPostText(host, SHELL_ACTS);
   }
   if (text === null) return ABSTAIN;
 

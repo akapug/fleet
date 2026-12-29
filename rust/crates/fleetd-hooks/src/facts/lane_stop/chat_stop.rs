@@ -48,7 +48,7 @@ pub(super) fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Valu
         } else {
             session_seat_in_roster(rows, sid).or_else(|| {
                 crate::facts::seat::seat_of(None, &ctx.environ, None, &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir, ctx.front_state_root()).or_else(|| {
-                    crate::facts::seat::session_record_seat(&ctx.state_root, sid).map(|frozen| crate::facts::seat::current_name(&ctx.global_dir, ctx.front_state_root(), frozen))
+                    crate::facts::seat::session_record_seat(&ctx.state_root, sid).map(|frozen| fleetd_seats::record::current_name(&ctx.global_dir, ctx.front_state_root(), frozen))
                 })
             })
         }
@@ -63,7 +63,6 @@ pub(super) fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Valu
     };
     let keeping = seat.as_deref().is_some_and(|s| s.ends_with(fleetd_seats::foldswitch::KEEPER_SUFFIX));
     let nested_run = !keeping && seat.as_deref().is_some_and(|s| nested_run(ctx, s));
-    let room = stop_room(ctx);
     let mut guard = |key: &str| {
         seat.as_deref()
             .is_some_and(|s| guard_enabled_cached(ctx, &store, &mut roster_cache, key, s))
@@ -80,177 +79,27 @@ pub(super) fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Valu
         _ => (false, false, false),
     };
     let stop_line_chars = crate::hooktext::stop_line_chars(&ctx.settings);
-    let helper_nag = match (seat.as_deref(), keeping) {
-        (Some(s), false) if !ctx.payload.get("agent_id").is_some_and(crate::facts::truthy) => {
-            helper_nag_for_stop(ctx, s, session)
-        }
-        _ => None,
-    };
-    if let Some(rec) = ctx.stop_reads.as_deref().filter(|_| !active) {
-        rec.word("seat", seat.as_deref());
-        if seat.is_some() {
-            rec.flag("rest", false);
-            rec.word("session", session);
-            rec.word("room", Some(room.as_str()));
-            rec.flag("stop_guard.inbox", inbox_enabled);
-            rec.flag("stop_guard.beacon", beacon_enabled);
-            rec.flag("reply", false);
-        } else {
-            rec.flag("taught.stop-unseated", unseated_taught);
-        }
-    }
     Ok(json!({
         "stop_hook_active": active,
         "seat": seat, "session": session, "keeping": keeping, "nested_run": nested_run,
         "inbox_enabled": inbox_enabled, "beacon_enabled": beacon_enabled,
         "unseated_taught": unseated_taught, "inbox_taught": inbox_taught, "beacon_taught": beacon_taught,
         "stop_line_chars": stop_line_chars,
-        "helper_nag": helper_nag,
         "has_last_assistant_message": last.is_some(), "last_assistant_message": last,
     }))
 }
 
 pub(super) fn read_stop_turn_owner(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     use crate::settle::owner_provenance::{StopTurn, StopTurnProvenance};
-    let admit_midturn = ctx
-        .settings
-        .get("away.midturn_owner_present")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let turn = StopTurn::read(&ctx.payload, &ctx.settings);
     Ok(match turn {
-        Some(turn) => match turn.provenance(&ctx.global_dir, &ctx.settings, admit_midturn) {
+        Some(turn) => match turn.provenance(&ctx.global_dir, &ctx.settings, true) {
             StopTurnProvenance::Owner => json!(true),
             StopTurnProvenance::Machine => json!(false),
             StopTurnProvenance::Unknown => Value::Null,
         },
         None => Value::Null,
     })
-}
-
-fn read_declared_helpers(ctx: &LiveFactContext, seat: &str) -> Vec<Map<String, Value>> {
-    if !fleetd_seats::record::valid_name(seat) {
-        return Vec::new();
-    }
-    let rec = read_json_opt(&ctx.front_state_root().join("seats").join(format!("{seat}.json")))
-        .ok()
-        .flatten();
-    let Some(items) = rec.as_ref().and_then(|d| d.get("helpers")).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|h| {
-            h.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| !n.is_empty() && !n.contains('/') && !n.contains(".."))
-        })
-        .cloned()
-        .collect()
-}
-
-fn read_helper_state(global_dir: &Path, seat: &str, name: &str) -> Option<Value> {
-    read_json_opt(&global_dir.join(".state").join("helpers").join(format!("{seat}.{name}.json")))
-        .ok()
-        .flatten()
-}
-
-fn read_helper_nag_count(global_dir: &Path, seat: &str, session: Option<&str>) -> i64 {
-    let Some(sid) = session.filter(|s| !s.is_empty()) else {
-        return 0;
-    };
-    read_json_opt(&global_dir.join(".state").join("helpers").join(format!("{seat}.nag.json")))
-        .ok()
-        .flatten()
-        .and_then(|d| d.get(sid).and_then(Value::as_i64))
-        .unwrap_or(0)
-        .max(0)
-}
-
-fn helper_nag_for_stop(ctx: &LiveFactContext, seat: &str, session: Option<&str>) -> Option<Value> {
-    let declared = read_declared_helpers(ctx, seat);
-    if declared.is_empty() {
-        return None;
-    }
-    let stale = ctx
-        .settings
-        .get("helpers.beat_stale_s")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(60.0, 86_400.0))
-        .unwrap_or(900.0);
-    let now = ctx.now_epoch;
-    let session_opt = session.filter(|s| !s.is_empty());
-    let mut missing = Vec::new();
-    for h in declared {
-        let Some(hname) = h.get("name").and_then(Value::as_str) else { continue };
-        let hdoc = read_helper_state(&ctx.global_dir, seat, hname);
-        let owner = hdoc
-            .as_ref()
-            .and_then(|d| d.get("owner_session"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let beat = hdoc
-            .as_ref()
-            .and_then(|d| d.get("beat"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let alive = owner.is_some_and(|o| {
-            (now - beat) < stale && fleetd_seats::foldswitch::keeper_of(&ctx.global_dir, seat, o).is_none()
-        });
-        if (!alive && owner != session_opt) || (owner == session_opt && (now - beat) >= stale) {
-            missing.push(h);
-        }
-    }
-    if missing.is_empty() {
-        return None;
-    }
-    let nag_max = ctx
-        .settings
-        .get("helpers.start_nag_max")
-        .and_then(Value::as_i64)
-        .map(|n| n.clamp(0, 20))
-        .unwrap_or(2);
-    let count = read_helper_nag_count(&ctx.global_dir, seat, session_opt);
-    if count >= nag_max {
-        return None;
-    }
-    let model_default = ctx
-        .settings
-        .get("helpers.model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("opus");
-    let mut lines = Vec::with_capacity(missing.len() + 2);
-    lines.push(format!(
-        "[fleet helper] seat {seat} declares {} standing the helper that runs nowhere now; start {} before you end this turn:",
-        missing.len(),
-        if missing.len() == 1 { "it" } else { "each" }
-    ));
-    for h in &missing {
-        let hname = h.get("name").and_then(Value::as_str).unwrap_or("");
-        let hmodel = h
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(model_default);
-        let desc_json = serde_json::to_string(&format!("{hname} for {seat}")).unwrap_or_else(|_| format!("\"{hname} for {seat}\""));
-        let model_json = serde_json::to_string(hmodel).unwrap_or_else(|_| format!("\"{hmodel}\""));
-        lines.push(format!(
-            "  Agent(description={desc_json}, subagent_type=\"general-purpose\", model={model_json}, run_in_background=true, prompt=<the text `fleet seat helper brief {seat} {hname}` prints>)"
-        ));
-    }
-    lines.push(format!(
-        "  (said at most {nag_max} times a session; `fleet seat helper status {seat} <name>` shows its owner)"
-    ));
-    Some(json!({
-        "hold": lines.join("\n"),
-        "seat": seat,
-        "session": session_opt,
-        "count": count.saturating_add(1),
-    }))
 }
 
 fn stop_ok() -> Value { json!({ "status": "ok", "hold": null, "reason": null }) }
@@ -287,7 +136,6 @@ pub(super) fn read_chat_inbox(ctx: &LiveFactContext, _: &Value) -> Result<Value,
 /// [`read_chat_inbox`] over the process table `proc` its live-waiter read walks.
 pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::census::ProcFs) -> Result<Value, String> {
     let Some(seat) = resolved_seat(ctx) else { return Ok(stop_ok()) };
-    let rec = ctx.stop_reads.as_deref();
     let store = stop_store(ctx);
     let primary = stop_room(ctx);
     let session = ctx.session_id();
@@ -298,20 +146,11 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
         let chat_settings = fleetd_chat::settings::Settings::new(store.settings_root());
         read.rows
             .into_iter()
-            .filter(|(_, row)| {
-                fleetd_chat::needs_act::owner_message(row, &chat_settings)
-                    || fleetd_chat::look::direct_order(&store, &chat_settings, &seat, row, ctx.now_epoch)
-            })
+            .filter(|(_, row)| fleetd_chat::look::passes_restart(&store, &chat_settings, &seat, row, ctx.now_epoch))
             .collect()
     } else {
         read.rows
     };
-    if let Some(rec) = rec {
-        rec.rows("pending", &rows);
-        if !read.unread.is_empty() {
-            rec.raw("unread", json!(read.unread));
-        }
-    }
     let latch = fleetd_chat::stopread::latch_path(&store, &primary, &seat, session, fleetd_chat::stopread::INBOX_LATCH);
     let told = fleetd_chat::stopread::told(&store, &primary, &seat, session);
     let fault_id = (!read.unread.is_empty()).then(|| format!("unread:{}", &sha256_hex(read.unread.join("\n").as_bytes())[..12]));
@@ -320,9 +159,6 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
             return Ok(json!({ "status": "ok", "hold": null, "reason": null, "latch": inbox_latch_args(&latch, &[], &seat, session, &BTreeMap::new()) }));
         }
         return Ok(stop_ok());
-    }
-    if let Some(rec) = rec {
-        rec.ids("told", told.as_deref());
     }
     let said: BTreeSet<String> = told.iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let rid = |row: &Map<String, Value>| row.get("id").map_or_else(|| "None".to_string(), fleetd_chat::render::py_str);
@@ -337,10 +173,6 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
             .with_global_dir(ctx.global_dir.clone());
         live_waiter(ctx, proc, &seat, &register).ok().flatten().is_some()
     };
-    if let Some(rec) = rec {
-        rec.raw("now", json!(now));
-        rec.flag("waiter", live);
-    }
     if live && beacon_covers(ctx, &store, &rows, &seat, now) {
         return Ok(stop_ok());
     }
@@ -353,9 +185,6 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
         let more = if rows.len() > ids.len() { format!(" and {} more", rows.len() - ids.len()) } else { String::new() };
         return Ok(json!({ "status": "ok", "hold": null, "reason": null,
             "young": format!("[fleet stop-guard] {} new for you ({}{more}): `fleet chat read` when you next work.", rows.len(), ids.join(" ")) }));
-    }
-    if let Some(rec) = rec {
-        rec.holding("inbox");
     }
     const STOP_GUARD_ROW_CHARS: usize = 160;
     const STOP_GUARD_MAX_ROWS: usize = 3;
@@ -387,21 +216,22 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
     Ok(json!({ "status": "ok", "hold": hold, "reason": null, "latch": inbox_latch_args(&latch, &ids, &seat, session, &whole) }))
 }
 
-/// Whether every one of `rows` is younger than `seats.inbox_note_max_age_s`; a stamp or a bound that does not read is not.
-fn all_young(ctx: &LiveFactContext, rows: &[(String, Map<String, Value>)], now: f64) -> bool {
-    let Some(bound) = ctx.settings.get("seats.inbox_note_max_age_s").and_then(Value::as_f64) else { return false };
+/// Maximum age (seconds) of a pending inbox row before Stop holds instead of noting it.
+const INBOX_NOTE_MAX_AGE_S: f64 = 300.0;
+
+/// Whether every one of `rows` is younger than [`INBOX_NOTE_MAX_AGE_S`]; a stamp that does not read is not.
+fn all_young(_ctx: &LiveFactContext, rows: &[(String, Map<String, Value>)], now: f64) -> bool {
     !rows.is_empty() && rows.iter().all(|(_, row)| {
-        row.get("ts").and_then(Value::as_str).and_then(fleetd_chat::readop::parse_ts_epoch).is_some_and(|at| now - (at as f64) < bound)
+        row.get("ts").and_then(Value::as_str).and_then(fleetd_chat::readop::parse_ts_epoch).is_some_and(|at| now - (at as f64) < INBOX_NOTE_MAX_AGE_S)
     })
 }
 
 fn beacon_covers(ctx: &LiveFactContext, store: &fleetd_chat::store::ChatStore, rows: &[(String, Map<String, Value>)], seat: &str, now: f64) -> bool {
-    let Some(bound) = ctx.settings.get("seats.inbox_note_max_age_s").and_then(Value::as_f64) else { return false };
     let scope = fleetd_chat::deliverable::seat_scope(store, seat, now as i64);
     let chat_settings = fleetd_chat::settings::Settings::new(&ctx.global_dir);
     !rows.is_empty() && rows.iter().all(|(room, row)| {
         let at = row.get("ts").and_then(Value::as_str).and_then(fleetd_chat::readop::parse_ts_epoch);
-        at.is_some_and(|at| now - (at as f64) < bound)
+        at.is_some_and(|at| now - (at as f64) < INBOX_NOTE_MAX_AGE_S)
             && fleetd_chat::deliverable::deliverable(&chat_settings, row, seat, room, &scope, false, true)
     })
 }
@@ -536,15 +366,12 @@ pub(super) fn read_chat_beacon(ctx: &LiveFactContext, _: &Value) -> Result<Value
 
 pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::census::ProcFs) -> Result<Value, String> {
     let Some(seat) = resolved_seat(ctx) else { return Ok(stop_ok()) };
-    let rec = ctx.stop_reads.as_deref();
     let stamped = crate::facts::seat::chat_name(&ctx.environ, &ctx.global_dir, ctx.front_state_root());
-    if let Some(rec) = rec { rec.word("stamped", stamped.as_deref()); }
     let Some(stamped) = stamped.filter(|s| !s.is_empty() && s.eq_ignore_ascii_case(&seat)) else { return Ok(stop_ok()) };
     let store = stop_store(ctx);
     let (roster, roster_failed) = fleetd_chat::roster::roster_checked_shared(&store);
     if roster_failed { return Ok(stop_not_moved("stop.beacon_roster_unreadable")); }
     let rostered = fleetd_chat::roster::seat_row(&seat, &roster).is_some();
-    if let Some(rec) = rec { rec.flag("rostered", rostered); }
     if !rostered { return Ok(stop_ok()); }
     let register = fleetd_seats::record::Register::new(ctx.front_state_root().join("seats"), ctx.global_dir.join("seats")).with_global_dir(ctx.global_dir.clone());
     let own_val = fleetd_seats::record::valid_name(&seat)
@@ -561,14 +388,12 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
     let pane = record.is_some_and(|r| {
         r.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(r)))
     });
-    if let Some(rec) = rec { rec.flag("pane", pane); }
     if pane { return Ok(stop_ok()); }
     let latch = fleetd_chat::stopread::latch_path(&store, &stop_room(ctx), &seat, ctx.session_id(), BEACON_LATCH);
     let arm = PathBuf::from(format!("{}.arm", latch.display()));
     let word = |p: &Path| read_regular(p).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string());
     let (last, last_epoch) = (word(&latch), word(&arm));
     if let Some(held) = fleetd_chat::look::rest_holds_waits(&store, &seat, ctx.now_epoch) {
-        if let Some(rec) = rec { rec.word("beacon.rest", Some(&held)); }
         let epoch = last_epoch.clone().unwrap_or_else(|| "0".into());
         if last.as_deref() == Some("resting") {
             return Ok(stop_ok());
@@ -590,12 +415,6 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
         Some((pid, start)) => ("armed", format!("{pid}:{start}")),
         None => ("missing-idle", newest.as_ref().map(|n| n.epoch.clone()).or(last_epoch.clone()).unwrap_or_else(|| "0".into())),
     };
-    if let Some(rec) = rec {
-        rec.word("beacon.last", last.as_deref());
-        rec.word("beacon.last_epoch", last_epoch.as_deref());
-        rec.flag("beacon.waiter", waiter.is_some());
-        rec.word("beacon.epoch", Some(&epoch));
-    }
     let same = last.as_deref() == Some(state) && last_epoch.as_deref() == Some(epoch.as_str());
     let latch_args = (!same).then(|| json!({ "path": latch.display().to_string(), "state": state, "epoch": epoch }));
     if state == "armed" || same {
@@ -604,7 +423,6 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
             None => stop_ok(),
         });
     }
-    if let Some(rec) = rec { rec.holding("beacon"); }
     let ended = newest.filter(|n| n.epoch == epoch).and_then(|n| n.ended.map(|how| (n.pid, how)));
     let gone = ended.map_or_else(String::new, |(pid, how)| {
         let which = pid.map_or_else(|| "no proved pid".to_string(), |p| format!("pid {p}"));

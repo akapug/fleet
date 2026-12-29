@@ -129,11 +129,6 @@ impl Attempts {
         }
     }
 
-    /// Live `(running, done, order)` entry counts for the heap census.
-    pub(crate) fn census_counts(&self) -> (usize, usize, usize) {
-        let memo = lock_unpoison(&self.memo);
-        (memo.running.len(), memo.done.len(), memo.order.len())
-    }
 }
 
 impl Memo {

@@ -40,16 +40,17 @@ impl Product {
         if opts.ends_elsewhere || opts.until.is_some_and(|u| !u.trim().is_empty()) {
             return Ok(None);
         }
+        let because = without_options(opts.because);
         let phrase_of = |key: &str| {
             self.lookup(key, None)
                 .map(|(v, _)| v)
                 .as_ref()
                 .and_then(val::as_list)
-                .and_then(|w| temporary_phrase(opts.because, w).map(str::to_string))
+                .and_then(|w| temporary_phrase(&because, w).map(str::to_string))
         };
         let (temporary, phrase, key) = match phrase_of(TEMPORARY_WORDS) {
             Some(phrase) => (true, phrase, TEMPORARY_WORDS),
-            None => match temporary_phrase(opts.because, &condition_word_values()) {
+            None => match temporary_phrase(&because, &condition_word_values()) {
                 Some(phrase) => (false, phrase.to_string(), "settings.condition_words"),
                 None => return Ok(None),
             },
@@ -78,12 +79,12 @@ impl Product {
         let spanned = || {
             let words = self.lookup(TEMPORARY_WORDS, None).map(|(v, _)| v);
             let words = words.as_ref().and_then(val::as_list).unwrap_or(&[]);
-            let span = named_span(opts.because, words)?;
+            let span = named_span(&because, words)?;
             timed::parse_until(&format!("{span}s"), now)
                 .ok()
                 .map(|(_, iso)| iso)
         };
-        if let Some(iso) = named_time(opts.because, now).or_else(spanned) {
+        if let Some(iso) = named_time(&because, now).or_else(spanned) {
             return Ok(Some(Reason::Ends {
                 iso,
                 why: format!("the reason reads as {kind} ({phrase:?}) and names that time"),
@@ -146,6 +147,19 @@ impl Product {
             ))),
         }
     }
+}
+
+/// The reason without the options of a command it quotes: in "way back: ... --until DATE" both words are text about another
+/// write, neither a condition nor this write's end.
+fn without_options(reason: &str) -> String {
+    let mut value = false;
+    let words = reason.split_whitespace().filter(|word| {
+        let bare = word.trim_start_matches(['`', '\'', '"', '(']);
+        let option = std::mem::take(&mut value) || bare.starts_with("--");
+        value = bare == "--until";
+        !option
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// The value `key` read right before the newest write that brought it to `standing`, by the ledger at `path`.

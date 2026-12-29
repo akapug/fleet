@@ -407,11 +407,6 @@ impl AppendChain {
     }
 }
 
-impl crate::heap::HeapSize for AppendChain {
-    fn heap_bytes(&self) -> usize {
-        0
-    }
-}
 
 #[derive(Clone, Debug)]
 struct CachedTip {
@@ -422,8 +417,6 @@ struct CachedTip {
     tip: Tip,
 }
 
-crate::heap_size!(Tip; log_id, last_fp);
-crate::heap_size!(CachedTip; pk_hex, tip);
 
 #[derive(Default)]
 struct TipCache {
@@ -517,26 +510,7 @@ static TIP_CACHE: OnceLock<Mutex<TipCache>> = OnceLock::new();
 
 fn tip_cache() -> &'static Mutex<TipCache> {
     TIP_CACHE.get_or_init(|| {
-        crate::heap::register(|| Some(vec![tip_cache_census()]));
         Mutex::new(TipCache::default())
-    })
-}
-
-/// Heap-census reading for `notary_chain.rs:TIP_CACHE` (reported via `crate::heap::registered`).
-fn tip_cache_census() -> crate::heap::Reading {
-    use crate::heap::{HeapSize, Reading};
-    let r = Reading::new(
-        "infra.notary_chain.tip_cache",
-        "notary_chain.rs:TIP_CACHE",
-        "bounded LRU cache of warm notary.jsonl chain tips",
-    )
-    .bound(TIP_CACHE_CAP);
-    let Some(held) = TIP_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| {
-        r.entries(c.entries.len())
-            .bytes(c.entries.heap_bytes().saturating_add(c.append_proofs.heap_bytes()) as u64)
     })
 }
 

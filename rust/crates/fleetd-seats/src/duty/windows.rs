@@ -64,9 +64,7 @@ fn window_now(global: &Path, smap: &Map<String, Value>, record: &Map<String, Val
 /// session whose process and record do not say.
 pub fn window_said(global: &Path, record: &Map<String, Value>, seat: &str) -> Option<(i64, String)> {
     let smap = start_settings_map(global).ok()?; // fail-open-allow: the caller reads seatconfig.auto_compact_window next and reports its fault
-    // start_settings_map already merges the shipped catalog's defaults under the file's words, so the cap reads
-    // seat.window_cap's shipped default (4,000,000) when the file says nothing: the catalog's value, never a copy of it.
-    let cap = smap.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| shipped_num(crate::recipe::WINDOW_CAP_KEY) as i64);
+    let cap = crate::recipe::WINDOW_CAP_TOKENS;
     let (n, source) = window_now(global, &smap, record, seat, cap);
     n.filter(|_| source != "seatconfig.auto_compact_window").map(|n| (n, source))
 }
@@ -74,7 +72,7 @@ pub fn window_said(global: &Path, record: &Map<String, Value>, seat: &str) -> Op
 impl SeatsDuty {
     /// What `fleet settings explain KEY --seat S` says: the value S reads for a key a memory profile may set, and which word won.
     pub fn profile_said(&self, seat: Option<&str>, key: &str) -> Vec<String> {
-        use crate::recipe::{SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
+        use crate::recipe::{SEAT_WINDOWS_KEY, WINDOW_CAP_TOKENS};
         use fleetd_infra::scoped_words::{ARMS, PROFILES, PROFILE_KEYS};
         let smap = match start_settings_map(&self.global_dir) { Ok(m) => m, Err(err) => return vec![format!("  the settings did not read: {err}")] };
         let records = match self.records() { Ok(r) => r, Err(err) => return vec![format!("  the register did not read: {err}")] };
@@ -102,7 +100,7 @@ impl SeatsDuty {
             } else if !PROFILE_KEYS.iter().any(|(k, _)| *k == key) {
                 format!("{who}: no profile sets {key}; the value above is every seat's")
             } else if key == SEAT_WINDOWS_KEY {
-                let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| shipped_num(WINDOW_CAP_KEY) as i64);
+                let cap = WINDOW_CAP_TOKENS;
                 let (n, source) = window_now(&self.global_dir, &smap, record, seat, cap);
                 if windowless_program(record).is_some() {
                     format!("{who}: {source}")
@@ -134,7 +132,7 @@ impl SeatsDuty {
 }
 
 pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    use crate::recipe::{MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
+    use crate::recipe::{MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_TOKENS};
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, WINDOW_USAGE.into()),
         Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat window: unknown flag {flag}\n{WINDOW_USAGE}")),
@@ -148,7 +146,7 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: the register did not read: {err}")),
     };
     let smap = match read_settings_file(&duty.global_dir) { Ok(m) => m, Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: {err}")) };
-    let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| shipped_num(WINDOW_CAP_KEY) as i64);
+    let cap = WINDOW_CAP_TOKENS;
     let ((reset_target, reset_source), as_json) = (inherited_window(&smap, &record, seat), flags.contains("--json"));
     if words.len() == 1 {
         let (window, source) = window_now(&duty.global_dir, &smap, &record, seat, cap);
@@ -163,7 +161,7 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
             return CliAnswer::refuse(2, format!("fleet seat window: '{raw}' is not an integer in [{MIN_WINDOW_TOKENS}, {cap}] or default\n{WINDOW_USAGE}"));
         };
         if !(MIN_WINDOW_TOKENS..=cap).contains(&n) {
-            return CliAnswer::refuse(2, format!("fleet seat window: {n} is outside [{MIN_WINDOW_TOKENS}, {cap}] ({WINDOW_CAP_KEY})\n{WINDOW_USAGE}"));
+            return CliAnswer::refuse(2, format!("fleet seat window: {n} is outside [{MIN_WINDOW_TOKENS}, {cap}]\n{WINDOW_USAGE}"));
         }
         Some(n)
     };

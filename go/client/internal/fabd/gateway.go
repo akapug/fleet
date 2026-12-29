@@ -235,6 +235,9 @@ func newGateway(door *Door, path string) (*gateway, error) {
 	}
 	errf, err := os.CreateTemp("", "fabc-ssh-")
 	if err != nil {
+		errf, err = os.CreateTemp("/tmp", "fabc-ssh-")
+	}
+	if err != nil {
 		return fail(err)
 	}
 	os.Remove(errf.Name()) // read by its descriptor: a call that ends without close leaves no file behind

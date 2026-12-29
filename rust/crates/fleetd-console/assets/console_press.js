@@ -1,4 +1,4 @@
-// The owner's forms, sent where they stand (crate::press). A page's own script asks for this file at the first press.
+// The owner's forms, sent where they stand (crate::press). A page asks for this file once it has loaded (console_hold.js).
 // The press goes to the route the owner door serves, with the token the page was drawn with; the answer is shown in the form,
 // and the page behind it is read again so the new value stands where the old one did.
 const value = f => {
@@ -29,7 +29,8 @@ const words = o => Object.entries(o).map(([k, v]) => k.replaceAll("_", " ") + ":
 // It is brought into sight either way; "more", a command's own words, stays folded under it.
 export function say(id, text, bad, {seat, more, still} = {}) {
   document.querySelector(".press-said")?.remove();
-  const form = [...document.querySelectorAll("form[data-press]")].find(f => f.dataset.write === id);
+  // One folded shut (the server's copy of a form script made) would hide the answer from him.
+  const form = [...document.querySelectorAll("form[data-press]")].find(f => f.dataset.write === id && f.checkVisibility());
   let out = form?.querySelector("output");
   if (!out) {
     out = document.createElement("div");
@@ -44,6 +45,7 @@ export function say(id, text, bad, {seat, more, still} = {}) {
   }
   // A time in an answer is drawn as every other time of the page is (console.js settle).
   out.replaceChildren(...text.split(/(\d{4}-\d\d-\d\dT[\d:]+Z)/).map((t, i) => i % 2 ? Object.assign(document.createElement("time"), {dateTime: t, textContent: t}) : t));
+  if (text.startsWith("You are signed out")) out.append(". ", Object.assign(document.createElement("a"), {href: "/on-you#sign-in", textContent: "Sign in again."}));
   window.settle?.();
   out.classList.toggle("bad", !!bad);
   if (more) {
@@ -64,7 +66,7 @@ export async function send(form, by) {
   buttons.forEach(b => b.disabled = true);
   if (by) by.textContent = by.dataset.busy || "Saving…";
   say(id, "");
-  let said, more, bad = true, seat = body.seat;
+  let said, more, at, bad = true, seat = body.seat;
   // A list is one press for each of its rows, in order; the first that is refused stops the rest.
   const each = Array.isArray(body) ? body : [body], told = [];
   try {
@@ -74,6 +76,7 @@ export async function send(form, by) {
       bad = !r.ok || !!a.error;
       told.push(a.error || (a.estimate ? words(a.estimate) : a.said) || "Done.");
       more = a.detail;
+      at = a.at;
       if (bad) break;
     }
     said = told.join("\n");
@@ -85,6 +88,8 @@ export async function send(form, by) {
   if (by) by.textContent = word;
   if (!bad) {
     if (form.dataset.once != null) form.remove(); else if (body.apply !== false) form.reset();
+    // What the press moved or took out is read again where it is now.
+    if (at) history.replaceState(null, "", at);
     // A renamed agent is read again under its new name.
     if (body.new && body.apply) history.replaceState(null, "", "/seats?seat=" + encodeURIComponent(seat = body.new));
     await window.refresh?.();

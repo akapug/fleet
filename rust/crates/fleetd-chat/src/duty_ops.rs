@@ -312,7 +312,7 @@ impl ChatDuty {
         }
         let auth = crate::duty::pending_seat_owed(self, &me, &seat, call)?;
         let outbound = req.get("outbound").and_then(Value::as_bool).unwrap_or(false);
-        let mut lines = view.render_authorized(&auth, outbound);
+        let mut lines = view.render_authorized(&auth, outbound, &me);
         // `fit` leaves off the front: the owed rows stand there unless the sent list was asked for, so then cut the end.
         if !outbound { lines.reverse(); }
         let (mut lines, omitted) = crate::readop::fit(
@@ -345,7 +345,7 @@ impl ChatDuty {
         let session = text("session")?;
         let store = self.store_for(call);
         let acker = crate::ackop::Acker { store: &store, settings: &self.settings };
-        let (lines, notes, rc) = acker.render_rows(&args, &seat, note, session, Some(&self.wake), None, self.rows.as_deref());
+        let (lines, notes, rc) = acker.render_rows(&args, &seat, note, session, Some(&self.wake), self.rows.as_deref());
         if rc == 0 {
             self.wake.notify_seat(crate::roster::aliases_for(&self.store, &seat));
         }
@@ -499,7 +499,7 @@ impl ChatDuty {
         } else {
             String::new()
         };
-        let line = format!("fleet chat [#{room}] reacted {sym} on {short}{suffix}");
+        let line = format!("fleet chat [#{}] reacted {sym} on {short}{suffix}", crate::roomname::shown(&self.settings, &room));
         let mut out = crate::readop::answer(vec![line], notes, 0);
         out.insert("room".into(), json!(room));
         out.insert("id".into(), json!(rid));
@@ -567,15 +567,17 @@ impl ChatDuty {
 
     /// The resident's signed wait, with its proved binding and live identity reader from the front.
     pub fn wait_with_authority(&self, call: &Call<'_>, authority: Option<WaitAuthority<'_>>) -> Result<Value, Refusal> {
+        // The front's session seam calls this beside `call`: a wait on a room's other name is a wait on the room.
+        let led = crate::roomname::led(&self.settings, call.op, call.request);
+        let call = &Call { request: led.as_ref().unwrap_or(call.request), ..*call };
         let seat = resolve_seat(call)?;
         let bad = || Refusal::with("invalid_request", "chat.wait: session, token and room are strings, hold_ms a count and follow a boolean");
         let session = opt_str(call.request, "session").map_err(|_| bad())?.map(str::to_owned);
         let token = opt_str(call.request, "token").map_err(|_| bad())?.map(str::to_owned);
         let room = opt_str(call.request, "room").map_err(|_| bad())?.filter(|r| !r.is_empty()).map(str::to_owned);
         let ambient = crate::render::truthy(call.request.get("ambient"));
-        let settings = self.settings.snapshot();
         let requested_hold_ms = opt_u64(call.request, "hold_ms").map_err(|_| bad())?
-            .unwrap_or_else(|| settings.int("chat.wait_hold_ms").max(0) as u64);
+            .unwrap_or(25_000);
         let hold_ms = Self::clamp_wait_hold_ms(
             requested_hold_ms,
             call.deadline.saturating_duration_since(std::time::Instant::now()),
@@ -593,6 +595,15 @@ impl ChatDuty {
             None => None,
             Some(p) => opt_u64(call.request, "start").map_err(|_| bad())?.or_else(|| crate::beacons::starttime(p, proc_root)),
         };
+        // `--bundle`: a client fact, so a front that does not know it holds nothing back. A follower's Monitor ends it
+        // `LEASE_S` after its start: what is held goes out a minute before. One that lives past that has no such end.
+        let bundle = client.and_then(|c| c.get("bundle")).and_then(Value::as_f64).filter(|every| *every > 0.0).map(|every| {
+            let hz = fleetd_infra::proc::clock_ticks().filter(|hz| cfg!(target_os = "linux") && *hz > 0);
+            let ends = start.filter(|_| follow).zip(hz).zip(fleetd_infra::proc::host_boot_epoch())
+                .map(|((ticks, hz), boot)| boot + ticks as f64 / hz as f64 + fleetd_seats::wake::waiters::LEASE_S as f64)
+                .filter(|ends| crate::look::epoch_now() < *ends);
+            crate::look::Bundle { every, flush: ends.map(|ends| ends - 60.0) }
+        });
         // A wait whose home checkout does not read still arms: refusing it makes the seat deaf, so it falls
         // back to main (the rows addressed to the seat are scanned regardless) and says why in the answer's
         // notes. Read, post and verify keep refusing — their caller sees the reason at once.
@@ -635,7 +646,7 @@ impl ChatDuty {
         self.wake.check_arm(&req, replace, proc_root, &crate::beacons::Readings::default(), &|| self.own_arm(&req.seat).call)
             .map_err(|(code, msg)| Refusal::with(code, msg))?;
         let armed = self.register_wait(&req)?;
-        let mut outcome = self.wake.wait_with_fence(&self.store, &req, call.deadline, Some(self.room_watch()), fence.as_ref())?;
+        let mut outcome = self.wake.wait_with_fence(&self.store, &req, call.deadline, Some(self.room_watch()), fence.as_ref(), bundle)?;
         self.end_wait(&req, armed, &outcome)?;
         if let Some(note) = home_note {
             outcome.notes.push(note);

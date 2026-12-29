@@ -147,6 +147,13 @@ fn cap_clock(s: &Settings, now: f64) -> Clock {
     Clock::new(now, Path::new(&s.text("clock.zoneinfo_dir")), &s.text("clock.zone"))
 }
 
+/// Whether one number typed for the whole login of `family` stands ([`Budget::is_login`]), for width's one-memo read.
+pub(crate) fn login_budget_stands(s: &Settings, family: Option<&str>, now: f64) -> bool {
+    let typed = s.words(LANES_KEY);
+    family.is_some_and(|f| typed.iter().any(|w| w.split_once('=').is_some_and(|(name, _)| name == f)))
+        && words::budgets(&typed, &cap_clock(s, now)).get(family.unwrap_or_default()).is_some_and(Budget::is_login)
+}
+
 /// Width reads one memo, not the whole spawn census. Resolve only that seat's words with the
 /// same expiry and ledger precedence as `Inputs::own_word`; family defaults are not exceptions.
 pub(crate) fn seat_word_stands(root: &Path, s: &Settings, seat: &str, now: f64) -> bool {
@@ -210,6 +217,8 @@ pub struct Fam {
     /// Seats read idle (weight 0 until they spend).
     pub idle: BTreeMap<String, String>,
     pub shares: BTreeMap<String, u64>,
+    /// One number for the login ([`Budget::is_login`]): nobody has a fixed share of it.
+    pub login: bool,
 }
 
 impl Fam {
@@ -219,9 +228,9 @@ impl Fam {
         let mut fam = Fam {
             family: b.family.clone(), state: b.state, override_by: b.override_by.clone(), basis: b.basis.clone(),
             budget: b.budget, weights: if live { members } else { b.weights.clone() },
-            idle: BTreeMap::new(), shares: BTreeMap::new(),
+            idle: BTreeMap::new(), shares: BTreeMap::new(), login: b.is_login(),
         };
-        if live {
+        if live && !fam.login {
             fam.shares = words::split(b.budget.unwrap_or(0), &fam.spending()).into_iter().collect();
         }
         fam
@@ -240,7 +249,7 @@ impl Fam {
         } else {
             BTreeMap::new()
         };
-        if let Some(n) = self.budget.filter(|_| self.state == State::Active) {
+        if let Some(n) = self.budget.filter(|_| self.state == State::Active && !self.login) {
             self.shares = words::split(n, &self.spending()).into_iter().collect();
         }
     }
@@ -311,6 +320,8 @@ pub struct Inputs {
     /// Which split seats spend now ([`Activity`]); None reads every seat unread.
     pub activity: Option<Activity>,
     running: BTreeMap<String, Option<u64>>,
+    /// When each of those counts was taken: a helper started after it is not in it yet ([`Self::login_room`]).
+    counted_at: BTreeMap<String, f64>,
     /// The seats the round's process census proved gone, told by whoever took that census.
     pub(crate) gone: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     /// The API-credit accounts (`capacity.api_credit_budgets`): a seat whose key is gated answers 0 lanes at every door.
@@ -385,10 +396,11 @@ impl Inputs {
         let settings = Settings::load(root);
         let mut shared = None;
         let mut running = BTreeMap::new();
+        let mut counted_at = BTreeMap::new();
         let (clock, register, catalog, pool_words, agy_room, credit) = match &settings {
             Ok(s) => {
                 let bound = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
-                let max_age = s.number("vendorread.max_age_s").unwrap_or(2400.0);
+                let max_age = crate::vendorread::MAX_AGE_S;
                 let reader = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
                 let (published, publication_fresh_until) = match crate::pools::read_publication(&s.path(root, "planner.pace_record"), now, bound, max_age, Some(&reader)) {
                     Ok((pools, until)) => (Ok(pools), until),
@@ -402,15 +414,13 @@ impl Inputs {
                     .and_then(|opt| opt.as_ref())
                     .and_then(|doc| crate::agymeter::room_from_doc(doc, s, now));
                 let register = read_register_with_front(root, s);
-                let raw_register = s
-                    .flag("capacity.hide_unused_accounts")
-                    .then(|| register.as_ref().ok().cloned())
-                    .flatten();
+                let raw_register = register.as_ref().ok().cloned();
                 // One snapshot for the board and the door. A bad file makes only its own count unread.
                 let fresh_s = s.number("stopguard.slots_memo_s").unwrap_or(300.0);
                 let memos = crate::reading::read_memos(&s.path(root, "planner.slots_dir"), s, |name, memo| {
                     if memo.is_some_and(|m| now - m.at > fleetd_bones::lanecap_sample::GONE_AFTER_S) { return; }
                     let count = memo.filter(|m| now - m.at <= fresh_s).and_then(|m| m.running).and_then(|n| u64::try_from(n).ok());
+                    if let Some(m) = memo { counted_at.insert(name.to_lowercase(), m.at); }
                     running.insert(name.to_lowercase(), count);
                 });
                 shared = Some(SharedRoundReads {
@@ -436,6 +446,7 @@ impl Inputs {
         let mut inputs = Inputs::new(clock, settings, register, catalog).with_agy_room(agy_room);
         inputs.root = root.to_path_buf();
         inputs.running = running;
+        inputs.counted_at = counted_at;
         if let (Ok(seats), Ok(s)) = (&mut inputs.register, &inputs.settings) {
             sanitize_register(seats, s, &pool_words);
         }
@@ -495,6 +506,7 @@ impl Inputs {
             verdicts: None,
             activity: None,
             running: BTreeMap::new(),
+            counted_at: BTreeMap::new(),
             gone: Default::default(),
             credit: crate::apicredit::Credit::default(),
             agy_room: None,
@@ -607,6 +619,7 @@ impl Inputs {
             verdicts: None,
             activity: self.activity.clone(),
             running: self.running.clone(),
+            counted_at: self.counted_at.clone(),
             gone: self.gone.clone(),
             credit: self.credit.clone(),
             agy_room: self.agy_room.clone(),
@@ -773,7 +786,7 @@ impl Inputs {
     /// reading is missing, the last published ceiling holds, and without one yesterday's peak, at least 1.
     fn measured_under(&self, seat: &str, cap: &Limit) -> Option<(u64, String)> {
         let on = self.settings.as_ref().is_ok_and(|s| s.get(MEASURED_BINDS_KEY) != Value::Bool(false));
-        if !on || self.own_word(seat).is_some() {
+        if !on || self.own_word(seat).is_some() || self.login_budget(seat).is_some() {
             return None;
         }
         let unread = self.measured_why.get(seat).is_some_and(|why| why.starts_with("pool ceiling UNKNOWN"));
@@ -997,8 +1010,7 @@ impl Inputs {
         })
     }
 
-    fn shared_word(&self, seat: &str, name: &str, source: String) -> Option<Cap> {
-        let n = self.words.get(name).and_then(CapWord::standing)?;
+    fn shared_word(&self, seat: &str, name: &str, n: i64, source: String) -> Cap {
         let (holders, held, unread) = self.word_holders(name, seat);
         let mut left = (n.max(0) as u64).saturating_sub(held);
         // A sibling that did not read may hold any of what is left: this seat then keeps what it runs, never more, and
@@ -1008,14 +1020,57 @@ impl Inputs {
         }
         // An uncapped word (-1) stays uncapped: it says nothing about a count, so there is no sum to take from.
         let limit = if n < 0 { Limit::of(n) } else { Limit::Lanes(left) };
-        Some(Cap {
+        Cap {
             limit,
             source: if holders.is_empty() {
                 source
             } else {
                 format!("{source}; its agents hold {held} of it: {}", holders.join(", "))
             },
-        })
+        }
+    }
+
+    /// The one number typed for `seat`'s whole login ([`Budget::is_login`]), which stands over the plan's own count.
+    pub(crate) fn login_budget(&self, seat: &str) -> Option<&Budget> {
+        self.budgets.get(self.register.as_ref().ok()?.get(seat)?.family.as_deref().ok()?).filter(|b| b.is_login())
+    }
+
+    /// The number that bounds the SUM of `seat`'s login, where one is what its own limit comes from: the login's budget
+    /// (a lower family word still stops it), else its family word.
+    fn login_number(&self, seat: &str) -> Option<(i64, String)> {
+        if self.own_word(seat).is_some() {
+            return None;
+        }
+        let family = self.seat_family(seat).ok()?;
+        let word = self.words.get(&family).and_then(CapWord::standing);
+        if let Some(b) = self.login_budget(seat) {
+            let n = i64::try_from(b.budget?).ok()?;
+            if let Some(w) = word.filter(|w| (0..n).contains(w)) {
+                return Some((w, format!("family word {family}={w} under the login's {n}")));
+            }
+            return Some((n, format!("login {family}={n} (override by {})", b.override_by.as_deref().unwrap_or("?"))));
+        }
+        let before = self.share(seat).is_some()
+            || self.words.get("pool").and_then(CapWord::standing).is_some()
+            || !matches!(self.catalog.as_ref().ok()?.get(&family), None | Some(None));
+        word.filter(|_| !before).map(|n| (n, format!("family word {family}=")))
+    }
+
+    /// What the spawn door needs to hold a login's agents to their one number when they ask at the same moment: `spare`,
+    /// the places the number leaves over `seat`'s own limit, and when each sibling was last counted. A sibling's start
+    /// the door's book holds from after that is in no count yet. Null where no such number stands.
+    pub fn login_room(&self, seat: &str) -> Value {
+        let said = || {
+            let (n, source) = self.login_number(seat).filter(|(n, _)| *n >= 0)?;
+            let family = self.seat_family(seat).ok()?;
+            let (Limit::Lanes(left), Limit::Lanes(limit)) = (self.shared_word(seat, &family, n, source).limit, self.spawn_limit(seat).ok()?.limit) else { return None };
+            let siblings: Map<String, Value> = self.register.as_ref().ok()?.iter()
+                .filter(|(name, s)| *name != seat && s.gone.is_none() && s.family.as_deref() == Ok(family.as_str()))
+                .map(|(name, _)| (name.clone(), json!(self.counted_at.get(&name.to_lowercase()))))
+                .collect();
+            Some(json!({"spare": left.saturating_sub(limit), "siblings": siblings}))
+        };
+        said().unwrap_or(Value::Null)
     }
 
     fn authorized(&self, seat: &str) -> Result<Cap, Raised> {
@@ -1027,6 +1082,9 @@ impl Inputs {
             return Ok(Cap { limit: Limit::of(own), source: format!("seat word {seat}=") });
         }
         let family = self.seat_family(seat);
+        if let (Ok(family), Some(_), Some((n, source))) = (&family, self.login_budget(seat), self.login_number(seat)) {
+            return Ok(self.shared_word(seat, family, n, source));
+        }
         if let Some(sh) = self.share(seat) {
             return Ok(
                 match self.ceiling(seat, family.as_deref().ok()) {
@@ -1065,8 +1123,8 @@ impl Inputs {
                 source: format!("family {family}'s catalog card"),
             });
         }
-        if let Some(cap) = self.shared_word(seat, &family, format!("family word {family}=")) {
-            return Ok(cap);
+        if let Some((n, source)) = self.login_number(seat) {
+            return Ok(self.shared_word(seat, &family, n, source));
         }
         let pairs: Vec<(String, String)> = s
             .words("capacity.provider_families")
@@ -1113,9 +1171,9 @@ impl Inputs {
         })
     }
 
-    pub fn word_width(&self, s: &Settings, n: i64) -> Option<u64> {
+    pub fn word_width(&self, _s: &Settings, n: i64) -> Option<u64> {
         if n < 0 {
-            s.get("subagent_cap.declared_uncapped_width").as_u64()
+            Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH as u64)
         } else {
             Some(n as u64)
         }
@@ -1724,6 +1782,25 @@ mod tests {
         // One goes idle and the other gets its place.
         let idle = worded(&[("neon", 0), ("mediateor", 0)]);
         assert_eq!(idle.limit("neon").unwrap().limit, Limit::Lanes(6), "an idle agent holds no place");
+        let sibling = two()[1].0.clone();
+        let sibling = sibling.as_str();
+        // One number typed for the login (`override=`, no split) does the same and the plan's own count of 2 does not cut it;
+        // the family word alone stays under the plan, and a family word of 0 still stops the login.
+        let planned = |settings: Value, holders: &[(&str, u64)]| {
+            let mut i = counted(inputs(settings, two()), holders);
+            i.measured = ["neon", sibling].map(|s| (s.to_owned(), (2, "mode antigravity COAST".to_owned()))).into();
+            i
+        };
+        let login = json!({"subagent_cap.family_lanes": ["gemini-agy=6:override=owner"]});
+        let six = |holders: &[(&str, u64)]| planned(login.clone(), holders);
+        assert_eq!(six(&[]).spawn_limit("neon").unwrap().limit, Limit::Lanes(6));
+        assert_eq!(six(&[(sibling, 4)]).spawn_door("neon").unwrap().cap, Limit::Lanes(2));
+        assert_eq!(six(&[(sibling, 4)]).login_room("neon"), json!({"spare": 0, "siblings": {sibling: null}}));
+        let under_plan = planned(json!({"subagent_cap.by_family": ["gemini-agy=6"]}), &[]);
+        assert_eq!(under_plan.spawn_limit("neon").unwrap().limit, Limit::Lanes(2), "a family word stays under the plan");
+        assert_eq!(under_plan.login_room("neon")["spare"], json!(4));
+        let stopped = json!({"subagent_cap.family_lanes": ["gemini-agy=6:override=owner"], "subagent_cap.by_family": ["gemini-agy=0"]});
+        assert_eq!(planned(stopped, &[]).spawn_limit("neon").unwrap().limit, Limit::Lanes(0));
         // MUST NOT CHANGE: a family without a word, and an agent's own word.
         let own_word = counted(inputs(json!({"subagent_cap.by_family": ["neon=4"]}), two()), &[("neon", 5)]);
         assert_eq!(own_word.limit("neon").unwrap().limit, Limit::Lanes(4), "an agent's own word is its own");
@@ -1913,7 +1990,6 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
     fn the_one_ceiling_bounds_every_answer_and_names_the_share() {
         let i = inputs(
             json!({"subagent_cap.by_family": ["a=8", "b=-1"], "capacity.one_ceiling": true,
-                   "subagent_cap.declared_uncapped_width": 6,
                    "subagent_cap.family_lanes": ["flash=8:split=a/1+b/1"]}),
             vec![seat("a", "flash"), seat("b", "flash"), seat("c", "flash")],
         );
@@ -1921,7 +1997,7 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         assert_eq!(a.cap, Limit::Lanes(3), "{a:?}");
         assert_eq!(a.binds.as_deref(), Some("family flash share 3 of 8 lanes (the typed word)"));
         assert!(a.source.ends_with("; family flash share 3 of 8 lanes (the typed word) caps it"), "{a:?}");
-        // -1 declares subagent_cap.declared_uncapped_width (6), which the share then bounds.
+        // -1 declares DECLARED_UNCAPPED_WIDTH (12), which the share then bounds.
         assert_eq!(i.door("b").unwrap().cap, Limit::Lanes(3));
         let off = inputs(json!({"subagent_cap.by_family": ["b=-1"]}), vec![seat("b", "flash")]);
         assert_eq!(off.door("b").unwrap().cap, Limit::Lanes(12));

@@ -305,7 +305,6 @@ pub enum DoorVerdict {
     Unknown { reason: String },
 }
 
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoorOutcome {
     pub mode: Mode,
@@ -521,7 +520,6 @@ const DAY_S: f64 = 86_400.0;
 const LANE_CAP_TAIL_BYTES: u64 = 4 << 20;
 const LANE_CAP_KEEP_S: f64 = 2.0 * DAY_S;
 const LANE_CAP_PEAK_CACHE_CAP: usize = 8;
-const LANE_CAP_PEAK_BOUND_BYTES: u64 = 16 << 20;
 
 #[derive(Clone, Default)]
 struct PeakLedger {
@@ -529,13 +527,6 @@ struct PeakLedger {
 }
 
 impl PeakLedger {
-    fn est_bytes(&self) -> usize {
-        self.by_seat
-            .iter()
-            .map(|(k, v)| k.len() + std::mem::size_of::<String>() + v.capacity() * std::mem::size_of::<(f64, u64)>())
-            .sum()
-    }
-
     fn fold_line(&mut self, line: &[u8]) {
         if line.iter().all(u8::is_ascii_whitespace) {
             return;
@@ -593,23 +584,6 @@ static LANE_CAP_PEAK_CACHE: OnceLock<Mutex<Vec<PeakCacheEntry>>> = OnceLock::new
 
 fn lane_cap_peak_cache() -> &'static Mutex<Vec<PeakCacheEntry>> {
     LANE_CAP_PEAK_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "planner.doorb.lane_cap_peaks",
-                "doorb.rs:LANE_CAP_PEAK_CACHE",
-                "incremental AppendProbe cache for 24h lane-capacity.jsonl peaks",
-            )
-            .bound(LANE_CAP_PEAK_CACHE_CAP)
-            .bound_bytes(LANE_CAP_PEAK_BOUND_BYTES);
-            let Some(held) = LANE_CAP_PEAK_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, v| {
-                let bytes: u64 = v.iter().map(|e| e.ledger.est_bytes() as u64).sum();
-                r.entries(v.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -1831,10 +1805,16 @@ pub fn pick_next<'a>(rows: &'a [ReadyRow], running_by_owner: &BTreeMap<String, i
 }
 
 /// Law 3 atomic reservation at B's door over `fleetd_infra::spawnreserve::under_lock`.
+///
+/// `input_fn` returns the seat input (`taken = places_taken(...) + own_held`) and whether its login is full
+/// in this same pruned book. Sibling starts spend the shared budget, never the seat's own measured ceiling.
+/// Under one file lock, prunes expired takes, checks duplicate row ownership, evaluates `judge_door`,
+/// and records the `Take` before returning `Admitted` / `Lost(NO_LANE)` / `Refused`. Shadow never reaches this door:
+/// the launch path answers it before it asks (`fleetd-front` `launch_with_door_b`) and writes its own ring line.
 pub fn reserve_at_door<'a>(
     state_root: &Path,
     req: &ReserveRequest<'_>,
-    input_fn: impl FnOnce(i64) -> DoorInput<'a>,
+    input_fn: impl FnOnce(i64, &BTreeMap<String, Take>) -> (DoorInput<'a>, bool),
     today: &Limit,
     s: &Settings,
 ) -> Result<ReserveOutcome, String> {
@@ -1857,9 +1837,10 @@ pub fn reserve_at_door<'a>(
             .values()
             .filter(|t| t.belongs_to(None, Some(req.seat)))
             .count() as i64;
-        let input = input_fn(own_held);
+        let (input, login_full) = input_fn(own_held, takes);
         let outcome = judge_door(&input, today, s);
         match &outcome.enforced {
+            DoorVerdict::Admit { .. } if login_full => ReserveOutcome::Lost { why: NO_LANE.to_owned() },
             DoorVerdict::Admit { .. } => {
                 let take = Take {
                     id: req.take_id.to_owned(),

@@ -138,7 +138,9 @@ fn pains_of(text: &str) -> Vec<String> {
         }
         i += 1;
     }
-    out.remove("slug");
+    for word in fleetd_seats::moodsub::NO_CAUSE_PAINS {
+        out.remove(*word);
+    }
     out.into_iter().collect()
 }
 
@@ -348,15 +350,8 @@ impl CheckinTail {
     }
 }
 
-fleetd_infra::heap_size!(Kudos; seat, from, sticker, for_, why, key);
-fleetd_infra::heap_size!(Feedback; pains, kudos, gaps, why);
 
 impl Body for CheckinTail {
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        vec![fleetd_infra::heap::Reading::new("actuators.feedback", "resident.rs:Feedback", "KUDOS_KEPT kudos; pains per (slug, seat)").read(&self.state, |r, state| {
-            r.of(state.pains.values().map(BTreeMap::len).sum::<usize>() + state.kudos.len() + state.gaps.len(), state)
-        })]
-    }
 
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
@@ -884,9 +879,9 @@ pub fn cure_bridge(setting: &Setting, fire_root: &Path) -> Result<PathBuf, Strin
     crate::fire_cure::bridge_path(&named, fire_root)
 }
 
-/// fire.proof_fast_speed as `fab test --min-core-speed` takes it; empty where it is 0 or does not read.
-pub(crate) fn fast_speed(setting: &Setting) -> String {
-    setting("fire.proof_fast_speed").as_f64().filter(|&v| v > 0.0).map(|v| v.to_string()).unwrap_or_default() // fail-open-allow: a setting that does not read asks for one run, as before
+/// Core speed floor passed to `fab test --min-core-speed` for the fast second proof run.
+pub(crate) fn fast_speed(_setting: &Setting) -> String {
+    "0.5".to_owned()
 }
 
 pub(crate) fn text_setting(setting: &Setting, key: &str) -> String {
@@ -1166,7 +1161,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     }
     let red = &red;
     let mut text = crate::fire_cure::verdict_text(red, &verdict, &patch_path).unwrap_or_default();
-    let (mut read_first, mut row) = (None, None);
+    let (mut read_first, mut row, mut closed) = (None, None, None);
     if let crate::fire_cure::Verdict::Patch { patch, job, .. } = &verdict {
         let repo = PathBuf::from(text_setting(setting, "fire.repo"));
         let at = crate::fire_cure::cured_at(&repo, red);
@@ -1185,6 +1180,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         if in_main.is_none() && finding.is_none() && kept_quiet.is_none() {
             match crate::cure_up::offer(red, id, home, setting, (patch, job), (&change, &likely), read_first.as_deref()) {
                 crate::cure_up::Offer::Told => {}
+                crate::cure_up::Offer::Closed(why) => closed = Some(why),
                 crate::cure_up::Offer::Quiet(why) => kept_quiet = Some(why),
                 crate::cure_up::Offer::Row(offer) => row = Some(offer),
             }
@@ -1223,6 +1219,11 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     } else {
         tell(&red.seat, &text, id)
     };
+    let lead = closed.and_then(|why| Some((fleetd_infra::duties::parse(Some(&setting(fleetd_infra::duties::SETTING))).remove("cure-a-red")?, why)));
+    if let Some((lead, why)) = lead {
+        let key = fleetd_infra::crypto::sha256_hex(why.as_bytes());
+        let _ = tell(&lead, &format!("[ACT] @{lead} cure-a-red: no patch for a red of main can be taken with one word now: {why}, once you have looked at what was wrong."), &format!("take-closed-{}", &key[..12]));
+    }
     if let Some((before, to)) = first.filter(|(_, to)| told.is_ok() && *to != red.seat) {
         let _ = tell(&to, &format!("{head} [FYI] cure-a-red: the change is named now, {}, and @{} has the word. Nothing to do here.", red.lane, red.seat), &format!("{before}-named"));
     }
@@ -1485,6 +1486,9 @@ impl Body for StepinsQuery {
 
 pub const EXPERT_EXPIRE_JOB: &str = "timer:pass:expert-expire";
 
+/// Default seconds between bones-clock sweeps that archive idle warm experts.
+const EXPERT_EXPIRE_EVERY_S: f64 = 300.0;
+
 pub struct ExpertExpire {
     setting: Setting,
     dir: PathBuf,
@@ -1492,17 +1496,18 @@ pub struct ExpertExpire {
     state_root: PathBuf,
     /// The row to whoever opened an expert that was ended with work left.
     tell: Tell,
+    every_s: f64,
 }
 
 impl ExpertExpire {
     pub fn new(setting: Setting, dir: PathBuf, state_root: PathBuf, tell: Tell) -> Self {
-        Self { setting, dir, state_root, tell }
+        Self { setting, dir, state_root, tell, every_s: EXPERT_EXPIRE_EVERY_S }
     }
 
     fn expire_idle(&self, now: f64) -> Result<(Vec<Value>, bool), String> {
         let expiry = fleetd_seats::experts::Expiry {
-            idle_s: num(&self.setting, "experts.idle_expire_s").trunc(),
-            lock_wait_s: num(&self.setting, "handoff.experts_lock_wait_s"),
+            idle_s: fleetd_seats::experts::IDLE_EXPIRE_S,
+            lock_wait_s: fleetd_seats::experts::LOCK_WAIT_S,
             // `_setting_bool`: Python truthiness of the value; absent reads the default (False).
             bg_host: py_truthy(&(self.setting)("experts.claude_bg_host")),
         };
@@ -1514,8 +1519,7 @@ impl ExpertExpire {
 
 impl Body for ExpertExpire {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = num(&self.setting, "experts.expire_every_s").max(1.0);
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(self.every_s.max(1.0)));
         let now = secs(ctx.now);
         // Awake experts past their window first: a stop that fails is the pass's failure, said, and tried next time.
         if let Err(e) = fleetd_seats::duty::sleep_ended_experts(&self.dir, &self.state_root, now, Arc::clone(&self.tell)) {
@@ -1552,6 +1556,8 @@ pub struct Resident {
     /// The front's seat-register state root (`<global>/fleetd-front`), where live seat records lie for `ExpertExpire`
     /// to stop awake experts past their window (distinct from `bones.state_root()`, which is `<global>`).
     pub seats_state_root: PathBuf,
+    /// Test override for the expert-expire sweep interval (`None` uses [`EXPERT_EXPIRE_EVERY_S`]).
+    pub expert_expire_every_s: Option<f64>,
 }
 
 /// Every ledger job whose setting says it should run but whose body is not mounted, one line each:
@@ -1747,18 +1753,21 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
     )?;
 
     // -- experts idle expiry pass -----------------------------------------------------------------------------
+    let expire_every = r.expert_expire_every_s.unwrap_or(EXPERT_EXPIRE_EVERY_S).max(1.0);
+    let mut expire = ExpertExpire::new(
+        Arc::clone(&r.setting),
+        r.experts_dir.clone(),
+        r.seats_state_root.clone(),
+        Arc::clone(&r.tell),
+    );
+    expire.every_s = expire_every;
     add(
         EXPERT_EXPIRE_JOB,
         "expert-expire",
         vec![Input::File(r.experts_dir.join("session-experts.json"))],
-        Some(fleetd_infra::time::safe_duration_secs(num(&r.setting, "experts.expire_every_s").max(1.0))),
-        "awake experts past their window stopped, warm ones idle past experts.idle_expire_s archived, every experts.expire_every_s",
-        Box::new(ExpertExpire::new(
-            Arc::clone(&r.setting),
-            r.experts_dir.clone(),
-            r.seats_state_root.clone(),
-            Arc::clone(&r.tell),
-        )),
+        Some(fleetd_infra::time::safe_duration_secs(expire_every)),
+        "awake experts past their window stopped, warm ones idle past 3600s archived, every 300s",
+        Box::new(expire),
     )?;
 
     Ok(())
@@ -1776,6 +1785,10 @@ mod checkin_pain_tests {
             panic!("a check-in with a placeholder blocker decodes to events");
         };
         assert!(pains.is_empty(), "pain:slug is no tag, no feedback.pain event: {pains:?}");
+        let DecodeAction::Events(pains) = decode_checkin(&line("a comment reaches the other at its next stop pain:other"), now) else {
+            panic!("a check-in naming pain:other decodes to events");
+        };
+        assert!(pains.is_empty(), "task/26400: pain:other is no tag, no feedback.pain event: {pains:?}");
         let DecodeAction::Events(pains) = decode_checkin(&line("pain:slow-build hurts"), now) else {
             panic!("a check-in with a real tag decodes to events");
         };
@@ -1798,7 +1811,7 @@ mod red_over_cache_tests {
             let entry = Entry::new(
                 seq,
                 1_700_000_000_000 + seq,
-                Event::Beat { part: "engine".into(), round: seq, did: pad_msg.clone(), ended: None },
+                Event::Beat { tally: None, part: "engine".into(), round: seq, did: pad_msg.clone(), ended: None },
             );
             buf.push_str(&serde_json::to_string(&entry).unwrap());
             buf.push('\n');
@@ -1837,7 +1850,7 @@ mod red_over_cache_tests {
             nth: 0,
             since: String::new(),
             job: "job_1".into(),
-            seat: "fleet-demojc".into(),
+            seat: "fleet-demokc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -1871,7 +1884,7 @@ mod red_over_cache_tests {
             let landed = Entry::new(
                 30_001,
                 1_700_000_060_000,
-                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demojc".into(), fleetd_land::kinds::Place {
+                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demokc".into(), fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
                         parent: Oid::try_from("c".repeat(40)).unwrap(),

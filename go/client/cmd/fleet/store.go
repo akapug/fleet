@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/proto"
 	"github.com/akapug/fleet/client/internal/sock"
 )
@@ -22,6 +24,10 @@ func storeVerb(verb string) func(args []string, call routeCall) routeOutcome {
 }
 
 func serveStore(args []string, call routeCall) routeOutcome {
+	if why := storeOtherHome(call.socket); why != "" {
+		fmt.Fprintln(os.Stderr, "fleet store: "+why)
+		return routeOutcome{served: true, exit: 2}
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return routeOutcome{miss: err}
@@ -115,6 +121,41 @@ func serveStore(args []string, call routeCall) routeOutcome {
 	fmt.Print(answer.Stdout)
 	fmt.Fprint(os.Stderr, answer.Stderr)
 	return routeOutcome{served: true, exit: answer.RC}
+}
+
+func storeOtherHome(socket string) string {
+	abs, err := filepath.Abs(socket)
+	if err != nil {
+		return ""
+	}
+	at := strings.LastIndex(abs, "/"+envhome.Global+"/")
+	if at < 0 {
+		return ""
+	}
+	real := func(path string) string {
+		if r, err := filepath.EvalSymlinks(path); err == nil {
+			return r
+		}
+		return filepath.Clean(path)
+	}
+	owner := real(abs[:at])
+	named := ""
+	if v, ok := envhome.Process.Env("HOME", ""); ok && v != "" {
+		if home, err := envhome.FleetHome(); err == nil && real(home) != owner {
+			named = "FLEET_HOME=" + home
+		}
+	}
+	if root := os.Getenv("FLEET_STATE_ROOT"); named == "" && root != "" {
+		if r, err := filepath.Abs(root); err == nil && !strings.HasPrefix(real(r)+"/", owner+"/") {
+			named = "FLEET_STATE_ROOT=" + root
+		}
+	}
+	if named == "" {
+		return ""
+	}
+	return fmt.Sprintf("refused, nothing sent: %s names another fleet home, but this call would read and write the store of %s (socket %s). "+
+		"For a toy home, run its own front and call: env -u FLEETD_SOCK -u FLEET_STATE_ROOT FLEET_HOME=TOY fleet store ... "+
+		"For the store of %s, unset %s", named, owner, abs, owner, strings.SplitN(named, "=", 2)[0])
 }
 
 // callStoreOp asks the store one request with one attempt id, minted here once so every try of it shares

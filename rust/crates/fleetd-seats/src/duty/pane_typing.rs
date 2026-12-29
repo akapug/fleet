@@ -72,7 +72,7 @@ pub fn seat_prompt_answer(duty: &SeatsDuty, seat: &str, prompt: &crate::clipromp
     let holds = DutyHolds { duty, register: &register, now: None, asking: None };
     let gated = seat_gate(&hs, host.as_ref(), &holds, &record);
     let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
-    let step_s = { use crate::host::Settings as _; hs.number("seats.pane_busy_s").unwrap_or_else(|_| super::settings::shipped_num("seats.pane_busy_s")) };
+    let step_s = duty.timings.pane_busy_s.unwrap_or(crate::gather::PANE_BUSY_DEFAULT_S);
     match gated.answer_into(seat, handle, prompt, step_s, &mut sleep) {
         crate::host::Typed::Sent => Ok(format!("its answer `{}` was typed", prompt.spelled)),
         crate::host::Typed::Held { why, .. } => Err(format!("it is held ({why})")),
@@ -584,10 +584,9 @@ impl SeatsDuty {
         }
     }
 
+    /// How many trailing pane lines a look for a seat's limit message reads (`PANE_TAIL_LINES_DEFAULT`, 40).
     pub fn pane_tail_lines(&self) -> usize {
-        use crate::host::Settings as _;
-        let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-        hs.count("seats.pane_tail_lines").ok().filter(|n| *n > 0).map_or(40, |n| n as usize)
+        crate::gather::PANE_TAIL_LINES_DEFAULT
     }
 
     fn pane_host(&self, seat: &str) -> Result<Option<PaneHostHandle>, String> {

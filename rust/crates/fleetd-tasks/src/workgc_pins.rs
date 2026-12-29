@@ -51,23 +51,7 @@ static PIN_PLAN_CACHE: OnceLock<Mutex<PinPlanCache>> = OnceLock::new();
 
 fn pin_plan_cache() -> &'static Mutex<PinPlanCache> {
     PIN_PLAN_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![pin_plan_cache_census()]));
         Mutex::new(Vec::new())
-    })
-}
-
-fn pin_plan_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new("tasks.workgc.pin_plan_cache", "workgc_pins.rs:PIN_PLAN_CACHE", "PIN_PLAN_CACHE_MAX")
-        .bound(PIN_PLAN_CACHE_MAX);
-    let Some(held) = PIN_PLAN_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| {
-        let bytes: usize = c.iter().map(|(k, s, _)| {
-            k.common.as_os_str().len() + k.space.len() + k.trunk.len() + s.trunk_oid.len() + 192
-        }).sum();
-        r.entries(c.len()).bytes(bytes as u64)
     })
 }
 

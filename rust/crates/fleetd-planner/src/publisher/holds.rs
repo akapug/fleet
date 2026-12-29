@@ -41,7 +41,7 @@ pub(super) fn walk(cfg: &Cfg, name: &str, pool: &[Value], held: &[Value], rate: 
         return None;
     }
     let s = &cfg.settings;
-    let share = s.number("capacity.mode.refill_waste_pct").unwrap_or(10.0);
+    let share = crate::modes::REFILL_WASTE_PCT;
     let clock = crate::clock::Clock::new(now, std::path::Path::new(&s.text("clock.zoneinfo_dir")), &s.text("clock.zone"));
     let all: Vec<(&Value, bool)> = pool.iter().map(|r| (r, false)).chain(held.iter().map(|r| (*r, true))).collect();
     let read = |r: &Value, out: bool| (out || fold::drawable(r)) && n(&r["left_pct"]).is_some() && n(&r["next_reset_at"]).is_some_and(|t| t > now);

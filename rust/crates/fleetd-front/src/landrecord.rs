@@ -2,8 +2,8 @@
 
 use fleetd_land::lands::{self, Every, SharedEvery};
 use fleetd_tasks::clock::iso;
-use fleetd_tasks::workgc::{LandDoc, LandReader};
-use serde_json::json;
+use fleetd_tasks::workgc::{LandDoc, LandReader, LandRow};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -40,29 +40,36 @@ pub(crate) fn land_reader_shared(shared: Arc<SharedEvery>) -> LandReader {
 
 fn build_land_doc(logs: &Every) -> LandDoc {
     let mut new = LandDoc { waits: logs.open().chain(logs.held()).map(ToString::to_string).collect(), ..LandDoc::default() };
+    let mut names: HashSet<Arc<str>> = HashSet::new();
+    let mut held = |name: &str| {
+        names.get(name).cloned().unwrap_or_else(|| {
+            let name: Arc<str> = name.into();
+            names.insert(Arc::clone(&name));
+            name
+        })
+    };
     for (project, l) in logs.landed() {
         new.seats.insert(l.branch.clone(), l.author.clone());
         let Some((tip, _)) = &l.asked else { continue };
         let tip = tip.to_string();
-        let dangers: Vec<&str> = l.dangers.iter().map(|d| d.name()).collect();
-        if let Some(out) = &l.out {
+        let row = LandRow {
+            project: held(project),
+            lane: held(&l.branch),
+            seat: held(&l.author),
+            commit: l.commit.to_string().into(),
+            at: iso(l.at_ms as f64 / 1000.0).into(),
+            out: l.out.as_ref().map(|out| out.to_string().into()),
+            dangers: l.dangers.iter().map(|d| d.name().into()).collect(),
+        };
+        if row.out.is_some() {
             new.out.insert(tip.clone());
-            let mut row = json!({"project": project, "lane": l.branch, "seat": l.author, "commit": l.commit, "at": iso(l.at_ms as f64 / 1000.0), "out": out});
-            if !dangers.is_empty() {
-                row["dangers"] = json!(dangers);
+        } else {
+            new.out.remove(&tip);
+            if l.branch.starts_with("lane/") {
+                new.lanes.entry(l.branch.clone()).or_default().insert(tip.clone());
             }
-            new.rows.insert(tip, row);
-            continue;
         }
-        new.out.remove(&tip);
-        let mut row = json!({"project": project, "lane": l.branch, "seat": l.author, "commit": l.commit, "at": iso(l.at_ms as f64 / 1000.0)});
-        if !dangers.is_empty() {
-            row["dangers"] = json!(dangers);
-        }
-        new.rows.insert(tip.clone(), row);
-        if l.branch.starts_with("lane/") {
-            new.lanes.entry(l.branch.clone()).or_default().insert(tip);
-        }
+        new.rows.insert(tip, row);
     }
     new
 }
@@ -95,6 +102,7 @@ fn land_outcomes(every: &Every) -> Vec<fleetd_tasks::brief::LandOutcome> {
                 author: l.author.clone(),
                 at_ms: l.at_ms,
                 came_back: l.out.is_some(),
+                out_at_ms: Some(l.out_at_ms),
             });
         }
         for b in &lands.back {
@@ -103,6 +111,7 @@ fn land_outcomes(every: &Every) -> Vec<fleetd_tasks::brief::LandOutcome> {
                 author: b.author.clone(),
                 at_ms: b.at_ms,
                 came_back: true,
+                out_at_ms: None,
             });
         }
     }
@@ -112,6 +121,7 @@ fn land_outcomes(every: &Every) -> Vec<fleetd_tasks::brief::LandOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// The asked+landed pair of one change, as the land door writes it: the doc the room pass and the blame read.
     fn asked_and_landed(tip: &str, merge: &str) -> (serde_json::Value, serde_json::Value) {
@@ -156,11 +166,11 @@ mod tests {
         assert_eq!(doc.seats.get("lane/x").map(String::as_str), Some("fleet-seat-a"));
         assert!(doc.waits.is_empty(), "an answered ask is no wait: {doc:?}");
         let row = &doc.rows[&tip];
-        assert_eq!(row["lane"].as_str(), Some("lane/x"));
-        assert_eq!(row["seat"].as_str(), Some("fleet-seat-a"));
-        assert_eq!(row["commit"].as_str(), Some(merge.as_str()));
-        assert_eq!(row["at"].as_str(), Some("2026-12-23T18:19:13Z"), "{row}");
-        assert!(row.get("out").is_none(), "{row}");
+        assert_eq!(&*row.lane, "lane/x");
+        assert_eq!(&*row.seat, "fleet-seat-a");
+        assert_eq!(&*row.commit, merge.as_str());
+        assert_eq!(&*row.at, "2026-12-23T18:19:13Z", "{row:?}");
+        assert!(row.out.is_none(), "{row:?}");
         // A second look at an unchanged folder answers the same doc, not a re-read's guess.
         assert!(Arc::ptr_eq(&doc, &read(&dir)), "the tailer's cache answers the same doc");
         let _ = std::fs::remove_file(lands::snapshot_path(&dir));
@@ -295,7 +305,6 @@ mod tests {
                 "work.gc_land_record": land_dir,
                 "work.gc_landed_idle_s": 3_600,
                 "work.gc_idle_s": 3 * 86_400,
-                "work.reap.min_idle_h": 6,
                 "work.reap.abandon_days": 14,
                 "trash.mount_dir": "",
             })

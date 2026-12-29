@@ -40,6 +40,7 @@ pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] = &[
     "statusline-setup",
     "fleet-scoped-reader",
     "explorer",
+    "scout",
 ];
 /// Default own project names receiving build physics (`saguide.py:_PROJECTS`).
 pub const DEFAULT_OWN_PROJECTS: &[&str] = &["dev"];
@@ -72,40 +73,41 @@ fn default_pinned_redeliver_every_turns() -> usize {
 pub const SUBAGENT_OMIT_CLAUDE_MD_SAFETY_LINE: &str =
     "Safety: never print, commit or post secrets or credentials; never reset, stash or delete another session's files or caches (`fab work stash push MSG`, never bare `git stash`); protect host configuration and signed execution paths.";
 
+const HELPER_SAFETY_NEEDLES: &[&str] = &[
+    "money",
+    "login",
+    "password",
+    "secret",
+    "credential",
+    "creds",
+    "privacy",
+    "deleting",
+    "deletes",
+    "delete data",
+    "deleted",
+    "cannot come back",
+    "public push",
+    "public post",
+];
+
+/// Whether a standing-order line or store entry carries owner money, logins, secrets/privacy,
+/// public-release, or irreversible-deletion safety rules retained under `omitClaudeMd: true`.
+pub fn is_helper_safety_text(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    HELPER_SAFETY_NEEDLES.iter().any(|n| low.contains(n))
+}
+
 /// Whether a pinned store entry carries owner money, logins, secrets/privacy, public-release, or
 /// irreversible-deletion safety rules that must still be delivered to `omitClaudeMd: true` helpers.
 pub fn is_helper_safety_premise(entry: &crate::pinned::PinnedEntry) -> bool {
-    let hay = format!(
-        "{}\n{}\n{}",
-        entry.id.to_ascii_lowercase(),
-        entry.gloss.to_ascii_lowercase(),
-        entry.statement.to_ascii_lowercase()
-    );
-    const NEEDLES: &[&str] = &[
-        "money",
-        "login",
-        "password",
-        "secret",
-        "credential",
-        "creds",
-        "privacy",
-        "deleting",
-        "deletes",
-        "delete data",
-        "deleted",
-        "cannot come back",
-        "public push",
-        "public post",
-    ];
-    NEEDLES.iter().any(|n| hay.contains(n))
+    is_helper_safety_text(&format!("{}\n{}\n{}", entry.id, entry.gloss, entry.statement))
 }
 
-/// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type,
-/// project, or `subagents.count_mode`), keeping well inside the `SubagentStart` token budget.
+/// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type, project, or `subagents.count_mode`), keeping well inside the `SubagentStart` token budget.
 pub fn subagent_helper_lines() -> Vec<String> {
     vec![
         "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.".to_string(),
-        "Need a person? Ask your parent and end.".to_string(),
+        "Ask your parent (a person too): fleet dm SEAT 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.".to_string(),
     ]
 }
 
@@ -151,7 +153,7 @@ pub struct InjectConfig {
     pub pinned_once_per_context: bool,
     #[serde(default = "default_pinned_redeliver_every_turns")]
     pub pinned_redeliver_every_turns: usize,
-    /// `inject.pinned_redeliver_every_notices`: a machine notice is no turn of that cadence; unchanged pinned advice still
+    /// A machine notice is no turn of that cadence; unchanged pinned advice still
     /// goes out with the first one that can carry it after this many.
     #[serde(default = "default_pinned_redeliver_every_notices")]
     pub pinned_redeliver_every_notices: usize,
@@ -209,10 +211,6 @@ impl InjectConfig {
         if let Some(n) = crate::duty::token_budget(lookup("fleetd.hook_token_budget").as_ref(), "SubagentStart").and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) { self.subagent_token_budget = Some(n); }
         if let Some(n) = pos("inject.pinned_budget") { self.pinned.pinned_budget = n; }
         if let Some(b) = lookup("inject.pinned_once_per_context").and_then(|v| v.as_bool()) { self.pinned_once_per_context = b; }
-        if let Some(n) = lookup("inject.pinned_redeliver_every_turns").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()) {
-            self.pinned_redeliver_every_turns = n;
-        }
-        if let Some(n) = pos("inject.pinned_redeliver_every_notices") { self.pinned_redeliver_every_notices = n; }
         match lookup("inject.turn_budget_order").as_ref().and_then(Value::as_str) {
             Some("reflex-first") => self.turn_budget_order = TurnBudgetOrder::ReflexFirst,
             Some("jit-first") => self.turn_budget_order = TurnBudgetOrder::JitFirst,
@@ -1125,12 +1123,13 @@ mod tests {
 
     #[test]
     fn the_pinned_hold_reads_its_switch_and_its_cadence() {
-        assert!(InjectConfig::default().pinned_once_per_context);
+        let def = InjectConfig::default();
+        assert!(def.pinned_once_per_context);
+        assert_eq!((def.pinned_redeliver_every_turns, def.pinned_redeliver_every_notices), (8, 24));
         let off = InjectConfig::default().with_settings(&|k: &str| match k {
             "inject.pinned_once_per_context" => Some(json!(false)),
-            "inject.pinned_redeliver_every_turns" => Some(json!(5)),
             _ => None,
         });
-        assert_eq!((off.pinned_once_per_context, off.pinned_redeliver_every_turns), (false, 5));
+        assert!(!off.pinned_once_per_context);
     }
 }

@@ -27,7 +27,9 @@ const field = (label, set) => {
 // The form for one press, under the agent it is for. The same press again puts it away.
 function ask(b) {
   const act = b.dataset.act, seat = b.dataset.seat, id = act + ":" + seat, [word, busy, says] = ASK[act];
-  const old = document.querySelector("form.ask");
+  // One being sent stays with its words, and the same press does not open a second.
+  if (document.querySelector('form.ask[data-busy][data-write="' + CSS.escape(id) + '"]')) return;
+  const old = document.querySelector("form.ask:not([data-busy])");
   old?.remove();
   if (old?.dataset.write === id) return b.focus();
   const f = document.createElement("form");
@@ -35,7 +37,12 @@ function ask(b) {
   f.dataset.press = "/api/owner/seat";
   f.dataset.write = id;
   f.dataset.once = "";
-  f.onsubmit = e => { e.preventDefault(); import("/console_press.js").then(m => m.send(f, e.submitter), () => out.textContent = "No answer from fleet. Try again."); };
+  // An older page can import this module without the current inline shell.
+  f.onsubmit = e => {
+    e.preventDefault();
+    if (window.press) press(e, f, "/console_press.js");
+    else out.value = "Try again.";
+  };
   f.dataset.fixed = JSON.stringify({seat, action: act});
   const h = document.createElement("h3"), p = document.createElement("p"), go = document.createElement("button"), no = document.createElement("button"), out = document.createElement("output");
   h.textContent = word + ": " + seat;
@@ -64,14 +71,21 @@ export async function open(b) {
   busy = true;
   say("…");
   let said, bad = true;
+  // The same words sent again keep their `once`, as in a room (console_chat.js), so the agent gets them one time.
+  const seat = form.dataset.seat, uk = "fleet.once.dm." + seat;
+  let u;
+  try { u = JSON.parse(localStorage[uk]); } catch {}
+  const once = sendKey(u?.[0] === text ? u[1] : null), mine = JSON.stringify([text, once]);
+  try { localStorage[uk] = mine; } catch {}
   try {
-    const resp = await fetch("/api/owner/dm", {method: "POST", headers: {"Content-Type": "application/json", "X-Fleet-Page": document.body.dataset.key}, body: JSON.stringify({seat: form.dataset.seat, text})});
-    const a = await resp.json().catch(() => ({error: "Outcome UNKNOWN: the console's answer was incomplete. Look here again before pressing twice."}));
+    const resp = await fetch("/api/owner/dm", {method: "POST", headers: {"Content-Type": "application/json", "X-Fleet-Page": document.body.dataset.key}, body: JSON.stringify({seat, text, once})});
+    const a = await resp.json().catch(() => ({error: "The answer was cut off, so it is not known whether this was sent. Look here again before pressing twice."}));
     bad = !resp.ok || !!a.error;
     said = a.error || a.said || "Done.";
-    if (!bad) form.elements.text.value = "";
+    if (!bad) { form.elements.text.value = ""; try { if (localStorage[uk] === mine) localStorage.removeItem(uk); } catch {} }
+    else document.dispatchEvent(new Event("fleet:back"));
   } catch {
-    said = "Outcome UNKNOWN: no answer from the console. Look here again before pressing twice.";
+    said = "No answer. Your words are in the box. Check the conversation before sending again.";
   }
   if (!bad) await window.refresh?.();
   say(said, bad);

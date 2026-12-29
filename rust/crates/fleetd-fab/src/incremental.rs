@@ -5,7 +5,7 @@
 //!
 //! The engine says what is asked of the node (word), the node decides once it holds a warm slot (REMOTE_RUN_SH
 //! _ct_incremental) and says when it did (`incremental-v1`). A command that ran both ways on one tree and answered
-//! differently turns its kind off again by itself (differs, without).
+//! differently turns its kind off again by itself (differs, without); tests only past what flaky tests explain.
 
 use crate::programs::Programs;
 use crate::store::{FailureClass, JobRecord, JobState};
@@ -96,11 +96,30 @@ fn answer(job: &JobRecord) -> Option<(bool, bool)> {
     Some((read.get("incremental").and_then(Value::as_bool).unwrap_or(false), passed))
 }
 
+/// A flaky test answers differently too: of 679 second runs of a test command on one tree, all compiled plainly, 44
+/// changed the answer. So tests go off at this many differing pairs, when they are over one in this many of all
+/// pairs.
+const TESTS_DIFFER: usize = 4;
+
 /// The job that did the same work as `job`, which just ended, the other way (incrementally or not) with the other answer.
-pub(crate) fn differs<'a>(job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>) -> Option<(Kind, &'a str)> {
-    let kind = kind(&job.command)?;
+/// For tests, None while no more pairs differ than flaky tests explain.
+pub(crate) fn differs<'a>(job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord> + Clone) -> Option<(Kind, &'a str)> {
+    let of = kind(&job.command)?;
     let (on, passed) = answer(job)?;
-    jobs.filter(|o| same_work(o, job)).find(|o| answer(o) == Some((!on, !passed))).map(|o| (kind, o.job_id.as_str()))
+    let other = jobs.clone().filter(|o| same_work(o, job)).find(|o| answer(o) == Some((!on, !passed)))?;
+    if of == Kind::Test {
+        // Each incremental test job that also ran plainly: whether a plain run answered differently.
+        let pairs: Vec<bool> = jobs.clone().filter_map(|i| {
+            let (true, passed) = answer(i)? else { return None };
+            if kind(&i.command) != Some(of) { return None; }
+            let plain: Vec<bool> = jobs.clone().filter(|o| same_work(o, i)).filter_map(answer).filter(|a| !a.0).map(|a| a.1).collect();
+            (!plain.is_empty()).then(|| plain.contains(&!passed))
+        }).collect();
+        let differing = pairs.iter().filter(|d| **d).count();
+        eprintln!("fabd: {SETTING}: {} and {} answered differently, one of them compiled incrementally: {differing} of {} such pairs", job.job_id, other.job_id, pairs.len());
+        if differing < TESTS_DIFFER || differing * TESTS_DIFFER <= pairs.len() { return None; }
+    }
+    Some((of, other.job_id.as_str()))
 }
 
 /// The setting's value with `kind` off; None when it is off already.
@@ -148,7 +167,8 @@ pub(crate) mod tests {
         for bad in [json!("on"), json!(["check"]), json!(["check=again"]), json!(["test=again"]), json!(["min_free_gb=much"])] { assert!(validate(&bad).is_err(), "{bad}"); }
     }
 
-    /// A red with it on is run again without it, and a different answer then turns its kind off, in fabd's policy file too.
+    /// A red with it on is run again without it, and a different answer then turns its kind off, in fabd's policy file too:
+    /// a check at the first one, tests when more pairs differ than flaky tests explain.
     #[test]
     fn a_differing_answer_turns_the_kind_off() {
         let tests = &["cargo", "test", "-p", "app"];
@@ -166,7 +186,20 @@ pub(crate) mod tests {
         };
         assert_eq!(turn(&mut snap, "FAILED"), json!(["check=on", "test=on", "min_free_gb=0"]), "red both ways is the code's");
         let off = json!(["check=on", "min_free_gb=0", "test=off"]);
+        let still = json!(["check=on", "test=on", "min_free_gb=0"]);
+        assert_eq!(turn(&mut snap, "SUCCEEDED"), still, "one flaky test turns nothing off");
+        let pair = |snap: &mut StoreSnapshot, n: usize, plain: &str| for (id, state, on) in [(format!("i{n}"), "FAILED", true), (format!("p{n}"), plain, false)] {
+            let mut j = job(&id, tests, state, on);
+            j.extra.insert("tree".into(), json!(format!("t{n}")));
+            snap.jobs.insert(id, j);
+        };
+        for n in 0..15 { pair(&mut snap, n, if n < 3 { "SUCCEEDED" } else { "FAILED" }); }
+        assert_eq!(turn(&mut snap, "SUCCEEDED"), still, "4 of 16 is not over one in four");
+        pair(&mut snap, 3, "SUCCEEDED");
         assert_eq!(turn(&mut snap, "SUCCEEDED"), off);
+        let check = &["cargo", "check"];
+        for (id, state, on) in [("c1", "FAILED", true), ("c2", "SUCCEEDED", false)] { snap.jobs.insert(id.into(), job(id, check, state, on)); }
+        assert_eq!(differs(&snap.jobs["c2"], snap.jobs.values()), Some((Kind::Check, "c1")), "a check at its first");
         assert_eq!(crate::policy_file::value(&config, SETTING), Some(off));
         let _ = std::fs::remove_dir_all(&dir);
     }

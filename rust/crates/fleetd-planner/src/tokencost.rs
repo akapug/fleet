@@ -3,9 +3,9 @@
 //!   price is set. The weights are the vendor's own per model where its page prices the cache (`MODEL_PRICES`' cache
 //!   columns), else the settings `tokencost.cache_read_ratio`, `tokencost.cache_write_5m_ratio` and
 //!   `tokencost.cache_write_1h_ratio`; a model's price is a `tokencost.model_prices` word, else a plan's own price line.
-//! - the row reads (`kinds_of`, `written_semantics`, `restate_row`, `row_state`, `usage_measurement_state`,
-//!   `unread_share`): how one proxy-usage ledger row is measured, shared by every live fold of that ledger (apicredit,
-//!   costplan, contextcost, usagefold).
+//! - the row reads (`kinds_of`, `written_semantics`, `restate_row`, `row_state`, `usage_measurement_state`): how one
+//!   proxy-usage ledger row is measured, shared by every live fold of that ledger (apicredit,
+//!   contextcost, usagefold).
 
 use crate::rooms::g;
 use crate::settings::Settings;
@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 pub(crate) use fleetd_infra::json::truthy_opt as truthy;
+use fleetd_infra::json::{py_repr, py_str};
 
 pub const LEDGER: &str = "proxy-usage.jsonl";
 pub const V: i64 = 1;
@@ -24,13 +25,11 @@ pub const SUBSET: &str = "subset";
 pub const INDEPENDENT: &str = "independent";
 pub const SEPARATE_REASONING: &str = "separate-reasoning";
 
-/// The settings the price reads: each ratio's key by its name, and the model price words.
-pub const RATIO_KEYS: [(&str, &str); 3] = [
-    ("cache_read", "tokencost.cache_read_ratio"),
-    ("cache_write_5m", "tokencost.cache_write_5m_ratio"),
-    ("cache_write_1h", "tokencost.cache_write_1h_ratio"),
-];
+/// The model price words setting.
 pub const PRICES_KEY: &str = "tokencost.model_prices";
+const CACHE_READ_RATIO: f64 = 0.1;
+const CACHE_WRITE_5M_RATIO: f64 = 1.25;
+const CACHE_WRITE_1H_RATIO: f64 = 2.0;
 
 pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
@@ -117,33 +116,6 @@ fn f0(v: Option<&Value>) -> f64 {
         Some(Value::Bool(true)) => 1.0,
         Some(Value::String(s)) if !s.is_empty() => s.trim().parse().unwrap_or(0.0),
         _ => 0.0,
-    }
-}
-
-/// `str(x)` of a JSON value, as Python prints it.
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        _ => py_repr(v),
-    }
-}
-
-/// `repr(x)` of a JSON value, as Python prints it (the `%r` of a skip reason).
-fn py_repr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
-        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) => i.to_string(),
-            (_, Some(u)) => u.to_string(),
-            _ => fleetd_infra::pyjson::float_repr(n.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(s) => fleetd_infra::text::repr(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => format!(
-            "{{{}}}",
-            o.iter().map(|(k, v)| format!("{}: {}", fleetd_infra::text::repr(k), py_repr(v))).collect::<Vec<_>>().join(", ")
-        ),
     }
 }
 
@@ -256,17 +228,6 @@ pub fn row_state(ev: &Value) -> (&'static str, Option<String>) {
     measurement_state(ev, false)
 }
 
-/// Tokens a row reported it could not classify (`token_breakdown.unclassified_tokens`), 0 when absent.
-pub fn unread_tokens(ev: &Value) -> i64 {
-    ev.get("token_breakdown").and_then(|tb| num(tb.get("unclassified_tokens"))).unwrap_or(0.0) as i64
-}
-
-/// Printed share of request rows a fold saw but could not read, or None when none were unread.
-pub fn unread_share(counted: i64, unread: i64) -> Option<String> {
-    let seen = counted + unread;
-    (unread > 0 && seen > 0).then(|| format!("{:.1}% of rows: tokens unclassified, not folded ({unread} of {seen} request rows)", 100.0 * unread as f64 / seen as f64))
-}
-
 pub fn clock_of(ev: &Value) -> Option<f64> { num(ev.get("at")).or_else(|| num(ev.get("ts"))) }
 
 pub type Contracts = Box<dyn FnMut(&Value) -> Option<String> + Send>;
@@ -293,25 +254,14 @@ impl Ratios {
     pub fn to_value(self) -> Value { json!({"cache_read": self.cache_read, "cache_write_5m": self.cache_write_5m, "cache_write_1h": self.cache_write_1h}) }
 }
 
-/// The shipped weights (Anthropic's published multipliers), the named defaults of the three `tokencost.*_ratio` settings.
+/// The shipped weights (Anthropic's published multipliers).
 pub fn shipped_ratios() -> Ratios {
-    let mut out = Ratios { cache_read: 0.0, cache_write_5m: 0.0, cache_write_1h: 0.0 };
-    let shipped = Settings::empty();
-    for (name, key) in RATIO_KEYS {
-        out.set(name, shipped.number(key).unwrap_or_default());
-    }
-    out
+    Ratios { cache_read: CACHE_READ_RATIO, cache_write_5m: CACHE_WRITE_5M_RATIO, cache_write_1h: CACHE_WRITE_1H_RATIO }
 }
 
-/// The weights from the settings, each its shipped default where unset, unreadable or negative.
-pub fn ratios(setting: Option<Setting<'_>>) -> Ratios {
-    let mut out = shipped_ratios();
-    for (name, key) in RATIO_KEYS {
-        if let Some(value) = setting.and_then(|s| s(key)).as_ref().and_then(Value::as_f64).filter(|v| *v >= 0.0) {
-            out.set(name, value);
-        }
-    }
-    out
+/// The weights applied when a model carries no vendor-specific cache columns.
+pub fn ratios(_setting: Option<Setting<'_>>) -> Ratios {
+    shipped_ratios()
 }
 
 /// Each cache column of a price row over its input price, for the columns the row carries; empty for a row with none.

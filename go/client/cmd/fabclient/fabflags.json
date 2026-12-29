@@ -5,11 +5,9 @@
       "both": [
         "--artifact",
         "--booking",
-        "--cache-results",
         "--cancel-on-exit",
         "--client-root",
         "--compiler-use",
-        "--control",
         "--cores",
         "--cores-exact",
         "--cores-max",
@@ -45,7 +43,6 @@
         "--ref",
         "--repo",
         "--require",
-        "--rerun-since",
         "--research",
         "--role",
         "--scratch-gb",
@@ -254,6 +251,7 @@
       "whole_verb_fabclient": true,
       "both": [],
       "fabclient_routed": [
+        "--at",
         "--by",
         "--client-root",
         "--cores",

@@ -477,11 +477,16 @@ fn move_untrusted(rec: &Map<String, Value>, from: &str, to: &str, repo: Option<&
         Err(err) => return Some(format!("{to} is not trusted in this home ({err}); the move waits")),
     };
     let mut probes: Vec<std::path::PathBuf> = vec![Path::new(to).to_path_buf(), crate::home::future_realpath(Path::new(to))];
-    probes.extend(repo.map(Path::to_path_buf));
-    for room in [from, to] {
-        if let Some((repo, _)) = crate::home::proven_checkout(Path::new(room)) {
+    if let Some(repo) = repo {
+        probes.push(repo.to_path_buf());
+        probes.push(crate::home::future_realpath(repo));
+    } else if !crate::seattree::of_another_repo(from, to) {
+        if let Some((repo, _)) = crate::home::proven_checkout(Path::new(from)) {
             probes.push(repo);
         }
+    }
+    if let Some((repo, _)) = crate::home::proven_checkout(Path::new(to)) {
+        probes.push(repo);
     }
     if probes.iter().any(|p| crate::home::trusted(&doc, p)) {
         None
@@ -621,15 +626,17 @@ fn room_move(duty: &SeatsDuty, seat: &str, new: &str, asker: Option<&str>) -> Re
 and a room is never made, its transcript folder moved or its record rebound under a running seat, so nothing was made or written; \
 ask again once it rests (`fleet seat stop {seat}` ends it)")));
         }
+        let mut planned = None;
         if let Some(by) = asker {
             // Only when the fresh room could be made (else room_make names the cure for the plan or the claim).
             if let Ok(plan) = crate::seattree::plan_room_make(new) {
                 if destination_claimed(duty, seat, &plan.new).is_none() {
                     if let Some(w) = wait_for_trust(duty, seat, &rec, &old, new, by, Some(&plan.main)) { return w; }
                 }
+                planned = Some(plan);
             }
         }
-        return room_make(duty, seat, &rec, &old, new);
+        return room_make(duty, seat, &rec, &old, new, planned);
     }
     if same_existing_room(&old, new) {
         // The room is where the move would put it: a pending move is withdrawn (or was done by another hand).
@@ -645,13 +652,16 @@ ask again once it rests (`fleet seat stop {seat}` ends it)")));
     let runs = runs()?;
     // NEW among another repository's rooms: the seat gets a fresh room there, and OLD stays as it is with all it holds.
     if crate::seattree::of_another_repo(&old, new) {
-        let (Some(by), Some(reads)) = (asker, runs) else { return room_make(duty, seat, &rec, &old, new) };
+        let Some(by) = asker else { return room_make(duty, seat, &rec, &old, new, None) };
         let made = crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
         if let Some(conflict) = destination_claimed(duty, seat, &made.new) { return Err(refuse(format!("{seat}'s room cannot move: {conflict}"))); }
         cwd_fields(seat, &rec, &made.new)?;
         transcript_move(&rec, &old, &made.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
         if let Some(w) = wait_for_trust(duty, seat, &rec, &old, &made.new, by, Some(&made.main)) { return w; }
-        return pend(duty, seat, &rec, &crate::seattree::RoomMove { main: made.main, old, new: made.new, nested: Vec::new() }, by, &reads);
+        if let Some(reads) = runs {
+            return pend(duty, seat, &rec, &crate::seattree::RoomMove { main: made.main, old, new: made.new, nested: Vec::new() }, by, &reads);
+        }
+        return room_make(duty, seat, &rec, &old, new, Some(made));
     }
     let plan = crate::seattree::plan_room_move(&old, new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
     if let Some(conflict) = destination_claimed(duty, seat, &plan.new) {
@@ -713,8 +723,11 @@ fn pending_from(rec: &Map<String, Value>, old: &str) -> bool {
 }
 
 /// A gone room made fresh at NEW, the seat-room door.
-fn room_make(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, old: &str, new: &str) -> Result<String, CliAnswer> {
-    let plan = crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room {old} does not come along, and none can be made at {new}: {why}")))?;
+fn room_make(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, old: &str, new: &str, planned: Option<crate::seattree::RoomMake>) -> Result<String, CliAnswer> {
+    let plan = match planned {
+        Some(plan) => plan,
+        None => crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room {old} does not come along, and none can be made at {new}: {why}")))?,
+    };
     if let Some(conflict) = destination_claimed(duty, seat, &plan.new) {
         return Err(refuse(format!("{seat}'s room cannot be made: {conflict}")));
     }
@@ -797,7 +810,7 @@ pub(super) fn apply_pending_move(duty: &SeatsDuty, seat: &str) -> Result<Option<
     let Ok(Some(rec)) = duty.register().get_map(seat) else { return Ok(None) };
     let Some(to) = pending_to(&rec) else { return Ok(None) };
     let old_room = rec.get("worktree").and_then(Value::as_str).unwrap_or("").to_owned();
-    let repo_hint = crate::seattree::plan_room_make(&to).ok().map(|p| p.main);
+    let repo_hint = crate::seattree::repo_of_new_room(&to);
     if let Some(why) = move_untrusted(&rec, &old_room, &to, repo_hint.as_deref()) {
         let p = &rec[PENDING_MOVE];
         let (by, asked) = (p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(), p.get("asked_at").and_then(Value::as_str).unwrap_or("").to_owned());

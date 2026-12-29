@@ -3,7 +3,7 @@
 //
 // The line is said on the call that passes `lead.hand_own_calls`, only when `width.room` reads a free place AND ready work: an
 // `[ACT]` ask just sent to the seat, or a ready row (the width sensor's own numbers, one reader). A stretch of hand work, from one helper start to the next,
-// hears it again after `lead.hand_window_s`, then each time after a pause three times as long. Never to a helper, never to a seat
+// hears it again after `HAND_WINDOW_S` (1200 s), then each time after a pause three times as long. Never to a helper, never to a seat
 // of width 1 or 0, never a refusal.
 //
 // THE ROW is the host's `state.session` value: the count since the last helper start, when the line was last said, and one tally
@@ -17,8 +17,8 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "setting:lead.hand_steer_enabled", "setting:lead.hand_scratch", "setting:lead.hand_steer", "setting:lead.orchestrator_line",
-    "setting:lead.hand_window_s", "setting:lead.hand_own_calls", "payload:agent_id", "payload:tool_input", "payload:transcript_path",
+    "setting:lead.hand_steer_enabled", "setting:lead.hand_scratch",
+    "payload:agent_id", "payload:tool_input", "payload:transcript_path",
     "payload:session_id", "env", "shell.parse", "seat.of", "seat.fresh_start_drain", "state.session", "width.room",
   ],
   effects: ["set_state"],
@@ -329,9 +329,11 @@ function today(row: Row, now: number): Day {
   return fresh;
 }
 
-function filled(host: Host, key: "lead.hand_steer" | "lead.orchestrator_line", slots: { readonly [slot: string]: string | number }): string {
-  const template = host.fact("setting", key);
-  let text = typeof template === "string" ? template : "";
+const ORCHESTRATOR_LINE = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nTake each ready row to a helper with a brief \u2014 first the expert whose area it is, then a worker with room; an own helper only for what lies between areas \u2014 and keep your own calls for choosing, reading results and landing.";
+const HAND_STEER = "[fleet hand] {free} of {width} helpers free{waiting}; ready: {rows}. {n} calls of your own in {minutes} min and no helper started.{helpers} You orchestrate: give each piece of that work its own helper now, then read and land what comes back.";
+
+function filled(template: string, slots: { readonly [slot: string]: string | number }): string {
+  let text = template;
   for (const slot of Object.keys(slots)) text = text.split("{" + slot + "}").join(String(slots[slot]));
   return text;
 }
@@ -375,10 +377,12 @@ export function judge(facts: Facts, host: Host): Verdict {
 
   const unheard = unheardStart(host, snap);
   const tell = unheard !== null && row.told !== unheard;
+  const HAND_WINDOW_S = 1200;
   const HAND_PAUSE_X = 3;
+  const HAND_OWN_CALLS = 20;
   const past = act === "own" && now - (row.since ?? now) >= ANSWERED_S &&
-    row.own >= pyNumber(host.fact("setting", "lead.hand_own_calls"), true) &&
-    (row.said === null || now - row.said >= pyNumber(host.fact("setting", "lead.hand_window_s"), false) *
+    row.own >= HAND_OWN_CALLS &&
+    (row.said === null || now - row.said >= HAND_WINDOW_S *
       HAND_PAUSE_X ** Math.max(0, row.times - 1));
   const lines: string[] = [];
   const needCheck = (tell || past) && (row.looked === null || now - row.looked >= LOOK_S || row.restart_told !== null);
@@ -400,7 +404,7 @@ export function judge(facts: Facts, host: Host): Verdict {
       const room = host.fact("width.room", of.seat);
       if (room !== null && tell) {
         row.told = unheard;
-        if (room.width > 1) lines.push(filled(host, "lead.orchestrator_line", { width: room.width }));
+        if (room.width > 1) lines.push(filled(ORCHESTRATOR_LINE, { width: room.width }));
       }
       const asks = room === null ? [] : (room.asks ?? []).slice(0, 3);
       const asksShown = asks.map((a) => "[ACT] " + a.id + " from " + a.from);
@@ -415,7 +419,7 @@ export function judge(facts: Facts, host: Host): Verdict {
         // Those that only wait for a job take no place (the spawn door's count), so they are said beside the free ones.
         const parked = room.waiting ?? 0;
         const waiting = parked > 0 ? `, ${parked} wait${parked === 1 ? "s" : ""} for a job` : "";
-        const steer = filled(host, "lead.hand_steer", {
+        const steer = filled(HAND_STEER, {
           n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "), helpers, waiting,
         });
         lines.push(steer);

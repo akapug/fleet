@@ -111,7 +111,7 @@ pub fn serve(call: &Verb, args: &[String]) -> CliAnswer {
         Ok(s) => s,
         Err(why) => return CliAnswer::refuse(1, format!("fleet capacity stated: UNKNOWN: settings unread ({why}); nothing read or written")),
     };
-    let wall_pct = settings.number("usagestated.wall_pct").unwrap_or(100.0);
+    let wall_pct = 100.0;
     let ttl = ttl_s(&settings);
     let by = call.caller.name.clone().unwrap_or_else(|| "?".into());
     match stated_body(call, &settings, verb, rest, wall_pct, ttl, &by) {
@@ -287,13 +287,10 @@ pub(crate) fn meter_family(family: &str, s: &Settings) -> String {
     crate::modes::family_word(&meter_word(family, s), s)
 }
 
-/// The ledger's alias, then `usagestated.meter_families` alone: the word a stated family is covered under.
-fn meter_word(family: &str, s: &Settings) -> String {
+/// The ledger's alias, then the shipped stated-to-meter family map: the word a stated family is covered under.
+fn meter_word(family: &str, _s: &Settings) -> String {
     let word = family_word(family);
-    s.words("usagestated.meter_families").iter()
-        .filter_map(|w| w.split_once('=').map(|(a, b)| (a.trim().to_lowercase(), b.trim().to_owned())))
-        .rfind(|(a, b)| *a == word && !b.is_empty())
-        .map_or(word, |(_, b)| b)
+    if word == "gemini" { "antigravity".to_owned() } else { word }
 }
 
 pub(crate) fn covered_by(family: &str, programmatic: &[String], s: &Settings) -> bool {
@@ -786,7 +783,7 @@ pub(crate) fn account_seats(rows: &[Reading]) -> BTreeMap<(String, String), Vec<
     out.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect()
 }
 
-pub(crate) fn ttl_s(settings: &Settings) -> f64 { settings.number("usagestated.wall_ttl_h").unwrap_or(12.0) * 3600.0 }
+pub(crate) fn ttl_s(_settings: &Settings) -> f64 { 12.0 * 3600.0 }
 
 pub(crate) fn standing(r: &Reading, now: f64, wall_pct: f64, ttl: f64) -> Option<Standing> {
     if r.used_pct < wall_pct || r.resets_at.is_none_or(|t| t <= now) { return None; }

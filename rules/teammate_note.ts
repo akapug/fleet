@@ -9,13 +9,15 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "seat.of", "payload:tool_input", "payload:cwd", "capacity.read", "capacity.seat_record", "registry.cwd_project",
-    "setting:capacity.teammate_steer", "setting:capacity.teammate_families",
-    "setting:capacity.pair_same_project", "width.owing",
+    "setting:capacity.teammate_steer",
+    "width.owing",
     "homed.waste",
   ],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
+const PAIR_SAME_PROJECT = true;
+const TEAMMATE_FAMILIES = ["savant", "qwen4", "devin"];
 type Map = { readonly [key: string]: Json };
 
 function dict(value: Json | undefined): Map | null {
@@ -30,11 +32,6 @@ function text(value: Json | undefined): string {
 function setting(host: Host, key: string, fallback: Json): Json {
   const value = host.fact("setting", key);
   return value === null ? fallback : value;
-}
-
-function words(host: Host, key: string, fallback: string[]): string[] {
-  const value = setting(host, key, fallback);
-  return Array.isArray(value) ? value.map((w) => String(w).toLowerCase()) : fallback;
 }
 
 function seatsOf(reading: Map): Map[] {
@@ -59,7 +56,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   if (reading === null) return ABSTAIN;
   const input = dict(host.fact("payload", "tool_input")) ?? {};
   const brief = (text(input["description"]) + " " + text(input["prompt"])).toLowerCase();
-  const mates = words(host, "capacity.teammate_families", ["savant", "qwen4", "devin"]);
+  const mates = TEAMMATE_FAMILIES;
   const qc = ["codex"];
   const seats = seatsOf(reading);
   const familyOf = (s: Map): string => (text(s["family"]) || text(s["name"])).toLowerCase();
@@ -68,7 +65,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const record = dict(host.fact("capacity.seat_record", seat));
   const own: Json = text(record?.["project"]) || host.fact("registry.cwd_project", host.fact("payload", "cwd")) ||
     (ownRow === undefined ? null : (ownRow["project"] ?? null));
-  const sameProject = setting(host, "capacity.pair_same_project", true) !== false;
+  const sameProject = PAIR_SAME_PROJECT;
   // A row's explicit project decides; only a row naming none falls back to the seat's name prefix.
   const inProject = (s: Map): boolean => {
     if (!sameProject) return true;

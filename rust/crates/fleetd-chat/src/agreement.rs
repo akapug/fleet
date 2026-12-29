@@ -326,17 +326,6 @@ static ROOM_HOLDS_CACHE: OnceLock<Mutex<RoomHoldsCache>> = OnceLock::new();
 
 fn room_holds_cache() -> &'static Mutex<RoomHoldsCache> {
     ROOM_HOLDS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let cache = ROOM_HOLDS_CACHE.get()?;
-            let r = fleetd_infra::heap::Reading::new(
-                "chat.agreement.room_holds",
-                "agreement.rs:ROOM_HOLDS_CACHE",
-                "ROOM_HOLDS_CACHE_CAP / ROOM_HOLDS_MAX_BYTES",
-            )
-            .bound(ROOM_HOLDS_CACHE_CAP)
-            .bound_bytes(ROOM_HOLDS_MAX_BYTES as u64);
-            Some(vec![r.read(cache, |r, c| r.entries(c.by_path.len()).bytes(c.bytes as u64))])
-        });
         Mutex::new(RoomHoldsCache::default())
     })
 }
@@ -680,7 +669,6 @@ pub fn sign_record_for_root(root: &Path, text: &str) -> Result<String> {
     let seed = crate::machinekey::ensure(root).inspect_err(|_| crate::machinekey::note_failure())?;
     Ok(sshsig_sign_ed25519(&seed, record_namespace(text)?, text.as_bytes()))
 }
-
 
 #[cfg(all(test, target_os = "linux"))]
 mod room_holds_rchar_tests {

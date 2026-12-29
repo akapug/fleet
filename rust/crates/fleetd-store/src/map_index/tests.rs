@@ -317,6 +317,14 @@ fn what_the_keep_read_back_is_not_served_before_its_replay() {
     let _settled = Estate::settle();
     let first = estate.index();
     first.warm();
+    // An index nobody asked for a while goes whole, and the next ask has it back without reading a source again.
+    let reads = first.source_reads();
+    first.rest(Duration::from_secs(600));
+    assert!(relock(&first.journals.words.inner).conn.is_some(), "an index just asked was let go");
+    first.rest(Duration::ZERO);
+    assert!(relock(&first.journals.words.inner).conn.is_none() && relock(&first.rooms.state).ids.is_empty());
+    assert_eq!((hits(&first, "zebrafish", "journals").len(), hits(&first, "narwhal", "chat").len()), (1, 1));
+    assert_eq!(first.source_reads(), reads);
     drop(first);
     let mut room = fs::OpenOptions::new().append(true).open(estate.root.join("chat/fleet.jsonl")).unwrap();
     std::io::Write::write_all(&mut room, Estate::row("m2", "okapi trail").as_bytes()).unwrap();

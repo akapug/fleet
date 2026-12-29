@@ -193,7 +193,8 @@ fn seat_bucket(global: &Path, row: &Value, now: f64) -> Option<&'static str> {
     };
     let state = said.as_str();
     if crate::pages_people_trace::says_working(state) { Some("working") }
-    else if state == "Listening" { Some("listening") }
+    // Not listening, with a watch armed again or a window that is typed into: the Agents page calls it Idle.
+    else if state == "Listening" || (state == fleetd_seats::state::NOT_LISTENING && crate::pages_people_trace::state_shown(state, row) == "Idle") { Some("listening") }
     else if SEATS_RESTING.contains(&state) || state == "RESTING" || answers(row) || fleetd_seats::wake::rest::says_answers(state) { Some("resting") }
     else if state == fleetd_seats::state::CRASHED { Some("down") }
     else if state == fleetd_seats::state::CUT_OFF { Some("cut_off") }
@@ -221,8 +222,16 @@ fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
     let cut_off: Vec<&str> = rows.iter().filter(|r| seat_bucket(global, r, now) == Some("cut_off")).map(|r| str_of(r, "seat")).collect();
     counts.insert("cut_off_seats".into(), json!(cut_off));
     counts.insert("up".into(), json!(n(&counts["working"]) + n(&counts["listening"])));
+    // The agents in none of the counts above, each under the word the Agents page shows for it.
+    let mut other: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for row in crate::pages_people_trace::agents_of(rows).filter(|r| seat_bucket(global, r, now).is_none()) {
+        *other.entry(crate::pages_people_trace::state_shown(str_of(row, "state"), row).to_lowercase()).or_default() += 1;
+    }
+    counts.insert("other".into(), json!(other));
     counts.insert("state".into(), json!("ok"));
-    counts.insert("total".into(), json!(crate::pages_people_trace::agents_of(rows).count()));
+    let total = crate::pages_people_trace::agents_of(rows).count();
+    counts.insert("total".into(), json!(total));
+    counts.insert("left".into(), json!(rows.len() - total));
     let pick = |r: &Value| json!({"seat": str_of(r, "seat"), "state": str_of(r, "state"), "reason": str_of(r, "reason")});
     // The paused are listed beside the down; one that rests for pace answers what is asked of it, and has nothing to end.
     let down: Vec<Value> = rows.iter().filter(|r| match seat_bucket(global, r, now) {
@@ -315,7 +324,7 @@ fn unread_fact(why: &str, said: String) -> Value {
 fn page_fact(store: &BackingStore, cache: &crate::cache::PageCache, settings: &ConsoleSettings, key: &str, fold: impl FnOnce(Value) -> Value) -> Value {
     let Some(page) = crate::registry::served_page(key) else { return unknown_fact(format!("unknown page {key}")); };
     // These three pages hold the read itself, with nothing added, so Home shares their hold both ways: its own refill every
-    // `console.refresh_s` does not read their files again before their own TTL.
+    // 15 s does not read their files again before their own TTL.
     let hold = matches!(key, "nodes" | "map" | "quota").then(|| (cache, settings.page_ttl_s(key))).filter(|(_, ttl)| *ttl > 0.0);
     let held = hold.and_then(|(c, ttl)| c.get(key, ttl)).map(|(held, _)| held);
     let mut data = held.unwrap_or_else(|| {
@@ -343,12 +352,13 @@ const NO_AI_ACCOUNT: &str = "no AI account is set up";
 
 fn reboot_fact(store: &BackingStore) -> Value {
     match read_json_document(&store.global_path("reboot-plan.json"), store.limits().max_json_document_bytes) {
-        Err(ReadError::NotFound) => json!({"state": "ok", "saved": false, "next": "no plan saved; your agents come back as they were"}),
+        Err(ReadError::NotFound) => json!({"state": "ok", "saved": false, "next": "no plan saved; every agent that was up comes back as it was"}),
         Err(w) => unknown_fact(w.to_string()),
         Ok((Value::Object(obj), _)) => {
             let (used, preset) = (obj.get("used_at").is_some_and(|v| !v.is_null()), obj.get("preset").and_then(Value::as_str).unwrap_or("custom"));
+            let label = crate::owner_reads::reboot_plan_label(preset);
             let listed = obj.get("seats").and_then(Value::as_object).map_or(0, Map::len);
-            let next = if used { format!("the last plan ({preset}) already ran; your agents come back as they were") } else { format!("plan {preset}: {listed} agent{} listed", plural(listed as u64)) };
+            let next = if used { format!("the last plan ({label}) already ran; your agents come back as they were") } else { format!("{label}: {listed} agent{} listed", plural(listed as u64)) };
             json!({"state": "ok", "saved": !used, "next": next})
         }
         Ok(_) => unknown_fact("reboot plan is not a JSON object"),
@@ -664,7 +674,7 @@ pub(crate) fn draw_home(data: &PageData, door: Option<&str>, query: &Map<String,
         Some(going) => draw_going(&data.facts, settings, going, now_s()),
         None => draw_now(&data.facts, settings, now_s()),
     };
-    let body = body + r#"<p class="sub"><a href="/?tab=words">What fleet's words mean</a></p>"#;
+    let body = body + r#"<p class="sub"><a class="lone" href="/?tab=words">What fleet's words mean</a></p>"#;
     format!("{}{}", crate::navplan::strip("home", "/", query, true), crate::look::sheet(on, &body))
 }
 
@@ -721,22 +731,7 @@ fn small_age(at: &Value, now: f64) -> String {
 }
 
 fn look_owed_note(w: &Value) -> String {
-    let owed = n(&w["ends_look_owed"]);
-    let waiting = n(&w["ends_waiting_for_event"]);
-    let mut parts = Vec::new();
-    if owed > 0 {
-        parts.push(match w["ends_look_owed_oldest_age_s"].as_u64() {
-            Some(age) => format!("{owed} done, waiting for a second look (oldest {})", ago_words(age)),
-            None => format!("{owed} done, waiting for a second look"),
-        });
-    }
-    if waiting > 0 {
-        parts.push(if waiting == 1 {
-            "1 waits for an event".to_owned()
-        } else {
-            format!("{waiting} wait for an event")
-        });
-    }
+    let parts = fleetd_tasks::health::look_owed_parts(n(&w["ends_look_owed"]), w["ends_look_owed_oldest_age_s"].as_u64(), n(&w["ends_waiting_for_event"]));
     if parts.is_empty() {
         String::new()
     } else {
@@ -748,7 +743,7 @@ fn look_owed_note(w: &Value) -> String {
 fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going], now: f64) -> String {
     let fact = |key: &str| f.get(key).unwrap_or(&Value::Null);
     let mut out = on_you_line(fact("on_you"), settings, now, fact("asks_late"));
-    out.push_str(&crate::look_home::going(going));
+    out.push_str(&crate::look_home::going(going, fact("seats")));
     let mut facts_row: Vec<(&str, Vec<String>)> = vec![
         ("AI left", ai_left(fact("supply"), settings, now)),
         ("Landed", vec![landed_words(fact("lands"), fact("read_at"), now)]),
@@ -875,13 +870,17 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
 
 /// The agents that are not working, each in one count, the rest of the total last: beside the number that work, on both of Home's tiles.
 fn agents_words(s: &Value) -> String {
+    let other = |word: &str| n(&s["other"][word]);
     let ans = n(&s["resting_answering"]);
-    let paused = n(&s["resting"]).saturating_sub(ans);
+    let paused = n(&s["resting"]).saturating_sub(ans) + other("at rest");
     let mut said = format!("{} idle, {paused} at rest, ", n(&s["listening"]));
     if ans > 0 { said += &format!("{ans} at rest for pace, "); }
     if n(&s["cut_off"]) > 0 { said += &format!("{} cut off, ", n(&s["cut_off"])); }
-    let counted: u64 = ["working", "listening", "resting", "cut_off", "down", "not_read"].iter().map(|k| n(&s[*k])).sum();
-    said + &format!("{} down, {} not read, {} not running or away", n(&s["down"]), n(&s["not_read"]), n(&s["total"]).saturating_sub(counted))
+    said += &format!("{} down, {} not read", n(&s["down"]) + other("down"), n(&s["not_read"]));
+    for (word, count) in s["other"].as_object().into_iter().flatten().filter(|(word, _)| !["at rest", "down"].contains(&word.as_str())) {
+        said += &format!(", {} {}", n(count), crate::render::esc(word));
+    }
+    said
 }
 
 /// Why the count of landings is a floor; a reader who is not signed in gets no reason, and still the floor.
@@ -1020,7 +1019,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
         let words = format!("of {total} now; {}", agents_words(seats));
         tile("/seats", "Agents at work", &format!("{} at work", n(&seats["working"])), &words, n(&seats["down"]) + n(&seats["resting"]) + n(&seats["not_read"]) > 0)
     } else { unread_tile("/seats", "Agents", seats) });
-    tiles.push_str(&opt_tile("/health", "This console", &f["release"], |r| {
+    tiles.push_str(&opt_tile("/health?tab=release", "This console", &f["release"], |r| {
         let art = str_of(r, "artifact");
         let commit: String = str_of(r, "commit").chars().take(12).collect();
         let runs = "the version this console runs";
@@ -1030,7 +1029,13 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
             None => (commit, named, false),
         }
     }));
-    tiles.push_str(&later_tile("/projects", "Projects", &f["projects"], "no project has been recorded yet", |p| (format!("{} green", n(&p["green"])), format!("{} active of {} worked on", n(&p["active"]), n(&p["total"])), false)));
+    tiles.push_str(&later_tile("/projects", "Projects", &f["projects"], "no project has been recorded yet", |p| {
+        // Worst first, and only the lights some project has.
+        let mut said: Vec<String> = ["red", "orange", "yellow", "green"].iter().filter(|c| n(&p[**c]) > 0).map(|c| format!("{} {c}", n(&p[*c]))).collect();
+        let first = if said.is_empty() { "no light".to_owned() } else { said.remove(0) };
+        said.push(format!("of {} projects", n(&p["total"])));
+        (first, said.join(", "), false)
+    }));
     tiles.push_str(&later_tile("/landed", "Landing speed", &f["lands"], "no change has landed here yet", |l| {
         let now = now_s();
         let at = if l["at"].is_number() { &l["at"] } else { f.get("read_at").unwrap_or(&Value::Null) };
@@ -1062,7 +1067,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
         let unread_s = if unread > 0 { format!(", {unread} did not read") } else { String::new() };
         (mood_counts(&m["counts"]), format!("of the {} agents on record, archived ones too: {} stale, {} no reading{unread_s}; each agent's face and its capability dots on the Agent roster", n(&m["seats"]), n(&m["stale"]), n(&m["no_reading"])), low > 0 || unread > 0)
     }));
-    tiles.push_str(&opt_tile("/settings", "Settings", &f["settings"], |s| (n(&s["not_default"]).to_string(), format!("of fleet's {} keys not at their default; fab's are on Settings too", n(&s["keys"])), false)));
+    tiles.push_str(&opt_tile("/settings", "Settings", &f["settings"], |s| (n(&s["not_default"]).to_string(), format!("settings changed from their default, of fleet's {}; fab's are on Settings too", n(&s["keys"])), false)));
     tiles.push_str(&later_tile("/nodes", "Nodes", &f["nodes"], "no machine has reported yet", |nd| {
         let (up, tot, held) = (n(&nd["up"]), n(&nd["total"]), listed(&nd["held"]).len());
         let held = if held > 0 { format!("{held} in maintenance, ") } else { String::new() };
@@ -1079,10 +1084,10 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
                 let tone = if SEATS_RESTING.contains(&state) { "" } else { "bad" };
                 let act = door.filter(|_| !seat.is_empty()).map_or_else(String::new, |_| {
                     let href = format!("/seats?seat={}", crate::pages_b2::qenc(seat));
-                    format!(r#"<a class="button" href="{}">Resume</a> <a class="button" href="{}">Archive</a>"#, esc(&href), esc(&format!("{href}&action=archive#act")))
+                    format!(r#"<p><a class="button" href="{}">Resume</a> <a class="button" href="{}">Archive</a></p>"#, esc(&href), esc(&format!("{href}&action=archive#act")))
                 });
                 format!(r#"<div class="node"><h3>{} <span class="pill {tone}">{}</span></h3><p class="sub">{}</p>{act}</div>"#,
-                    esc(seat), esc(fleetd_seats::state::shown(state)), esc(&str_of(r, "reason").chars().take(240).collect::<String>()))
+                    esc(seat), esc(crate::pages_people_trace::state_shown(state, r)), esc(&str_of(r, "reason").chars().take(240).collect::<String>()))
             }).collect();
             let gone = down.len() - resting;
             let rest = if resting > 0 { format!("; {resting} at rest beside them") } else { String::new() };
@@ -1134,11 +1139,11 @@ mod ledger_tests {
         let html = draw_now(&f, &ConsoleSettings::default(), now);
         assert!(html.contains("1 being worked on; read 15m ago"), "{html}");
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1, "ends_look_owed": 4, "ends_look_owed_oldest_age_s": 7200, "ends_waiting_for_event": 9});
-        assert!(draw_now(&f, &ConsoleSettings::default(), now).contains("4 done, waiting for a second look (oldest 2h); 9 wait for an event"));
-        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now).contains("4 done, waiting for a second look (oldest 2h); 9 wait for an event"));
+        assert!(draw_now(&f, &ConsoleSettings::default(), now).contains("4 done, not yet checked by a second agent (oldest 2h); 9 wait for an event"));
+        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now).contains("4 done, not yet checked by a second agent (oldest 2h); 9 wait for an event"));
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1, "ends_look_owed": 0, "ends_waiting_for_event": 9});
         let ev_only = draw_going(&f, &ConsoleSettings::default(), &[], now);
-        assert!(ev_only.contains("9 wait for an event") && !ev_only.contains("second look"), "{ev_only}");
+        assert!(ev_only.contains("9 wait for an event") && !ev_only.contains("second agent"), "{ev_only}");
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1});
         assert!(html.contains("12 cores free to hand out; read 32m ago"), "the snapshot's own age: {html}");
         // Home counts landings from the held reading of the log, so an old one says its age.

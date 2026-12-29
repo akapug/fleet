@@ -38,21 +38,7 @@ pub const DEFAULT_PROTECTED_PATHS: [&str; 1] = ["~/.local/share/gt-keeper-hub"];
 /// Expand a leading `~` or `~/` using `HOME`.
 pub fn expand_tilde(raw: &str) -> PathBuf { fleetd_infra::fs::configwrite::expand_path(raw, None) }
 
-/// Lenient `realpath`: canonicalize the longest existing prefix and append remaining components.
-pub fn lenient_realpath(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) { return canon; }
-    let normalized = fleetd_infra::fs::normalize_lexical(path);
-    let (mut tail, mut cur) = (Vec::new(), normalized.as_path());
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() { tail.push(name.to_os_string()); }
-        if let Ok(mut out) = std::fs::canonicalize(parent) {
-            for name in tail.iter().rev() { out.push(name); }
-            return out;
-        }
-        cur = parent;
-    }
-    normalized
-}
+pub use fleetd_infra::gcmounts::lenient_realpath;
 
 /// Resolve `gc.protected_paths` fences (`~` expanded and realpath'd).
 /// Fail-closed: `None`, empty slice, or all-blank entries fall back to `DEFAULT_PROTECTED_PATHS`.

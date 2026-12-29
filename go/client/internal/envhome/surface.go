@@ -46,24 +46,11 @@ func (r Resolver) SurfaceOrigin(envName, name, def string, readonly bool) (strin
 	return p, ArmDefault, nil
 }
 
-// SurfaceOrigin is surface_origin on the process environment.
-func SurfaceOrigin(envName, name, def string, readonly bool) (string, string, error) {
-	return Process.SurfaceOrigin(envName, name, def, readonly)
-}
-
 func (r Resolver) SurfaceDir(envName, name, def string) (string, error) {
 	p, _, err := r.SurfaceOrigin(envName, name, def, false)
 	return p, err
 }
 
-// SurfaceDir is surface_dir() on the process environment.
-func SurfaceDir(envName, name, def string) (string, error) {
-	return Process.SurfaceDir(envName, name, def)
-}
-
 func (r Resolver) ChatDir() (string, error) {
 	return r.SurfaceDir("CHAT_DIR", ChatSurfaceName, ChatDefaultDir)
 }
-
-// ChatDir is chat_dir() on the process environment.
-func ChatDir() (string, error) { return Process.ChatDir() }

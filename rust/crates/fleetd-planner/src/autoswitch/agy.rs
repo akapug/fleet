@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 mod pick;
 
+/// Seconds after a failed Orca login move/proof before selecting that login again.
+const AGY_PROOF_RETRY_S: f64 = 3600.0;
+
 /// One registry account: its name and the env words a seat on it runs with (none: the ambient login).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
@@ -74,24 +77,39 @@ fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
+/// Leading env and command tokens of an agy invocation, peering past a `cd <dir> && [exec]` shell wrapper
+/// while keeping plain commands (even with `&&` inside quoted arguments) parsed intact.
+fn invoked(cmd: &str) -> Result<Words, String> {
+    if let Ok(parsed) = leading(cmd) {
+        if parsed.1.first().is_some_and(|b| base(b) == "agy") {
+            return Ok(parsed);
+        }
+    }
+    let tail = cmd.rsplit_once("&&").map_or(cmd, |(_, rhs)| rhs).trim();
+    let unwrapped = tail
+        .strip_prefix("exec")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(tail, str::trim_start);
+    leading(unwrapped)
+}
+
 /// The account a seat's agent_cmd runs on: the one whose HOME its leading env names, else the ambient one. A HOME no
 /// account names is None: UNKNOWN, never a guess.
 pub fn account_of<'a>(accts: &'a [Account], cmd: &str) -> Option<&'a Account> {
-    let (env, _) = leading(cmd).ok()?;
+    let (env, _) = invoked(cmd).ok()?;
     let named = env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| norm(v));
     accts.iter().find(|a| a.home().map(norm) == named)
 }
 
 /// Whether `cmd` runs in the ambient home (parses cleanly and sets no leading `HOME=` env override).
 pub(crate) fn runs_ambient(cmd: &str) -> bool {
-    leading(cmd).is_ok_and(|(env, _)| !env.iter().any(|(k, _)| k == "HOME"))
+    invoked(cmd).is_ok_and(|(env, _)| !env.iter().any(|(k, _)| k == "HOME"))
 }
 
 pub(super) fn seat_bucket(s: &crate::settings::Settings, rec: &Value) -> String {
-    let words = s.words("vendorread.antigravity_model_groups");
     let group = rec
         .as_object()
-        .and_then(|obj| fleetd_infra::seatfamily::antigravity_model_group(obj, &words));
+        .and_then(|obj| fleetd_infra::seatfamily::antigravity_model_group(obj, &[]));
     match group.as_deref() {
         Some("claude and gpt models") => crate::agymeter::THIRD_PARTY_WEEKLY_BUCKET.to_owned(),
         _ => s.text("autoswitch.agy_weekly_bucket"),
@@ -269,8 +287,20 @@ fn shared_home_check(
 }
 
 pub fn binary_of(cmd: &str) -> Option<String> {
-    let (_, tail) = leading(cmd).ok()?;
+    let (_, tail) = invoked(cmd).ok()?;
     tail.first().filter(|b| base(b) == "agy").cloned()
+}
+
+/// The agy CLI binary for a seat record: extracted from `agent_cmd` when present (including `cd ... && exec agy`),
+/// or `autoswitch.agy_binary` when `agent_cmd` is absent/empty on a recognized agy seat (e.g. `cli = "agy"`).
+pub(crate) fn record_binary(s: &crate::settings::Settings, rec: &Value) -> Option<String> {
+    let cmd = rec["agent_cmd"].as_str().unwrap_or_default().trim();
+    if !cmd.is_empty() {
+        return binary_of(cmd);
+    }
+    is_agy_record(s, rec)
+        .then(|| s.text("autoswitch.agy_binary"))
+        .filter(|b| !b.trim().is_empty())
 }
 
 /// The command with its leading env words for the registry's names replaced by the target's. A shell line is refused.
@@ -580,8 +610,7 @@ fn discover_seats(p: &Pass, configured: Vec<String>) -> Vec<String> {
             if all.contains(seat) || rec.get("error").is_some() {
                 continue;
             }
-            let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
-            if binary_of(cmd).is_some() && matches!(p.seams.agy_live(seat, rec), Ok(Some(_))) {
+            if record_binary(&p.s, rec).is_some() && matches!(p.seams.agy_live(seat, rec), Ok(Some(_))) {
                 all.insert(seat.clone());
             }
         }
@@ -769,7 +798,7 @@ fn orca_pass(p: &mut Pass, seats: &[String], o: &Orca) -> Vec<String> {
 type Notes = std::collections::BTreeMap<String, crate::agymeter::RowNote>;
 
 pub(super) fn orca_reading(p: &Pass, o: &Orca, a: &OrcaAccount, bucket: &str) -> Result<Reading, String> {
-    let bound = p.s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let bound = 1200.0;
     let (Some(listing), notes) = o.listing_for(bucket) else {
         return Err(format!("orca returned no listing for bucket {bucket}"));
     };
@@ -927,7 +956,7 @@ impl<'a> Orca<'a> {
         })
     }
 
-    /// Keep when and why a move to the unread login `id` failed: no pass selects it again inside autoswitch.agy_proof_retry_s.
+    /// Keep when and why a move to the unread login `id` failed: no pass selects it again inside the proof retry window.
     fn wait_to_prove(&self, p: &mut Pass, id: &str, why: &str) {
         let mut doc = p.get("agy_proof").as_object().cloned().unwrap_or_default();
         doc.insert(id.to_owned(), json!({"at": p.now, "why": why}));
@@ -957,9 +986,9 @@ impl<'a> Orca<'a> {
 
     /// The wait a failed move to login `id` still owes, as words; None when none stands.
     pub(super) fn waits(&self, p: &Pass, id: &str) -> Option<String> {
-        let (failed, wait) = (&p.get("agy_proof")[id], p.num("autoswitch.agy_proof_retry_s"));
+        let (failed, wait) = (&p.get("agy_proof")[id], AGY_PROOF_RETRY_S);
         let at = failed["at"].as_f64().filter(|at| p.now - at < wait)?;
-        Some(format!("the move to it at {} failed ({}); tried again from {} (autoswitch.agy_proof_retry_s {})", rule::short(Some(at)),
+        Some(format!("the move to it at {} failed ({}); tried again from {} (proof retry window {}s)", rule::short(Some(at)),
                      failed["why"].as_str().unwrap_or("no reason kept"), rule::short(Some(at + wait)), rule::g(wait)))
     }
 
@@ -1144,11 +1173,10 @@ fn orca_seat_pass(
     if let Some(e) = rec.get("error") {
         return vec![format!("agy {seat}: its record does not read ({e}): UNKNOWN, nothing switched")];
     }
-    let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
-    let Some(binary) = binary_of(cmd) else {
+    let Some(binary) = record_binary(&p.s, rec) else {
         return vec![format!("agy {seat}: its agent_cmd runs no agy: UNKNOWN, nothing switched")];
     };
-    let Some(home) = account_of(&o.homes, cmd).cloned() else {
+    let Some(home) = record_home(&o.homes, &o.default_home, rec).cloned() else {
         return vec![format!("agy {seat}: its agent_cmd names a HOME that is no account in autoswitch.agy_accounts, so its login is UNKNOWN: nothing switched")];
     };
     let Some(active_id) = o.listing.active_id.as_deref() else {
@@ -1343,9 +1371,9 @@ fn orca_seat_pass(
         if active_has_room && runs && !session.is_empty() && !already_moved && !super::resting(&p.root, seat, p.now) {
             let failed_recently = held["ok"] == false
                 && held["to"].as_str() == Some(&active.id)
-                && held["at"].as_f64().is_some_and(|t| p.now - t < p.num("autoswitch.agy_proof_retry_s"));
+                && held["at"].as_f64().is_some_and(|t| p.now - t < AGY_PROOF_RETRY_S);
             if failed_recently {
-                lines.push(format!("agy {seat} choice: to {} once quiet: previous move failed; waiting autoswitch.agy_proof_retry_s", active.name));
+                lines.push(format!("agy {seat} choice: to {} once quiet: previous move failed; waiting proof retry window", active.name));
             } else if p.dry {
                 lines.push(format!("agy {seat} choice: WOULD move to {} once quiet: Orca has it selected since {}", active.name, rule::short(Some(earlier.since))));
             } else if let Some(hold) = hold_choice(p, seat) {
@@ -1477,7 +1505,7 @@ reset: it moves as at the floor")],
         return lines;
     }
     // No fresh reading has room. A login Orca last read before a weekly reset that has passed has refilled unread: one is
-    // proved a pass, never one whose last proof failed inside autoswitch.agy_proof_retry_s.
+    // proved a pass, never one whose last proof failed inside the proof retry window.
     let known: Vec<Reading> = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g, _)| g.as_ref().ok())).cloned().collect();
     for (a, _, shared) in seen.iter().filter(|(_, g, _)| g.is_err()) {
         let Some(reset) = o.refilled(p, a, &bucket) else { continue };
@@ -1583,7 +1611,6 @@ fn orca_switch(
     bucket: &str,
 ) -> Vec<String> {
     let was = known.first().cloned().unwrap_or_default();
-    let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
     let target = Side { home: &o.default_home, name: &to.name, key: &to.id };
     // What would refuse the move after a selection is asked before one.
     if let Some(why) = o.refuses(p, from.home, rec, session, &was, bucket, from.key) {
@@ -1602,7 +1629,7 @@ room, put the selection back on {before}; proven:", to.name)],
         return lines;
     }
     let mut lines = Vec::new();
-    let onto = match o.take(p, seat, &binary_of(cmd).unwrap_or_default(), to, known, onto, bucket, records) {
+    let onto = match o.take(p, seat, &record_binary(&p.s, rec).unwrap_or_default(), to, known, onto, bucket, records) {
         Ok((r, said)) => {
             lines.push(said);
             r
@@ -1728,7 +1755,7 @@ that stops this process", at.on.name, pct(at.reading), to.name),
             }),
             FloorMove::Unproven => {
                 cut = None;
-                unread.push(format!("{} UNKNOWN: its proof failed; tried again after autoswitch.agy_proof_retry_s {}", to.name, rule::g(p.num("autoswitch.agy_proof_retry_s"))));
+                unread.push(format!("{} UNKNOWN: its proof failed; tried again after proof retry window {}s", to.name, rule::g(AGY_PROOF_RETRY_S)));
             }
         }
     }
@@ -1795,7 +1822,7 @@ fn floor_move(
         lines.extend([owed, hold]);
         return FloorMove::Owed;
     }
-    let binary = binary_of(at.rec["agent_cmd"].as_str().unwrap_or_default()).unwrap_or_default();
+    let binary = record_binary(&p.s, at.rec).unwrap_or_default();
     let onto = match o.take(p, seat, &binary, to, known, listed, at.bucket, records) {
         Ok((r, said)) => {
             lines.push(said);
@@ -1863,13 +1890,10 @@ fn still_pending(p: &mut Pass, seat: &str, held: Value, name: &str, home: &Accou
 }
 
 /// Cached reading for `acct` and `bucket` from `.state/agy-usage.json` when the record and row are fresh
-/// (`0 <= now - at <= autoswitch.agy_usage_max_age_s`), carry no error `why`, match `bucket` (via `agymeter::bucket_doc`),
+/// (`0 <= now - at <= 1200s`), carry no error `why`, match `bucket` (via `agymeter::bucket_doc`),
 /// and hold a valid `remaining` fraction. For `"3p-weekly"`, enriches `five_hour` from sibling `"3p-5h"` when omitted.
 pub(super) fn cached_reading(p: &Pass, acct: &str, bucket: &str) -> Option<(Reading, f64)> {
-    let max_age = p.num("autoswitch.agy_usage_max_age_s");
-    if !max_age.is_finite() || max_age < 0.0 {
-        return None;
-    }
+    let max_age = 1200.0;
     let doc = crate::agymeter::load(&p.root, &p.s).ok().flatten()?;
     let sub = crate::agymeter::bucket_doc(&doc, bucket)?;
     let at = sub["at"].as_f64().filter(|f| f.is_finite())?;
@@ -1915,9 +1939,9 @@ pub(super) fn cached_reading(p: &Pass, acct: &str, bucket: &str) -> Option<(Read
     }, read_at))
 }
 
-/// What stands in for a read of `home` that failed: the newest reading inside autoswitch.agy_usage_max_age_s that
-/// the usage meter's record or the pane host's listing holds of the account of its name. Never a proof of which
-/// login a home holds: that stays a read of it.
+/// What stands in for a read of `home` that failed: the newest reading inside 1200s that the usage meter's record
+/// or the pane host's listing holds of the account of its name. Never a proof of which login a home holds: that
+/// stays a read of it.
 fn held_reading(p: &Pass, host: Option<&Orca>, home: &str, bucket: &str) -> Option<(Reading, f64)> {
     let record = crate::agymeter::load(&p.root, &p.s).ok().flatten();
     let carried = record
@@ -1988,7 +2012,7 @@ fn seat_pass(p: &mut Pass, accts: &[Account], seat: &str, rec: &Value) -> Vec<St
         return vec![format!("agy {seat}: its record does not read ({e}): UNKNOWN, nothing switched")];
     }
     let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
-    let (Some(active), Some(binary)) = (account_of(accts, cmd).cloned(), binary_of(cmd)) else {
+    let (Some(active), Some(binary)) = (account_of(accts, cmd).cloned(), record_binary(&p.s, rec)) else {
         return vec![format!("agy {seat}: its agent_cmd names no account in autoswitch.agy_accounts or runs no agy: UNKNOWN, nothing switched")];
     };
     let held = p.get("agy")[seat].clone();

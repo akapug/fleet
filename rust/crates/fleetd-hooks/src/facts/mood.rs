@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fleetd_infra::checkpoint::{load_tail_proven, SaveCadence};
 use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, ReplaceOptions};
-use fleetd_infra::heap::Reading;
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -192,7 +191,7 @@ fn mood_history_cache() -> &'static Mutex<StatCache<PathBuf, Arc<MoodFileEntry>>
 const CKPT_KIND: &str = "mood-history-fold";
 /// A checkpoint bigger than this is no checkpoint (a fold state is a row a seat, never megabytes of them).
 const CKPT_MAX_BYTES: u64 = 8 << 20;
-/// Checkpoint writes per history file, gated as `bones.seathealth.checkpoint_every_s` gates the api fold's (300 s).
+/// Checkpoint writes per history file, gated at 300 s (matching the api fold's cadence).
 const CKPT_WRITE_EVERY_S: f64 = 300.0;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -272,23 +271,6 @@ fn load_mood_ckpt(path: &Path, stamp: FileStamp, settled: bool) -> Option<MoodFi
         bad_lines: state.bad,
         bad_overflow: state.bad_overflow,
     })
-}
-
-/// Process-wide heap census reading for cached `seat-mood.jsonl*` folds.
-pub(crate) fn census() -> Vec<Reading> {
-    let Some(c) = MOOD_HISTORY_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "hooks.facts.mood_history",
-        "facts/mood.rs:MOOD_HISTORY_CACHE",
-        "seat-mood.jsonl* files",
-    )
-    .bound(MOOD_CACHE_CAP)
-    .read(c, |r, held| {
-        let bytes: u64 = held.iter().map(|(p, _, e, _)| p.as_os_str().len() as u64 + e.approx_bytes()).sum();
-        r.entries(held.len()).bytes(bytes).estimate()
-    })]
 }
 
 /// `mood._file`'s key: the seat lowercased when it is a seat token (`_SEAT`).
@@ -639,20 +621,12 @@ fn guard_of_refusal(text: &str) -> String {
     "unnamed".to_string()
 }
 
-fn mood_words(settings: &BTreeMap<String, Value>, key: &str) -> BTreeMap<String, i64> {
-    let mut got = BTreeMap::new();
-    let arr = settings.get(key).or_else(|| crate::facts::catalog_default(key)).and_then(Value::as_array);
-    for w in arr.into_iter().flatten().filter_map(Value::as_str) {
-        if let Some((k, v)) = w.split_once('=') {
-            if let Ok(n) = v.trim().parse::<i64>() { got.insert(k.trim().to_string(), n); }
-        }
-    }
-    got
-}
-
-fn measure_mood(settings: &BTreeMap<String, Value>, refusals: &[(f64, String)], now: f64) -> (&'static str, i64, String, &'static str) {
-    let pts_w = mood_words(settings, "mood.measured_points");
-    let (each, repeat, cap) = (*pts_w.get("refusal").unwrap_or(&6), *pts_w.get("repeat").unwrap_or(&10), *pts_w.get("cap").unwrap_or(&50));
+fn measure_mood(refusals: &[(f64, String)], now: f64) -> (&'static str, i64, String, &'static str) {
+    let (each, repeat, cap) = (
+        fleetd_infra::MOOD_MEASURED_REFUSAL_PTS,
+        fleetd_infra::MOOD_MEASURED_REPEAT_PTS,
+        fleetd_infra::MOOD_MEASURED_POINTS_CAP,
+    );
     let mut by: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for (at, g) in refusals { by.entry(g.as_str()).or_default().push(*at); }
     let (score, why) = if by.is_empty() { (0, None) } else {
@@ -669,8 +643,7 @@ fn measure_mood(settings: &BTreeMap<String, Value>, refusals: &[(f64, String)], 
         };
         (pts.min(cap), Some(w))
     };
-    let lp = mood_words(settings, "mood.measured_loop");
-    let (loop_at, gap) = (*lp.get("at").unwrap_or(&4), *lp.get("gap_s").unwrap_or(&120) as f64);
+    let (loop_at, gap) = (fleetd_infra::MOOD_MEASURED_LOOP_AT, fleetd_infra::MOOD_MEASURED_LOOP_GAP_S);
     let (mut run, mut guard, mut last): (i64, Option<&str>, Option<f64>) = (0, None, None);
     for (when, g) in refusals {
         if guard == Some(g.as_str()) && last.is_some_and(|l| when - l <= gap) { run += 1; } else { run = 1; guard = Some(g.as_str()); }
@@ -691,32 +664,8 @@ const MOODS_MAX_REFUSALS: usize = 512;
 
 static MOODS: OnceLock<Mutex<HashMap<(PathBuf, String), SeatMood>>> = OnceLock::new();
 
-fn mood_entry_bytes(key: &(PathBuf, String), rec: &SeatMood) -> usize {
-    key.0.as_os_str().len()
-        + key.1.capacity()
-        + rec.refusals.capacity() * std::mem::size_of::<(f64, String)>()
-        + rec.refusals.iter().map(|(_, g)| g.capacity()).sum::<usize>()
-        + rec.mood.as_ref().map_or(0, String::capacity)
-        + rec.seen.capacity() * std::mem::size_of::<String>()
-        + rec.seen.iter().map(String::capacity).sum::<usize>()
-}
-
-/// Non-blocking `Reading` for `hooks.mood.seats` (`MOODS`), for `HooksDuty::census()`.
-pub(crate) fn seats_census_reading() -> Reading {
-    let base = Reading::new("hooks.mood.seats", "facts/mood.rs:MOODS", "MOODS_MAX_SEATS")
-        .bound(MOODS_MAX_SEATS);
-    let Some(lock) = MOODS.get() else {
-        return base.entries(0).bytes(0);
-    };
-    base.read(lock, |r, map| {
-        let bytes: usize = map.capacity() * std::mem::size_of::<((PathBuf, String), SeatMood)>()
-            + map.iter().map(|(k, v)| mood_entry_bytes(k, v)).sum::<usize>();
-        r.entries(map.len()).bytes(bytes as u64)
-    })
-}
-
 pub(crate) fn note_measured_mood(
-    global_dir: &Path, settings: &BTreeMap<String, Value>, seat: &str, event: &str, refused: Option<&str>, call_id: &str, at: f64,
+    global_dir: &Path, seat: &str, event: &str, refused: Option<&str>, call_id: &str, at: f64,
 ) {
     let Some(key) = seat_key(seat) else { return };
     let map_key = (global_dir.to_path_buf(), seat.to_string());
@@ -745,7 +694,7 @@ pub(crate) fn note_measured_mood(
         let window = MEASURED_WINDOW_S;
         while rec.refusals.front().is_some_and(|(t, _)| *t < at - window) { rec.refusals.pop_front(); }
         let refusals: Vec<(f64, String)> = rec.refusals.iter().cloned().collect();
-        let (state, score, reason, cause) = measure_mood(settings, &refusals, at);
+        let (state, score, reason, cause) = measure_mood(&refusals, at);
         if event == "Stop" || rec.mood.as_deref() != Some(state) {
             let doc = PyJson::obj([
                 ("state", PyJson::str(state)), ("score", PyJson::int(score)), ("reason", PyJson::Str(reason)),
@@ -932,11 +881,9 @@ mod tests {
     #[test]
     fn moods_cache_enforces_seat_and_refusal_caps() {
         let dir = tmp("mood-caps");
-        let settings = BTreeMap::new();
         for i in 0..(MOODS_MAX_SEATS + 40) {
             note_measured_mood(
                 &dir,
-                &settings,
                 &format!("seat-cap-{i}"),
                 "PreToolUse",
                 Some("[fleet test-guard] refused"),
@@ -950,7 +897,6 @@ mod tests {
         for j in 0..(MOODS_MAX_REFUSALS + 50) {
             note_measured_mood(
                 &dir,
-                &settings,
                 "seat-refusal-flood",
                 "PreToolUse",
                 Some("[fleet flood-guard] refused"),

@@ -283,6 +283,12 @@ impl<'r> Index<'r> {
         (hits.len() == 1).then(|| hits[0])
     }
 
+    /// A visible reply (even a STOP) must not bring a held job with it as a quote. Check the actual parent,
+    /// which can be outside the page, without changing the reply's own visibility or receipt.
+    pub(crate) fn for_read(&self, row: &Row, moving: Option<&crate::look::ForAfterMove<'_>>) -> Option<&Self> {
+        (!moving.is_some_and(|kept| self.parent_of(row).is_some_and(|parent| kept.keeps(parent)))).then_some(self)
+    }
+
     /// Who a reply answers and the start of what they said; `None` for a row that answers none.
     pub fn quote_of(&self, m: &Row) -> Option<(String, String)> {
         if !is_reply(m) {
@@ -624,10 +630,13 @@ pub fn whole_command(rid: &str) -> String {
     format!("fleet chat read --id {rid} --full")
 }
 
+/// A chat row's character cut in a read.
+pub const READ_ROW_CHARS: usize = 1200;
+
 /// budget.py cut_tail.
 pub fn cut_tail(rid: &str, dropped: usize, unit: &str, full: bool, limit: Option<&str>) -> String {
     let more = if full { String::new() } else { format!("; {} prints it whole", whole_command(rid)) };
-    let setting = if full { limit.unwrap_or("None") } else { "chat.read_row_chars" };
+    let setting = if full { limit.unwrap_or("None") } else { "1200 chars" };
     format!("\n\u{2026} [+{dropped} {unit} cut at setting {setting}{more}]")
 }
 
@@ -644,7 +653,7 @@ pub fn cut_line(
     idx: Option<&Index>,
     line: String,
     full: bool,
-    s: &Settings,
+    _s: &Settings,
     v: &Verifier,
 ) -> Line {
     let (i, m) = run[0];
@@ -657,7 +666,7 @@ pub fn cut_line(
     let (mut body, mut dropped, mut unit) = if big {
         clip(&text, None, Some(READ_FULL_ROW_BYTES))
     } else {
-        clip(&text, Some(s.usize("chat.read_row_chars")), None)
+        clip(&text, Some(READ_ROW_CHARS), None)
     };
     if dropped == 0 {
         return Line { text: line, partial: false };

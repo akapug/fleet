@@ -20,7 +20,7 @@
 //!
 //! NO WAKE STORM: because any edit is a new revision, the revision alone would let a busy row type a line on every edit,
 //! and a held or refused door would be asked again each look (each ask a fresh pane notice). So a seat gets at most ONE
-//! line attempt in any `seats.idle_assigned.repeat_s` (600 s), whatever its rows, revisions or the door's answer; the
+//! line attempt in any `REPEAT_DEFAULT` (600 s), whatever its rows, revisions or the door's answer; the
 //! oldest unspent assignment goes first, the next waits its window. The latch is `<global>/.state/idle-assigned.json`,
 //! {"spent": {seat: {id: revision}}, "at": {seat: epoch of the last attempt}}.
 //!
@@ -52,13 +52,11 @@ pub const LATCH: [&str; 2] = [".state", "idle-assigned.json"];
 /// The label the door marks the line with, and the pass the sweep acts as.
 pub const SENDER: &str = "seat-events";
 
-/// The setting that bounds the lines one seat gets: at most one in any window of this many seconds, whatever its rows,
-/// revisions or door answers (the wake-storm guard).
-pub const REPEAT_S: &str = "seats.idle_assigned.repeat_s";
 /// The setting that makes the owner's own answer on a row (its last act at or after anyone else's) hold the row.
 pub const OWNER_ANSWER_HOLDS: &str = "seats.idle_assigned.owner_answer_holds";
-/// The shipped defaults (shipped_fleet.json carries each with its bounds; a missing or unreadable value reads these).
+/// Inlined timings for the idle-assigned sweep.
 pub const AFTER_DEFAULT: f64 = 120.0;
+/// Wake-storm bound in seconds: at most one line attempt per seat in any window of this many seconds.
 pub const REPEAT_DEFAULT: f64 = 600.0;
 /// Seconds between idle-assigned sweeps (prior default of seats.idle_assigned.look_s).
 pub const LOOK_DEFAULT: f64 = 60.0;
@@ -71,7 +69,7 @@ pub const STANDDOWN_LIFT_S: f64 = 72.0 * 3600.0;
 
 /// The ledger registration this body is (`ledger/duty5.jsonl`).
 pub const TICK: &str = "timer:kernel:tick:idle-assigned";
-const DOC: &str = "each Listening seat with an unstarted open assignment past seats.idle_assigned.after_s, one typed line per seats.idle_assigned.repeat_s";
+const DOC: &str = "each Listening seat with an unstarted open assignment past its idle window, one typed line per repeat window";
 
 /// The word duty 2's classifier answers for a seat between turns whose listener is armed (one const, never a literal here).
 use fleetd_seats::state::LISTENING;
@@ -435,10 +433,9 @@ struct Tick {
 /// The pass's timing and cadence from the settings file, each a setting with its shipped default.
 fn timing(root: &Path) -> (Timing, f64) {
     let v = values(root);
-    let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
     let owner_answer_holds = v.get(OWNER_ANSWER_HOLDS).and_then(Value::as_bool).unwrap_or(OWNER_ANSWER_HOLDS_DEFAULT);
     let lift_max_s = STANDDOWN_LIFT_S;
-    let timing = Timing { after_s: AFTER_DEFAULT, repeat_s: num(REPEAT_S, REPEAT_DEFAULT).max(0.0), per_sweep: PER_SWEEP_DEFAULT, lift_max_s, owner_answer_holds };
+    let timing = Timing { after_s: AFTER_DEFAULT, repeat_s: REPEAT_DEFAULT, per_sweep: PER_SWEEP_DEFAULT, lift_max_s, owner_answer_holds };
     (timing, LOOK_DEFAULT)
 }
 

@@ -1,6 +1,7 @@
 //! Whether every suite of the project has answered on one commit, and none red: what may go out is asked here. The log is the
 //! one that `fleet q main` reads, which says what is red on main now and not what nobody has answered on a commit.
 
+use crate::behind::{UNTOUCHED, UNTOUCHED_YOUNG};
 use crate::enter::parts;
 use crate::fold::YOUNG_MS;
 use crate::joined::Builds;
@@ -12,6 +13,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::OnceLock;
+
+mod one;
+pub(crate) use one::newest_green;
+pub use one::{one, One, State};
 
 /// The tests a commit was listed with, and those of them that keep it in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -164,9 +169,6 @@ impl Tally {
         self.red.get(&(by, check)).copied().unwrap_or_else(|| History { latest: clean().then_some(true), ..History::default() })
     }
 
-    fn bytes(&self) -> usize {
-        self.clean.capacity() * std::mem::size_of::<((u32, u32), u64)>() + self.red.capacity() * std::mem::size_of::<((u32, u32), History)>()
-    }
 }
 
 /// Bounded LRU cache of incrementally folded landing-log answer state shared across `on` and `on_with_checks`.
@@ -202,7 +204,9 @@ struct AnsweredState {
     listed_deltas: Vec<ListedDelta>,
     listed_last: HashMap<u32, usize>,
     here: Tally,
-    same: Tally,
+    /// By what the test read, for each stretch of main. There is one, 0, but in a reading for one commit ([`one`]).
+    same: HashMap<u32, Tally>,
+    close: Option<one::Close>,
     not_answered: HashSet<(u32, u32)>,
     secrets_by_place: HashMap<(u32, u32), History>,
 }
@@ -232,6 +236,10 @@ impl AnsweredState {
         let Some(inp) = input.filter(|s| !s.is_empty()) else {
             return NO_INPUT;
         };
+        // No digest: the runner's word that it did not look. For one commit nothing is known by it.
+        if self.close.is_some() && [UNTOUCHED, UNTOUCHED_YOUNG].contains(&inp.as_str()) {
+            return NO_INPUT;
+        }
         if let Some(&idx) = self.input_idx.get(inp) {
             return idx;
         }
@@ -243,9 +251,36 @@ impl AnsweredState {
 
     fn record_answer(&mut self, commit: u32, check: u32, input: u32, passed: bool, at_ms: u64) {
         self.here.record(commit, check, passed, at_ms);
-        if input != NO_INPUT {
-            self.same.record(input, check, passed, at_ms);
+        if input == NO_INPUT {
+            return;
         }
+        match (self.stretch(commit), &mut self.close) {
+            (None, Some(close)) => close.wait(commit, (input, check, passed, at_ms)),
+            (stretch, _) => self.same.entry(stretch.unwrap_or(0)).or_default().record(input, check, passed, at_ms),
+        }
+    }
+
+    /// Which stretch of main a commit is in. None: it is in none yet.
+    fn stretch(&self, commit: u32) -> Option<u32> {
+        self.close.as_ref().map_or(Some(0), |c| c.stretch(commit))
+    }
+
+    /// What was answered where the test read the same, in that stretch.
+    fn on_same(&self, stretch: Option<u32>, input: u32, check: u32) -> History {
+        let there = stretch.filter(|_| input != NO_INPUT).and_then(|s| self.same.get(&s));
+        there.map(|t| t.get(input, check)).unwrap_or_default()
+    }
+
+    /// The tests as they stood after this listing, each with what it reads.
+    fn reads_at(&self, listing: usize) -> HashMap<u32, u32> {
+        let mut now = HashMap::new();
+        for delta in &self.listed_deltas[..=listing] {
+            now.extend(delta.reads.iter().copied());
+            for gone in &delta.gone {
+                now.remove(gone);
+            }
+        }
+        now
     }
 
     fn take(&mut self, row: &Entry) {
@@ -258,6 +293,12 @@ impl AnsweredState {
                 self.landed.insert(c);
                 if !parts::built(&l.touched.parts) {
                     self.landed_not_built.insert(c);
+                }
+                if let Some(close) = &mut self.close {
+                    let (stretch, early) = close.landed(c, l);
+                    for (input, check, passed, at_ms) in early {
+                        self.same.entry(stretch).or_default().record(input, check, passed, at_ms);
+                    }
                 }
             }
             Event::Listed { place, reads, gone, .. } => {
@@ -324,41 +365,12 @@ impl AnsweredState {
             _ => {}
         }
     }
-
-    fn approx_bytes(&self) -> u64 {
-        let delta_entries: usize = self.listed_deltas.iter().map(|d| d.reads.capacity() * 8 + d.gone.capacity() * 4).sum();
-        let str_bytes: usize = self.inputs.iter().map(|i| i.len()).sum();
-        (std::mem::size_of::<Self>()
-            + self.oids.capacity() * (std::mem::size_of::<Oid>() + 40)
-            + self.oid_idx.capacity() * (std::mem::size_of::<(Oid, u32)>() + 40)
-            + self.tests.capacity() * (std::mem::size_of::<TestId>() + 64)
-            + self.test_idx.capacity() * (std::mem::size_of::<(TestId, u32)>() + 64)
-            + self.inputs.capacity() * std::mem::size_of::<Digest>()
-            + str_bytes
-            + self.builds.line.capacity() * std::mem::size_of::<crate::log::LandedRef>()
-            + self.landed.capacity() * std::mem::size_of::<u32>()
-            + self.landed_not_built.capacity() * std::mem::size_of::<u32>()
-            + self.listed_deltas.capacity() * std::mem::size_of::<ListedDelta>()
-            + delta_entries
-            + self.listed_last.capacity() * std::mem::size_of::<(u32, usize)>()
-            + self.here.bytes()
-            + self.same.bytes()
-            + self.not_answered.capacity() * std::mem::size_of::<(u32, u32)>()
-            + self.secrets_by_place.capacity() * std::mem::size_of::<((u32, u32), History)>()) as u64
-            + self.catalog.approx_bytes()
-    }
 }
 
 fn answered_cache() -> &'static IncrementalCache<AnsweredState> {
     static CACHE: OnceLock<IncrementalCache<AnsweredState>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        IncrementalCache::new(
-            ANSWERED_CACHE_CAP,
-            "land.answered.cache",
-            "answered.rs:ANSWERED_CACHE",
-            "answered.rs:ANSWERED_CACHE_CAP",
-            AnsweredState::approx_bytes,
-        )
+        IncrementalCache::new(ANSWERED_CACHE_CAP)
     })
 }
 
@@ -373,9 +385,11 @@ fn scan_answered_delta(path: &Path, file: &mut File, read_to: &mut u64, state: &
         if line.last() != Some(&b'\n') {
             break;
         }
-        let decoded = log::whole(&line, &state.catalog, &mut |kind| log::pass(&mut state.passed, kind))
-            .map_err(|e| fault(format!("the line at byte {}: {e}", *read_to)))?
-            .1;
+        let (seq, decoded) = log::whole(&line, &state.catalog, &mut |kind| log::pass(&mut state.passed, kind))
+            .map_err(|e| fault(format!("the line at byte {}: {e}", *read_to)))?;
+        if let Some(close) = &mut state.close {
+            close.follows(seq, decoded.as_ref().map(|e| e.at_ms)).map_err(fault)?;
+        }
         if let Some(entry) = decoded {
             if let Event::Listed { reads, gone, .. } = &entry.event {
                 state.catalog.observe_listed(reads, gone);
@@ -441,7 +455,7 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
                 let base_same = state
                     .test_idx
                     .get(t)
-                    .and_then(|&ti| state.input_idx.get(inp).map(|&ii| state.same.get(ii, ti)))
+                    .and_then(|&ti| state.input_idx.get(inp).map(|&ii| state.on_same(Some(0), ii, ti)))
                     .unwrap_or_default();
                 own_same.entry((t.clone(), inp.clone())).or_insert(base_same).record_after(passed, w.at_ms);
             }
@@ -508,24 +522,15 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
                 parent: state.oids[delta.parent as usize].clone(),
             };
             let mut stand = Stand { tests: cur.len(), ..Stand::default() };
+            let stretch = state.stretch(cid);
             for (&ti, &ii) in &cur {
                 let test = &state.tests[ti as usize];
                 let there = own_here
                     .get(&(c, test.clone()))
                     .copied()
                     .unwrap_or_else(|| state.here.get(cid, ti));
-                let on_same = if ii != NO_INPUT {
-                    if !own_same.is_empty() {
-                        own_same
-                            .get(&(test.clone(), state.inputs[ii as usize].clone()))
-                            .copied()
-                            .unwrap_or_else(|| state.same.get(ii, ti))
-                    } else {
-                        state.same.get(ii, ti)
-                    }
-                } else {
-                    History::default()
-                };
+                let from_own = if ii != NO_INPUT && !own_same.is_empty() { own_same.get(&(test.clone(), state.inputs[ii as usize].clone())).copied() } else { None };
+                let on_same = from_own.unwrap_or_else(|| state.on_same(stretch, ii, ti));
                 match (there.verdict(), on_same.verdict()) {
                     (Verdict::Red, _) | (_, Verdict::Red) => {
                         stand.red_at_ms = stand.red_at_ms.max(there.red_at_ms).max(on_same.red_at_ms);
@@ -560,7 +565,7 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
                         .copied()
                         .or_else(|| {
                             ti.zip(state.input_idx.get(&inp).copied())
-                                .map(|(t, ii)| state.same.get(ii, t))
+                                .map(|(t, ii)| state.on_same(Some(0), ii, t))
                         })
                         .unwrap_or_default()
                 })
@@ -669,6 +674,7 @@ pub struct Now {
     /// The newest commit that landed: the head the log is at.
     head: Option<Oid>,
     /// Every commit that landed, so an answer of an older head is not taken for the head's.
+    #[serde(serialize_with = "crate::log::ser_set")]
     landed: HashSet<Oid>,
     /// The newest commit whose tests were listed, and the reads it left standing.
     listed: Option<Oid>,
@@ -691,16 +697,6 @@ impl Now {
         for row in rows {
             self.take(row);
         }
-    }
-
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>()
-            + self.landed.capacity() * std::mem::size_of::<Oid>()
-            + self.reads.capacity() * std::mem::size_of::<(TestId, Option<Digest>)>()
-            + self.same.capacity() * std::mem::size_of::<((TestId, Digest), History)>()
-            + self.here.capacity() * std::mem::size_of::<(TestId, History)>()
-            + self.early.capacity() * std::mem::size_of::<(Oid, Vec<(TestId, bool)>)>()
-            + self.early_order.capacity() * std::mem::size_of::<Oid>()) as u64
     }
 
     /// The newest commit that landed, undo landings too: the head of main the log is at.
@@ -1120,7 +1116,12 @@ mod tests {
         let rows: Vec<(u64, Value)> = events.into_iter().enumerate().map(|(n, e)| (n as u64 + 1, e)).collect();
         let (dir, log) = write_log("small", &rows, None);
         let said = on(&log, &[sha(1), sha(2)], 100_000).unwrap();
-        let held = answered_cache().read(&log, |f, r, s| scan_answered_delta(&log, f, r, s), AnsweredState::approx_bytes).unwrap();
+        let held = answered_cache()
+            .read(&log, |f, r, s| scan_answered_delta(&log, f, r, s), |s| {
+                [&s.here, &s.same[&0]].map(|p| p.clean.capacity() * size_of::<((u32, u32), u64)>() + p.red.capacity() * size_of::<((u32, u32), History)>())
+                    .iter().sum::<usize>()
+            })
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((said[&sha(1)].red.clone(), said[&sha(2)].red.len(), said[&sha(2)].open.len()), (vec!["p s t007".to_owned()], 0, 0));
         assert!(held < 1_500_000, "41,000 passes are held in {held} bytes");

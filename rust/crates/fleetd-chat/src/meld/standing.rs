@@ -183,20 +183,21 @@ fn json_str_list(v: Option<&Value>) -> Vec<String> {
 }
 
 /// `meldstanding.fold(rows, carries)` — `head` is `tkey(rows[0])`, passed in
-/// because the caller already parsed the rows (kept explicit, not recomputed).
-pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>) -> Standing {
+/// because the caller already parsed the rows (kept explicit, not recomputed). `now` maps a former name to the one its
+/// seat has (`roster::renamed`): a pair stays a pair after one of it is renamed.
+pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>, now: &BTreeMap<String, String>) -> Standing {
+    let called = |name: &str| now.get(&cf(name)).cloned().unwrap_or_else(|| name.to_string());
     let mut out = Standing::default();
     if let (Some(point), Some(head)) = (resume(rows, carries, head.unwrap_or("")), head) {
         let _ = head;
         if let Value::Object(map) = &point {
             out.base = map.get("base").and_then(jint).unwrap_or(0);
-            out.pair = json_str_list(map.get("pair"));
-            out.members = json_str_list(map.get("members"));
-            out.guests = json_str_list(map.get("guests"));
+            let list = |k: &str| json_str_list(map.get(k)).iter().map(|n| called(n)).collect::<Vec<_>>();
+            (out.pair, out.members, out.guests) = (list("pair"), list("members"), list("guests"));
             if let Some(Value::Object(adm)) = map.get("admitted") {
                 for (k, v) in adm {
                     if let Some(i) = jint(v) {
-                        out.admitted.insert(k.clone(), i);
+                        out.admitted.insert(cf(&called(k)), i);
                     }
                 }
             }
@@ -230,8 +231,9 @@ pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>)
         if m.react || m.text.is_empty() || m.from.is_empty() {
             continue;
         }
+        let from = called(&m.from);
         let Some((kind, body)) = control(&m.text) else {
-            if is_message(&m.text) && inside(&m.from, &members, &guests) {
+            if is_message(&m.text) && inside(&from, &members, &guests) {
                 out.accepted.push(i);
             }
             continue;
@@ -239,12 +241,12 @@ pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>)
         // THE HEAD ONLY: fields after the first " | " are prose.
         let head_text = body.split(" | ").next().unwrap_or("");
         let f = fields(head_text);
-        let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+        let get = |k: &str| f.get(k).map(|n| called(n)).unwrap_or_default();
         match kind.as_str() {
             "OPEN" => {
-                let pair: Vec<String> = get("pair").split(',').filter(|p| !p.is_empty()).map(|s| s.to_string()).collect();
+                let pair: Vec<String> = get("pair").split(',').filter(|p| !p.is_empty()).map(called).collect();
                 let pair_low: std::collections::BTreeSet<String> = pair.iter().map(|p| cf(p)).collect();
-                if pair.len() != 2 || !pair_low.contains(&cf(&m.from)) {
+                if pair.len() != 2 || !pair_low.contains(&cf(&from)) {
                     continue;
                 }
                 // A LATER OPEN counts only for the same pair and only once
@@ -274,7 +276,7 @@ pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>)
                 out.accepted.push(i);
             }
             _ => {
-                if !inside(&m.from, &members, &guests) {
+                if !inside(&from, &members, &guests) {
                     continue;
                 }
                 match kind.as_str() {
@@ -283,7 +285,7 @@ pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>)
                         let member_low: std::collections::BTreeSet<String> =
                             members.iter().map(|x| cf(x)).collect();
                         if seat.is_empty()
-                            || !member_low.contains(&cf(&m.from))
+                            || !member_low.contains(&cf(&from))
                             || inside(&seat, &members, &guests)
                         {
                             continue;
@@ -296,17 +298,17 @@ pub fn fold(rows: &[StandingRow], carries: Option<&[Value]>, head: Option<&str>)
                         out.admitted.insert(cf(&seat), i);
                     }
                     "LEFT" => {
-                        if cf(&get("seat")) != cf(&m.from) {
+                        if cf(&get("seat")) != cf(&from) {
                             continue;
                         }
                         out.accepted.push(i);
-                        drop(&m.from.clone(), &mut members, &mut guests, &mut out.admitted);
+                        drop(&from, &mut members, &mut guests, &mut out.admitted);
                         continue;
                     }
                     "ROUND" => {
                         let pair_low: std::collections::BTreeSet<String> =
                             out.pair.iter().map(|p| cf(p)).collect();
-                        if !pair_low.contains(&cf(&m.from)) || cf(&get("by")) != cf(&m.from) {
+                        if !pair_low.contains(&cf(&from)) || cf(&get("by")) != cf(&from) {
                             continue;
                         }
                     }

@@ -20,7 +20,6 @@ pub mod check;
 pub mod condense;
 pub(crate) mod delegated;
 pub mod fallback;
-mod incident;
 pub mod lineage;
 pub(crate) mod owners;
 pub(crate) mod practices;
@@ -36,14 +35,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
-use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
 pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, standing_head, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
 pub use fallback::refresh_head_for_seat;
 pub(crate) use attach::{agy_checkpoint_carry, agy_helper_carry, delegated_within, seat_pages, devin_compact_carry, mark_devin_compact};
-pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
-pub use incident::{settle_incident, INCIDENT};
+pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use owners::{answered_in, capture, distinct, OwnerReader, OwnerWord};
 pub use replies::{answers, step, Reply, Step, TurnWatch};
 pub use score::{settle_score, FOLD_WAIT, SCORE};
@@ -55,7 +52,6 @@ pub const SUMMARY_INSTRUCTIONS_SETTING: &str = fleetd_infra::scoped_words::SUMMA
 const OPTIN_FILE: &str = "optin-seats.json";
 const INLINE_MAX_BYTES_SETTING: &str = "compaction.powercompact_inline_max_bytes";
 const TAIL_BUDGET_SETTING: &str = "compaction.powercompact_tail_tokens";
-const STALE_SCAN_SETTING: &str = "compaction.powercompact_stale_scan_bytes";
 pub const STALE_MANIFEST_SETTING: &str = "compaction.powercompact_stale_manifest_s";
 /// Dedicated byte budget for the `DELEGATED RESULTS` projection in compaction carry (0 = off).
 pub const DELEGATED_RESULTS_BYTES_SETTING: &str = "compaction.delegated_results_bytes";
@@ -158,12 +154,9 @@ impl<'a> Knobs<'a> {
             .map_or(DEFAULT_INLINE_MAX_BYTES, |v| v as usize)
     }
 
-    /// `compaction.powercompact_reply_marks`: how many of the newest owner words carry their reply mark.
+    /// How many of the newest owner words carry their reply mark.
     fn reply_marks(&self) -> usize {
-        self.setting_int(replies::MARKS_SETTING)
-            .filter(|v| *v >= 0)
-            .or_else(|| crate::facts::catalog_default(replies::MARKS_SETTING).and_then(Value::as_i64))
-            .map_or(64, |v| v as usize)
+        replies::REPLY_MARKS_DEFAULT
     }
 
     /// The carry bound: the entry (a bare number or the object's `max_carry_bytes`), else the seat family's word in
@@ -220,11 +213,6 @@ impl<'a> Knobs<'a> {
     /// The working tail's tokens the seat's profile sets, None when no profile names them.
     fn tail_profile(&self, seat: Option<&str>) -> Option<i64> {
         fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, TAIL_BUDGET_SETTING)
-    }
-
-    /// `_scan_bytes`: a read bound from its setting (a positive int), else its named default.
-    fn scan_bytes(&self, key: &str, default: u64) -> u64 {
-        self.setting_int(key).filter(|v| *v > 0).map_or(default, |v| v as u64)
     }
 
     /// The seconds after its capture past which a manifest with bytes appended since is out of date: the setting when it
@@ -387,27 +375,6 @@ pub(super) fn is_cached_regular(path: &Path) -> bool {
         return false;
     };
     text_file_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp).is_some()
-}
-
-/// Non-blocking heap census readings for powercompact's bounded stat-keyed caches.
-pub(crate) fn census() -> Vec<Reading> {
-    let text_base = Reading::new(
-        "hooks.powercompact.text_meta",
-        "powercompact/mod.rs:TEXT_FILE_CACHE",
-        "TEXT_FILE_CACHE_CAP (256) stat-keyed text file digests and newest owner-word times",
-    )
-    .bound(TEXT_FILE_CACHE_CAP);
-    let text = match TEXT_FILE_CACHE.get() {
-        Some(m) => text_base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
-        None => text_base.entries(0).bytes(0),
-    };
-    let mut out = vec![text];
-    out.extend(attach::census());
-    out.extend(owners::census());
-    out.extend(fallback::census());
-    out.extend(delegated::census());
-    out.push(skills::census());
-    out
 }
 
 /// `_write_changed` + `pk.atomic_write`: write unless the file already holds `text`, its folder made first. Lost, never

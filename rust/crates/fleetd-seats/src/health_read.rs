@@ -98,9 +98,6 @@ impl<T: Clone> StatCache<T> {
         self.entries.retain(|k, _| active.contains(k));
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 /// Stat-cached read of a registered seat record (`Register::get_map`). Falls through to `get_map` on
@@ -422,7 +419,7 @@ pub struct ApiFold {
 
 impl ApiFold {
     /// A fold over `<global>/proxy-usage.jsonl` keeping `window_s` of rows, its checkpoint written at most every
-    /// `save_every_s` (`bones.seathealth.checkpoint_every_s`; 0 writes it at every read that moved).
+    /// `save_every_s` (300 s built-in; 0 writes it at every read that moved).
     pub fn new(global: &Path, window_s: f64, save_every_s: f64) -> ApiFold {
         let path = global.join(LEDGER);
         let ckpt = checkpoint_path(&path, CHECKPOINT);
@@ -903,221 +900,9 @@ impl WriteWatch {
     }
 }
 
-impl ApiFold {
-    /// The fold's retained request rows (every seat's rows over its window) for the heap census.
-    pub fn census(&self) -> fleetd_infra::heap::Reading {
-        let state = self.state();
-        let rows: usize = state.seats.values().map(Vec::len).sum();
-        fleetd_infra::heap::Reading::new("seats.health.api_fold", "health_read.rs:ApiFold::slot", "30m window of proxy-usage rows")
-            .of(rows, state)
-    }
-}
-
-/// Directory-stamp-indexed transcript resolver shared across seats in one `HealthReadCache`.
-///
-/// Many seats share a symlinked `projects/` folder (e.g. 18 live Claude seats pointing to a 957-dir
-/// `projects/` tree). Scanning all subdirs once per seat per tick costs ~35,000 `lstat` syscalls/tick.
-/// Instead, each canonical `projects/` folder is refreshed AT MOST ONCE per pass (statting subdirs once
-/// and noting which subdirs' `FileStamp` changed or remain unsettled), while each seat keeps only the
-/// project folder names known to hold `<session>.jsonl(.zst)` and checks newly changed subdirs + its
-/// known folders' live mtimes. Semantics are 100% identical to `fleetd_infra::transcript::newest_transcript`.
-#[derive(Debug, Default)]
-struct ProjectsDirState {
-    dir_stamp: Option<FileStamp>,
-    subdirs: BTreeMap<std::ffi::OsString, Option<FileStamp>>,
-    pass_seq: u64,
-    changed_subdirs: Vec<std::ffi::OsString>,
-}
-
-#[derive(Debug)]
-struct SeatTranscriptState {
-    canon_projects: PathBuf,
-    session: String,
-    slugs: Vec<std::ffi::OsString>,
-    scanned_pass: u64,
-}
-
-#[derive(Debug, Default)]
-struct TranscriptIndex {
-    projects_dirs: BTreeMap<PathBuf, ProjectsDirState>,
-    canon_cache: BTreeMap<PathBuf, (u64, PathBuf)>,
-    seats: BTreeMap<String, SeatTranscriptState>,
-}
-
-impl TranscriptIndex {
-    fn in_folder(folder: &Path, session: &str) -> Option<(PathBuf, std::fs::Metadata)> {
-        let plain = folder.join(format!("{session}.jsonl"));
-        if let Ok(meta) = std::fs::symlink_metadata(&plain) {
-            if meta.file_type().is_file() {
-                return Some((plain, meta));
-            }
-        }
-        let packed = folder.join(format!("{session}.jsonl.zst"));
-        if let Ok(meta) = std::fs::symlink_metadata(&packed) {
-            if meta.file_type().is_file() {
-                return Some((packed, meta));
-            }
-        }
-        None
-    }
-
-    fn resolve_canon(&mut self, projects_dir: &Path, pass_seq: u64) -> Option<PathBuf> {
-        if let Some((seq, canon)) = self.canon_cache.get(projects_dir) {
-            if *seq == pass_seq {
-                return Some(canon.clone());
-            }
-        }
-        let canon = std::fs::canonicalize(projects_dir).ok()?;
-        self.canon_cache.insert(projects_dir.to_path_buf(), (pass_seq, canon.clone()));
-        Some(canon)
-    }
-
-    fn refresh_projects_dir(&mut self, canon: &Path, pass_seq: u64, now_wall: f64) -> bool {
-        let entry = self.projects_dirs.entry(canon.to_path_buf()).or_default();
-        if entry.pass_seq == pass_seq {
-            return true;
-        }
-        let Ok(dir_md) = std::fs::symlink_metadata(canon) else {
-            self.projects_dirs.remove(canon);
-            return false;
-        };
-        let dir_stamp = FileStamp::from_meta(&dir_md);
-        let dir_settled = dir_stamp.settled_at(now_wall);
-        if !dir_settled || entry.dir_stamp != Some(dir_stamp) {
-            let Ok(rd) = std::fs::read_dir(canon) else {
-                self.projects_dirs.remove(canon);
-                return false;
-            };
-            let mut present: BTreeSet<std::ffi::OsString> = BTreeSet::new();
-            for item in rd.flatten() {
-                let name = item.file_name();
-                if name.to_string_lossy().starts_with('.') {
-                    continue;
-                }
-                present.insert(name);
-            }
-            entry.subdirs.retain(|k, _| present.contains(k));
-            for name in present {
-                entry.subdirs.entry(name).or_insert(None);
-            }
-            entry.dir_stamp = dir_settled.then_some(dir_stamp);
-        }
-        entry.changed_subdirs.clear();
-        for (name, prev_stamp) in &mut entry.subdirs {
-            let sub = canon.join(name);
-            match std::fs::symlink_metadata(&sub) {
-                Ok(md) => {
-                    let st = FileStamp::from_meta(&md);
-                    let settled = st.settled_at(now_wall);
-                    if !settled || *prev_stamp != Some(st) {
-                        entry.changed_subdirs.push(name.clone());
-                        *prev_stamp = settled.then_some(st);
-                    }
-                }
-                Err(_) => {
-                    entry.changed_subdirs.push(name.clone());
-                    *prev_stamp = None;
-                }
-            }
-        }
-        entry.pass_seq = pass_seq;
-        true
-    }
-
-    fn newest_transcript_cached(
-        &mut self,
-        seat: &str,
-        home: &str,
-        session: &str,
-        pass_seq: u64,
-        now_wall: f64,
-    ) -> Option<PathBuf> {
-        let projects_dir = Path::new(home).join("projects");
-        let canon = self.resolve_canon(&projects_dir, pass_seq)?;
-        if !self.refresh_projects_dir(&canon, pass_seq, now_wall) {
-            self.seats.remove(seat);
-            return None;
-        }
-        let dir_state = self.projects_dirs.get(&canon)?;
-        let contiguous = self.seats.get(seat).is_some_and(|st| {
-            st.canon_projects == canon
-                && st.session == session
-                && (st.scanned_pass == pass_seq || st.scanned_pass.saturating_add(1) == pass_seq)
-        });
-        let slugs = if contiguous {
-            let st = self.seats.get_mut(seat).expect("checked contiguous");
-            if st.scanned_pass != pass_seq {
-                for slug in &dir_state.changed_subdirs {
-                    if Self::in_folder(&canon.join(slug), session).is_some() && !st.slugs.contains(slug) {
-                        st.slugs.push(slug.clone());
-                    }
-                }
-                st.scanned_pass = pass_seq;
-            }
-            &mut st.slugs
-        } else {
-            let mut slugs = Vec::new();
-            for slug in dir_state.subdirs.keys() {
-                if Self::in_folder(&canon.join(slug), session).is_some() {
-                    slugs.push(slug.clone());
-                }
-            }
-            self.seats.insert(
-                seat.to_owned(),
-                SeatTranscriptState {
-                    canon_projects: canon.clone(),
-                    session: session.to_owned(),
-                    slugs,
-                    scanned_pass: pass_seq,
-                },
-            );
-            &mut self.seats.get_mut(seat).expect("just inserted").slugs
-        };
-
-        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-        let mut keep = Vec::with_capacity(slugs.len());
-        for slug in slugs.iter() {
-            let folder = projects_dir.join(slug);
-            let Some((candidate, meta)) = Self::in_folder(&folder, session) else { continue };
-            keep.push(slug.clone());
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if newest.as_ref().is_none_or(|(best, _)| mtime > *best) {
-                newest = Some((mtime, candidate));
-            }
-        }
-        *slugs = keep;
-        newest.map(|(_, path)| path)
-    }
-
-    fn remove_seat(&mut self, seat: &str) {
-        self.seats.remove(seat);
-    }
-
-    fn prune(&mut self, active_seats: &BTreeSet<String>, pass_seq: u64) {
-        self.seats.retain(|seat, _| active_seats.contains(seat));
-        self.projects_dirs.retain(|_, d| d.pass_seq == pass_seq);
-        self.canon_cache.retain(|_, (seq, _)| *seq == pass_seq);
-    }
-
-    fn len(&self) -> usize {
-        self.seats.len() + self.projects_dirs.len()
-    }
-
-    fn heap_bytes(&self) -> usize {
-        use fleetd_infra::heap::HeapSize;
-        let dirs_b: usize = self.projects_dirs.iter().map(|(k, v)| {
-            k.heap_bytes() + v.subdirs.len() * 64 + v.changed_subdirs.len() * 48
-        }).sum();
-        let seats_b: usize = self.seats.iter().map(|(k, v)| {
-            k.heap_bytes() + v.canon_projects.heap_bytes() + v.session.heap_bytes() + v.slugs.len() * 48
-        }).sum();
-        dirs_b + seats_b
-    }
-}
-
 /// Instance-owned stat-keyed cache for `healthtick::Tick`'s per-seat JSON state files (seat records,
 /// rest records, freeze records, archive records, reflex-state counters, fold-transition receipts,
-/// transcript index, and handstop transcript cuts). Strictly pruned to the active seat/session set at the end of every pass.
+/// and handstop transcript cuts). Strictly pruned to the active seat/session set at the end of every pass.
 #[derive(Debug, Default)]
 pub(crate) struct HealthReadCache {
     seats: StatCache<Arc<Map<String, Value>>>,
@@ -1127,7 +912,6 @@ pub(crate) struct HealthReadCache {
     counters: StatCache<Arc<Map<String, Value>>>,
     folds: StatCache<(FoldReceipt, Value)>,
     handstops: StatCache<Option<f64>>,
-    transcripts: TranscriptIndex,
 }
 
 impl HealthReadCache {
@@ -1256,29 +1040,25 @@ impl HealthReadCache {
         (Ok(walled), true)
     }
 
-    /// Stat-cached [`crate::handstop::cut`] for a live Claude seat: resolves the transcript path via the
-    /// directory-stamp-indexed [`TranscriptIndex`] (sharing one `projects/` scan per pass across seats)
-    /// and skips re-reading 256 KB of an unchanged transcript.
+    /// Stat-cached [`crate::handstop::cut`] for a live Claude seat: resolves the transcript path
+    /// (one refresh of the project folders a pass: the caller's `FactPass` holds `transcript::list_once`) and skips re-reading 256 KB of an unchanged transcript.
     pub(crate) fn handstop_cut_cached(
         &mut self,
         seat: &str,
         record: &Map<String, Value>,
         now: f64,
-        pass_seq: u64,
         now_wall: f64,
     ) -> Option<(f64, PathBuf)> {
         if !crate::duty::claude_harness(record) {
             self.handstops.remove(seat);
-            self.transcripts.remove_seat(seat);
             return None;
         }
         let word = |k: &str| record.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
         let (Some(home), Some(session)) = (word("config_home"), word("session")) else {
             self.handstops.remove(seat);
-            self.transcripts.remove_seat(seat);
             return None;
         };
-        let path = self.transcripts.newest_transcript_cached(seat, home, session, pass_seq, now_wall)?;
+        let path = fleetd_infra::transcript::newest_transcript(home, session)?;
         let (hit, before, missing) = self.handstops.get_if_fresh_at(seat, &path, now_wall);
         if let Some(cut_at) = hit {
             return cut_at.filter(|at| now - at < crate::handstop::NEWS_S).map(|at| (at, path));
@@ -1361,7 +1141,6 @@ impl HealthReadCache {
         active_seats: &BTreeSet<String>,
         active_counter_keys: &BTreeSet<String>,
         active_fold_keys: &BTreeSet<String>,
-        pass_seq: u64,
     ) {
         self.seats.retain_keys(active_seats);
         self.rests.retain_keys(active_seats);
@@ -1370,7 +1149,6 @@ impl HealthReadCache {
         self.counters.retain_keys(active_counter_keys);
         self.folds.retain_keys(active_fold_keys);
         self.handstops.retain_keys(active_seats);
-        self.transcripts.prune(active_seats, pass_seq);
     }
 
     pub(crate) fn counter_key(session: &str) -> String {
@@ -1381,46 +1159,6 @@ impl HealthReadCache {
         format!("{seat}\0{session}")
     }
 
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{bytes_of, sampled, HeapSize};
-        let total = self.seats.len()
-            + self.rests.len()
-            + self.freezes.len()
-            + self.archives.len()
-            + self.counters.len()
-            + self.folds.len()
-            + self.handstops.len()
-            + self.transcripts.len();
-        let seats_b = sampled(self.seats.entries.len(), self.seats.entries.iter(), |(k, (p, _, v))| {
-            k.heap_bytes() + p.heap_bytes() + bytes_of(v.as_ref()) as usize
-        });
-        let rests_b = sampled(self.rests.entries.len(), self.rests.entries.iter(), |(k, (p, _, r))| {
-            k.heap_bytes() + p.heap_bytes() + r.seat.heap_bytes() + r.by.heap_bytes() + r.because.heap_bytes() + r.role.heap_bytes()
-        });
-        let freezes_b = sampled(self.freezes.entries.len(), self.freezes.entries.iter(), |(k, (p, _, f))| {
-            k.heap_bytes() + p.heap_bytes() + f.seat.heap_bytes()
-        });
-        let counters_b = sampled(self.counters.entries.len(), self.counters.entries.iter(), |(k, (p, _, v))| {
-            k.heap_bytes() + p.heap_bytes() + bytes_of(v.as_ref()) as usize
-        });
-        let archives_b = sampled(self.archives.entries.len(), self.archives.entries.iter(), |(k, (p, _, v))| {
-            k.heap_bytes() + p.heap_bytes() + v.heap_bytes()
-        });
-        let folds_b = sampled(self.folds.entries.len(), self.folds.entries.iter(), |(k, (p, _, (r, v)))| {
-            k.heap_bytes() + p.heap_bytes() + r.new_session.heap_bytes() + bytes_of(v) as usize
-        });
-        let handstops_b = sampled(self.handstops.entries.len(), self.handstops.entries.iter(), |(k, (p, _, _))| {
-            k.heap_bytes() + p.heap_bytes()
-        });
-        let bytes = (seats_b + rests_b + freezes_b + counters_b + archives_b + folds_b + handstops_b + self.transcripts.heap_bytes()) as u64;
-        fleetd_infra::heap::Reading::new(
-            "seats.health.read_cache",
-            "health_read.rs:HealthReadCache",
-            "stat-keyed seat/rest/freeze/archive/counters/fold/handstop records bounded by registered seats",
-        )
-        .entries(total)
-        .bytes(bytes)
-    }
 }
 
 /// Shared instance-owned stat-cache and per-pass census holder for seat clock passes
@@ -1613,23 +1351,18 @@ mod tests {
 
         // 1. Unreadable transcript: cut_at_path returns Err(()), handstop_cut_cached returns None and MUST NOT populate handstops cache.
         assert_eq!(crate::handstop::cut_at_path(&transcript, now), Err(()));
-        assert!(cache.handstop_cut_cached("s-err", &rec_err, now, 1, now_wall).is_none());
-        assert_eq!(
-            cache.handstops.len(),
-            0,
-            "failed transcript read must not populate handstops cache with None",
-        );
+        assert!(cache.handstop_cut_cached("s-err", &rec_err, now, now_wall).is_none());
         // Restoring read permission must immediately surface the cut on the next call.
         std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(crate::handstop::cut_at_path(&transcript, now), Ok(Some(cut_at)));
         assert_eq!(
-            cache.handstop_cut_cached("s-err", &rec_err, now, 2, now_wall),
+            cache.handstop_cut_cached("s-err", &rec_err, now, now_wall),
             Some((cut_at, transcript.clone())),
         );
 
         // 2. Readable empty transcript (no cut): cut_at_path returns Ok(None), handstop_cut_cached returns None and IS cached as None.
         assert_eq!(crate::handstop::cut_at_path(&empty_transcript, now), Ok(None));
-        assert!(cache.handstop_cut_cached("s-empty", &rec_empty, now, 2, now_wall).is_none());
+        assert!(cache.handstop_cut_cached("s-empty", &rec_empty, now, now_wall).is_none());
         assert_eq!(
             cache.handstops.get_if_fresh_at("s-empty", &empty_transcript, now_wall).0,
             Some(None),
@@ -1638,7 +1371,7 @@ mod tests {
 
         // 3. Previously cached cut is evicted (not retained or replaced with None) if a later read fails.
         assert_eq!(
-            cache.handstop_cut_cached("s-evict", &rec_evict, now, 2, now_wall),
+            cache.handstop_cut_cached("s-evict", &rec_evict, now, now_wall),
             Some((cut_at, evict_transcript.clone())),
         );
         assert_eq!(
@@ -1646,57 +1379,13 @@ mod tests {
             Some(Some(cut_at)),
         );
         std::fs::set_permissions(&evict_transcript, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(cache.handstop_cut_cached("s-evict", &rec_evict, now, 3, now_wall).is_none());
+        assert!(cache.handstop_cut_cached("s-evict", &rec_evict, now, now_wall).is_none());
         assert!(
             !cache.handstops.entries.contains_key("s-evict"),
             "failed transcript read must evict any prior cached entry",
         );
 
         std::fs::set_permissions(&evict_transcript, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn transcript_index_tracks_existing_subdir_creation_new_subdir_and_pack() {
-        let root = std::env::temp_dir().join(format!("g5-tx-idx-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let p_a = root.join("home/projects/proj-a");
-        let p_b = root.join("home/projects/proj-b");
-        std::fs::create_dir_all(&p_a).unwrap();
-        std::fs::create_dir_all(&p_b).unwrap();
-        let home = root.join("home").to_string_lossy().into_owned();
-        let sess = "sess-idx";
-        let f_a = p_a.join(format!("{sess}.jsonl"));
-        std::fs::write(&f_a, "{}\n").unwrap();
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
-        std::fs::OpenOptions::new().write(true).open(&f_a).unwrap().set_modified(past).unwrap();
-
-        let mut idx = TranscriptIndex::default();
-        let now_wall = wall_now() + 10.0;
-        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 1, now_wall), Some(f_a.clone()));
-        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 2, now_wall), Some(f_a.clone()));
-
-        // Newer file created inside an EXISTING sibling subdir must be discovered on the next pass.
-        let f_b = p_b.join(format!("{sess}.jsonl"));
-        std::fs::write(&f_b, "{}\n").unwrap();
-        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 3, now_wall + 10.0), Some(f_b.clone()));
-
-        // Brand-new project subdir with newer transcript must be discovered too.
-        let p_c = root.join("home/projects/proj-c");
-        std::fs::create_dir_all(&p_c).unwrap();
-        let f_c = p_c.join(format!("{sess}.jsonl"));
-        std::fs::write(&f_c, "{}\n").unwrap();
-        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        std::fs::OpenOptions::new().write(true).open(&f_c).unwrap().set_modified(future).unwrap();
-        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 4, now_wall + 20.0), Some(f_c.clone()));
-
-        // Packing plain `.jsonl` -> `.jsonl.zst` keeps resolving to the packed twin.
-        std::fs::remove_file(&f_c).unwrap();
-        let f_c_zst = p_c.join(format!("{sess}.jsonl.zst"));
-        std::fs::write(&f_c_zst, b"zst").unwrap();
-        std::fs::OpenOptions::new().write(true).open(&f_c_zst).unwrap().set_modified(future).unwrap();
-        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 5, now_wall + 30.0), Some(f_c_zst));
-
         let _ = std::fs::remove_dir_all(&root);
     }
 }

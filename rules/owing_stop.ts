@@ -10,7 +10,6 @@ export const descriptor: RungDescriptor = {
     "payload:stop_hook_active",
     "payload:session_id",
     "payload:agent_id",
-    "setting:capacity.teammate_families",
     "capacity.read",
     "width.owing",
     "seat.fresh_start_drain",
@@ -23,6 +22,7 @@ export const descriptor: RungDescriptor = {
 
 const RULE = "owing-stop";
 const MAX_MARKS = 128;
+const TEAMMATE_FAMILIES = ["savant", "qwen4", "devin"];
 const ABSTAIN: Verdict = { kind: "abstain" };
 const TAG = "[fleet owing-stop] ";
 const WHITE_EDGE = /^[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/gu;
@@ -38,17 +38,6 @@ function text(value: Json | undefined): string {
 
 function numberOf(value: Json | undefined): number {
   return typeof value === "number" ? value : 0;
-}
-
-/** A setting, or `fallback` where it reads null (teammate_note.ts's `setting`). */
-function setting(host: Host, key: string, fallback: Json): Json {
-  const value = host.fact("setting", key);
-  return value === null ? fallback : value;
-}
-
-function words(host: Host, key: string, fallback: string[]): string[] {
-  const value = setting(host, key, fallback);
-  return Array.isArray(value) ? value.map((w) => String(w).toLowerCase()) : fallback;
 }
 
 function seatsOf(reading: Map): Map[] {
@@ -128,7 +117,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   if (reading === null) return ABSTAIN;
   // The teammate_note.ts:111 check: the seat's own board row is an always-on family, with room above 0 — the board's
   // room is also where the local meter's stepped-down ceiling lands, so a full card reads 0 and stays quiet.
-  const mates = words(host, "capacity.teammate_families", ["savant", "qwen4", "devin"]);
+  const mates = TEAMMATE_FAMILIES;
   const ownRow = seatsOf(reading).find((s) => s["name"] === seat);
   if (ownRow === undefined) return ABSTAIN;
   const familyOf = (s: Map): string => (text(s["family"]) || text(s["name"])).toLowerCase();

@@ -122,7 +122,7 @@ pub fn newcomer(global: &Path, chat: Option<&Path>, seat: &str, record: &Map<Str
         // Their standing room, where a lead briefs its agent.
         let rows = read_regular(&chat.join(format!("{}.jsonl", fleetd_infra::pair_room::room_for(&lead, seat)))).ok()?;
         let id = String::from_utf8_lossy(&rows).lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find(|row| row["from"].as_str() == Some(lead.as_str()) && row["text"].as_str().is_some_and(|t| t.contains("[ACT]")))
+            .find(|row| row["from"].as_str() == Some(lead.as_str()) && row["text"].as_str().is_some_and(fleetd_infra::chat_lead::declared_act))
             .and_then(|row| row["id"].as_str().map(str::to_owned))?;
         Some(format!("{lead}'s newest [ACT] to you: `fleet chat read --id {id} --full`."))
     });
@@ -143,7 +143,8 @@ pub fn opener(duty: &SeatsDuty, record: &Map<String, Value>, seat: &str) -> Opti
     // The one who opened this seat, when its start proved a caller name: the criterion is the OPENER, and the lead is
     // only who is told when no record names one. A seat that opened itself is never told about itself.
     named(record.get(crate::record::OPENED_BY).and_then(Value::as_str))
-        .filter(|who| !who.eq_ignore_ascii_case(seat))
+        // An opener since removed reads no row, so the lead is told as when none is named.
+        .filter(|who| !who.eq_ignore_ascii_case(seat) && super::start::seat_caller(duty, Some(who)).is_some())
         .or_else(|| record.get("project").and_then(Value::as_str).filter(|p| !p.is_empty())
             .and_then(|p| crate::standin::lead_now(&duty.global_dir, p, crate::record::now_epoch()).ok().flatten())
             .and_then(|l| named(Some(&l))))

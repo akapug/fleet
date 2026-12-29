@@ -385,6 +385,8 @@ func TestWave2BookCLI(t *testing.T) {
 					},
 				},
 				"displaced": []any{},
+				"planned": []any{map[string]any{"host": "n003", "until": until, "book": map[string]any{
+					"id": "b1796800000-99ab34", "holder": "seat-one", "at": 1796800000, "purpose": "cards=c1 voices"}}},
 			}, true
 		case "node.book":
 			return map[string]any{
@@ -415,7 +417,10 @@ func TestWave2BookCLI(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("book list: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	line := strings.TrimSpace(stdout)
+	line, planned, _ := strings.Cut(strings.TrimSpace(stdout), "\n")
+	if !strings.HasPrefix(planned, "PLANNED n003 cards=c1  ") || !strings.Contains(planned, "holder=seat-one book=b1796800000-99ab34") {
+		t.Fatalf("book list planned line = %q", planned)
+	}
 	if !bookLineRe.MatchString(line) || strings.Contains(stdout, "n002") {
 		t.Fatalf("book list stdout = %q, did not match BOOK_LINE or leaked non-book hold", stdout)
 	}

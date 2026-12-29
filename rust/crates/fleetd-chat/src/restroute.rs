@@ -113,8 +113,8 @@ pub(crate) fn route_caps(caps: &mut Vec<Value>, implied: Option<&str>, route: &d
 }
 
 /// The other of the pair whose standing room `room` is, when `sender` is one of it (deliverable.rs `pair_row`: a row there is owed to the other with no @, under `chat.pair_room_addressed`).
-pub(crate) fn pair_partner(store: &ChatStore, settings: &Settings, room: &str, sender: &str) -> Option<String> {
-    if !crate::deliverable::is_standing_room(room) || !settings.flag(crate::deliverable::PAIR_ROOM) {
+pub(crate) fn pair_partner(store: &ChatStore, _settings: &Settings, room: &str, sender: &str) -> Option<String> {
+    if !crate::deliverable::is_standing_room(room) || !crate::deliverable::PAIR_ROOM_ADDRESSED {
         return None;
     }
     let (rows, failed) = crate::roster::roster_checked_shared(store);

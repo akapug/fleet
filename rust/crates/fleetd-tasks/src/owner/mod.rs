@@ -1,6 +1,5 @@
 
 pub mod asks;
-pub mod preread;
 pub(crate) mod dispatch;
 pub(crate) mod dispatchread;
 mod findings;
@@ -251,21 +250,9 @@ pub fn run(
         });
     }
     let answer = match (verb, args.first().map(String::as_str)) {
-        ("fab owed" | "fab preread" | "fab review" | "fab dispatch", _)
+        ("fab review" | "fab dispatch", _)
             if ["id", "row", "room", "sig"].iter().any(|key| fields.contains_key(*key)) => {
             return Err(Refusal::with("invalid_request", "review verbs take no caller-supplied record"));
-        }
-        ("fab preread", _) => Some(preread::run(t, call, &args)?),
-        ("fab owed", _) => {
-            if body.is_some() || fields.contains_key("cwd") {
-                return Err(Refusal::with("invalid_request", "fab owed takes neither body nor cwd"));
-            }
-            let denied = || Refusal::with("AUTH_DENIED", "fab owed needs a current enrolled seat");
-            let identity = call.caller.filter(|_| call.seat().is_some()).ok_or_else(denied)?;
-            if !roster.current_seat(identity) { return Err(denied()); }
-            let answer = dispatchread::owed_with(&args, || preread::owed_snapshot(t, call));
-            if !roster.current_seat(identity) { return Err(denied()); }
-            Some(answer)
         }
         ("fab dispatch", _) if argv::asks_help(&args) => Some(say_line(dispatch::USAGE)),
         ("fab review", _) | ("fab dispatch", Some("verdict" | "verify" | "cancel")) => Some(dispatch::record(t, call, verb, &args)?),

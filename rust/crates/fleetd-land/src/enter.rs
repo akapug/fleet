@@ -110,9 +110,23 @@ pub struct Limits {
     /// that asked it forever goes out again. 0: never retired (no limit).
     #[serde(default = "proof_retire_ms")]
     pub proof_retire_ms: u64,
+    /// How those that have passed are looked at once more, where others went in beside them.
+    #[serde(default)]
+    pub looks: Looks,
     /// How long changes go on into a main that does not build, checked on the last head that did.
     #[serde(skip)]
     pub red_flows: RedFlows,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looks {
+    /// So many at once. None: as many as one group can owe, which is [Limits::together], and without groups all that wait.
+    #[serde(default)]
+    pub at_once: Option<usize>,
+    /// Each waits for its look until all before it that touch any of its parts are in or out. The way back to what the door did
+    /// before those that wait were looked at side by side.
+    #[serde(default)]
+    pub wait: bool,
 }
 
 pub const ROAD_AFTER: u32 = 2;
@@ -249,6 +263,8 @@ struct Record {
 const MENDED: std::time::Duration = std::time::Duration::from_millis(50);
 /// How often a change that waits for its reader looks for an answer.
 const ANSWERED: std::time::Duration = std::time::Duration::from_millis(200);
+/// A longer wait for the turn of another is written down.
+const LONG_TURN_MS: u64 = 5_000;
 const RECORD: &str = "Land-Record: ";
 
 impl Record {
@@ -376,6 +392,7 @@ impl<'a> Door<'a> {
         };
         let mut git = Merger::new(Repo { store, remote, trunk, joins: project.joins.clone(), name: by.name, email: by.email, swaps: limits.swaps, guard });
         git.road_after = limits.road_after;
+        git.looks_wait = limits.looks.wait;
         git.squash = project.commits == Commits::Squash;
         if project.tests_behind == TestsBehind::Own && !project.tests.is_empty() {
             return Err(Fault(format!("the row of {} says its tests are its own and names a command in \"tests\": it can be only one", project.name)));
@@ -428,7 +445,7 @@ impl<'a> Door<'a> {
     fn tried(&self, what: &str, why: &str) -> Result<(), Fault> {
         let words: Vec<&str> = why.split_whitespace().collect();
         let did = format!("{what}: {}", words.join(" ").chars().take(WHY_LEN).collect::<String>());
-        self.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })
+        self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })
     }
 
     /// The changes that passed longer ago than this and have not landed: the way to main is blocked behind the checks.
@@ -526,11 +543,11 @@ impl<'a> Door<'a> {
         let (noes, yeses) = {
             let book = self.book();
             let noes = book.nos.clone();
-            let yeses: Vec<(Oid, Reader, u64)> = book
+            let yeses: Vec<(Oid, Reader, u64, bool)> = book
                 .reads
                 .iter()
-                .filter(|(_, by, of, _)| of != PERSON && counts(by, of, author, family))
-                .map(|(tip, by, of, seq)| (tip.clone(), (by.clone(), of.clone()), *seq))
+                .filter(|(_, by, of, _, _)| of != PERSON && counts(by, of, author, family))
+                .map(|(tip, by, of, seq, words)| (tip.clone(), (by.clone(), of.clone()), *seq, *words))
                 .collect();
             (noes, yeses)
         };
@@ -560,8 +577,8 @@ impl<'a> Door<'a> {
             if !matches_tip {
                 continue;
             }
-            let mut later = Vec::new();
-            for (yes, reader, at) in &yeses {
+            let mut later: Vec<readers::ReadSeat> = Vec::new();
+            for (yes, reader, at, words) in &yeses {
                 let clears = if read_first {
                     *at > seq
                         && !own(yes, &reader.1)
@@ -578,7 +595,7 @@ impl<'a> Door<'a> {
                         && (*yes == no.tip || same(yes)?)
                 };
                 if clears {
-                    later.push(reader.clone());
+                    later.push((reader.0.clone(), reader.1.clone(), *words));
                     if readers::takes_back(&no, author, family, &later) {
                         continue 'noes;
                     }
@@ -611,10 +628,10 @@ impl<'a> Door<'a> {
                     && !own(&rf.tip, family)
             })
         };
-        let of = book.reads.iter().filter(|(tip, by, family, seq)| {
+        let of = book.reads.iter().filter(|(tip, by, family, seq, _)| {
             tip == at && counts(by, family, &c.author, &c.author_family) && !own(at, family) && counts_sticky(by, family, *seq)
         });
-        of.map(|(_, by, family, _)| (by.clone(), family.clone())).collect()
+        of.map(|(_, by, family, _, _)| (by.clone(), family.clone())).collect()
     }
 
     fn read_log(&self) -> Result<(), Fault> {
@@ -668,6 +685,8 @@ impl<'a> Door<'a> {
         let Made { touched, chosen, none_owed, waited, reader_ms, unread, could_not_tell, tip } = made;
         let none_owed = none_owed.filter(|_| chosen.is_empty());
         let lines = self.git.line_counts(&c.place);
+        let mut chosen = chosen;
+        self.drop_deleted(&c.place, &mut chosen);
         let landed = Landed { change, author, place: c.place.clone(), touched, chosen, none_owed, asked_at_ms, waited, undoes, unread, lines, reader_ms }.kept();
         let ask_read = landed.unread && !out && !landed.touched.dangers.is_empty();
         let ask_line = ask_read.then(|| words::say_flagged_ask(&landed));
@@ -677,27 +696,47 @@ impl<'a> Door<'a> {
         });
         self.append(Event::Landed(landed))?;
         if let Some(did) = ask_line {
-            self.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })?;
+            self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })?;
         }
         if let Some(did) = cant_tell_line {
-            self.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })?;
+            self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })?;
         }
         held(&self.made).remove(&c.place.commit);
         if out { self.tell_out(c) } else { Ok(()) }
     }
 
+    /// Takes out of `chosen` the Rust tests that this very landing removed: nothing runs them behind it, and nobody is
+    /// told to. A name is gone where a line of the landing took its `fn` away and no Rust file of the landed tree has one.
+    fn drop_deleted(&self, place: &Place, chosen: &mut Vec<TestId>) {
+        if chosen.is_empty() {
+            return;
+        }
+        // fail-open-allow: a diff that does not come drops no test
+        let diff = self.git.git(&["diff", "--unified=0", "--no-ext-diff", "--no-color", place.parent.as_str(), place.commit.as_str(), "--", "*.rs"]).unwrap_or_default();
+        let named = |sign: char| -> BTreeSet<&str> { diff.lines().filter_map(|l| l.strip_prefix(sign)?.split_once("fn ")?.1.split(['(', '<']).next()).collect() };
+        // One that a line of it writes again stands: it was moved, or its first line was changed.
+        let taken = &named('-') - &named('+');
+        chosen.retain(|t| {
+            let [.., name] = <[String; 3]>::from(t.clone());
+            let leaf = name.rsplit("::").next().unwrap_or(&name);
+            // In any file: a test can stand in one that its crate takes in from elsewhere. A look that failed found nothing out.
+            let gone = || self.git.git(&["grep", "-q", "-E", &format!("fn +{leaf}[(<]"), place.commit.as_str(), "--", "*.rs"]).is_err_and(|why| why.contains("exit status: 1:"));
+            !(taken.contains(leaf) && gone())
+        });
+    }
+
     /// Whether enough readers of another family have already read this change's tip or landed commit.
     /// Until when `c` is not pushed, so that its reader's no comes first ([Project::reader_wait_ms]). None: it goes now.
     fn reader_until(&self, c: &Change) -> Option<u64> {
-        let ms = self.project.reader_wait_ms.get(crate::desk::seat_of(&c.author).trim())?;
-        let until = c.asked_at_ms.saturating_add(*ms);
+        let ms = self.project.reader_ms(&c.author)?;
+        let until = c.asked_at_ms.saturating_add(ms);
         if self.now() >= until {
             return None;
         }
         // fail-open-allow: a log that does not read names nobody, and then it waits its time
         drop(self.read_log());
         let book = self.book();
-        let answered = book.reads.iter().any(|(tip, by, family, _)| *tip == c.tip && readers::answers(by, family, c)) || book.nos.iter().any(|(_, no)| no.tip == c.tip && readers::answers(&no.by, &no.family, c));
+        let answered = book.reads.iter().any(|(tip, by, family, _, _)| *tip == c.tip && readers::answers(by, family, c)) || book.nos.iter().any(|(_, no)| no.tip == c.tip && readers::answers(&no.by, &no.family, c));
         (!answered).then_some(until)
     }
 
@@ -707,8 +746,8 @@ impl<'a> Door<'a> {
         let readers: Vec<Reader> = book
             .reads
             .iter()
-            .filter(|(t, by, f, _)| (t == tip || t == commit) && counts(by, f, author, family))
-            .map(|(_, by, f, _)| (by.clone(), f.clone()))
+            .filter(|(t, by, f, _, _)| (t == tip || t == commit) && counts(by, f, author, family))
+            .map(|(_, by, f, _, _)| (by.clone(), f.clone()))
             .collect();
         enough(author, family, &readers)
     }
@@ -757,10 +796,10 @@ impl<'a> Door<'a> {
                             }
                         }
                         let branch = branch_of(&change).to_owned();
-                        let should_stick = read_first || self.book().no_stands_on(&tips, &author, &family);
+                        let should_stick = read_first || self.book().no_stands_on(&tips, &author, &family).is_some();
                         if should_stick && !self.book().has_read_first(&branch, &tip, Some(&c.place.commit)) {
                             let rf = words::ReadFirstAsked { branch, tip, author, family, undo: Some(c.place.commit.clone()) };
-                            self.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
+                            self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
                         }
                     }
                     self.append(Event::TakenOut { change, commit: c.place.commit.clone(), because, reds })
@@ -788,7 +827,7 @@ impl<'a> Door<'a> {
         self.read_log()?;
         if self.book().cannot_tell_streak(test) >= 2 && !self.book().cannot_tell_told(test) {
             let none = words::no_answer_of(std::iter::once(test), 1, proof);
-            self.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_no_answer(&none), ended: None })?;
+            self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no_answer(&none), ended: None })?;
         }
         Ok(())
     }
@@ -840,7 +879,7 @@ impl<'a> Door<'a> {
         if self.project.types.is_empty() || !parts::built(&parts) {
             return Err(format!("{} builds nothing from the files it changes", self.project.name));
         }
-        Ok(Ask { check: Check::Types(parts), place: merged.place, why: For::Try, change: None, wall_ms: self.limits.check_ms })
+        Ok(Ask { check: Check::Types(parts.into()), place: merged.place, why: For::Try, change: None, wall_ms: self.limits.check_ms })
     }
 
     /// By its paths and by what the project's judge says of its lines.
@@ -891,7 +930,7 @@ impl<'a> Door<'a> {
             }
         }
         let dangers: BTreeSet<Danger> = danger_where.keys().copied().collect();
-        Touched { parts: parts.touched(&paths), paths, dangers, danger_where, unnamed: 0 }
+        Touched { parts: parts.touched(&paths).into(), paths: paths.into(), dangers, danger_where, unnamed: 0 }
     }
 
     /// The landings that brought a conflict: each one after which it is there and before which it was not.
@@ -1051,6 +1090,15 @@ impl<'a> Door<'a> {
         Err(Fault(format!("main does not build at {} and nobody has mended it in {} ms", red.place.parent, self.limits.check_ms)))
     }
 
+    /// What a passed look names of files put back to an older main goes into the log, for the change's author and its reader
+    /// ([words::put_back]). What a room printed is a small file here; only for an ordinary job is a log fetched.
+    fn note_put_back(&self, ask: &Ask, said: &Proof) -> Result<(), Fault> {
+        let Some(change) = ask.change.as_ref().filter(|_| said.check == Check::Secrets && said.answer == Answer::Passed) else { return Ok(()) };
+        let Some(tip) = self.book().handed.get(change).map(|(tip, ..)| tip.clone()) else { return Ok(()) };
+        let Some(did) = self.others.run.words(said).and_then(|printed| words::say_put_back(change, &tip, &printed)) else { return Ok(()) };
+        self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })
+    }
+
     /// What a red type check is worth: nobody is told of a red before another box says red too. Is it green there, that counts.
     /// Is there no other box, it is no answer.
     fn sure(&self, ask: &Ask, red: Proof) -> Result<Proof, Fault> {
@@ -1164,7 +1212,7 @@ impl<'a> Door<'a> {
                 continue;
             }
             let paths = self.git.between(&c.place.parent, &c.place.commit)?;
-            since.push(Since { change: record.map(|r| r.change), commit: c.place.commit, paths });
+            since.push(Since { change: record.map(|r| r.change), commit: c.place.commit, paths: paths.into() });
         }
         Ok(since)
     }
@@ -1172,6 +1220,7 @@ impl<'a> Door<'a> {
     fn put(&self, record: &Record, take: &Take, change: Option<&Change>, merged_by: Option<&Oid>, reenter: Option<&ReenterGuard>, cure: Option<&Cure>) -> Result<PutEnd, Fault> {
         let way = Way { cure, ..self.way(record, change, take, merged_by, reenter) };
         let went = self.git.enter(take, &way);
+        self.say_pushes();
         held(&self.stand).remove(&record.change);
         held(&self.ready).remove(&record.change);
         let mut at = held(&way.at);
@@ -1390,17 +1439,43 @@ impl Door<'_> {
         book.builds.red_in(parts) && book.builds.flows(self.now(), self.limits.red_flows).is_none()
     }
 
-    /// Whether `theirs` touched a file that defines or configures `Check::Secrets` (`secrets_files` or `Danger::Guard`),
-    /// invalidating prior secret scans of a change before it enters main.
+    /// Writes down the pushes that nobody has written down yet. A row that is not written changes nothing, here and below.
+    fn say_pushes(&self) {
+        for p in self.git.take_pushes() {
+            let at = |then: std::time::Instant| self.now().saturating_sub(u64::try_from(then.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let did = words::say_pushed(at(p.began), at(p.ended), p.changes, p.landed);
+            let _ = self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None });
+        }
+    }
+
+    /// Writes down a wait for the turn of another that was long.
+    fn say_waited(&self, change: &ChangeId, who: &str, ms: u64) {
+        if ms > LONG_TURN_MS {
+            let did = words::say_waited(change, who, ms);
+            let _ = self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None });
+        }
+    }
+
+    /// Whether `theirs` touched a file that says what `Check::Secrets` asks: then what it said of a change before stands no more.
+    /// Those are the project's `secrets_files`. One that names none has not said which they are, and each `Danger::Guard` path is one.
     pub(super) fn scan_changed(&self, theirs: &BTreeSet<String>) -> bool {
+        let named = &self.project.secrets_files;
         !self.project.secrets.is_empty()
-            && (danger::any(&self.project.secrets_files, theirs)
-                || danger::of(&self.project.dangers, theirs).contains(&Danger::Guard))
+            && if named.is_empty() { danger::of(&self.project.dangers, theirs).contains(&Danger::Guard) } else { danger::any(named, theirs) }
+    }
+
+    /// Whether one that has passed and touches `mine` has to go in after another, or before it, that has passed and touches
+    /// `theirs`: where a pass counts on a newer head only their looks can depend on that. None: here it can cost the pass itself.
+    pub(super) fn crosses(&self, mine: &BTreeSet<String>, theirs: &BTreeSet<String>) -> Option<bool> {
+        (self.project.joined == Joined::Behind && !self.project.types.is_empty()).then(|| !mine.is_disjoint(theirs) || self.scan_changed(theirs) || self.scan_changed(mine))
+    }
+
+    pub(super) fn looks_at_once(&self) -> Option<usize> {
+        self.limits.looks.at_once.or(Some(self.limits.together).filter(|n| *n > 1))
     }
 
     /// Whether a clean 3-way re-merge whose added lines in `paths` were already scanned still needs `Check::Secrets` to run
-    /// again after `theirs` landed on main: true when any of `paths` is a danger or `theirs` touched a scan-definition or
-    /// guard path that may have changed the scan rules or allow list.
+    /// again after `theirs` landed on main: true when any of `paths` is a danger or `theirs` changed what the scan asks.
     pub(super) fn rescan_same_lines(&self, paths: &BTreeSet<String>, theirs: &BTreeSet<String>) -> bool {
         !self.project.secrets.is_empty()
             && (!danger::of(&self.project.dangers, paths).is_empty() || self.scan_changed(theirs))
@@ -1464,6 +1539,7 @@ impl Way<'_> {
                     continue;
                 }
                 self.door.append(Event::Answered(proof.clone()))?;
+                self.door.note_put_back(ask, &proof)?;
                 let proof = self.door.sure(ask, proof)?;
                 match &proof.answer {
                     Answer::Passed => {
@@ -1474,7 +1550,7 @@ impl Way<'_> {
                     }
                     Answer::Failed => match self.brought_back(merged, &proof)? {
                         Some(did) => {
-                            self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })?;
+                            self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })?;
                             owed.retain(|c| *c != proof.check);
                         }
                         None => red = Some(Refusal::Red(Box::new(proof))),
@@ -1603,7 +1679,7 @@ impl Way<'_> {
         let look = || -> Result<bool, Fault> {
             let main = held(&door.main).clone();
             let here = door.readers(&c.tip, c, sticky);
-            let tips: BTreeSet<Oid> = door.book().reads.iter().filter(|(_, _, family, _)| family != PERSON).map(|(tip, ..)| tip.clone()).collect();
+            let tips: BTreeSet<Oid> = door.book().reads.iter().filter(|(_, _, family, _, _)| family != PERSON).map(|(tip, ..)| tip.clone()).collect();
             let by: BTreeMap<Oid, Vec<Reader>> = tips.into_iter().map(|at| (door.readers(&at, c, sticky), at)).filter(|(all, _)| !all.is_empty()).map(|(all, at)| (at, all)).collect();
             let is_enough = |at: &Oid| {
                 by.get(at).is_some_and(|there| {
@@ -1623,7 +1699,7 @@ impl Way<'_> {
                 return Ok(false);
             }
             if record_beat && !self.read_as_beat.swap(true, Ordering::Relaxed) {
-                door.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_read_as(c, &by, &tip), ended: None })?;
+                door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_read_as(c, &by, &tip), ended: None })?;
             }
             Ok(true)
         };
@@ -1636,8 +1712,9 @@ impl Way<'_> {
     }
 
     /// What the noes that hold this commit say of it now: the refusal, or a row for each that it goes past. A no is gone past
-    /// only where nothing is read first, on the reason of an author who was refused for that no before; and one that does not
-    /// count holds nothing, but its author still hears of it.
+    /// only where nothing is read first, on the reason of an author who was refused for that no before and for whom no reader
+    /// is named ([crate::kinds::Project::reason_past_no]), and where that reason names nothing this tip does not hold
+    /// ([`Door::unnamed`]); and one that does not count holds nothing, but its author still hears of it.
     fn past_noes(&self, touched: &Touched, sticky: &[book::StickyReadFirst]) -> Result<Result<Vec<String>, Refusal>, Fault> {
         let Some(c) = self.change else { return Ok(Ok(Vec::new())) };
         let read_first = self.is_read_first(touched, sticky);
@@ -1645,9 +1722,12 @@ impl Way<'_> {
         for Held { seq, no, counts } in self.door.noes(&c.tip, &c.author, &c.author_family, read_first, sticky)? {
             let said = no.refusal_of(&c.tip);
             let told = || self.door.book().told_no.iter().any(|(at, words)| *at > seq && *words == said);
-            let how = match c.because.as_deref() {
+            let how = match self.door.project.reason_past_no(c) {
                 _ if !counts => "it holds nothing, for it is not said by a seat of another known family than the author's".into(),
-                Some(reason) if !read_first && touched.dangers.is_empty() && told() => format!("it goes in on its author's reason: {reason}"),
+                Some(reason) if !read_first && touched.dangers.is_empty() && told() => match self.door.unnamed(&c.tip, reason) {
+                    Some(name) => return Ok(Err(Refusal::NotAllowed(format!("{said} (the reason names {name}, which this tip does not hold)")))),
+                    None => format!("it goes in on its author's reason: {reason}"),
+                },
                 _ => return Ok(Err(Refusal::NotAllowed(said))),
             };
             past.push(words::say_past(c, &no, &how));
@@ -1868,7 +1948,7 @@ impl Way<'_> {
         let had_said = if let Some(said) = said?.filter(|said| !said.is_empty()) {
             if let Some(c) = self.change {
                 let did = words::say_judged(c, &said);
-                self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })?;
+                self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })?;
             }
             touched.add_judged(&said);
             true
@@ -1912,7 +1992,7 @@ impl Way<'_> {
         }
         at.on_good = on_good;
         for did in past {
-            self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })?;
+            self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None })?;
         }
         self.ready(&mut at, merged, touched, (chosen, none_owed), self.change.is_some() && !unread.is_empty(), could_not_tell);
         Ok(None)
@@ -2028,7 +2108,7 @@ impl Before for Way<'_> {
     fn wait_out(&self) {
         let Some(c) = self.change else { return };
         let (door, id) = (self.door, &self.record.change);
-        let (from, ms) = (door.now(), door.project.reader_wait_ms.get(crate::desk::seat_of(&c.author).trim()).copied().unwrap_or(0));
+        let (from, ms) = (door.now(), door.project.reader_ms(&c.author).unwrap_or(0));
         held(&door.ready).remove(id);
         door.stands(id, Step::Reader(ms / 1000));
         while let Some(until) = self.reader_until() {
@@ -2070,6 +2150,10 @@ impl Before for Way<'_> {
         self.door.stands(&self.record.change, Step::Behind(words::behind(who, take_out)));
     }
 
+    fn waited(&self, who: &str, ms: u64) {
+        self.door.say_waited(&self.record.change, who, ms);
+    }
+
     /// Three times the usual check, or its own last one and a usual one more: a change whose check is long by itself would
     /// else never be done in time. The wall of a check is the end of it.
     fn road_ms(&self) -> u64 {
@@ -2083,6 +2167,14 @@ impl Before for Way<'_> {
         self.change.is_some() && (!theirs.is_disjoint(&merged.paths) || !self.apart(merged, theirs))
     }
 
+    fn crosses(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
+        self.change.is_some() && self.door.crosses(&merged.paths, theirs).unwrap_or_else(|| self.stands_back(merged, theirs))
+    }
+
+    fn looks_at_once(&self) -> Option<usize> {
+        self.door.looks_at_once()
+    }
+
     fn counts(&self, was: &Merged, next: &Merged, theirs: &BTreeSet<String>, strange: bool) -> bool {
         if !strange && next.paths == was.paths && next.paths.is_disjoint(theirs) && self.apart(next, theirs) {
             return true;
@@ -2094,7 +2186,7 @@ impl Before for Way<'_> {
         };
         // Else nobody knows afterwards why a green change was checked again. A row that is not written changes nothing.
         let did = words::say_pass_lost(&self.record.change, &next.place.parent, &lost);
-        let _ = self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None });
+        let _ = self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None });
         false
     }
 
@@ -2193,7 +2285,7 @@ impl Door<'_> {
         if with.is_empty() {
             return Ok(());
         }
-        self.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_against(c, &with), ended: None })
+        self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_against(c, &with), ended: None })
     }
 
     fn undo_if(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool, cure: Option<&Cure>) -> Result<Option<Entered>, Fault> {
@@ -2278,7 +2370,7 @@ impl Door<'_> {
                 family: c.author_family.clone(),
                 undo: None,
             };
-            self.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
+            self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
         }
         let (c, merged_by) = self.worded_change(c)?;
         let c = &c;
@@ -2291,7 +2383,7 @@ impl Door<'_> {
                 return Ok(AskEnd::Done(Entered::Refused(why)));
             }
         };
-        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: first, family, yes: self.book().reads.iter().rev().find(|(tip, _, family, _)| *tip == c.tip && family == PERSON).map(|(_, by, ..)| by.clone()), read_first: false };
+        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: first, family, yes: self.book().reads.iter().rev().find(|(tip, _, family, _, _)| *tip == c.tip && family == PERSON).map(|(_, by, ..)| by.clone()), read_first: false };
         let words = c.message.as_deref().filter(|_| self.git.squash);
         let take = Take { tip: c.tip.clone(), over, joins_history: true, message: record.message(&reverts, words)? };
         self.enter_take(&record, &take, c, merged_by.as_ref(), reenter)
@@ -2453,6 +2545,85 @@ impl Door<'_> {
             AskEnd::Retry => Err(Fault(format!("{} was held by a landing that went out while putting it back", landed.change.0))),
         }
     }
+
+    /// The first test or file a reason names that this tip does not hold, or None when it holds them all. One it does not
+    /// hold is no reason, and the no stands (`docs/landing.md`), and the refusal names it, so the author knows what was the
+    /// trouble. A job id, a count or a crate's name is no name of one. A file is asked at its path, a bare file name by
+    /// matching a file in the tip's tree, and a test by its own word anywhere in it, as [`Trees::born`] asks; a git that
+    /// fails reads as "not held", as `born` does.
+    fn unnamed(&self, tip: &Oid, reason: &str) -> Option<String> {
+        const BARE_FILE_EXTS: &[&str] = &[
+            "rs", "go", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "md", "sh", "bash", "json",
+            "jsonl", "toml", "yaml", "yml", "html", "css", "sql", "txt", "xml", "svg", "proto",
+            "lock", "c", "h", "cc", "cpp", "hpp", "java", "kt", "rb", "pl", "lua", "zig", "nix",
+            "mk", "csv", "tsv", "conf", "cfg", "ini", "diff", "patch", "wasm", "bin", "service",
+            "timer", "socket",
+        ];
+        enum RefKind<'a> {
+            Path(&'a str),
+            BareFile(&'a str),
+            Ident(&'a str),
+        }
+        let merger = &self.git;
+        let there = |path: &str| merger.git(&["cat-file", "-e", &format!("{tip}:{path}")]).is_ok();
+        let has_dir = |dir: &str| merger.git(&["cat-file", "-t", &format!("{tip}:{dir}")]).is_ok_and(|t| t.trim() == "tree");
+        let word = |w: &str| merger.git(&["grep", "-q", "-w", "-F", "-e", w, tip.as_str(), "--", ".", ":(exclude,glob)**/vendor/**"]).is_ok();
+        let mut tree: Option<Option<String>> = None;
+        let mut has_bare = |name: &str| {
+            if there(name) {
+                return true;
+            }
+            let listing = tree.get_or_insert_with(|| merger.git(&["ls-tree", "-r", "--name-only", tip.as_str()]).ok());
+            listing.as_deref().is_some_and(|out| {
+                out.lines().any(|p| !p.split('/').any(|s| s == "vendor") && p.rsplit('/').next() == Some(name))
+            })
+        };
+        fn classify<'a>(raw: &'a str, has_dir: &dyn Fn(&str) -> bool) -> Option<RefKind<'a>> {
+            if raw.contains('/') {
+                let p = raw.strip_prefix("./").unwrap_or(raw);
+                let (first, _) = p.split_once('/')?;
+                if p.split('/').any(|s| matches!(s, "" | "." | ".."))
+                    || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+                {
+                    return None;
+                }
+                let last = p.rsplit('/').next().unwrap();
+                let has_ext = last.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty()
+                        && ext.chars().all(|c| c.is_ascii_alphabetic())
+                        && ((2..=7).contains(&ext.len()) || matches!(ext, "c" | "h" | "m" | "s" | "R"))
+                });
+                return (has_ext || has_dir(first)).then_some(RefKind::Path(p));
+            }
+            if let Some((stem, ext)) = raw.rsplit_once('.') {
+                let known = !stem.is_empty()
+                    && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    && BARE_FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str());
+                return known.then_some(RefKind::BareFile(raw));
+            }
+            let ident = 8 <= raw.len()
+                && raw.contains('_')
+                && raw.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            ident.then_some(RefKind::Ident(raw))
+        }
+        for tok in reason.split(|c: char| c.is_whitespace() || "\"'`(),;<>[]:".contains(c)) {
+            let trimmed = tok.trim_end_matches(['.', '?', '!']);
+            let clean = if trimmed.starts_with("..") { trimmed.trim_start_matches('.') } else { trimmed };
+            if !clean.chars().any(|c| c.is_alphanumeric()) || clean.starts_with("job_") {
+                continue;
+            }
+            let Some(kind) = classify(clean, &has_dir) else { continue };
+            let ok = match kind {
+                RefKind::Path(p) => there(p),
+                RefKind::BareFile(f) => has_bare(f),
+                RefKind::Ident(id) => word(id),
+            };
+            if !ok {
+                return Some(clean.to_owned());
+            }
+        }
+        None
+    }
 }
 
 /// So often a change is asked again because the landing that held it went out while it was answered.
@@ -2507,21 +2678,32 @@ impl Enter for Door<'_> {
         Ok(None)
     }
 
-    /// The no that still holds this change, if one does: the newest that counts and was not gone past, asked of the same
-    /// lookup the way in uses ([Self::noes]).
+    /// The no that still holds this change, if one does: the newest that counts and was not gone past. Asked of the book as
+    /// it stands, without making a tree: this answers a reading, and the tree of a change not in yet is not made for one.
     fn standing_no(&self, c: &Change) -> Result<Option<words::No>, Fault> {
-        let Some((take, _, touched, record)) = self.merged_now(c)? else { return Ok(None) };
-        let way = self.way(&record, Some(c), &take, None, None);
+        self.read_log()?;
+        let head = held(&self.main).clone();
+        let mut stays: Vec<Stay> = self.book().stays(&c.id).cloned().collect();
+        if stays.is_empty() && history::holds(&self.git, &head, &c.tip).map_err(Fault)? {
+            let brought = history::brought(&self.git, &head, &c.tip).map_err(Fault)?;
+            stays.extend(brought.and_then(|b| self.book().at(&b).cloned()));
+        }
+        let mut tips: Vec<Oid> = stays.iter().map(|s| s.landed.place.commit.clone()).collect();
+        if !tips.contains(&c.tip) {
+            tips.push(c.tip.clone());
+        }
+        let tips: Vec<&Oid> = tips.iter().collect();
         let sticky = self.sticky_read_first(c)?;
-        let read_first = way.is_read_first(&touched, &sticky);
+        let read_first = c.read_first || !sticky.is_empty();
         // A counting no goes past where its author was refused for it before and enters on a reason, as `past_noes` says.
-        let gone_past = |held: &Held| {
-            c.because.is_some()
-                && !read_first
-                && touched.dangers.is_empty()
-                && self.book().told_no.iter().any(|(at, words)| *at > held.seq && *words == held.no.refusal_of(&c.tip))
+        let gone_past = |no: &words::No, seq: u64| {
+            self.project.reason_past_no(c).is_some_and(|reason| {
+                !read_first
+                    && self.book().told_no.iter().any(|(at, words)| *at > seq && *words == no.refusal_of(&c.tip))
+                    && self.unnamed(&c.tip, reason).is_none()
+            })
         };
-        Ok(self.noes(&c.tip, &c.author, &c.author_family, read_first, &sticky)?.into_iter().find(|held| held.counts && !gone_past(held)).map(|held| held.no))
+        Ok(self.book().no_stands_on(&tips, &c.author, &c.author_family).filter(|(seq, no)| !gone_past(no, *seq)).map(|(_, no)| no))
     }
 
     fn lacks(&self, branch: &str, tip: &Oid) -> Result<Vec<Lack>, Fault> {
@@ -2549,6 +2731,17 @@ impl Enter for Door<'_> {
         let by = history::brought(&self.git, &head, tip).map_err(Fault)?;
         // On main's own line the next commit stands on it.
         Ok(by.and_then(|by| self.book().at(&by).map(|s| Landed::clone(&s.landed))).filter(|l| l.place.parent != *tip))
+    }
+
+    fn under_tip(&self, older: &Oid, tip: &Oid) -> Result<Option<Option<bool>>, Fault> {
+        if older == tip || !history::holds(&self.git, tip, older).map_err(Fault)? {
+            return Ok(None);
+        }
+        let head = self.git.head().map_err(Fault)?;
+        if history::holds(&self.git, &head, older).map_err(Fault)? {
+            return Ok(Some(None));
+        }
+        Ok(Some(Some(same_change::same(&self.git, &head, older, tip).map_err(Fault)?)))
     }
 
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
@@ -2785,7 +2978,7 @@ mod tests {
             "chosen_core_ms": 1
         }))
         .unwrap();
-        let limits = Limits { check_ms: 1_000, swaps: 10, names: 10, checks_at_once: None, road_after: ROAD_AFTER, together: 0, proof_again_ms: PROOF_AGAIN_MS, proof_retire_ms: PROOF_RETIRE_MS, red_flows: Default::default() };
+        let limits = Limits { check_ms: 1_000, swaps: 10, names: 10, checks_at_once: None, road_after: ROAD_AFTER, together: 0, proof_again_ms: PROOF_AGAIN_MS, proof_retire_ms: PROOF_RETIRE_MS, looks: Default::default(), red_flows: Default::default() };
         let others = Others { run: Arc::new(NoRun), beside: None, choose: Arc::new(NoChoose), log: Arc::new(Rows::default()), time: Arc::new(FixedTime) };
         (dir, Door::open(project, &store, limits, others).unwrap(), c0, store)
     }

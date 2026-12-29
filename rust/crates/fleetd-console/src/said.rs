@@ -8,6 +8,8 @@ use std::path::Path;
 use crate::projects::Standing;
 use crate::voice_lookups::spoken_project_name;
 
+pub const SAID_MAX_WORDS: usize = 25;
+
 /// A project of the merged registry, as [`Standing`] reads it (lead Err: its team does not read).
 pub struct Led {
     pub name: String,
@@ -115,7 +117,7 @@ pub(crate) fn told(rows: &[Value]) -> Vec<String> {
     said.into_iter().map(spoken).chain(closing).collect()
 }
 
-fn in_words(n: u64) -> String {
+pub(crate) fn in_words(n: u64) -> String {
     const WORDS: [&str; 12] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
     WORDS.get(n.saturating_sub(1) as usize).map_or_else(|| n.to_string(), |w| (*w).to_owned())
 }
@@ -125,11 +127,14 @@ pub(crate) fn spoken(row: &Value) -> String {
     let name = spoken_project_name(row["project"].as_str().unwrap_or(""));
     // A sentence whose record holds no time is no word at all: nothing says it is today's.
     let Some(text) = row["text"].as_str().filter(|_| !row["old"].is_null()) else { return format!("{name}: no word from its lead yet.") };
-    if row["old"] != true {
-        let stop = if text.ends_with(['.', '!', '?']) { "" } else { "." };
-        return format!("{name}: {text}{stop}");
-    }
     let secs = (fleetd_infra::time::now_epoch() - row["ts"].as_f64().unwrap_or(0.0)).max(0.0) as u64;
     let (n, unit) = if secs >= 86_400 { (secs / 86_400, "day") } else { ((secs / 3600).max(1), "hour") };
-    format!("{name}: last word from its lead {} {unit}{} ago.", in_words(n), if n == 1 { "" } else { "s" })
+    let ago = format!("{} {unit}{} ago", in_words(n), if n == 1 { "" } else { "s" });
+    if row["old"] == true {
+        return format!("{name}: last word from its lead {ago}.");
+    }
+    // The words stand as they were written; an hour later he hears how old they are too.
+    let when = if secs < 3600 { String::new() } else { format!(", {ago}") };
+    let stop = if text.ends_with(['.', '!', '?']) { "" } else { "." };
+    format!("{name}{when}: {text}{stop}")
 }

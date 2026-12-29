@@ -250,13 +250,27 @@ pub(crate) fn can_autosleep(node: &NodeRecord, policy: &NodeLifecyclePolicy) -> 
 fn cap_secs(node: &NodeRecord, key: &str) -> Option<f64> {
     cap(node, key).and_then(Value::as_f64).filter(|f| f.is_finite())
 }
-
+/// The seconds a job must have waited before `node` takes it, while it has waited fewer: `node` is an overflow node (`spill_lpc` over 0) that may sleep.
+pub(crate) fn sleeps_first(node: &NodeRecord, policy: &NodeLifecyclePolicy, waited_s: u64) -> Option<f64> {
+    if JobEngine::node_spill_lpc(node) <= 0.0 || !can_autosleep(node, policy) { return None; }
+    Some(cap_secs(node, "autowake_after_s").unwrap_or(policy.autowake_after_s)).filter(|after| (waited_s as f64) < *after)
+}
+/// `sleeps_first`, for a job that some node of a class before `node`'s could take: `able` are the nodes that could.
+pub(crate) fn kept_to_sleep<'a>(node: &NodeRecord, policy: &NodeLifecyclePolicy, waited_s: u64, mem_need: u64, mut able: impl Iterator<Item = &'a NodeRecord>) -> Option<f64> {
+    let after = sleeps_first(node, policy, waited_s)?;
+    let class = JobEngine::node_spill_lpc(node);
+    able.any(|n| JobEngine::node_spill_lpc(n) < class && (n.memory_total_bytes == 0 || n.memory_total_bytes >= mem_need)).then_some(after)
+}
 pub fn candidates<'a>(snap: &'a StoreSnapshot, job: &JobRecord, executor: &str) -> Vec<&'a NodeRecord> {
     let requires = requirements::recorded(&job.extra);
     snap.nodes.values()
         .filter(|n| on_executor(n, executor))
         .filter(|n| !job.exclude_hosts.iter().any(|h| h == &n.host))
-        .filter(|n| match job.pin_host.as_deref() { Some(pin) => pin == n.host, None => JobEngine::node_auto_place(n) })
+        .filter(|n| match job.pin_host.as_deref() {
+            Some(pin) if pin == n.host => true,
+            Some(_) if crate::engine::pin_binds_hard(job.strict, &job.extra) => false,
+            _ => JobEngine::node_auto_place(n),
+        })
         .filter(|n| n.total_cores == 0 || n.total_cores >= job.min_cores)
         .filter(|n| requires.iter().all(|r| requirements::evidence(n, r) != Evidence::Unsupported))
         .collect()
@@ -307,13 +321,16 @@ impl LifecycleHost for PowerHost<'_> {
         Ok(NodeProbeSample { boot_id: boot_id.to_owned(), online_cpus: cpus.parse().unwrap_or(0), load: load.parse().unwrap_or(f64::NAN) })
     }
 
-    fn work_census(&self) -> Result<Vec<WorkCensusJob>, PowerUnsafe> {
+    fn work_census(&self, now_s: i64) -> Result<Vec<WorkCensusJob>, PowerUnsafe> {
         let guard = lock_unsafe(&self.owner.store)?;
-        let snap = guard.snapshot();
-        Ok(snap.jobs.values().filter(|j| j.state.is_live()).map(|j| WorkCensusJob {
-            job_id: j.job_id.clone(), state: j.state, has_spec: true,
-            executor_id: Some(self.executor.to_owned()), selected_node_id: j.assigned_host.clone(),
-            candidate_nodes: candidates(snap, j, self.executor).into_iter().map(|n| n.host.clone()).collect(),
+        let (snap, now) = (guard.snapshot(), epoch_ms(now_s));
+        Ok(snap.jobs.values().filter(|j| j.state.is_live()).map(|j| {
+            let could = candidates(snap, j, self.executor);
+            WorkCensusJob {
+                job_id: j.job_id.clone(), state: j.state, has_spec: true,
+                executor_id: Some(self.executor.to_owned()), selected_node_id: j.assigned_host.clone(),
+                candidate_nodes: could.iter().filter(|n| self.owner.needs_on(snap, n, j, now)).map(|n| n.host.clone()).collect(),
+            }
         }).collect())
     }
 }
@@ -385,7 +402,19 @@ impl NodePower {
     fn dark(&self, node: &NodeRecord) -> bool {
         node.status == NodeStatus::Sleeping
             || node.extra.get("up") == Some(&Value::Bool(false))
+            || crate::probe::unreachable(node)
             || self.engine.upgrade().is_some_and(|e| e.is_quarantined(&node.host))
+    }
+
+    /// Whether `job`, which could run on `node` (`candidates`), needs that node on. An overflow node that may sleep is needed
+    /// only by what runs on it and by a queued job placement would start there (JobEngine::wants_overflow_node); any other
+    /// node by every such job, a pinned one on its pin alone.
+    fn needs_on(&self, snap: &StoreSnapshot, node: &NodeRecord, job: &JobRecord, now: u64) -> bool {
+        if JobEngine::node_spill_lpc(node) <= 0.0 || !can_autosleep(node, &self.policy) {
+            return job.pin_host.as_deref().is_none_or(|pin| pin == node.host);
+        }
+        job.assigned_host.as_deref() == Some(node.host.as_str())
+            || self.engine.upgrade().is_none_or(|e| e.wants_overflow_node(snap, job, node, now))
     }
 
     pub fn power_round(&self, epoch: i64) -> Vec<String> {
@@ -454,7 +483,8 @@ impl NodePower {
                 autowake_after_s: cap_secs(n, "autowake_after_s"),
             };
             for &job in &queued {
-                let nodes: Vec<WakeCandidate> = candidates(&snap, job, executor).into_iter().map(candidate).collect();
+                let could = candidates(&snap, job, executor);
+                let nodes: Vec<WakeCandidate> = could.iter().filter(|n| self.needs_on(&snap, n, job, now)).map(|n| candidate(n)).collect();
                 if !nodes.iter().any(|c| c.dark) { continue; }
                 waiting.insert(job.job_id.clone());
                 let queued_s = i64::try_from(job.entered_ms() / 1000).unwrap_or(epoch);
@@ -485,9 +515,24 @@ impl NodePower {
         wake
     }
 
+    /// Autowake `node` and wait for its boot id. Only a wake actually sent spends the retry window.
     pub fn run_wake(&self, node: &str, sleep: &mut dyn FnMut(Duration) -> bool) -> Result<(), String> {
         let binding = self.bindings.iter().map(|(_, b)| b).find(|b| b.nodes.iter().any(|n| n == node));
-        wake_node(binding, node, &self.policy, self.transport.as_ref(), sleep, &mut |line| eprintln!("fabd: autowake: {line}"))?;
+        // A hold can arrive between wake_round and this worker. Never carry the store lock into the provider.
+        let blocked = {
+            let guard = lock(&self.store).map_err(|e| e.message)?;
+            let snap = guard.snapshot();
+            held_at(snap, node, now_ms()) || snap.nodes.get(node).is_none_or(is_down_or_maint)
+        };
+        if blocked {
+            if let Ok(mut ledger) = self.ledger.lock() { ledger.sent.remove(node); }
+            return Err(format!("{node} is now held, down, in maintenance or absent; no autowake sent"));
+        }
+        if let Err(why) = wake_node(binding, node, &self.policy, self.transport.as_ref(), sleep, &mut |line| eprintln!("fabd: autowake: {line}")) {
+            if let Ok(mut ledger) = self.ledger.lock() { ledger.failed.insert(node.to_owned()); }
+            return Err(why);
+        }
+        if let Ok(mut ledger) = self.ledger.lock() { ledger.failed.remove(node); }
         self.mark_awake(node, binding);
         Ok(())
     }

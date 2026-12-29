@@ -1,6 +1,6 @@
 # Landing at the pace of agents
 
-This page is for you if several agents work on one project and their finished changes wait in line. With this set-up a change is usually on `main` in under a minute, and the tests run behind it.
+This page is for you if several agents work on one project and their finished changes wait in line. With this set-up a change is usually on `main` in under a minute, and the tests run behind it. The numbers on this page come from our own runs and from the landing log of our own projects, which is not in the download.
 
 The usual way is tests first: a pull request waits for its checks, and a merge queue tests changes, alone or in groups, before they go in. With a long test suite and many changes, that wait becomes the narrow place. Fleet can turn the order around:
 
@@ -101,10 +101,11 @@ From now on `fleet land enter` in a branch with a commit puts the change on `mai
 
 - `fleet chat read --room demo` tells what turned red, what went out and how to bring it back: commit the cure on the same branch and enter it again.
 - `fleet land heads` shows what is red now and who is suspected.
+- `fleet land heads demo --at SHA` says for one exact commit, as JSON, whether every test has an answer there and none is red: what a release may stand on. It ends with 0 for that alone. `--at newest` names the newest commit that stands so.
 - `fleet land undo NAME WHY` takes a change out by hand.
 - `fleet-land stop demo` ends the engine, and `fleet-land run demo` goes on where it was.
 - To go back to tests first: `fleet settings set land.next.on --drop demo --because "tests first again"`, then stop the engine.
 
-**With a second computer** the engine asks for the second failure there, not after a pause on the same one. While that computer is away, a bad change stays on `main` until it is back or somebody takes it out.
+**With a second computer** the second failure must come from the other one, and the two must still be two minutes apart. While that computer is away, a bad change stays on `main` until it is back or somebody takes it out.
 
 **Not walked yet:** a remote on another computer or at GitHub with exactly these steps, and the engine as a service that starts by itself. Without a list of your tests, Fleet treats your whole test command as one test, so it names the change but not the single test.

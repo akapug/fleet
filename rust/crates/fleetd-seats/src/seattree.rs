@@ -206,6 +206,10 @@ fn repo_of_room(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find_map(|dir| {
         let root = dir.file_name()?.to_str()?.strip_suffix("-wt").filter(|r| !r.is_empty())?;
         let main = dir.parent()?.join(root);
+        // Git would only fail in a folder that is not there.
+        if !main.is_dir() {
+            return None;
+        }
         if fleetd_infra::revlist_cache::certain_toplevel(&main).is_some_and(|top| fs::canonicalize(&main).is_ok_and(|c| c == top) && main.join(".git").is_dir()) {
             return Some(main);
         }
@@ -524,6 +528,10 @@ mod hardening_w2_tests {
             }
             assert_eq!(ALL_GIT_CALLS.with(std::cell::Cell::get) - before, 0, "pass {pass}: gone rooms of an unchanged repository start no git");
         }
+        // Nor is git asked of a repository that is not there.
+        let before = ALL_GIT_CALLS.with(std::cell::Cell::get);
+        assert_eq!(repo_of_new_room(&dir.join("gone-wt/seats/a").to_string_lossy()), None);
+        assert_eq!(ALL_GIT_CALLS.with(std::cell::Cell::get) - before, 0, "a repository that is not there starts no git");
         // A linked worktree is nobody's main checkout, as git says too.
         run_git(&["worktree", "add", "-q", "--detach", &dir.join("linked").to_string_lossy()]);
         assert_eq!(repo_of_new_room(&dir.join("linked-wt/seats/a").to_string_lossy()), None);

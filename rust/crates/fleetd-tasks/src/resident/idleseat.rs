@@ -139,15 +139,6 @@ impl DmUndercapSummary {
         }
     }
 
-    fn approx_bytes(&self) -> usize {
-        let ids: usize = self.row_ids.iter().map(|s| s.capacity() + 24).sum();
-        let wakes: usize = self
-            .bones_undercap
-            .iter()
-            .map(|(id, cov)| id.capacity() + 24 + cov.iter().map(|c| c.capacity() + 24).sum::<usize>())
-            .sum();
-        ids.saturating_add(wakes)
-    }
 }
 
 struct DmUndercapEntry {
@@ -160,28 +151,7 @@ static DM_UNDERCAP_CACHE: OnceLock<Mutex<Vec<DmUndercapEntry>>> = OnceLock::new(
 
 fn dm_undercap_cache() -> &'static Mutex<Vec<DmUndercapEntry>> {
     DM_UNDERCAP_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![dm_undercap_census()]));
         Mutex::new(Vec::new())
-    })
-}
-
-fn dm_undercap_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "tasks.idleseat.dm_undercap",
-        "idleseat.rs:DM_UNDERCAP_CACHE",
-        "DM_UNDERCAP_CACHE_CAP (256) incremental DM undercap-wake summary cache",
-    )
-    .bound(DM_UNDERCAP_CACHE_CAP);
-    let Some(held) = DM_UNDERCAP_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, entries| {
-        let bytes: usize = entries
-            .capacity()
-            .saturating_mul(std::mem::size_of::<DmUndercapEntry>())
-            .saturating_add(entries.iter().map(|e| e.path.as_os_str().len() + e.summary.approx_bytes()).sum::<usize>());
-        r.entries(entries.len()).bytes(bytes as u64)
     })
 }
 
@@ -527,10 +497,12 @@ struct Knobs {
     stop_after: u64,
 }
 
+/// Hours without progress before a claimed task counts as stale (2 h).
+const STALE_CLAIM_H: f64 = 2.0;
+
 impl Knobs {
     fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
         use crate::settings::{count, list, number, switch};
-        let hours = number(v, "task.stale_claim_h", 2.0, 0.0, 168.0)?;
         let advisory = list(v, ADVISORY_KEY, &ADVISORY_DEFAULT)?
             .iter()
             .filter_map(|w| {
@@ -545,8 +517,8 @@ impl Knobs {
             enabled: switch(v, "bones.idleseat.enabled", true)?,
             after_min: count(v, "bones.idleseat.after_min", 5, 1, 1440)?,
             look_s: count(v, "bones.idleseat.look_s", 60, 10, 3600)? as f64,
-            row_limit: count(v, "bones.idleseat.row_limit", 5, 1, 50)? as usize,
-            stale_s: (hours > 0.0).then_some(hours * 3600.0),
+            row_limit: 5,
+            stale_s: Some(STALE_CLAIM_H * 3600.0),
             retry_s: number(v, "bones.idleseat.retry_s", 60.0, 1.0, 86_400.0)?,
             advisory,
             lift_s: super::idleassigned::STANDDOWN_LIFT_S,
@@ -768,10 +740,13 @@ impl Body for Tick {
                 return false;
             };
             let mode = scope.mode.as_deref().unwrap_or("");
+            // A seat whose record did not read may be of any family.
+            let nameless = scope.pool.is_none() && scope.family.is_none();
             k.advisory.iter().any(|(family, modes)| {
-                [&scope.pool, &scope.family]
-                    .iter()
-                    .any(|f| f.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(family)))
+                (nameless
+                    || [&scope.pool, &scope.family]
+                        .iter()
+                        .any(|f| f.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(family))))
                     && (mode == MODE_UNREAD || modes.iter().any(|m| m.eq_ignore_ascii_case(mode)))
             })
         };
@@ -980,7 +955,7 @@ fn holder_key(rid: &str, at: f64) -> String {
 }
 
 fn stale_owner_text(owner: &str, rid: &str, seat: &str, at: f64, now: f64) -> String {
-    format!("[FYI] @{owner} {rid} shows no progress from you for {} (task.stale_claim_h), so fleet offered it to {seat}, which is \
+    format!("[FYI] @{owner} {rid} shows no progress from you for {} (stale claim), so fleet offered it to {seat}, which is \
         idle with a free lane. Keep it by acting on it (a comment or step on the row), or hand it: `fab task handoff {rid} {seat} \
         --because ...`.", format_span(now - at))
 }

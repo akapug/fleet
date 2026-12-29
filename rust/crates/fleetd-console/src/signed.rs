@@ -250,6 +250,33 @@ fn collect(v: &Value, parent: &str, key: &str, family: &str, met: &mut Met) {
 /// One name a page holds, and what a visitor reads for it. `made_up`: it is a family word.
 struct Alias { pool: bool, made_up: bool, name: String, shown: String }
 
+/// The aliases of one page, the longest first, and each one's place under the first byte of its name.
+struct Aliases { all: Vec<Alias>, by_first: Vec<Vec<usize>> }
+
+impl Aliases {
+    fn new(mut all: Vec<Alias>) -> Self {
+        // The longest first: one name can stand inside another.
+        all.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
+        let mut by_first = vec![Vec::new(); 256];
+        for (i, a) in all.iter().enumerate() { if let Some(&b) = a.name.as_bytes().first() { by_first[usize::from(b)].push(i); } }
+        Self { all, by_first }
+    }
+
+    /// The aliases whose name begins as this text does.
+    fn like<'a>(&'a self, s: &str) -> impl Iterator<Item = &'a Alias> {
+        s.as_bytes().first().map_or(&[][..], |&b| &self.by_first[usize::from(b)]).iter().map(|&i| &self.all[i])
+    }
+
+    /// Whether a name begins anywhere in the text where a word can begin.
+    fn may_stand_in(&self, s: &str) -> bool {
+        let mut word_before = false;
+        s.char_indices().any(|(at, c)| {
+            let begins = !std::mem::replace(&mut word_before, c.is_alphanumeric());
+            begins && self.like(&s[at..]).any(|a| s[at..].starts_with(a.name.as_str()))
+        })
+    }
+}
+
 /// The text with `name` replaced wherever it stands as a word of its own. `joined`: what else makes one word with it.
 fn replace_word(s: &mut String, name: &str, shown: &str, joined: &[char]) -> bool {
     let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && !joined.contains(&c));
@@ -260,8 +287,9 @@ fn replace_word(s: &mut String, name: &str, shown: &str, joined: &[char]) -> boo
 
 /// Every name inside a sentence. A pool's name of one plain word ("accounts", "Gemini") is a word of the product, so only
 /// the field that names the pool changes for it. A family word joined to more by a dash is another name, a seat's.
-fn in_sentence(s: &mut String, aliases: &[Alias]) -> bool {
-    aliases.iter().filter(|a| !a.pool || !a.name.chars().all(char::is_alphabetic))
+fn in_sentence(s: &mut String, aliases: &Aliases) -> bool {
+    if !aliases.may_stand_in(s) { return false; }
+    aliases.all.iter().filter(|a| !a.pool || !a.name.chars().all(char::is_alphabetic))
         .fold(false, |hit, a| replace_word(s, &a.name, &a.shown, if a.made_up { &['-', '_'] } else { &[] }) | hit)
 }
 
@@ -306,7 +334,7 @@ fn rekey_families(table: &mut Value) -> bool {
     table.as_object_mut().is_some_and(|table| rekey(table, |k| !known_family(k) && { OTHER.clone_into(k); true }))
 }
 
-fn rename(v: &mut Value, parent: &str, key: &str, aliases: &[Alias], made_up: &BTreeSet<String>) -> bool {
+fn rename(v: &mut Value, parent: &str, key: &str, aliases: &Aliases, made_up: &BTreeSet<String>) -> bool {
     match v {
         Value::Array(a) => a.iter_mut().fold(false, |hid, v| rename(v, parent, key, aliases, made_up) | hid),
         Value::Object(o) => {
@@ -325,7 +353,7 @@ fn rename(v: &mut Value, parent: &str, key: &str, aliases: &[Alias], made_up: &B
                 let of_pool = pool && k == "name";
                 let of_account = keys.contains(&k.as_str());
                 if let Some(s) = v.as_str().filter(|_| of_pool || of_account) {
-                    if let Some(a) = aliases.iter().find(|a| !a.made_up && a.pool == of_pool && a.name == s) {
+                    if let Some(a) = aliases.like(s).find(|a| !a.made_up && a.pool == of_pool && a.name == s) {
                         *v = Value::from(a.shown.clone());
                         hid = true;
                         continue;
@@ -334,9 +362,9 @@ fn rename(v: &mut Value, parent: &str, key: &str, aliases: &[Alias], made_up: &B
                 hid |= rename(v, key, k, aliases, made_up);
             }
             // Keys are what rows are looked up by: only a made-up family word or a mail address is changed in one.
-            hid | rekey(o, |k| aliases.iter().find(|a| (a.made_up || a.name.contains('@')) && a.name == *k).map(|a| k.clone_from(&a.shown)).is_some())
+            hid | rekey(o, |k| aliases.like(k).find(|a| (a.made_up || a.name.contains('@')) && a.name == *k).map(|a| k.clone_from(&a.shown)).is_some())
         }
-        Value::String(s) => match aliases.iter().find(|a| !a.pool && a.name == *s) {
+        Value::String(s) => match aliases.like(s).find(|a| !a.pool && a.name == *s) {
             Some(a) => { s.clone_from(&a.shown); true }
             None => in_sentence(s, aliases),
         },
@@ -393,8 +421,7 @@ fn unname(data: &mut PageData) -> bool {
         }
     }
     aliases.extend(made_up.iter().filter(|f| !seats.contains(*f)).map(|name| Alias { pool: false, made_up: true, name: name.clone(), shown: OTHER.to_owned() }));
-    // The longest first: one name can stand inside another.
-    aliases.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
+    let aliases = Aliases::new(aliases);
     let mut hid = false;
     for (key, v) in &mut data.facts {
         hid |= every_string(v, &|s| mark_folders(s, &numbers));
@@ -461,6 +488,14 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
     if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut("outward")) {
         *list = list.as_array().map_or_else(|| Value::from("project count unavailable"), |rows| Value::from(rows.len()));
         hid = true;
+    }
+    // The Guards page's pending owner-gated store edits: a visitor reads how many, never rule ids or text.
+    if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut("store_edits")) {
+        let count = list.as_array().map_or(0, Vec::len);
+        *list = Value::from(count);
+        if count > 0 {
+            hid = true;
+        }
     }
     if let Some(st) = data.facts.get_mut("said_twice").and_then(Value::as_object_mut) {
         let mut took = false;

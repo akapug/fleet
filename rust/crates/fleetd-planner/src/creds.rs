@@ -103,7 +103,7 @@ pub fn reader_stalled(path: &Path, s: &Settings, now: f64) -> Option<String> {
     let doc: Value = fleetd_infra::json::decode(&fleetd_infra::filecache::read_bounded(path, 8 << 20).ok()?).ok()?;
     let at = fnum(&doc["tick_at"])?;
     let every = 60.0_f64;
-    let multiple = s.number("stack.hub.pass_stale_multiple").unwrap_or(2.0).max(1.0);
+    let multiple = fleetd_bones::stack_pass::hub::PASS_STALE_MULTIPLE;
     (now - at > multiple * every).then(|| {
         format!("STALLED: the usage pass last ran {} ago (every {}), so nothing is refreshing these readings", span(now - at), span(every))
     })
@@ -162,7 +162,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
     let (pools, pools_why) = match read_pools(
         &s.path(call.state_root, "planner.pace_record"), call.now,
         s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
-        s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says),
+        crate::vendorread::MAX_AGE_S, Some(&says),
     ) { Ok(p) => (p, None), Err(why) => (Vec::new(), Some(why)) };
     // What was offboarded or set aside is one Room's reading (the board's and the modes'), named once below; these
     // calls only keep the printed lists in step with it.

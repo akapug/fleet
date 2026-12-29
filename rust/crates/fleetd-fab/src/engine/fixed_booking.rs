@@ -117,7 +117,7 @@ impl JobEngine {
 
     /// The fixed cores of the booking on `host` that `key` names, or of its only one, back to fab's jobs.
     pub(super) fn give_fixed(&self, host: &str, key: Option<&str>) {
-        let only = self.lock_store().ok().and_then(|g| match g.snapshot().bookings.on(host) { [b] => Some(b.key()), _ => None });
+        let only = self.lock_store().ok().and_then(|g| match g.snapshot().bookings.on(host).iter().filter(|b| !b.is_planned_at(now_ms())).collect::<Vec<_>>()[..] { [b] => Some(b.key()), _ => None });
         let Some(key) = key.map(str::to_owned).or(only) else { return };
         for (host, key) in self.fixed_now(|b| b.host == host && b.key() == key) {
             Self::give_one(&self.store, self.executor.as_ref(), &host, &key);

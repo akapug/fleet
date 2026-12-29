@@ -28,15 +28,6 @@ static REHOME_META_CACHE: OnceLock<Mutex<RehomeMetaCache>> = OnceLock::new();
 
 fn meta_cache() -> &'static Mutex<RehomeMetaCache> {
     REHOME_META_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("seats.rehome.meta_cache", "rehome.rs:REHOME_META_CACHE", "stamp-keyed Claude home account/plan cache")
-                .bound(META_CACHE_MAX);
-            let Some(held) = REHOME_META_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(RehomeMetaCache::default())
     })
 }

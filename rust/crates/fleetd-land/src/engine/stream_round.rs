@@ -17,7 +17,7 @@ fn tid() -> TestId {
 }
 
 fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
-    let touched = crate::kinds::Touched { paths: BTreeSet::from([path.to_owned()]), ..Default::default() };
+    let touched = crate::kinds::Touched { paths: [path.to_owned()].into(), ..Default::default() };
     Landed {
         change: ChangeId(format!("c{n}")),
         author: "ann".into(),

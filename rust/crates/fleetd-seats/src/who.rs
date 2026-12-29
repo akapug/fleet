@@ -202,17 +202,6 @@ enum AccountRead {
 type AccountCacheMap = std::collections::HashMap<std::path::PathBuf, (AccountStat, AccountRead)>;
 static ACCOUNT_CACHE: std::sync::OnceLock<std::sync::Mutex<AccountCacheMap>> = std::sync::OnceLock::new();
 
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new("seats.who.account_cache", "who.rs:ACCOUNT_CACHE", "claude.json account stat cache")
-        .bound(ACCOUNT_CACHE_CAP)
-        .bound_bytes((ACCOUNT_CACHE_CAP as u64) * 256);
-    vec![match ACCOUNT_CACHE.get() {
-        Some(m) => r.read(m, |rd, c| rd.entries(c.len()).bytes((c.len() as u64) * 192).estimate()),
-        None => r.entries(0).bytes(0),
-    }]
-}
-
 /// own-stamp: a saturating ns fold, settled on the account's own clock reading
 fn account_stat(path: &std::path::Path) -> Option<(AccountStat, bool)> {
     use std::os::unix::fs::MetadataExt as _;
@@ -642,6 +631,8 @@ pub(crate) fn seat_serve(duty: &crate::duty::SeatsDuty, call: &Call<'_>, rest: &
 }
 
 fn native_target(duty: &crate::duty::SeatsDuty, seat: &str, sender: Option<&str>) -> Map<String, Value> {
+    let now = duty.current_name_of()(seat).and_then(Result::ok);
+    let seat = now.as_deref().unwrap_or(seat);
     let record = duty.register().get_map(seat).ok().flatten();
     let census = duty.walk_census_cached();
     let (pane, pane_error) = duty.pane_of(seat, record.as_ref(), &census);

@@ -1,5 +1,5 @@
 //! One compile cache for a project on every node: what a node compiled into its repo's cache (REMOTE_RUN_SH, sccache) goes to the
-//! others that keep a cache of the same repo, twice a minute, over the ssh fabd already has. No job waits for it, and one that
+//! others that keep a cache of the same repo and hold it in memory, twice a minute, over the ssh fabd already has. No job waits for it, and one that
 //! starts before an entry came compiles, as it does when a node sleeps or the wire is cut.
 //!
 //! An entry never leaves its project: each end runs in a sandbox that holds the one repo's cache folder and /usr, so a link a job
@@ -9,7 +9,7 @@ use crate::node_gc::NodeGcBook;
 use crate::node_power::NodePower;
 use crate::node_runner::{NodeRunner, SshCallOpts};
 use crate::store::FabStore;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -67,8 +67,9 @@ struct Load { key: String, from: String, to: Vec<String>, names: Vec<String>, by
 
 type Sent = HashMap<(String, String, String), Instant>;
 
-/// What this pass carries, the latest used first, up to `most` bytes: to each node that keeps a cache of the same repo and lacks it.
-fn plan(nodes: &BTreeMap<String, Held>, sent: &Sent, most: u64) -> Vec<Load> {
+/// What this pass carries, the latest used first, up to `most` bytes: to each node of `takes` that keeps a cache of the same
+/// repo and lacks it.
+fn plan(nodes: &BTreeMap<String, Held>, takes: &BTreeSet<String>, sent: &Sent, most: u64) -> Vec<Load> {
     let mut all: BTreeMap<(&str, &str), (u64, u64, &str)> = BTreeMap::new();
     for (host, held) in nodes {
         for (key, names) in held {
@@ -80,7 +81,7 @@ fn plan(nodes: &BTreeMap<String, Held>, sent: &Sent, most: u64) -> Vec<Load> {
     let (mut loads, mut open, mut left) = (Vec::<Load>::new(), HashMap::<_, usize>::new(), most);
     for ((key, name), (_, size, from)) in all {
         let to: Vec<String> = nodes.iter()
-            .filter(|(host, held)| held.get(key).is_some_and(|n| !n.contains_key(name)) && !sent.contains_key(&((*host).clone(), key.to_owned(), name.to_owned())))
+            .filter(|(host, held)| takes.contains(*host) && held.get(key).is_some_and(|n| !n.contains_key(name)) && !sent.contains_key(&((*host).clone(), key.to_owned(), name.to_owned())))
             .map(|(host, _)| host.clone()).collect();
         if to.is_empty() || size > left { continue; }
         left -= size;
@@ -93,7 +94,7 @@ fn plan(nodes: &BTreeMap<String, Held>, sent: &Sent, most: u64) -> Vec<Load> {
 }
 
 /// What the pass did, if anything, and whether more waits than it may carry.
-fn pass(runner: &NodeRunner, hosts: &[String], sent: &mut Sent, most: u64, stopped: &dyn Fn() -> bool) -> (Option<String>, bool) {
+fn pass(runner: &NodeRunner, hosts: &[String], takes: &BTreeSet<String>, sent: &mut Sent, most: u64, stopped: &dyn Fn() -> bool) -> (Option<String>, bool) {
     let began = Instant::now();
     sent.retain(|_, at| at.elapsed() < SENT_FOR);
     let nodes: BTreeMap<String, Held> = std::thread::scope(|s| {
@@ -101,7 +102,7 @@ fn pass(runner: &NodeRunner, hosts: &[String], sent: &mut Sent, most: u64, stopp
         asked.into_iter().filter_map(|(h, t)| t.join().ok()?.ok().filter(|o| o.rc == 0).map(|o| (h.clone(), read_list(&o.stdout)))).collect()
     });
     let (mut entries, mut bytes, mut failed) = (0, 0, BTreeMap::<String, String>::new());
-    let loads = plan(&nodes, sent, most);
+    let loads = plan(&nodes, takes, sent, most);
     let more = loads.iter().map(|l| l.bytes).sum::<u64>() > most / 2;
     for load in loads {
         if stopped() { break; }
@@ -152,13 +153,16 @@ pub(crate) fn spawn(book: &Arc<NodeGcBook>, store: Arc<Mutex<Box<dyn FabStore>>>
             wait_s = EVERY_S;
             let Some(book) = weak.upgrade() else { return };
             let asleep = power.as_ref().and_then(Weak::upgrade).map(|p| p.asleep_nodes()).unwrap_or_default();
-            let Ok(hosts) = store.lock().map(|g| {
+            let Ok((hosts, takes)) = store.lock().map(|g| {
                 let snap = g.snapshot();
-                book.collect_candidates(snap, &asleep, crate::now_ms()).into_iter()
-                    .filter(|(_, host, skip, _)| skip.is_none() && !runner.is_lent(host)).map(|(_, host, ..)| host).collect::<Vec<String>>()
+                let hosts: Vec<String> = book.collect_candidates(snap, &asleep, crate::now_ms()).into_iter()
+                    .filter(|(_, host, skip, _)| skip.is_none() && !runner.is_lent(host)).map(|(_, host, ..)| host).collect();
+                // A copy onto a drive wears it and most are never read, so only a hot store in memory takes one.
+                let takes: BTreeSet<String> = hosts.iter().filter(|h| snap.nodes.get(*h).is_some_and(crate::node_gc::memory_backed)).cloned().collect();
+                (hosts, takes)
             }) else { return };
             if hosts.len() < 2 { continue; }
-            let (said, more) = pass(&runner, &hosts, &mut sent, PASS_MB << 20, &|| book.is_stopped());
+            let (said, more) = pass(&runner, &hosts, &takes, &mut sent, PASS_MB << 20, &|| book.is_stopped());
             if more { wait_s = 2; }
             if let Some(said) = said { eprintln!("fabd: {said}"); }
         }
@@ -177,7 +181,12 @@ mod tests {
         let name = |c: char| c.to_string().repeat(64);
         let list = |keys: &[(&str, &[char])]| read_list(&keys.iter().map(|(k, names)| format!("K {k}\n{}", names.iter().map(|c| format!("5.1 9 {}\n", name(*c))).collect::<String>())).collect::<String>());
         let nodes = BTreeMap::from([("n1".to_owned(), list(&[("ours", &['a', 'b']), ("theirs", &['c']), ("../x", &['d'])])), ("n2".to_owned(), list(&[("ours", &['a']), ("theirs", &[])])), ("n3".to_owned(), list(&[("theirs", &['a', 'c'])]))]);
-        let mut loads = plan(&nodes, &Sent::new(), 1 << 20);
+        let takes = |hosts: &[&str]| hosts.iter().map(|h| (*h).to_owned()).collect::<BTreeSet<_>>();
+        // n1 and n3 keep their caches on a drive: they are read from and sent nothing.
+        let to_memory = plan(&nodes, &takes(&["n2"]), &Sent::new(), 1 << 20);
+        assert!(to_memory.iter().all(|l| l.to == ["n2"]) && to_memory.iter().any(|l| l.from == "n3"), "{to_memory:?}");
+        assert_eq!(plan(&nodes, &takes(&[]), &Sent::new(), 1 << 20), []);
+        let mut loads = plan(&nodes, &takes(&["n1", "n2", "n3"]), &Sent::new(), 1 << 20);
         loads.sort_by(|a, b| (&a.key, &a.names).cmp(&(&b.key, &b.names)));
         let load = |key: &str, from: &str, to: &[&str], c: char| Load { key: key.into(), from: from.into(), to: to.iter().map(|t| (*t).to_owned()).collect(), names: vec![name(c)], bytes: 9 };
         assert_eq!(loads, [load("ours", "n1", &["n2"], 'b'), load("theirs", "n3", &["n1", "n2"], 'a'), load("theirs", "n1", &["n2"], 'c')]);

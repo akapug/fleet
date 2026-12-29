@@ -6,7 +6,8 @@ html{font-size:clamp(15px,0.5vw + 14px,17.5px);-webkit-text-size-adjust:100%;scr
 :root{color-scheme:light dark;--t-xs:.8125rem;--t-sm:.875rem;--t-base:.9375rem;--t-md:1.0625rem;--t-lg:1.375rem;--t-xl:1.75rem;--t-2xl:2.25rem}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--fg);font:var(--t-base)/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-variant-numeric:tabular-nums}
-a{color:inherit;text-decoration:none}main a:not(.tile):not(.pill):not(.button):not([class]){color:var(--accent)}
+a{color:inherit;text-decoration:none}/* The id that matches nothing keeps this over every plain link rule. */
+main a:is(#_,.lone,:not([class])){color:var(--accent)}
 code{font:var(--t-sm) var(--mono);color:var(--code);overflow-wrap:anywhere}
 small,.sub,.same,.asof{color:var(--mut);font-size:var(--t-sm);font-weight:400}
 h1{font-size:var(--t-lg);margin:0 0 12px;line-height:1.3}h1 small{display:block}h1 small:has(+a){display:inline}h2{font-size:var(--t-md);margin:18px 0 8px}h3{font-size:var(--t-base);margin:0 0 6px}
@@ -20,13 +21,14 @@ body>.notice{margin:12px clamp(12px,3vw,32px) 0}
 .brand{font-weight:700;color:var(--accent);margin-right:12px}
 .adv-toggle{margin-top:4px;color:var(--mut);border-top:1px solid var(--line)}
 .asof{margin-left:auto;white-space:nowrap}
+#menu{all:unset;position:absolute}
 
 @media (min-width:961px){
  .bar{flex-wrap:wrap;height:auto;min-height:var(--bar);row-gap:2px;padding-top:4px;padding-bottom:4px}
  nav{flex-wrap:wrap}
+ #menu{display:none}
  .asof{white-space:normal;overflow-wrap:anywhere}
 }
-#menu{position:absolute;opacity:0;width:1px;height:1px}
 #menu+label{display:none}
 nav{display:flex;align-items:center;gap:2px}
 nav a,.group>summary{display:block;padding:6px 10px;border-radius:6px;cursor:pointer;white-space:nowrap}
@@ -53,7 +55,6 @@ nav a.on,.experimental:has(a.on)>summary{background:var(--soft);color:var(--acce
 .lab{font-size:var(--t-sm);color:var(--mut)}.big{font-size:var(--t-xl);font-weight:600;line-height:1.15}.big small{font-size:var(--t-sm)}
 .tile .sub{overflow-wrap:anywhere}
 .tile.warn{border-color:var(--warn)}
-.gaps .tile{padding:8px 14px;border-style:dashed;background:none}.gaps .big{font-size:var(--t-base);color:var(--mut);font-weight:400}.gaps .sub{display:none}
 .pill{display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 7px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
 .pill.ok{color:var(--ok);border-color:var(--ok)}.pill.warn{color:var(--warn);border-color:var(--warn)}.pill.bad{color:var(--bad);border-color:var(--bad)}
 .chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}.chips>a.pill.ok{color:var(--accent);border-color:var(--accent)}details{margin:14px 0}summary{cursor:pointer;font-weight:600}
@@ -67,7 +68,6 @@ nav a.on,.experimental:has(a.on)>summary{background:var(--soft);color:var(--acce
 dl{display:grid;grid-template-columns:auto 1fr;gap:1px 12px;margin:0}dt{color:var(--mut)}dd{margin:0;text-align:right}
 .node .sub{margin:8px 0 0;overflow-wrap:anywhere}
 .node .say{margin:10px 0 2px;font-size:var(--t-base)}.node .say:first-of-type{margin-top:4px}.node .say .pill{margin-right:6px}
-.fronts .node{min-width:20rem}
 table{width:100%;border-collapse:collapse}th{text-align:left;font-size:var(--t-sm);color:var(--mut);font-weight:500}th,td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}td .sub{margin:2px 0 0}
 input[name=q]{width:100%;max-width:26rem;padding:7px 10px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}.find{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0}
 .stats{font-size:var(--t-sm);color:var(--mut)}.stats b{color:var(--fg);font-size:var(--t-base);margin-left:6px}.stats b:first-child{margin-left:0}
@@ -89,17 +89,11 @@ article{padding:7px 2px;border-bottom:1px solid var(--line)}.foreign-badge{font-
 }
 @media (max-width:760px){
  
- .chips{gap:8px}.chips .pill{min-height:24px;display:inline-flex;align-items:center}
+ .chips{gap:8px}
  .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.big{font-size:var(--t-lg)}
  table,tr,td{display:block;width:100%}th{display:none}tr{padding:6px 0;border-bottom:1px solid var(--line)}td{border:0;padding:2px 0}
  td[data-l]::before{content:attr(data-l) ": ";color:var(--mut);font-size:var(--t-sm)}
 }
-.faces{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:8px}
-.face{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--line2);border-radius:9px;min-width:0}
-.face>div{min-width:0}.face b{overflow-wrap:anywhere}.face .sub{display:block;overflow-wrap:anywhere}.face p.sub{margin:4px 0 0}
-.face .glyph{font-size:var(--t-2xl);line-height:1}
-.face.stale{opacity:.55}.face.none .glyph{filter:grayscale(1);opacity:.45}
-span.face{display:inline;padding:0;background:none;border:0;border-radius:0}
 .cards{display:grid;gap:10px}.card .ctx{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.card ul{margin:6px 0;padding-left:18px}.card li .sub{margin:0 0 6px}.card label input{max-width:100%}
 .said{margin:6px 0 0;font-size:var(--t-sm);color:var(--mut)}.said.bad{color:var(--bad)}
 /* Who reads the page: the one card before sign-in, the one line after it. A hub window has one line and its button. */
@@ -112,7 +106,10 @@ main div.sheet.again h1{font-size:0}.sheet.again h1>*{font-size:var(--t-sm)}.she
 #owner-device-sign-in,#ask-window,#use-window{padding:11px 20px;font:inherit;font-weight:600;color:var(--bg);background:var(--accent);border:0;border-radius:8px;cursor:pointer}
 main .me{margin:0 0 16px;font-size:var(--t-sm);color:var(--mut)}.me b{color:var(--fg)}
 #owner-sign-out{padding:6px 8px;font:inherit;color:var(--mut);background:none;border:0;text-decoration:underline;cursor:pointer}
-.mwrite{margin:8px 0}.mwrite label{margin-right:8px}.mwrite :is(input,select){padding:4px 6px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}button[data-models],tr[data-model] :is(input,select){padding:4px 6px;margin:0 4px 0 0;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}button[data-models]{border-color:var(--accent);border-radius:8px;cursor:pointer}button[data-models]:hover{background:var(--hover)}
+/* A picture in a message or waiting above a box; its height is held, so that nothing moves when it comes. */
+.pic{display:inline-block;vertical-align:top;width:11rem;height:8rem;margin:4px 0;padding:0;overflow:hidden;font:inherit;font-size:var(--t-sm);color:var(--mut);background:var(--elev);border:1px solid var(--line2);border-radius:8px;cursor:zoom-in}.pic img{display:block;width:100%;height:100%;object-fit:contain}.pic:has(img){font-size:0}.pic.open{width:auto;height:auto;max-width:100%;cursor:zoom-out}.pic:disabled{height:auto;cursor:default}.pic:disabled::after{content:" can no longer be shown"}
+.pics{display:flex;flex-wrap:wrap;gap:8px;padding:8px 12px 0}.pics span{display:flex;align-items:flex-start;gap:4px}.pics .pic{width:5rem;height:4rem;margin:0}
+.mwrite{margin:8px 0}.mwrite label{margin-right:8px}.mwrite :is(input,select){margin:0 8px 8px 0;padding:4px 6px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}button[data-models],tr[data-model] :is(input,select){padding:4px 6px;margin:0 4px 0 0;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}button[data-models]{border-color:var(--accent);border-radius:8px;cursor:pointer}button[data-models]:hover{background:var(--hover)}
 .nodes+.tiles,.tiles+.nodes{margin-top:10px}
 .burndown{display:block;width:100%;height:160px;overflow:visible}.burndown .count{fill:none;stroke:var(--accent);stroke-width:2}.burndown .mark{stroke:var(--warn,var(--line2));stroke-width:1;stroke-dasharray:4 3}.burndown .axis{stroke:var(--line2);fill:var(--mut);font-size:var(--t-xs)}.burndown rect.opened{fill:var(--accent);opacity:.55}.burndown rect.closed{fill:var(--ok,var(--accent));opacity:.35}
 .seatcard{padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;min-width:0}.seatcard ul{margin:6px 0 0;padding-left:18px}.seatcard li{overflow-wrap:anywhere}.seatcard details{margin:8px 0 0}
@@ -127,28 +124,22 @@ table.cols th{white-space:normal;overflow-wrap:normal;word-break:normal}
 table.cols td{overflow-wrap:break-word;word-break:normal}
 .scroll>table.cols{min-width:max-content}
 
-@media (min-width:1200px){.scroll>table.cols{min-width:0}}
-.scroll>table.cols td{overflow-wrap:break-word}
 table.cols :is(th,td).nowrap,table.cols :is(th,td).num{white-space:nowrap;overflow-wrap:normal;word-break:normal}
 table.cols :is(th,td).num{font-variant-numeric:tabular-nums}
 table.cols-quota th{white-space:nowrap;overflow-wrap:normal;word-break:normal}
 table.cols-quota td:first-child{white-space:normal;overflow-wrap:normal;word-break:normal}
-table.cols :is(th,td).id,table.cols :is(th,td).seat,table.cols :is(th,td).project{white-space:nowrap;width:1%;overflow:hidden;text-overflow:ellipsis}
-table.cols :is(th,td).id code,table.cols :is(th,td).seat code,table.cols :is(th,td).project code{overflow-wrap:normal;word-break:normal;white-space:nowrap}
+table.cols :is(th,td):is(.id,.seat,.project){white-space:nowrap;width:1%;overflow:hidden;text-overflow:ellipsis}
+table.cols :is(th,td):is(.id,.seat,.project) code{overflow-wrap:normal;word-break:normal;white-space:nowrap}
 table.cols :is(th,td).id{max-width:var(--col-id,18ch)}
 /* A number with links under it is as wide as its links: at 18ch the second was cut away and the first ended in mid-word. */
 table.cols td.id:has(>.sub>a){max-width:none}
 table.cols :is(th,td).seat{max-width:var(--col-seat,16ch)}
 table.cols :is(th,td).project{max-width:var(--col-project,20ch)}
 table.cols :is(th,td).prose{white-space:normal;overflow-wrap:break-word;width:auto;max-width:none}
-table.chain td.prose .id,table.chain td.prose .sub{display:block;white-space:normal;overflow-wrap:anywhere;max-width:30rem}.traits{margin:4px 0 0;white-space:normal;display:flex;flex-wrap:wrap;gap:3px}
-.traits i{font-style:normal;display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 6px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
-.traits i[data-color=green]{color:var(--ok);border-color:var(--ok)}
-.traits i[data-color=yellow]{color:var(--warn);border-color:var(--warn)}
-.traits i[data-color=red]{color:var(--bad);border-color:var(--bad)}
-.laptop{color:var(--mut)}.laptop small{border:1px dashed var(--line2);border-radius:99px;padding:0 6px}
+table.chain td.prose .id,table.chain td.prose .sub{display:block;white-space:normal;overflow-wrap:anywhere;max-width:30rem}
 @media (min-width:761px){.scroll>table.cols{min-width:0}.scroll>table.cols th{white-space:normal}.scroll>table.cols td{overflow-wrap:break-word}}
-@media (max-width:760px){.scroll>table.cols,.scroll>table.cols :is(thead,tbody,tr,td){display:block;width:100%;min-width:0;max-width:none;white-space:normal}.scroll>table.cols tr{padding:8px 10px;margin:6px 0;background:var(--card);border:1px solid var(--line);border-radius:8px}.scroll>table.cols th{display:none}.scroll>table.cols td{border:0;padding:2px 0;overflow-wrap:anywhere}}
+@media (max-width:760px){.scroll>table.cols,.scroll>table.cols :is(thead,tbody,tr,td){display:block;width:100%;min-width:0;max-width:none;white-space:normal}.scroll>table.cols tr{padding:2px 10px;margin:4px 0;background:var(--card);border:1px solid var(--line);border-radius:8px}.scroll>table.cols th{display:none}.scroll>table.cols td{border:0;padding:2px 0;overflow-wrap:anywhere}}
+@media (max-width:760px){.scroll>table.readings,table.readings :is(tbody,tr,td){display:block;width:100%;box-sizing:border-box}}
 /* The one tab strip (crate::navplan::strip): the shell's chips, drawn as tabs. */
 .tabhead{display:flex;flex-wrap:wrap;align-items:flex-end;gap:2px 24px;margin:0 0 12px;border-bottom:1px solid var(--line2)}
 .tabhead :is(h1,.row){margin:0;padding:4px 0 8px;font-size:var(--t-lg);font-weight:700;line-height:1.3}main:has(>.tabhead>.row) h1{font-size:var(--t-md)}.tabs{gap:0 4px;margin:0}
@@ -171,11 +162,15 @@ main{padding-top:10px}
 .find input:not([type=hidden]){width:16rem;max-width:100%;padding:7px 10px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
 table.cols.keys td:first-child{width:46%}
 @media (max-width:760px){.sheet{padding:10px 12px}table.cols.keys td:first-child{width:auto}}
-/* A field no page styled takes the console's colours, not the browser's. */
+/* An unstyled field takes the console's colours. */
 :where(main) :where(input:not([type=checkbox]),select,textarea,button){max-width:100%;box-sizing:border-box;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:6px 8px}
 @media (max-width:760px){.scroll>table.cols tr:has(>th):not(:has(>td)){display:none}}
-/* On a phone what is meant to be pressed is 32 px high or more, the whole heading of a fold among it. */
+
 @media (max-width:760px){
- .brand,.ag-act>*{display:inline-flex;align-items:center;min-height:32px}
- main :is(select,summary,.ts,.ag-find>*,h2:has(>.tf),h3:has(>.tf),:is(a,button).pill:not([hidden])){min-height:32px;align-content:center}
+ :is(button,summary,select,input:not([type=checkbox],[type=radio]),a.pill,.brand,#menu+label,nav a,.ag-act>*,.ctl a,.lone,.me a,dd>a:only-child,.n>a,.room h2 a,.themes a):not([hidden],.vpocketb,.tf){min-height:44px!important;min-width:44px;align-content:center}
+ :is(a.pill,b.pill,.brand,.ag-act>*,.ctl a,.lone,.me a,dd>a:only-child,.n>a,.room h2 a):not([hidden]){display:inline-flex;align-items:center}
+ :is(a.pill,b.pill,.ag-act>*):not([hidden]){justify-content:center}
+ :is(h2,h3):has(>.tf){min-height:44px;align-content:center}h1>a.pill{display:flex!important;width:fit-content;margin-top:6px}dl{align-items:baseline}
+ :is(.hl,.tm-c p)>a.pill{box-sizing:border-box;margin-block:-11px;border-block-width:11px;border-color:#0000;box-shadow:inset 0 0 0 1px var(--line2)}
+ .scroll td details{margin:-1px 0}.ag-list summary .n{overflow:visible}.ag-list summary .n>a{margin:-7px 0 -25px;padding-top:7px;box-sizing:border-box;align-items:flex-start}
 }

@@ -4,7 +4,8 @@ use fleetd_infra::role_traits;
 use serde_json::{Map, Value};
 use std::path::Path;
 
-pub const MOVED: [(&str, &str); 35] = [
+pub const MOVED: [(&str, &str); 36] = [
+    ("helper", "a seat starts its helpers with its own program, and `fleet seat helpers <seat>` lists the running ones"),
     ("remint", "a seat's start line is rendered from its record at every start, so there is no launch.sh to re-mint: `fleet seat recipe <seat>` prints the line it starts with, `fleet seat model <seat> <model>` records a model, and `fleet seat relaunch <seat>` starts the seat from its current record"),
     ("smoke", "`fleet seat spawn <seat> --print` checks a seat's start without starting it, and `fleet seat recipe <seat>` prints it"),
     ("shout", "`fleet chat post --room seats \"...\"` speaks in #seats, and `fleet notify push --title T --kind K` pages the owner's phone (body on stdin; K: decision, release, login, storm or milestone, which notify.phone_kinds lets through)"),
@@ -46,9 +47,9 @@ pub fn moved(word: &str) -> Option<CliAnswer> {
     MOVED.iter().find(|(w, _)| *w == word).map(|(w, text)| CliAnswer::refuse(2, format!("fleet seat {w}: not in 0.1 as its own verb; {text}")))
 }
 
-pub const PRIOR_VERBS: [&str; 57] = [
+pub const PRIOR_VERBS: [&str; 56] = [
     "add", "archive", "autocompact", "availability", "board", "boot-brief", "catalog", "check", "composers", "doctor",
-    "down", "face", "faces", "fold", "freeze", "grant", "helper", "identity-status", "key", "launch", "lead-handoff", "learn",
+    "down", "face", "faces", "fold", "freeze", "grant", "identity-status", "key", "launch", "lead-handoff", "learn",
     "list", "model", "molt", "mood", "names", "park", "rebind", "recipe", "recut", "rehome", "relaunch", "rename", "rerender",
     "rest", "restore-launch", "resume", "resume-turn", "role", "scrub-env", "set", "silent-drop", "spawn", "state",
     "status", "stop", "succeed", "supervise", "thaw", "toggle", "type", "unpark", "up", "where", "who", "window",
@@ -346,6 +347,10 @@ pub struct BriefInputs<'a> {
     /// last turn. `None` means the reader could not read the job store at all, and the brief says "jobs not read: why"
     /// rather than "none"; a `Vec` (empty or not) means the store read and these are its jobs for the seat.
     pub jobs: Option<Vec<JobBrief>>,
+    /// Whether the job scan was bounded to the jobs ended since the agent's last turn ([`read_seat_jobs`]'s `before`):
+    /// a `Some` bound drops older ended jobs, so an empty list then means "none running, none ended since your last
+    /// turn"; `None` (UNKNOWN last turn) drops none, so an empty list is a true "none" over the whole scanned store.
+    pub jobs_since_last_turn: bool,
 }
 
 /// One of the calling seat's fab jobs as the boot brief names it: its id, the commit and tree it ran on, whether it
@@ -487,13 +492,22 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     // The `{lanes}` field is retired with the lane-plan memo: an override that still names it renders the placeholder
     // as written, never a stale file's line.
     let posture = if pm {
-        let mut lines = ["seats.brief_pm_line", "seats.brief_team_line"].map(|k| text_of(setting(k)).unwrap_or_default()).to_vec();
-        lines.extend(list_of(setting("seats.brief_pm_lines")));
-        lines
+        vec![
+            text_of(setting("seats.brief_pm_line")).unwrap_or_default(),
+            "Delegate only when the task benefits; capacity never creates work.".to_owned(),
+            "Report what changed, the checks that ran, and any remaining uncertainty.".to_owned(),
+        ]
     } else {
         vec!["Complete the assigned task and report its result. An empty queue is healthy.".to_owned()]
     };
-    let steps = list_of(setting(if rearm { "seats.brief_rearm_steps" } else { "seats.brief_steps" }));
+    const BRIEF_REARM_STEPS: &[&str] = &[
+        "Resume the assigned task for seat {seat} (role {role}). Inspect current work before editing.",
+    ];
+    let steps = if rearm {
+        BRIEF_REARM_STEPS.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        list_of(setting("seats.brief_steps"))
+    };
     let mut lines: Vec<String> = steps.iter().map(|l| pyfmt(l, &fields)).collect();
     if rearm {
         lines.push("Continue the existing task:".to_owned());
@@ -526,12 +540,18 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         _ => false,
     };
     if !worn {
-        const BRIEF_FACE_LINE: &str = "You wear no face yet: invent one kaomoji that is yours — nobody hands you a list to pick from — and claim it once with `fleet seat face <glyph>`. It is bound to your enrolled key and carried through every fold, helper and expert that descends from you; {seat} signs off with it.";
+        const BRIEF_FACE_LINE: &str = "You wear no face yet: invent one kaomoji that is yours — nobody hands you a list to pick from — and claim it once with `fleet seat face '<glyph>'`. It is bound to your enrolled key and carried through every fold, helper and expert that descends from you; {seat} signs off with it.";
         face_ask = Some(pyfmt(BRIEF_FACE_LINE, &[("seat", seat)]));
     }
     let candidates = candidates(inp.global);
     match inp.jobs.as_ref() {
-        Some(jobs) if jobs.is_empty() => lines.push(format!("Your fab jobs: none among the store's newest {JOBS_SCANNED}.")),
+        Some(jobs) if jobs.is_empty() => {
+            if inp.jobs_since_last_turn {
+                lines.push("Your fab jobs: none running, none ended since your last turn.".to_owned());
+            } else {
+                lines.push(format!("Your fab jobs: none among the store's newest {JOBS_SCANNED}."));
+            }
+        }
         Some(jobs) => {
             let mut job_lines = Vec::new();
             for j in jobs {
@@ -611,7 +631,7 @@ mod tests {
         std::fs::create_dir_all(global.join(".state")).unwrap();
         let record = record.as_object().unwrap().clone();
         let env = Map::new();
-        let inputs = BriefInputs { seat, record: &record, env: &env, key_hex: None, global: &global, setting, now: 0.0, waiter: None, jobs: None };
+        let inputs = BriefInputs { seat, record: &record, env: &env, key_hex: None, global: &global, setting, now: 0.0, waiter: None, jobs: None, jobs_since_last_turn: false };
         let answer = boot_brief(&inputs, rearm);
         let _ = std::fs::remove_dir_all(&global);
         answer.lines
@@ -724,12 +744,12 @@ mod tests {
 
     #[test]
     fn a_brief_names_the_recorded_role_and_says_when_none_is() {
-        let setting = |key: &str| (key == "seats.brief_steps" || key == "seats.brief_rearm_steps").then(|| serde_json::json!(["Seat {seat}, role {role}."]));
+        let setting = |key: &str| (key == "seats.brief_steps").then(|| serde_json::json!(["Seat {seat}, role {role}."]));
         for (role, named) in [("expert".into(), "expert"), ("worker".into(), "worker"), ("lead".into(), "lead"), (Value::Null, "none recorded"), ("".into(), "none recorded")] {
-            for rearm in [false, true] {
-                let lines = boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role}), "named", "seat-a", rearm, &setting);
-                assert_eq!(lines[0], format!("Seat seat-a, role {named}."), "rearm {rearm}");
-            }
+            let fresh = boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role.clone()}), "named", "seat-a", false, &setting);
+            assert_eq!(fresh[0], format!("Seat seat-a, role {named}."));
+            let rearm = boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role}), "named", "seat-a", true, &setting);
+            assert_eq!(rearm[0], format!("Resume the assigned task for seat seat-a (role {named}). Inspect current work before editing."));
         }
     }
 
@@ -742,14 +762,13 @@ mod tests {
         let env = Map::new();
         let setting = |key: &str| -> Option<Value> {
             match key {
-                "seats.brief_rearm_steps" => Some(serde_json::json!(["Resume {seat}."])),
                 "beacons.arm_recipes" => Some(serde_json::json!(["claude-native=fleet chat wait --seat {seat} --replace --follow"])),
                 "beacons.lease_s" => Some(serde_json::json!(600)),
                 _ => None,
             }
         };
         let run = |waiter: Option<WaiterProof>| {
-            let inputs = BriefInputs { seat: "seat-a", record: &record, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter, jobs: None };
+            let inputs = BriefInputs { seat: "seat-a", record: &record, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter, jobs: None, jobs_since_last_turn: false };
             boot_brief(&inputs, true)
         };
         let dead = run(Some(WaiterProof { live: 0, verdict: "DEAF".into() }));
@@ -785,30 +804,27 @@ mod tests {
             let setting = |key: &str| -> Option<Value> {
                 match key {
                     "seats.brief_steps" => Some(serde_json::json!(["Start {seat}: {arm}", "Expiry: {expiry}"])),
-                    "seats.brief_rearm_steps" => Some(serde_json::json!(["Resume {seat}: {arm}", "Expiry: {expiry}"])),
                     "seats_advice.beacon_mode" => beacon_mode.map(|m| Value::String(m.to_owned())),
                     _ => None,
                 }
             };
-            for rearm in [false, true] {
-                let tag = format!("pane-custom-{mode_label}-{}", if rearm { "rearm" } else { "fresh" });
-                let lines = boot_lines_with_settings(record.clone(), &tag, rearm, &setting);
-                let step = &lines[0];
-                let expiry_line = lines.iter().find(|l| l.starts_with("Expiry: ")).expect("custom expiry step missing");
+            let tag = format!("pane-custom-{mode_label}-fresh");
+            let lines = boot_lines_with_settings(record.clone(), &tag, false, &setting);
+            let step = &lines[0];
+            let expiry_line = lines.iter().find(|l| l.starts_with("Expiry: ")).expect("custom expiry step missing");
+            assert!(
+                step.contains("arm no `fleet chat wait`") && step.contains("pane-woken"),
+                "{tag}: custom {{arm}} must reflect pane-woken semantics: {step:?}"
+            );
+            assert!(
+                expiry_line.contains("pane-woken") && expiry_line.contains("fleet chat read --dm"),
+                "{tag}: custom {{expiry}} must reflect pane-woken semantics: {expiry_line:?}"
+            );
+            for forbidden in ["Bash(", "Monitor(", "fleet chat wait --seat", "run_in_background", "--follow", "one-shot:", "WARM:", "re-arm"] {
                 assert!(
-                    step.contains("arm no `fleet chat wait`") && step.contains("pane-woken"),
-                    "{tag}: custom {{arm}} must reflect pane-woken semantics: {step:?}"
+                    !lines.iter().any(|l| l.contains(forbidden)),
+                    "{tag}: pane-woken brief must not leak {forbidden:?}: {lines:?}"
                 );
-                assert!(
-                    expiry_line.contains("pane-woken") && expiry_line.contains("fleet chat read --dm"),
-                    "{tag}: custom {{expiry}} must reflect pane-woken semantics: {expiry_line:?}"
-                );
-                for forbidden in ["Bash(", "Monitor(", "fleet chat wait --seat", "run_in_background", "--follow", "one-shot:", "WARM:", "re-arm"] {
-                    assert!(
-                        !lines.iter().any(|l| l.contains(forbidden)),
-                        "{tag}: pane-woken brief must not leak {forbidden:?}: {lines:?}"
-                    );
-                }
             }
         }
     }
@@ -824,35 +840,32 @@ mod tests {
                 let setting = |key: &str| -> Option<Value> {
                     match key {
                         "seats.brief_steps" => Some(serde_json::json!(["Start {seat}: {arm}", "Expiry: {expiry}"])),
-                        "seats.brief_rearm_steps" => Some(serde_json::json!(["Resume {seat}: {arm}", "Expiry: {expiry}"])),
                         "seats_advice.beacon_mode" => beacon_mode.map(|m| Value::String(m.to_owned())),
                         _ => None,
                     }
                 };
-                for rearm in [false, true] {
-                    let tag = format!("{seat_label}-custom-{mode_label}-{}", if rearm { "rearm" } else { "fresh" });
-                    let lines = boot_lines_with_settings(record.clone(), &tag, rearm, &setting);
-                    let step = &lines[0];
-                    let expiry_line = lines.iter().find(|l| l.starts_with("Expiry: ")).expect("custom expiry step missing");
-                    if seat_label == "hooked" {
-                        assert!(
-                            step.contains("Monitor(command: \"fleet chat wait --seat seat-a --replace --follow\""),
-                            "{tag}: hooked {{arm}} missing Monitor call: {step:?}"
-                        );
-                        assert!(
-                            expiry_line.contains(crate::wake::waiters::WARM_EXPIRY),
-                            "{tag}: hooked {{expiry}} missing warm rule: {expiry_line:?}"
-                        );
-                    } else {
-                        assert!(
-                            step.contains("Bash(command: \"fleet chat wait --seat seat-a\", run_in_background: true)"),
-                            "{tag}: self-waking {{arm}} missing Bash call: {step:?}"
-                        );
-                        assert!(
-                            expiry_line.contains(crate::wake::waiters::ONE_SHOT_EXPIRY),
-                            "{tag}: self-waking {{expiry}} missing one-shot rule: {expiry_line:?}"
-                        );
-                    }
+                let tag = format!("{seat_label}-custom-{mode_label}-fresh");
+                let lines = boot_lines_with_settings(record.clone(), &tag, false, &setting);
+                let step = &lines[0];
+                let expiry_line = lines.iter().find(|l| l.starts_with("Expiry: ")).expect("custom expiry step missing");
+                if seat_label == "hooked" {
+                    assert!(
+                        step.contains("Monitor(command: \"fleet chat wait --seat seat-a --replace --follow\""),
+                        "{tag}: hooked {{arm}} missing Monitor call: {step:?}"
+                    );
+                    assert!(
+                        expiry_line.contains(crate::wake::waiters::WARM_EXPIRY),
+                        "{tag}: hooked {{expiry}} missing warm rule: {expiry_line:?}"
+                    );
+                } else {
+                    assert!(
+                        step.contains("Bash(command: \"fleet chat wait --seat seat-a\", run_in_background: true)"),
+                        "{tag}: self-waking {{arm}} missing Bash call: {step:?}"
+                    );
+                    assert!(
+                        expiry_line.contains(crate::wake::waiters::ONE_SHOT_EXPIRY),
+                        "{tag}: self-waking {{expiry}} missing one-shot rule: {expiry_line:?}"
+                    );
                 }
             }
         }
@@ -920,12 +933,12 @@ mod hardening_w3_tests {
             if let Some(doc) = faces { std::fs::write(global.join(".state/faces.json"), doc.to_string()).unwrap(); }
             let record = serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE}).as_object().unwrap().clone();
             let env = Map::new();
-            let inputs = BriefInputs { seat: "seat-a", record: &record, env: &env, key_hex: Some(&key), global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None };
+            let inputs = BriefInputs { seat: "seat-a", record: &record, env: &env, key_hex: Some(&key), global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None, jobs_since_last_turn: false };
             let lines = boot_brief(&inputs, true).lines;
             let _ = std::fs::remove_dir_all(&global);
             lines
         };
-        let asks = |lines: &[String]| lines.iter().any(|l| l.contains("fleet seat face <glyph>"));
+        let asks = |lines: &[String]| lines.iter().any(|l| l.contains("fleet seat face '<glyph>'"));
         let faceless = brief(None, "none");
         assert!(asks(&faceless[faceless.len() - 1..]), "a new seat with no face is told to claim one, last: {faceless:?}");
         let worn = brief(Some(serde_json::json!({ key.clone(): {"name": "seat-a", "face": "(o_o)"} })), "worn");
@@ -947,11 +960,11 @@ mod hardening_w3_tests {
             ("standin-b", serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "title": "standin (TEST seat)"})),
         ] {
             let map = rec.as_object().unwrap();
-            let lines = boot_brief(&BriefInputs { seat, record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None }, false).lines;
+            let lines = boot_brief(&BriefInputs { seat, record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None, jobs_since_last_turn: false }, false).lines;
             assert!(!lines.iter().any(|l| l.contains("goal") || l.contains("1h")), "TEST seat {seat} must arm no goal loop: {lines:?}");
         }
         let real = serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "title": "worker"}).as_object().unwrap().clone();
-        let real_lines = boot_brief(&BriefInputs { seat: "real-seat", record: &real, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None }, false).lines;
+        let real_lines = boot_brief(&BriefInputs { seat: "real-seat", record: &real, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None, jobs_since_last_turn: false }, false).lines;
         assert!(real_lines.iter().any(|l| l.contains("1h")), "control: non-TEST seat arms goal loop: {real_lines:?}");
         let _ = std::fs::remove_dir_all(&global);
     }
@@ -1021,7 +1034,7 @@ mod hardening_w3_tests {
         assert_eq!(jobs[1].id, "job_end");
         assert_eq!(jobs[1].state, "SUCCEEDED");
         assert!(!jobs.iter().any(|j| j.id == "job_old"), "an ended job from before the last turn must not be named: {jobs:?}");
-        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(jobs) }, false).lines;
+        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(jobs), jobs_since_last_turn: false }, false).lines;
         assert!(lines.iter().any(|l| l.contains("job_run") && l.contains("abc123") && l.contains("def456") && l.contains("RUNNING")), "brief must name the running job: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("job_end") && l.contains("789abc") && l.contains("012def") && l.contains("SUCCEEDED")), "brief must name the ended job: {lines:?}");
         assert!(!lines.iter().any(|l| l.contains("job_old")), "brief must not name the old job: {lines:?}");
@@ -1029,11 +1042,11 @@ mod hardening_w3_tests {
         // "none" about jobs it asked for; it is told them with the end time the store dates.
         let unknown = read_seat_jobs("worker", &global, &setting, None).unwrap();
         assert_eq!(unknown.len(), 4, "an UNKNOWN last turn must drop no job: {unknown:?}");
-        let unknown_lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(unknown) }, false).lines;
+        let unknown_lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(unknown), jobs_since_last_turn: false }, false).lines;
         assert!(unknown_lines.iter().any(|l| l.contains("job_end")), "an UNKNOWN last turn must still name the ended job: {unknown_lines:?}");
         assert!(!unknown_lines.iter().any(|l| l.contains("fab jobs: none")), "an UNKNOWN last turn must never say none: {unknown_lines:?}");
         // A job the store already closed but dates no end for is printed "not dated", never "still running".
-        let undated_lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(vec![JobBrief { id: "job_nodates".into(), commit: String::new(), tree: String::new(), state: "SUCCEEDED".into(), ended: 0.0, running: false }]) }, false).lines;
+        let undated_lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(vec![JobBrief { id: "job_nodates".into(), commit: String::new(), tree: String::new(), state: "SUCCEEDED".into(), ended: 0.0, running: false }]), jobs_since_last_turn: false }, false).lines;
         assert!(undated_lines.iter().any(|l| l.contains("job_nodates") && l.contains("not dated")), "an ended job with no end in the store says not dated: {undated_lines:?}");
         assert!(!undated_lines.iter().any(|l| l.contains("job_nodates") && l.contains("still running")), "a dead job must never say still running: {undated_lines:?}");
         let _ = std::fs::remove_dir_all(&base);
@@ -1089,7 +1102,7 @@ mod hardening_w3_tests {
         let jobs = read_seat_jobs("worker", &global, &setting, None);
         assert!(jobs.is_some());
         assert_eq!(jobs.unwrap().len(), 0, "no jobs for this seat");
-        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(Vec::new()) }, false).lines;
+        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(Vec::new()), jobs_since_last_turn: false }, false).lines;
         assert!(lines.iter().any(|l| l.contains("none")), "brief must say none: {lines:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1114,10 +1127,47 @@ mod hardening_w3_tests {
         let record = serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "title": "worker"});
         let map = record.as_object().unwrap();
         let env = Map::new();
-        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None }, false).lines;
+        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: None, jobs_since_last_turn: false }, false).lines;
         // When jobs is None, the brief must say "not read", never "none".
         assert!(lines.iter().any(|l| l.contains("not read")), "unreadable store must say not read: {lines:?}");
         assert!(!lines.iter().any(|l| l.contains("fab jobs: none")), "unreadable store must not say none: {lines:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_job_bounded_to_the_last_turn_says_none_running_none_ended_since_last_turn() {
+        let base = std::env::temp_dir().join(format!("fleetd-seats-t16316-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("global");
+        let fabd_root = base.join("fabd");
+        let state_dir = fabd_root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let db = state_dir.join("fabd.sqlite3");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT, kind TEXT)", []).unwrap();
+        conn.execute("CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec TEXT)", []).unwrap();
+        conn.execute("CREATE TABLE job_results (project_id TEXT, job_id TEXT, exit_code INTEGER, reason TEXT, log_ref TEXT, log_bytes INTEGER, finished_at REAL)", []).unwrap();
+        // One ended job, finished before the seat's last turn: a bounded scan drops it, leaving an empty list.
+        let spec_key = format!("{}{}", "ge", "n5");
+        let mut spec_map = serde_json::json!({"tip": "old111", "tree": "old222"}).as_object().unwrap().clone();
+        spec_map.insert(spec_key.clone(), serde_json::json!({"serves": {"seat": "worker"}, "finished_ms": 1798400000540i64}));
+        let spec = serde_json::to_string(&spec_map).unwrap();
+        conn.execute("INSERT INTO jobs VALUES ('p1', 'job_old', 'SUCCEEDED', 'TEST')", []).unwrap();
+        conn.execute("INSERT INTO job_specs VALUES ('p1', 'job_old', ?1)", rusqlite::params![spec]).unwrap();
+        conn.execute("INSERT INTO job_results VALUES ('p1', 'job_old', 0, NULL, NULL, NULL, 1798400000.0)", []).unwrap();
+        drop(conn);
+        let mut shipped = crate::duty::settings::shipped_defaults().clone();
+        shipped.insert("fabd_node.root".into(), serde_json::json!(fabd_root.to_string_lossy()));
+        let setting = |key: &str| shipped.get(key).cloned();
+        let record = serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "title": "worker"});
+        let map = record.as_object().unwrap();
+        let env = Map::new();
+        let bounded = read_seat_jobs("worker", &global, &setting, Some(1798410000.0)).unwrap();
+        assert!(bounded.is_empty(), "a bounded scan must drop the old job: {bounded:?}");
+        let lines = boot_brief(&BriefInputs { seat: "worker", record: map, env: &env, key_hex: None, global: &global, setting: &setting, now: 0.0, waiter: None, jobs: Some(bounded), jobs_since_last_turn: true }, false).lines;
+        assert!(lines.iter().any(|l| l.contains("none running, none ended since your last turn")), "a bounded empty scan names the window: {lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("none among") || l.ends_with("fab jobs: none.")), "a bounded empty scan must never say plain none: {lines:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

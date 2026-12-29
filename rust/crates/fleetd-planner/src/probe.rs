@@ -9,7 +9,7 @@
 //! carries the instant of the reset it was judged by and ends then by itself, at its readers. An UNKNOWN lifts it, so a
 //! window that is over, a stale account and a seat moved to an account that does not read hold nothing. A census that did
 //! not read, or a seat not running, keeps it until that reset. Each write goes through
-//! `fleet capacity set`'s own door (capverbs.rs) and one line to the fleet intent log (`home.intent_log_file`).
+//! `fleet capacity set`'s own door (capverbs.rs) and one line to the fleet intent log (`intent-log.txt`).
 //!
 //! A rule over proxy seats (`target=proxy-seats`, `source=proxy`, `cap=step`) writes a ceiling too: every seat whose proxy
 //! answered a request in the last `capacity.refusal_window_min`, judged by its own count of rate refusals there (the 429s
@@ -269,9 +269,9 @@ fn until_day(verb: &Verb, s: &Settings) -> String {
 }
 
 /// One line to the fleet intent log per ruling the probe moved; a log that will not write is said, never raised.
-fn intent(root: &Path, s: &Settings, line: &str, now: f64) -> Option<String> {
+fn intent(root: &Path, _s: &Settings, line: &str, now: f64) -> Option<String> {
     use std::io::Write;
-    let path = root.join(crate::meters::expand(&s.text("home.intent_log_file")));
+    let path = root.join("intent-log.txt");
     let row = format!("{} {WHO}: {}\n", crate::clock::utc_stamp(now), line.replace(['\r', '\n'], " "));
     let wrote = path.parent().map_or(Ok(()), fleetd_infra::fs::create_private_dirs).and_then(|()| {
         let mut opts = std::fs::OpenOptions::new();
@@ -696,7 +696,8 @@ impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let inputs = crate::capacity::Inputs::load(&self.root, now);
-        ctx.wake_in(inputs.settings.as_ref().map_or_else(|_| Self::every_from(&Settings::empty()), Self::every_from));
+        let every = inputs.settings.as_ref().map_or_else(|_| Self::every_from(&Settings::empty()), Self::every_from);
+        ctx.wake_in(every);
         let sources = crate::board::Sources { rows: self.rows.clone(), ..Default::default() };
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some(WHO.into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &self.root, caller, stdin: None, now, sources: &sources, deadline: None };
@@ -715,6 +716,9 @@ impl Body for Pass {
         };
         let told = match expiry {
             Ok(rec) => {
+                if let Some(at) = rec["next_at"].as_f64() {
+                    ctx.wake_in(every.min(fleetd_infra::time::safe_duration_secs((at - now).max(1.0))));
+                }
                 errors.extend(rec["errors"].as_array().into_iter().flatten().map(capverbs::plain));
                 rec["told"].as_array().cloned().unwrap_or_default()
             }
@@ -746,7 +750,7 @@ mod audit16_tests {
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
         let s = Settings::empty();
-        let log_path = root.join(crate::meters::expand(&s.text("home.intent_log_file")));
+        let log_path = root.join("intent-log.txt");
         if let Some(parent) = log_path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
@@ -780,7 +784,7 @@ mod hardening_w2_tests {
 
         let err = intent(&root, &s, "first paragraph\r\nsecond paragraph", 1_700_000_000.0);
         assert!(err.is_none(), "intent should write cleanly: {err:?}");
-        let log_path = root.join(crate::meters::expand(&s.text("home.intent_log_file")));
+        let log_path = root.join("intent-log.txt");
         let content = std::fs::read_to_string(&log_path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 

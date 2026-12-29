@@ -761,10 +761,10 @@ pub fn cap_deadline(row: &serde_json::Value, _settings: &Settings) -> Option<f64
 
 /// True when a capped watch with no recorded end was last written too long before its declared cap for the cap to have
 /// ended it: every `chat.wait` hold rewrites its row (`written`, the file's mtime), so a running watch is never more than
-/// `chat.wait_hold_ms` behind.
+/// the 25 s wait hold behind.
 pub fn ended_early(row: &serde_json::Value, settings: &Settings) -> bool {
     let unrecorded = ["ended", "ended_how"].iter().all(|k| row.get(*k).is_none_or(serde_json::Value::is_null));
-    let hold = settings.int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
+    let hold = 25.0;
     let skew = EXPIRY_SKEW_S;
     unrecorded && cap_deadline(row, settings).zip(row.get("written").and_then(serde_json::Value::as_f64))
         .is_some_and(|(deadline, written)| written + hold + skew < deadline - skew)
@@ -1407,10 +1407,10 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let readings = Readings::default();
         let _ = fs::create_dir_all(store.chat_dir.join(".roster.json"));
-        let unreadable = wake_path("demodd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
+        let unreadable = wake_path("demogd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
         assert_ne!(unreadable, NOT_BEGUN, "an unreadable roster claims nothing: {unreadable}");
         let _ = fs::remove_dir_all(store.chat_dir.join(".roster.json"));
-        let (verdict, why) = wake_path("demodd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
+        let (verdict, why) = wake_path("demogd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, DEAF, "a roster that reads empty knows no seat yet: {why}");
         let mut rows = serde_json::Map::new();
         rows.insert("alice".to_string(), serde_json::json!({}));

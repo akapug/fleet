@@ -54,7 +54,7 @@ pub struct NeedsSettings {
     /// broken ([`NeedsSettings::switch_stale_after_s`]).
     pub switch_every_s: f64,
     /// `stack.comms.unanswered_max_s`: the oldest a row addressed to a live seat may sit unanswered: an hour past the
-    /// reminder its own seat gets (`chat.owed_ask_after_s`), which ends most of them.
+    /// 30-min reminder its own seat gets, which ends most of them.
     pub unanswered_max_s: f64,
     /// `stack.memory.window_s`: how far back a session's last compaction is judged.
     pub memory_window_s: f64,
@@ -67,8 +67,8 @@ pub struct NeedsSettings {
     pub esteem_disagree_max: u64,
     /// The seat named for each layer (holder.rs); a layer that names none is the stack lead's.
     pub holders: crate::holder::Holders,
-    /// The fold's child memory bound (`compaction.fold_child_memory_bytes`), the bytes one working-set byte a fold
-    /// costs (`compaction.fold_working_set_ratio`), and the tail window an over-bound source folds from
+    /// The fold's child memory bound (`compaction.fold_child_memory_bytes`), the memory a fold
+    /// needs (six bytes per source byte), and the tail window an over-bound source folds from
     /// (`compaction.fold_source_tail_bytes`, 0 = off): the memory layer's fold-window leg judges each live seat's
     /// session size against them before the seat needs the fold.
     pub fold_child_memory_bytes: u64,
@@ -90,13 +90,6 @@ impl NeedsSettings {
 
     /// Read the needs/esteem keys from a flat `{key: value}` settings map; absent or wrong-typed keys take shipped defaults.
     pub fn from_values(values: &serde_json::Map<String, Value>) -> Self {
-        let num = |k: &str| {
-            values
-                .get(k)
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(k))
-        };
         let count = |k: &str| {
             values
                 .get(k)
@@ -113,18 +106,17 @@ impl NeedsSettings {
                 .and_then(Value::as_str)
                 .and_then(span_secs)
                 .unwrap_or(switch_default),
-            unanswered_max_s: num("stack.comms.unanswered_max_s"),
+            unanswered_max_s: 5400.0,
             memory_window_s: 86_400.0,
             carry_grace_s: 600.0,
-            fold_scan_bytes: values
-                .get("compaction.powercompact_stale_scan_bytes")
-                .and_then(Value::as_u64)
-                .filter(|b| (4096..=268_435_456).contains(b))
-                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("compaction.powercompact_stale_scan_bytes")),
+            fold_scan_bytes: 16 * 1024 * 1024,
             esteem_disagree_max: 0,
             holders: crate::holder::Holders::read(values, crate::settings::now_secs()),
             fold_child_memory_bytes: count("compaction.fold_child_memory_bytes"),
-            fold_working_set_ratio: num("compaction.fold_working_set_ratio"),
+            fold_working_set_ratio: {
+                const FOLD_WORKING_SET_RATIO: f64 = 6.0;
+                FOLD_WORKING_SET_RATIO
+            },
             fold_source_tail_bytes: count("compaction.fold_source_tail_bytes"),
         }
     }
@@ -510,21 +502,6 @@ static POWERCOMPACT_CACHE: OnceLock<Mutex<PowercompactCache>> = OnceLock::new();
 
 fn powercompact_cache() -> &'static Mutex<PowercompactCache> {
     POWERCOMPACT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "bones.stack_pass.memory",
-                "stack_pass/needs.rs:POWERCOMPACT_CACHE",
-                "stat-keyed powercompact manifest, consumed, and transcript boundary cache",
-            )
-            .bound(POWERCOMPACT_CACHE_CAP * 3);
-            let Some(held) = POWERCOMPACT_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                r.entries(c.manifests.len() + c.consumed.len() + c.boundaries.len())
-            })])
-        });
         Mutex::new(PowercompactCache::default())
     })
 }
@@ -1211,14 +1188,14 @@ fn fold_size_words(bytes: u64) -> String {
 }
 
 /// One live seat's fold-window reading: OK while its whole session would fold inside `compaction.fold_child_memory_bytes`
-/// (`bytes * compaction.fold_working_set_ratio`); AMBER when it is over that bound and the tail fold
+/// (six times the source size); AMBER when it is over that bound and the tail fold
 /// (`compaction.fold_source_tail_bytes`) the fold actually runs will carry it ("folds from its last N MB"); BROKEN when
 /// the tail fold is off (0) or its own window does not fit the bound either, since the fold then refuses the source.
 fn judge_session_fold(sz: &SessionSize, set: &NeedsSettings) -> Judged {
     let (mem, ratio, tail) = (set.fold_child_memory_bytes, set.fold_working_set_ratio, set.fold_source_tail_bytes);
     if mem == 0 || !ratio.is_finite() || ratio <= 0.0 {
         return Judged::Unmeasured(format!(
-            "{}: fold bounds unread (compaction.fold_child_memory_bytes {mem}, compaction.fold_working_set_ratio {ratio})",
+            "{}: fold bounds unread (compaction.fold_child_memory_bytes {mem}, working-set ratio {ratio})",
             sz.seat
         ));
     }
@@ -1235,7 +1212,7 @@ fn judge_session_fold(sz: &SessionSize, set: &NeedsSettings) -> Judged {
     let tail_need = tail as f64 * ratio;
     if tail > 0 && tail < bytes && tail_need.is_finite() && tail_need <= mem as f64 {
         return Judged::Amber(format!(
-            "{whose}, over the {} foldable bound (compaction.fold_working_set_ratio {} x compaction.fold_child_memory_bytes {}): folds from its last {} of the source",
+            "{whose}, over the {0} foldable bound (compaction.fold_child_memory_bytes {2} divided by the working-set ratio {1}): folds from its last {3} of the source",
             fold_size_words(foldable),
             ratio,
             fold_size_words(mem),

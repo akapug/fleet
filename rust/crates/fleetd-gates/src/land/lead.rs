@@ -3,6 +3,7 @@
 use super::ports::RoomPost;
 use super::shared::{checkout_root, common_gitdir, now, over, project_identity, realpath};
 use crate::escalation::seat_ok;
+use fleetd_chat::store::dm_room;
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::read_regular;
 use serde_json::{Map, Value};
@@ -108,20 +109,7 @@ type Shared<T> = Arc<Mutex<SettledLru<T>>>;
 fn settings_cache() -> &'static Shared<Arc<Map<String, Value>>> {
     static CACHE: OnceLock<Shared<Arc<Map<String, Value>>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let inner = Arc::new(Mutex::new(SettledLru::new(LEAD_SETTINGS_CAP, LEAD_SETTINGS_MAX_BYTES)));
-        let weak = Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "gates.land.lead_settings",
-                "lead.rs:LEAD_SETTINGS_CACHE",
-                "settled FileStamp LRU cache for _global/settings.json",
-            )
-            .bound(LEAD_SETTINGS_CAP)
-            .bound_bytes(LEAD_SETTINGS_MAX_BYTES as u64)
-            .read(&cache, |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
-        });
-        inner
+        Arc::new(Mutex::new(SettledLru::new(LEAD_SETTINGS_CAP, LEAD_SETTINGS_MAX_BYTES)))
     })
 }
 
@@ -165,20 +153,7 @@ struct RegistryProject {
 fn registry_cache() -> &'static Shared<Arc<[RegistryProject]>> {
     static CACHE: OnceLock<Shared<Arc<[RegistryProject]>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let inner = Arc::new(Mutex::new(SettledLru::new(LEAD_REGISTRY_CAP, LEAD_REGISTRY_MAX_BYTES)));
-        let weak = Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "gates.land.lead_registry",
-                "lead.rs:LEAD_REGISTRY_CACHE",
-                "settled FileStamp LRU cache for _global/registry.json project paths",
-            )
-            .bound(LEAD_REGISTRY_CAP)
-            .bound_bytes(LEAD_REGISTRY_MAX_BYTES as u64)
-            .read(&cache, |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
-        });
-        inner
+        Arc::new(Mutex::new(SettledLru::new(LEAD_REGISTRY_CAP, LEAD_REGISTRY_MAX_BYTES)))
     })
 }
 
@@ -230,20 +205,7 @@ type AuthoredLeads = BTreeMap<String, Vec<String>>;
 fn authored_cache() -> &'static Arc<Mutex<SettledLru<Arc<AuthoredLeads>>>> {
     static CACHE: OnceLock<Arc<Mutex<SettledLru<Arc<AuthoredLeads>>>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let inner = Arc::new(Mutex::new(SettledLru::new(LEAD_AUTHORED_CAP, LEAD_AUTHORED_MAX_BYTES)));
-        let weak = Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "gates.land.lead_authored",
-                "lead.rs:LEAD_AUTHORED_CACHE",
-                "settled FileStamp LRU cache for _global/registry-authored.json team leads",
-            )
-            .bound(LEAD_AUTHORED_CAP)
-            .bound_bytes(LEAD_AUTHORED_MAX_BYTES as u64)
-            .read(&cache, |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
-        });
-        inner
+        Arc::new(Mutex::new(SettledLru::new(LEAD_AUTHORED_CAP, LEAD_AUTHORED_MAX_BYTES)))
     })
 }
 
@@ -311,20 +273,7 @@ fn seat_lead_info_bytes(info: &SeatLeadInfo) -> usize {
 fn seats_cache() -> &'static Arc<Mutex<SettledLru<SeatLeadInfo>>> {
     static CACHE: OnceLock<Arc<Mutex<SettledLru<SeatLeadInfo>>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let inner = Arc::new(Mutex::new(SettledLru::new(LEAD_SEATS_CAP, LEAD_SEATS_MAX_BYTES)));
-        let weak = Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "gates.land.lead_seats",
-                "lead.rs:LEAD_SEATS_CACHE",
-                "settled FileStamp LRU cache for fleetd-front/seats/*.json lead metadata",
-            )
-            .bound(LEAD_SEATS_CAP)
-            .bound_bytes(LEAD_SEATS_MAX_BYTES as u64)
-            .read(&cache, |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
-        });
-        inner
+        Arc::new(Mutex::new(SettledLru::new(LEAD_SEATS_CAP, LEAD_SEATS_MAX_BYTES)))
     })
 }
 
@@ -613,6 +562,12 @@ pub(in crate::land) fn tell_read(
     tell_room(fleet_home, fab_home, room_post, root, text, &format!("land-read/{}", &digest[..16]))
 }
 
+pub(in crate::land) fn tell_lane(room_post: Option<&Arc<dyn RoomPost>>, seat: &str, text: &str, key: &str) -> Result<String, String> {
+    let door = room_post.ok_or("this front has no way into a lane")?;
+    door.post_dm(seat, text, key)?;
+    Ok(dm_room(seat))
+}
+
 /// One row in the project's room. A key it has already is no second row.
 pub(in crate::land) fn tell_room(
     fleet_home: &Path,
@@ -698,7 +653,7 @@ mod live_register_tests {
         }
         // Pad settings.json (~120 KiB), registry.json (~80 KiB), registry-authored.json (~90 KiB), and 120 seat records (~240 KiB).
         let mut settings = serde_json::Map::new();
-        settings.insert("shared_ff.follow_detached".into(), serde_json::json!(true));
+        settings.insert("shared_ff.branch".into(), serde_json::json!("main"));
         for i in 0..400u32 {
             settings.insert(format!("pad.key.{i:03}"), serde_json::json!("s".repeat(250)));
         }
@@ -733,18 +688,18 @@ mod live_register_tests {
 
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
         assert_eq!(room_of(&home, &home, &root).unwrap(), "shop-room");
-        assert!(crate::land::shared_ff::follow_detached(&home));
+        assert_eq!(cached_settings_doc(&home).get("shared_ff.branch"), Some(&serde_json::json!("main")));
 
         let mark = fleetd_infra::proc::thread_read_mark();
         for _ in 0..10 {
             assert_eq!(room_of(&home, &home, &root).unwrap(), "shop-room");
             assert_eq!(land_lead(&home, &home, &root, 1_000.0), Some(("shop-lead".to_owned(), Some("shop-room".to_owned()))));
-            assert!(crate::land::shared_ff::follow_detached(&home));
+            assert_eq!(cached_settings_doc(&home).get("shared_ff.branch"), Some(&serde_json::json!("main")));
         }
         let warm_rchar = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
         assert!(
             warm_rchar < 16 * 1024,
-            "10 warm room_of/land_lead/follow_detached iterations over ~530 KiB config+seats read {warm_rchar} B (must be < 16 KiB)"
+            "10 warm room_of/land_lead/cached_settings_doc iterations over ~530 KiB config+seats read {warm_rchar} B (must be < 16 KiB)"
         );
 
         // Mutating a seat record or registry invalidates immediately.
@@ -754,8 +709,8 @@ mod live_register_tests {
         )
         .unwrap();
         assert_eq!(land_lead(&home, &home, &root, 1_000.0), None);
-        std::fs::write(global.join("settings.json"), serde_json::json!({"shared_ff.follow_detached": false}).to_string()).unwrap();
-        assert!(!crate::land::shared_ff::follow_detached(&home));
+        std::fs::write(global.join("settings.json"), serde_json::json!({"shared_ff.branch": "trunk"}).to_string()).unwrap();
+        assert_eq!(cached_settings_doc(&home).get("shared_ff.branch"), Some(&serde_json::json!("trunk")));
 
         let _ = std::fs::remove_dir_all(&home);
     }

@@ -11,6 +11,7 @@ use std::sync::Mutex;
 pub const USAGE: &str = "usage: fleet plan [ID...] [--project NAME] [--json]";
 const SPELLING: &str = "fleet plan";
 const HOLD_MAX: usize = 2;
+/// How long one project's `fleet plan` answer is held in memory before re-reading (seconds).
 const HOLD_SHIPPED_S: f64 = 15.0;
 /// The declared divergence that owns the sections this duty has no reader for (ledger/divergences.jsonl).
 const DIVERGENCE: &str = "ledger/divergences.jsonl fleet-plan-sections-unbound";
@@ -104,7 +105,7 @@ impl Plan {
     }
 
     fn held(&self, root: &Path, sources: &Sources, s: &Settings, project: Option<&str>, now: f64) -> Map<String, Value> {
-        let ttl = s.number("plan.hold_s").filter(|t| t.is_finite()).unwrap_or(HOLD_SHIPPED_S);
+        let ttl = HOLD_SHIPPED_S;
         {
             let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, _, doc)) = hold.iter().find(|(p, at, _)| p.as_deref() == project && ttl > 0.0 && now - at < ttl) {
@@ -139,7 +140,7 @@ fn far_dates(items: &Value, _s: &Settings, now: f64) -> Value {
 }
 
 pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>, now: f64) -> Map<String, Value> {
-    let mut doc = pull(sources, project);
+    let mut doc = pull(root, sources, project);
     // One read of the free lanes and one of the register serve the pool section and the picks, so both say one instant.
     let seats = crate::reading::fresh_headroom(root, now);
     let mut register = crate::capacity::read_register_with_front(root, s);
@@ -169,7 +170,7 @@ pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>,
     doc
 }
 
-fn pull(sources: &Sources, project: Option<&str>) -> Map<String, Value> {
+fn pull(root: &Path, sources: &Sources, project: Option<&str>) -> Map<String, Value> {
     let Some(read) = sources.pull.as_ref() else {
         return json!({"state": "UNKNOWN", "why": "no task ledger is bound", "items": null}).as_object().cloned().unwrap_or_default();
     };
@@ -179,7 +180,8 @@ fn pull(sources: &Sources, project: Option<&str>) -> Map<String, Value> {
             .as_object().cloned().unwrap_or_default(),
     };
     if let (Some(project), Some(Value::Array(items))) = (project, doc.get_mut("items")) {
-        items.retain(|r| r.get("project").and_then(Value::as_str) == Some(project));
+        let project = crate::lend::canonical_project(root, project);
+        items.retain(|r| r.get("project").and_then(Value::as_str).is_some_and(|p| crate::lend::canonical_project(root, p) == project));
     }
     doc
 }
@@ -209,7 +211,7 @@ fn headroom(root: &Path, s: &Settings, seats: &Seats, register: &Register, now: 
     let says = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
     let pools = crate::pools::read_pools(&s.path(root, "planner.pace_record"), now,
                                          s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
-                                         s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says));
+                                         crate::vendorread::MAX_AGE_S, Some(&says));
     let pools = match pools {
         Err(why) => return json!({"state": "UNKNOWN", "rooms": null, "unpooled": null, "why": why, "projected_at": now}),
         Ok(pools) => crate::offboard::drop_pools(pools, s).0,

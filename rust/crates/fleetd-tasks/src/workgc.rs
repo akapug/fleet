@@ -1,6 +1,6 @@
-//! Per-mount trash (`gcmounts`, `trash.mount_dir` / `trash.copy_out_fstypes`) moves a victim on another mount into
+//! Per-mount trash (`gcmounts`, `trash.mount_dir`, copy-out fstypes `tmpfs`/`ramfs`) moves a victim on another mount into
 //! `<victim mount top>/<trash.mount_dir>` via rename when that is safe and writable; when the configured trash is the
-//! destination and still sits on another mount (a `/tmp` room, whose fstype `trash.copy_out_fstypes` copies out), the
+//! destination and still sits on another mount (a `/tmp` room, whose memory fstype copies out), the
 //! move falls back to a verified copy-then-remove on EXDEV rather than failing. Each per-mount trash is registered in
 //! `<configured trash>/.fleet-mount-trashes`, and the configured trash stands when the mount top is unwritable
 //! or the mount table is unreadable.
@@ -21,16 +21,16 @@ use crate::workgc_rotation::{run_rotation_pass, CandidateRoom, REAP_PER_PASS_KEY
 use crate::git::{Git, How, Ran};
 use crate::settings::Settings;
 use crate::work::{on_remote, Asked, OnRemote};
+use fleetd_infra::gcmounts::{self, create_dir_0700, trash_base, MOUNT_REGISTRY};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const MOUNT_REGISTRY: &str = ".fleet-mount-trashes";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -318,7 +318,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             would.push(r.path.display().to_string());
             forecast.sources.push(r.move_source()?.to_path_buf());
             let (branch, lease) = goes_with(r, grants_ref);
-            ended.extend(branch);
+            if ended_with_room(&r.why) { ended.extend(branch); }
             if let Some((res, grant)) = lease {
                 let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("nobody named");
                 lines.push(format!("  LEASE   {res} of {holder} would end with its landing"));
@@ -395,7 +395,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                         });
                     }
                     collected.push(r.path.display().to_string());
-                    ended.extend(branch);
+                    if ended_with_room(&r.why) { ended.extend(branch); }
                     if let Some(why) = ledger_row(&moves_ledger_path(state_root), &r.path, &line, now_s) {
                         lines.push(format!("  FAILED the moves ledger: {why}"));
                     }
@@ -539,6 +539,17 @@ struct MoveChecks<'a> {
     at_aside: &'a dyn Fn(&Path) -> Result<(), String>,
 }
 
+/// The shelf of the trash the room at `room` would be collected into, registered so the trash reap finds it.
+pub(crate) fn shelf_of(room: &Path, settings: &Settings) -> Result<PathBuf, String> {
+    let trash = trash_root(&settings.gc_trash_dir)?;
+    let base = trash_base(room, &trash.dir, &settings.trash_mount_dir, &settings.trash_copy_out_fstypes, &mounts().unwrap_or_default());
+    create_dir_0700(&trash.dir).and_then(|()| create_dir_0700(&base)).map_err(|e| format!("the trash root did not create ({e})"))?;
+    if base != trash.dir {
+        gcmounts::register(&trash.dir, &base).map_err(|e| format!("the per-mount trash did not register ({e})"))?;
+    }
+    Ok(base.join(crate::trash_release::SHELF))
+}
+
 /// Move git's record of a room whose folder is gone into the trash, as a gc pass does; answers where it went.
 // writes: ~/.trash, for a lane whose folder is gone; asked fab work claim, fab work release
 pub(crate) fn record_aside(admin: &Path, room: &str, root: &Path, settings: &Settings) -> Result<PathBuf, String> {
@@ -557,8 +568,8 @@ pub(crate) fn record_aside(admin: &Path, room: &str, root: &Path, settings: &Set
 }
 
 /// Move one collected room (or gone room's registry record) into the trash, keeping its branch.
-/// A same-mount move is a rename; a victim whose trash sits on another mount (a `/tmp` room,
-/// `trash.copy_out_fstypes`) is copied, verified complete, and only then removed — never deleted.
+/// A same-mount move is a rename; a victim whose trash sits on another mount (a `/tmp` room on a
+/// memory fstype) is copied, verified complete, and only then removed — never deleted.
 /// `recheck` is the first look, before the move starts; `aside_check` is the occupancy-only look
 /// the copy path runs against the renamed-aside source (task/0b53f757).
 #[allow(clippy::too_many_arguments)]
@@ -569,7 +580,7 @@ fn collect(room: &Room, root: &Path, trash: &Trash, settings: &Settings, mount_t
     let base = trash_base(source, &trash.dir, &settings.trash_mount_dir, &settings.trash_copy_out_fstypes, mount_table);
     create_dir_0700(&base).map_err(|e| format!("the trash root did not create ({e})"))?;
     if base != trash.dir {
-        register_mount_trash(&trash.dir, &base).map_err(|e| format!("the per-mount trash did not register ({e})"))?;
+        gcmounts::register(&trash.dir, &base).map_err(|e| format!("the per-mount trash did not register ({e})"))?;
     }
     let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "room".to_owned());
     let prefix = if record_only { format!("{name}-record") } else { name };
@@ -624,6 +635,10 @@ const PINNED: &str = "clean, recorded landed on ";
 /// The word an abandoned room's verdict opens with when it names commits no branch, trunk or remote holds (a detached HEAD, an amend, a reset before the push).
 const ABANDONED_PINS: &str = "abandoned: clean, commits only it names are pinned under work.gc_rescue_namespace at removal";
 
+/// The word an abandoned room's verdict opens with when a LOCAL BRANCH still names its commits: the removal takes the
+/// checkout and leaves the name, so the branch is NOT ended and the names pass takes nothing on its account.
+const ABANDONED_BRANCH: &str = "abandoned: unpushed commits a local branch keeps, clean";
+
 /// Which pin a verdict's words promise: none, a landed lane's reflog commits, or an abandoned room's own commits.
 fn pin_word(why: &str) -> u8 { if why.starts_with(PINNED) { 1 } else if why.starts_with(ABANDONED_PINS) { 2 } else { 0 } }
 
@@ -638,9 +653,14 @@ fn abandoned_why(private: bool, secs: i64, report: bool) -> String {
     let what = if private {
         format!("{ABANDONED_PINS}, idle {secs}s")
     } else {
-        format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s")
+        format!("{ABANDONED_BRANCH}, idle {secs}s")
     };
     if report { format!("{what} (work.reap.enabled=report: named, not moved)") } else { what }
+}
+
+/// Whether a room's verdict says the lane ENDED with its room: its commits are landed or pinned, or the room was abandoned with commits no branch keeps.
+fn ended_with_room(why: &str) -> bool {
+    why.starts_with(HELD) || why.starts_with(PINNED) || why.starts_with(ABANDONED_PINS)
 }
 
 /// What a finished room's verdict says was read: every commit held, or a landed HEAD whose reflog's own commits are pinned.
@@ -694,12 +714,28 @@ pub struct LandDoc {
     /// Landed and taken out of main again: main holds the commit and not what it changed.
     pub out: BTreeSet<String>,
     /// By the tip handed in: what `fleet lanes blame` says of its landing.
-    pub rows: HashMap<String, Value>,
+    pub rows: HashMap<String, LandRow>,
     /// True when a configured land record could not be read (unbound reader or log read fault).
     /// Callers fail closed: `lane_bound` keeps rooms for `work.gc_idle_s` (never shortening to
-    /// `work.gc_landed_idle_s` or `work.reap.min_idle_h`), and `recorded_lane` never falls back to trash.
+    /// `work.gc_landed_idle_s` or the 6h reap bound), and `recorded_lane` never falls back to trash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+}
+
+/// One landing, as `fleet lanes blame` prints it. Thousands are held, so the names many landings share are held once.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LandRow {
+    pub project: std::sync::Arc<str>,
+    pub lane: std::sync::Arc<str>,
+    pub seat: std::sync::Arc<str>,
+    /// The commit main took.
+    pub commit: Box<str>,
+    pub at: Box<str>,
+    /// The commit that took it out of main again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangers: Vec<Box<str>>,
 }
 
 impl LandDoc {
@@ -764,7 +800,7 @@ fn land_doc_with(reader: Option<LandReader>, settings: &Settings) -> std::sync::
 
 /// The landing of the commit that was handed in, by the logs.
 pub(crate) fn land_of(settings: &Settings, tip: &str) -> Option<Value> {
-    land_doc(settings).rows.get(tip).cloned()
+    land_doc(settings).rows.get(tip).and_then(|row| serde_json::to_value(row).ok())
 }
 
 /// Whether a room whose HEAD the trunk holds, and whose reflog names a commit neither the trunk nor a remote holds, is a landed lane that ends now: no repository of its own, its HEAD on the trunk, and its work landed.
@@ -871,15 +907,15 @@ fn kind_bound(root: &Path, room: &Path, settings: &Settings) -> IdleBound {
     if crate::retire::harness_room(root, room) {
         return IdleBound::of(crate::retire::HARNESS_IDLE_S, "a subagent room's day (retire::HARNESS_IDLE_S)");
     }
-    IdleBound::of(i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h")
+    IdleBound::of(i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "6h reap idle bound")
 }
 
 /// The same for a lane-root room. One whose HEAD the trunk holds waits `work.gc_landed_idle_s` whatever its branch,
 /// a reviewer's detached HEAD like a lane: landed is landed, and the hour only outlasts a pause between two
-/// commands. One whose HEAD was handed in and has no answer yet waits `work.reap.min_idle_h`, never longer than
-/// `work.gc_idle_s`; any other pushed room waits `work.gc_idle_s`: one that a log calls landed while the trunk does
-/// not hold its HEAD, for the removal would refuse it on every pass, and one whose change was taken out of main
-/// again, for its author mends it there.
+/// commands. One whose HEAD was handed in and has no answer yet waits 6h, never longer than `work.gc_idle_s`; any
+/// other pushed room waits `work.gc_idle_s`: one that a log calls landed while the trunk does not hold its HEAD,
+/// for the removal would refuse it on every pass, and one whose change was taken out of main again, for its author
+/// mends it there.
 fn lane_bound(landed: bool, tip: &str, logs: &LandDoc, settings: &Settings) -> IdleBound {
     // An unreadable land record cannot prove a landed tip was not taken out (`out`) or that a waiting
     // tip was not refused (`waits`), so fail closed to the full `work.gc_idle_s` bound.
@@ -894,7 +930,7 @@ fn lane_bound(landed: bool, tip: &str, logs: &LandDoc, settings: &Settings) -> I
     if landed && !logs.out.contains(tip) {
         IdleBound::of(settings.gc_landed_idle_s, "work.gc_landed_idle_s")
     } else if short < settings.gc_idle_s && logs.waits.contains(tip) {
-        IdleBound::of(short, "work.reap.min_idle_h")
+        IdleBound::of(short, "6h reap idle bound")
     } else {
         IdleBound::of(settings.gc_idle_s, "work.gc_idle_s")
     }
@@ -1151,7 +1187,7 @@ fn reserve_stamp(base: &Path, prefix: &str, now_s: i64) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "all trash stamp names in use"))
 }
 
-fn create_dir_0700(dir: &Path) -> io::Result<()> { fs::DirBuilder::new().recursive(true).mode(0o700).create(dir) }
+
 
 /// The sort key of one collected entry: the `now_s` its name ends in (`<name>-<now_s>`,
 /// `<name>-record-<now_s>`), else its marker's mtime, else 0 — never a guessed order.
@@ -1411,17 +1447,6 @@ fn bound_on_mounts(settings: &Settings, incoming: &[PathBuf], trash: &Trash,
         "after": {"count": after_total.0, "bytes": after_total.1, "oldest": after_total.2.map(|s| crate::clock::iso(s as f64))}})
 }
 
-fn unescape_mountinfo(field: &str) -> String {
-    let (b, mut out, mut i) = (field.as_bytes(), Vec::new(), 0);
-    while i < b.len() {
-        if b[i] == b'\\' && i + 4 <= b.len() && b[i + 1..i + 4].iter().all(u8::is_ascii_digit) {
-            out.push(u8::from_str_radix(&field[i + 1..i + 4], 8).unwrap_or(b'?'));
-            i += 4;
-        } else { out.push(b[i]); i += 1; }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 thread_local! {
     static GC_MOUNTINFO: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -1446,61 +1471,7 @@ fn mounts() -> Option<Vec<(String, String)>> {
         .with(|slot| slot.borrow().clone())
         .or_else(|| std::env::var_os("FLEET_GC_MOUNTINFO").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/proc/self/mountinfo"));
-    let text = fs::read_to_string(&path).ok()?;
-    let out: Vec<(String, String)> = text.lines().filter_map(|line| {
-        let parts: Vec<&str> = line.split(' ').collect();
-        let sep = parts.iter().skip(5).position(|p| *p == "-").map(|i| i + 5)?;
-        Some((unescape_mountinfo(parts.get(4)?), parts.get(sep + 1).copied().unwrap_or("").to_owned()))
-    }).collect();
-    (!out.is_empty()).then_some(out)
-}
-
-fn mount_of(path: &Path, table: &[(String, String)]) -> Option<(String, String)> {
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned();
-    table.iter()
-        .filter(|(pt, _)| real == *pt || real.starts_with(&format!("{}/", pt.trim_end_matches('/'))))
-        .max_by_key(|(pt, _)| pt.len()).cloned()
-}
-
-fn access_wx(path: &Path) -> bool {
-    fs::metadata(path).map(|m| {
-        let (uid, mode) = (fleetd_infra::peer::effective_uid(), m.permissions().mode());
-        if uid == 0 { true } else if m.uid() == uid { mode & 0o300 == 0o300 } else { mode & 0o003 == 0o003 }
-    }).unwrap_or(false)
-}
-
-fn trash_base(victim: &Path, configured: &Path, mount_dir: &str, copy_out: &[String], table: &[(String, String)]) -> PathBuf {
-    let name = mount_dir.trim();
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." || table.is_empty() { return configured.to_path_buf(); }
-    let Some(holder) = mount_of(victim.parent().unwrap_or(victim), table) else { return configured.to_path_buf() };
-    if copy_out.iter().any(|fs| fs == &holder.1) || mount_of(configured, table).is_some_and(|h| h.0 == holder.0) { return configured.to_path_buf(); }
-    let candidate = Path::new(&holder.0).join(name);
-    if table.iter().any(|(p, _)| Path::new(p) == candidate) { return configured.to_path_buf(); }
-    match fs::symlink_metadata(&candidate) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound && access_wx(Path::new(&holder.0)) => candidate,
-        Ok(md) if md.is_dir() && md.uid() == fleetd_infra::peer::effective_uid() && access_wx(&candidate) => candidate,
-        _ => configured.to_path_buf(),
-    }
-}
-
-// writes: fleet's own
-fn register_mount_trash(configured: &Path, base: &Path) -> io::Result<()> {
-    create_dir_0700(configured)?;
-    let (reg, name) = (configured.join(MOUNT_REGISTRY), base.to_string_lossy().into_owned());
-    let existing: BTreeSet<String> = match fleetd_infra::fs::read_no_follow(&reg, 1 << 20, false) {
-        Ok((bytes, _)) => String::from_utf8_lossy(&bytes).lines().map(|l| l.trim().to_owned()).collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
-        Err(e) => return Err(e),
-    };
-    if existing.contains(&name) { return Ok(()); }
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true);
-    let mut f = fleetd_infra::fs::open_no_follow(&reg, &mut opts, true)?;
-    if !f.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount registry is not a regular file"));
-    }
-    let line = format!("{name}\n");
-    f.write_all(line.as_bytes())
+    gcmounts::mounts_at(&path)
 }
 
 /// Counted git runner for one `work-gc` pass, passing `QUIET_GIT` flags so git never runs background maintenance or index preload threads.
@@ -2677,7 +2648,7 @@ fn plan(
                         continue;
                     }
                 },
-                Scope::Kind => IdleBound::of(i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h"),
+                Scope::Kind => IdleBound::of(i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "6h reap idle bound"),
             };
             match admin_idle_seconds(&r.admin_dir, now_s, r.last_event) {
                 None => rooms.push(keep(r.path, "its last move could not be read".to_owned(), r.scope)),
@@ -3531,10 +3502,8 @@ mod hardening_w3_tests {
                     return Some(cand);
                 }
             }
-            eprintln!(
-                "SKIP {test_name}: no second writable mount distinct from {} (set FLEET_TEST_XDEV_DIR to exercise EXDEV off Linux)",
-                trash_parent.display()
-            );
+            let here = module_path!().split_once("::").map_or("", |(_, module)| module);
+            fleetd_infra::not_run_here!(format!("{here}::{test_name}"), "needs a second writable mount: name one in FLEET_TEST_XDEV_DIR");
             None
         }
     }
@@ -3544,8 +3513,8 @@ mod hardening_w3_tests {
         {
             let table = mounts().expect("mount table");
             assert_ne!(
-                mount_of(src_root, &table).map(|m| m.0),
-                mount_of(trash_root, &table).map(|m| m.0),
+                gcmounts::mount_of(src_root, &table).map(|m| m.0),
+                gcmounts::mount_of(trash_root, &table).map(|m| m.0),
                 "{msg}"
             );
         }
@@ -3560,9 +3529,9 @@ mod hardening_w3_tests {
         }
     }
 
-    /// task/c7dd01f2857f: `trash.copy_out_fstypes` sends a tmpfs victim to the configured trash, which can sit on
-    /// another mount where rename answers EXDEV. The retire must copy, verify the copy complete, and only then remove
-    /// the source.
+    /// task/c7dd01f2857f: memory-fstype copy-out sends a tmpfs victim to the configured trash, which can sit on another
+    /// mount where rename answers EXDEV. The retire must copy, verify the copy complete, and only then remove the
+    /// source.
     #[test]
     fn cross_device_room_copies_verifies_then_removes_source() {
         let trash_parent = std::env::temp_dir();
@@ -3748,7 +3717,7 @@ mod hardening_w3_tests {
         let (tx, rx) = mpsc::channel();
         let dir_clone = dir.clone();
         let handle = std::thread::spawn(move || {
-            let res = register_mount_trash(&dir_clone, Path::new("/mnt/other/.fleet-trash"));
+            let res = gcmounts::register(&dir_clone, Path::new("/mnt/other/.fleet-trash"));
             let _ = tx.send(res.is_ok());
         });
         let got = rx.recv_timeout(Duration::from_millis(300));

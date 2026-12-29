@@ -17,10 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const FLUSH_WHO: &str = "chat-durability";
-pub const ALERTS_ROOM_KEY: &str = "chat.alerts_room";
 pub const INTERVAL_KEY: &str = "chat.log_flush_interval_s";
-pub const FIRST_KEY: &str = "chat.log_flush_first_s";
 pub const AUTO_RESTORE_MAX_ATTEMPTS: i64 = 3;
+const LOG_FLUSH_FIRST_S: f64 = 120.0;
 const BOOT_RESTORE_FIRST_S: f64 = 0.0;
 const SIGNING_LEASE_MAX_MS: u64 = 60_000;
 
@@ -317,9 +316,9 @@ pub fn deliver(store: &ChatStore, settings: &Settings, wake: &WakePlane, text: &
         Some(seat) => format!("@{} {}", seat, text),
         None => text.to_string(),
     };
-    let room = settings.text(ALERTS_ROOM_KEY);
+    let room = "alerts";
     let seed = agreement::load_machine_seed(store).ok().flatten();
-    post::machine_row(store, &room, who, &body, seed.as_ref(), key).is_ok()
+    post::machine_row(store, room, who, &body, seed.as_ref(), key).is_ok()
 }
 
 fn flush_report(rep: &FlushReport) -> Map<String, Value> {
@@ -399,12 +398,12 @@ fn room_window_sweep(
     now: f64,
     quarantined: &BTreeMap<String, String>,
 ) -> Result<(usize, usize, Vec<String>), String> {
-    let window_s = settings.number("chat.room_window_s");
+    let window_s = store.room_window_s;
     if window_s <= 0.0 {
         return Ok((0, 0, Vec::new()));
     }
     let cap = settings.usize("chat.room_size_cap_bytes") as u64;
-    let min_drop = settings.usize("chat.room_window_min_drop_bytes") as u64;
+    let min_drop = store.room_window_min_drop_bytes;
     let floor = now - window_s;
     let mut looked = 0usize;
     let mut cut = 0usize;
@@ -703,12 +702,18 @@ impl<'a> Pass<'a> {
         if i.is_finite() && i > 0.0 { i } else { FLOOR_S }
     }
 
+    /// First delay, read once at compose: boot-restore delay while this boot still
+    /// owes the restore (the sentinel absent), else at most `LOG_FLUSH_FIRST_S`.
     pub fn first_delay_s(&self) -> f64 {
         if self.restore_owed() {
             return BOOT_RESTORE_FIRST_S;
         }
-        let v = self.settings.number(FIRST_KEY);
-        if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+        let interval = self.settings.number(INTERVAL_KEY);
+        if interval.is_finite() && interval > 0.0 {
+            interval.min(LOG_FLUSH_FIRST_S)
+        } else {
+            LOG_FLUSH_FIRST_S
+        }
     }
 }
 
@@ -1056,11 +1061,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flushwatch-torn-heal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let chat_dir = dir.join("chat");
-        let store = ChatStore::new(&chat_dir, &dir);
+        let mut store = ChatStore::new(&chat_dir, &dir);
+        store.room_window_min_drop_bytes = 0;
+        store.room_window_s = 60.0;
         store.ensure_dirs().unwrap();
         fs::write(
             dir.join("settings.json"),
-            r#"{"chat.room_size_cap_bytes": 4096, "chat.room_window_s": 60, "chat.room_window_min_drop_bytes": 0}"#,
+            r#"{"chat.room_size_cap_bytes": 4096}"#,
         )
         .unwrap();
         let settings = Settings::new(&dir);
@@ -1126,12 +1133,14 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         let chat_dir = dir.join("chat");
-        let store = ChatStore::new(&chat_dir, &dir);
+        let mut store = ChatStore::new(&chat_dir, &dir);
+        store.room_window_min_drop_bytes = 0;
+        store.room_window_s = 60.0;
         store.ensure_dirs().unwrap();
         // Default 2 MiB cap so small-room is well under cap; standing room is never window-cut regardless.
         fs::write(
             dir.join("settings.json"),
-            r#"{"chat.room_size_cap_bytes": 2097152, "chat.room_window_s": 60, "chat.room_window_min_drop_bytes": 0}"#,
+            r#"{"chat.room_size_cap_bytes": 2097152}"#,
         )
         .unwrap();
         let settings = Settings::new(&dir);

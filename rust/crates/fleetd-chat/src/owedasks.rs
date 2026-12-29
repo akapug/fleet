@@ -4,7 +4,7 @@
 //! look: what was asked before it is history, never owed) and `scanned` (the last look).
 //!
 //!  - [`due`] reads the ledger as the last look left it: the unread-source UNKNOWN line, then each ask past its
-//!    `chat.owed_ask_after_s` wait and its last telling that is not answered, and whether a look is owed (`stale`).
+//!    30-minute wait and its last telling that is not answered, and whether a look is owed (`stale`).
 //!  - [`work`] is the after-answer pass under the seat's ledger lock: the told marks of the asks the note said, and a
 //!    [`refresh`] when the ledger read stale. The lock is waited for at most `chat.owed_ask_lock_wait_s`; past it the pass
 //!    does nothing, the ledger stays stale and the seat's next boundary owes the look again.
@@ -125,41 +125,6 @@ fn gate_row_cached(
     Ok(found)
 }
 
-/// Heap census reading for the bounded write-through + settled `owed.<slug>` and gate-row caches.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = Vec::with_capacity(2);
-    if let Some(cache) = OWED_CACHE.get() {
-        out.push(cache.census_reading(
-            "chat.owedasks.cache",
-            "owedasks.rs:OWED_CACHE",
-            "OWED_CACHE_MAX",
-            |doc| fleetd_infra::heap::HeapSize::heap_bytes(&**doc),
-        ));
-    }
-    if let Some(cache) = OWED_GATE_ROW_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "chat.owedasks.gate_rows",
-                "owedasks.rs:OWED_GATE_ROW_CACHE",
-                "OWED_GATE_CACHE_MAX",
-            )
-            .bound(OWED_GATE_CACHE_MAX)
-            .read(cache, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|((p, id), (_, _, row))| {
-                        (p.as_os_str().len() + id.capacity() + 96) as u64
-                            + row.as_ref().map_or(0, |m| fleetd_infra::heap::HeapSize::heap_bytes(&**m) as u64)
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes)
-            }),
-        );
-    }
-    out
-}
-
 fn empty_owed_doc() -> Arc<Map<String, Value>> {
     static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Map::new())))
@@ -176,14 +141,14 @@ pub struct Settings {
 
 impl Settings {
     /// The chat store's own settings.
-    pub fn of(store: &ChatStore) -> Self {
+    pub fn of(_store: &ChatStore) -> Self {
+        const OWED_ASK_AFTER_S: i64 = 1_800;
         const OWED_ASK_SEEN_AFTER_S: i64 = 7_200;
         const OWED_ASK_HORIZON_S: i64 = 86_400;
         const OWED_ASK_SCAN_EVERY_S: i64 = 60;
         const OWED_ASK_LOCK_WAIT_S: f64 = 2.0;
-        let s = store.settings().snapshot();
         Self {
-            after_s: s.int("chat.owed_ask_after_s"),
+            after_s: OWED_ASK_AFTER_S,
             seen_after_s: OWED_ASK_SEEN_AFTER_S,
             horizon_s: OWED_ASK_HORIZON_S,
             scan_every_s: OWED_ASK_SCAN_EVERY_S,
@@ -317,6 +282,26 @@ fn with_aliases(store: &ChatStore, seat: &str, names: &[String], now: i64) -> Ve
     out
 }
 
+/// What one of `names` still owes, as the index holds it: the rows `fleet chat pending` counts from, with a reply, a
+/// naming answer, a verdict or an ack already taken off each asked seat alone. THE judge of a look and of a due ask.
+fn open_to(store: &ChatStore, names: &[String], gate: &crate::ackop::AckGate<'_>, faults: &mut Vec<crate::pending::Fault>)
+    -> Vec<owedindex::OweMeta> {
+    let mine: BTreeSet<String> = names.iter().filter_map(|n| canonical(n)).collect();
+    let mut to = mine.clone();
+    to.extend(gate.my_lanes.iter().map(|lane| format!("room:{lane}")));
+    let queries = [Query::To { names: to.clone(), only_from_fold: None }, Query::LaneAsks(mine)];
+    let mut open = owedindex::query_batch_meta_with(store, &queries, false, false, faults);
+    let others = |room: &str| room.starts_with(DM_PREFIX) && !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, room);
+    let own_copy = |aid: &str| gate.my_lanes.iter().any(|own| crate::span_index::has_row_id_fast(store, own, aid).unwrap_or(false));
+    let mut paged = open.pop().unwrap_or_default();
+    paged.retain(|o| others(&o.room) && !own_copy(&o.rid));
+    let mut put = open.pop().unwrap_or_default();
+    // A row to many stays open for the rest: it is this seat's only while the seat is still among them.
+    put.retain(|o| o.to.iter().any(|t| to.contains(t)));
+    put.extend(paged);
+    put
+}
+
 /// The seat's look at the index: every ask or invite put to one of `names` that stands open, inside
 /// `chat.owed_ask_horizon_s` and since the seat's first look, with the told mark the ledger held for it; and each ask the
 /// ledger held whose answer nobody could read.
@@ -329,23 +314,16 @@ fn refresh(store: &ChatStore, seat: &str, names: &[String], state: &Map<String, 
     let empty = Map::new();
     let held = ledger_map(state, "asks")?.unwrap_or(&empty);
     let gate = crate::ackop::AckGate::for_seat(store, seat);
-    let mine: BTreeSet<String> = names.iter().filter_map(|n| canonical(n)).collect();
-    let mut to = mine.clone();
-    to.extend(gate.my_lanes.iter().map(|lane| format!("room:{lane}")));
     let mut faults = Vec::new();
-    let queries = [Query::To { names: to, only_from_fold: None }, Query::LaneAsks(mine)];
-    let mut open = owedindex::query_batch_meta_with(store, &queries, false, false, &mut faults);
     let others = |room: &str| room.starts_with(DM_PREFIX) && !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, room);
     // An id that stands in a lane of the seat's own is asked there, and ends there.
     let own_copy = |aid: &str| gate.my_lanes.iter().any(|own| crate::span_index::has_row_id_fast(store, own, aid).unwrap_or(false));
-    let mut paged = open.pop().unwrap_or_default();
-    paged.retain(|o| others(&o.room) && !own_copy(&o.rid));
-    let open = open.into_iter().flatten().chain(paged);
+    let open = open_to(store, &names, &gate, &mut faults);
     let listed = !faults.iter().any(|f| f.kind.ends_with("-namespace"));
     let mut gaps: BTreeSet<String> = faults.into_iter().filter(|f| !f.kind.ends_with("-namespace")).map(|f| f.r#where).collect();
     let mut asks = Map::new();
     let mut files = owedindex::OpenFiles::default();
-    for owe in open.filter(|o| o.explicit_ask && !o.rid.is_empty()) {
+    for owe in open.into_iter().filter(|o| o.explicit_ask && !o.rid.is_empty()) {
         if asks.contains_key(&owe.rid) {
             continue;
         }
@@ -532,10 +510,10 @@ fn row_id(aid: &str) -> bool {
 /// the stamp, the ask's room otherwise). A room, epoch or seat part that cannot be read — and a live meeting —
 /// keeps the reminder (fail-safe toward reminding). Asked only of an invite already due and unacked, never per
 /// room scan.
-fn invite_over(store: &ChatStore, seat: &str, ask: &Map<String, Value>, now: f64) -> bool {
-    let (room, epoch) = match str_of(ask.get("text")).and_then(crate::meld::invite_ref) {
+pub(crate) fn invite_over(store: &ChatStore, seat: &str, text: &str, room: &str, now: f64) -> bool {
+    let (room, epoch) = match crate::meld::invite_ref(text) {
         Some((e, r)) => (r, Some(e)),
-        None => (text_or(ask.get("room"), ""), None),
+        None => (room.to_owned(), None),
     };
     crate::meld::meeting_ended(store, &store.settings(), seat, &room, epoch, now as i64) == Some(true)
 }
@@ -635,6 +613,7 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
     let mut ask_zone: Option<Arc<fleetd_infra::time::Zone>> = None;
     let mut engagement: Option<Engagement<'_>> = None;
     let mut ack_gate: Option<crate::ackop::AckGate<'_>> = None;
+    let mut open = None;
     for (aid, ask) in order {
         let Some(at) = epoch(ask.get("ts")).map(|e| e as f64) else { continue };
         let told = float_or_zero(ask.get("told")).ok_or("ValueError: an owed ask's told is not a number")?;
@@ -669,7 +648,7 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
         let invite = str_of(ask.get("kind")) == Some("invite");
         let mut maybe = String::new();
         if invite {
-            if invite_over(store, seat, ask, now) {
+            if invite_over(store, seat, str_of(ask.get("text")).unwrap_or_default(), &room, now) {
                 continue;
             }
         } else if let Some(held) = crate::rows::held(store, &room) {
@@ -684,11 +663,26 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
         }
         let row = gate_row_cached(store, &room, aid);
         if let Ok(Some(row)) = &row {
-            if !ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat)).allows(&room, row) {
+            let gate = ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat));
+            if !gate.allows(&room, row) {
                 continue;
             }
+            // The ledger is as old as the seat's last look; the index is read now. A read that fell short keeps the ask,
+            // and so does a process that never folded the rooms (no hook waits on that).
+            if !invite && owedindex::warmed(store) {
+                let (open, short) = open.get_or_insert_with(|| {
+                    let mut faults = Vec::new();
+                    let names: Vec<String> = known.iter().cloned().chain([seat.to_string()]).collect();
+                    let open = open_to(store, &names, gate, &mut faults);
+                    (open.into_iter().map(|o| (o.room, o.rid)).collect::<BTreeSet<_>>(), faults)
+                });
+                if !short.iter().any(|f| f.kind.ends_with("-namespace") || f.r#where == room) && !open.contains(&(room.clone(), aid.clone())) {
+                    continue;
+                }
+            }
         }
-        let place = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { format!("#{room}") };
+        let name = crate::roomname::shown(&store.settings(), &room);
+        let place = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { format!("#{name}") };
         let sender = launder(&text_or(ask.get("from"), "?"));
         let text = text_or(ask.get("text"), "");
         if !matches!(row, Ok(Some(_))) || !row_id(aid) {
@@ -710,7 +704,7 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
                 `fleet chat ack {aid} done --reply ROWID|--sha SHA|--task ID` (`blocked --note WHY` if not done){maybe}: {text}")
         } else {
             format!("[fleet chat] OWED ASK: @{sender}'s [ACT] {aid} in {place}, {mins}m ago, has no answer from you. It ends with \
-                `fleet chat post --room {room} --reply-to {aid} --stdin` (one step; --reply-to needs no --room, it finds the \
+                `fleet chat post --room {name} --reply-to {aid} --stdin` (one step; --reply-to needs no --room, it finds the \
                 question's own room), or for work shown by a sha or a task, `fleet chat ack {aid} done --reply ROWID|--sha SHA|--task ID` \
                 (`blocked --note WHY` if not done){maybe}: {text}")
         };
@@ -796,6 +790,21 @@ mod tests {
         fs::rename(root.join("next"), root.join("main.jsonl")).unwrap();
         assert!(work(&store, "bob", &names, &[], true, NOW + 5.0, &limits(0)).unwrap());
         assert_eq!(asks(&store).keys().collect::<Vec<_>>(), ["i1"], "an ask whose row is gone was dropped, or an answered one came back");
+
+        // An ask to two, answered by one after their last look, its room held by nobody here: it ends for that one alone.
+        for seat in ["bob", "carol"] {
+            assert!(work(&store, seat, &[seat.into()], &[], true, NOW + 5.5, &limits(0)).unwrap());
+        }
+        let at = ts(NOW + 6.0);
+        append(&root, &json!({"id": "00000000a5c2", "from": "alice", "ts": at, "text": "@bob @carol [ACT] one question"}));
+        for seat in ["bob", "carol"] {
+            assert!(work(&store, seat, &[seat.into()], &[], true, NOW + 7.0, &limits(0)).unwrap());
+        }
+        append(&root, &json!({"id": "00000000b001", "from": "bob", "ts": at, "reply_to": "00000000a5c2", "text": "mine is here"}));
+        for (seat, told) in [("bob", false), ("carol", true)] {
+            let (rows, _) = due(&store, seat, Vec::new, NOW + 1900.0, &limits(60)).unwrap();
+            assert_eq!(rows.iter().any(|(id, _)| id.as_deref() == Some("00000000a5c2")), told, "{seat}: {rows:?}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -995,7 +1004,7 @@ mod tests {
         let big_pad = "p".repeat(138_000);
         fs::write(
             store.global_dir.join("settings.json"),
-            json!({"chat.owed_ask_after_s": 1800, "_pad": big_pad}).to_string(),
+            json!({"_pad": big_pad}).to_string(),
         ).unwrap();
         // Roster + live session counters.json (~8 KB, as on every live PostToolUse).
         fs::write(root.join(".roster.json"), json!({"bob": {"session": "sess-bob", "last_seen": NOW}}).to_string()).unwrap();

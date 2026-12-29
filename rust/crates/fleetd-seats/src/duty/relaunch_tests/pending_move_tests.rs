@@ -174,6 +174,57 @@ fn a_move_to_another_repositorys_rooms_makes_a_fresh_one_and_leaves_the_old_home
     assert!(rec["worktree"] == json!(r.new) && rec.get("pending_move").is_none() && r.told.lock().unwrap().is_empty(), "{rec}");
 }
 
+/// Moving a Claude seat to ANOTHER repository whose main checkout is NOT trusted in `.claude.json` must wait
+/// even when the old repository IS trusted — both when the seat is running (at ask and at relaunch) and when stopped.
+#[test]
+fn a_move_to_another_untrusted_repo_waits_even_when_old_repo_is_trusted() {
+    let make_other = |root: &Path, origin: &Path| {
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q"]);
+        git(&other, &["commit", "-q", "--allow-empty", "-m", "o"]);
+        git(&other, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&other, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        other
+    };
+    let trust_old_repo = |r: &Rooms| {
+        let cfg = r.env.root.join("claude-cfg/.claude.json");
+        let old_repo = fs::canonicalize(&r.repo).unwrap();
+        fs::write(&cfg, json!({"projects": {
+            r.old.clone(): {"hasTrustDialogAccepted": true},
+            old_repo.to_string_lossy().into_owned(): {"hasTrustDialogAccepted": true},
+        }}).to_string()).unwrap();
+    };
+
+    // 1. Running seat: old repo is trusted, other repo is NOT -> ask waits on trust, and relaunch stays in OLD.
+    let mut r = Rooms::claude("pend-other-untrusted-run");
+    trust_old_repo(&r);
+    let other = make_other(&r.env.root, &r.repo);
+    r.new = r.env.root.join("other-wt/seats/me").to_string_lossy().into_owned();
+    let (rc, text) = r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(text.contains("is not trusted in this home; the move waits"), "running ask must wait on trust: {text}");
+    let (rc, text) = r.env.relaunch(&["--now"]);
+    assert_eq!(rc, 0, "{text}");
+    assert_eq!(r.start_cwds(), [r.old.as_str()], "relaunch must stay in OLD: {text}");
+    let rec = r.record();
+    assert_eq!((rec["worktree"].as_str(), rec["pending_move"]["to"].as_str()), (Some(r.old.as_str()), Some(r.new.as_str())), "{rec}");
+    assert!(!git(&other, &["worktree", "list", "--porcelain"]).contains(&r.new), "no room made in untrusted repo");
+
+    // 2. Stopped seat: old repo is trusted, other repo is NOT -> ask waits on trust instead of calling room_make.
+    let mut r = Rooms::claude("pend-other-untrusted-stop");
+    trust_old_repo(&r);
+    let other = make_other(&r.env.root, &r.repo);
+    r.new = r.env.root.join("other-wt/seats/me").to_string_lossy().into_owned();
+    fs::remove_dir_all(&r.env.host.old_proc).unwrap();
+    let (rc, text) = r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(text.contains("is not trusted in this home; the move waits"), "stopped ask must wait on trust: {text}");
+    let rec = r.record();
+    assert_eq!((rec["worktree"].as_str(), rec["pending_move"]["to"].as_str()), (Some(r.old.as_str()), Some(r.new.as_str())), "{rec}");
+    assert!(!git(&other, &["worktree", "list", "--porcelain"]).contains(&r.new), "no room made in untrusted repo");
+}
+
 /// The Orca roll's path: a draining relaunch queues, the seat's own exit ends it, and the seat waker's look fires the
 /// queue; the fire finds the process gone and moves the room before it reads the cwd.
 #[test]

@@ -586,7 +586,7 @@ mod tests {
         assert!(none.starts_with("test result: ok. 0 run now: j1 ran 9 tests ") && !say.contains("test result"), "{none}");
         assert_eq!(again_of(none.as_bytes()).as_deref(), Some("j1"));
         // The wrapper runs the part, is red when one of its runs is, and the end of the log names the run that answered the rest.
-        let out = std::process::Command::new("bash").args(["-c", include_str!("failure_debug.sh"), "x", "", "5", "9999999999", "r=0\n(exit 101) || r=$?\n(echo ran) || r=$?\nexit $r", &say, "", "", "echo", "the ask"]).output().unwrap();
+        let out = std::process::Command::new("bash").args(["-c", include_str!("failure_debug.sh"), "x", "", "5", "9999999999", "r=0\n(exit 101) || r=$?\n(echo ran) || r=$?\nexit $r", &say, "", "", "", "0", "0", "echo", "the ask"]).output().unwrap();
         let log = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.code() == Some(101) && log.starts_with("ran\n") && !log.contains("the ask"), "{log}");
         assert_eq!(again_of(&out.stdout).as_deref(), Some("j1"));

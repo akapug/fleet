@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use fleetd_infra::heap::{Reading, UNBOUNDED};
 use rusqlite::{params, Connection};
 
 use super::{relock, term_key, BATCH_ROWS};
@@ -71,6 +70,11 @@ impl<K: Clone + Eq + std::hash::Hash> Words<K> {
         }
     }
 
+    /// Hold nothing, as when made.
+    pub(super) fn let_go(&self) {
+        *relock(&self.inner) = WordsInner::new();
+    }
+
     pub fn add(&self, key: K, word_blob: &[u8]) -> Result<usize, String> {
         let mut guard = relock(&self.inner);
         let slot = guard.keys.len();
@@ -134,18 +138,6 @@ impl<K: Clone + Eq + std::hash::Hash> Words<K> {
             }
             guard.pending = 0;
         }
-    }
-
-    /// The index for the heap census: the word table's own pages, which live on the heap, and the keys, each with the bytes
-    /// `key` says it owns.
-    pub(super) fn weigh(&self, owner: &str, field: &str, key: impl Fn(&K) -> usize) -> Reading {
-        Reading::new(owner, field, UNBOUNDED).read(&self.inner, |r, held| {
-            let pages = held.conn.as_ref().map_or(0, |c| {
-                c.query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", [], |row| row.get::<_, i64>(0)).unwrap_or(0)
-            });
-            let keys = held.keys.capacity() * std::mem::size_of::<K>() + held.alive.capacity() + held.keys.iter().map(key).sum::<usize>();
-            r.entries(held.live).bytes(u64::try_from(pages).unwrap_or(0) + keys as u64)
-        })
     }
 
     pub fn having(&self, key_ascii: &str) -> HashSet<usize> {

@@ -136,12 +136,16 @@ const DOOR_REFUSAL_PHRASES: [&str; 5] = [
     "that shows the tree;",
 ];
 const SAME_WITHOUT_CHANGE_PHRASE: &str = "would have been the same";
-pub(crate) const BARE_SEEN_LACK: &str = "say what you did and what came back, in its own words";
-pub(crate) const TREE_TEST_LACK: &str = "that shows the tree; what did you type on the live version, and what came back?";
+pub(crate) const BARE_SEEN_LACK: &str = "missing: the command and its answer. say what you did and what came back, in its own words";
+pub(crate) const DOOR_QUOTE_LACK: &str = "that quotes the closing door's own words, which are no look; leave them out and say what you ran on the live thing and what came back";
+pub(crate) const TREE_TEST_LACK: &str = "that shows the tree; what did you type on the live version, and what came back? (missing: a command that reads the live version; your command and its answer are there)";
 pub(crate) const SAME_OUTPUT_LACK: &str = "a SEEN that says its output would have been the same without the change is no look; exercise the change itself and say what came back";
-pub(crate) const GIT_ONLY_LACK: &str = "no live command found: git shows that it is on main, not that it ran. Run it and say what came back; where the criterion is its tests: fab job log JOB and its result line";
-pub(crate) const NO_ANSWER_LACK: &str = "no quoted answer found: write what came back in double quotes";
-pub(crate) const NO_COMMAND_LACK: &str = "no command found: say what you typed, as you typed it";
+pub(crate) const GIT_ONLY_LACK: &str = "missing: a command that reads the live version. no live command found: git shows that it is on main, not that it ran. Run it and say what came back; where the criterion is its tests: fab job log JOB and its result line";
+pub(crate) const NO_ANSWER_LACK: &str = "missing: its answer. no quoted answer found: write what came back in double quotes";
+pub(crate) const NO_COMMAND_LACK: &str = "missing: the command. no command found: say what you typed, as you typed it";
+pub(crate) const TASK_VERB_LACK: &str = "missing: a command that reads the live version. `fab task show|comment|close` reads or writes the row's own record, it is no run of the change: run what the change changed and say what came back";
+pub(crate) const FILE_LOOK: &str = "file_look";
+pub(crate) const CLOSE_IS_THE_CHANGE: &str = "close_is_the_change";
 /// Trivial status-only words that prove no observed output on their own (in quotes or after `->`).
 const TRIVIAL_STATUS_WORDS: [&str; 39] = [
     "live", "done", "ok", "okay", "pass", "passed", "passing", "met", "green", "verified",
@@ -150,7 +154,7 @@ const TRIVIAL_STATUS_WORDS: [&str; 39] = [
     "criteria", "seen", "check", "checked", "tested", "all", "is", "it", "now", "on", "in", "the",
 ];
 
-fn is_bare_hex_sha(s: &str) -> bool {
+pub(crate) fn is_bare_hex_sha(s: &str) -> bool {
     let t = s.trim();
     let t = t.strip_prefix("commit:").unwrap_or(t);
     (7..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
@@ -231,7 +235,7 @@ fn is_disallowed_act(words: &[&str], allow_test: bool, allow_fab_test: bool) -> 
 
 /// Whether the row's own criterion speaks of a test (excluding stand-in `test agent`/`test seat`, dead-code
 /// `callers are tests`, and path segments like `.../tests/...`).
-pub(crate) fn criterion_speaks_of_test(row: &Map<String, Value>) -> bool {
+fn criterion_text(row: &Map<String, Value>) -> String {
     let mut text = String::new();
     if let Some(arr) = row.get("criteria").and_then(Value::as_array) {
         for v in arr {
@@ -244,7 +248,24 @@ pub(crate) fn criterion_speaks_of_test(row: &Map<String, Value>) -> bool {
     if let Some(s) = row.get("criterion").and_then(Value::as_str) {
         text.push_str(s);
     }
-    let low = text.to_lowercase();
+    text
+}
+
+fn criterion_names_a_test(row: &Map<String, Value>, seen: &str) -> bool {
+    let low = criterion_text(row).to_lowercase();
+    let seen_low = seen.to_lowercase();
+    let file = ["tests.rs", "_test.go"].iter().any(|p| low.match_indices(p).any(|(at, _)| {
+        low[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            && low[at + p.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    }));
+    file || word_spans(&low).iter().any(|&(start, _, w)| {
+        let colon = low[..start].ends_with("::");
+        (colon || (w.contains('_') && w.chars().any(|c| c.is_ascii_alphabetic()))) && w.len() >= 4 && seen_low.contains(w)
+    })
+}
+
+pub(crate) fn criterion_speaks_of_test(row: &Map<String, Value>) -> bool {
+    let low = criterion_text(row).to_lowercase();
     let bytes = low.as_bytes();
     let spans = word_spans(&low);
     for (i, &(start, end, word)) in spans.iter().enumerate() {
@@ -533,17 +554,25 @@ pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static
     if text.contains("it said \"...\"") || text.contains("it said \"<what came back>\"") {
         return Some(BARE_SEEN_LACK);
     }
-    let allow_test = criterion_speaks_of_test(row);
+    let allow_test = criterion_speaks_of_test(row) || criterion_names_a_test(row, text);
     let allow_fab_test = row_names_fab_client(row);
     if seen_with_proof_for(text, allow_test, allow_fab_test) {
         return None;
     }
     let low = text.to_lowercase();
     if has_phrase(&low, &DOOR_REFUSAL_PHRASES) {
-        return Some(BARE_SEEN_LACK);
+        return Some(DOOR_QUOTE_LACK);
     }
     let answer = has_answer(text, &low);
+    if answer && !has_tree_read(&low) && low.contains("fab task close task/") && row.get(CLOSE_IS_THE_CHANGE).and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     if answer && has_tree_read(&low) && low.contains("origin/main") && criterion_names_tree(row) {
+        return None;
+    }
+    if answer && has_tree_read(&low) && row.get(FILE_LOOK).and_then(Value::as_array)
+        .is_some_and(|names| names.iter().filter_map(Value::as_str).any(|n| low.contains(&n.to_lowercase())))
+    {
         return None;
     }
     if !allow_test && seen_with_proof_for(text, true, allow_fab_test) {
@@ -552,6 +581,7 @@ pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static
     Some(match (has_act(text, &low, allow_test, allow_fab_test), answer) {
         (true, false) => NO_ANSWER_LACK,
         (false, true) if has_word_run(&low, &["git"]) => GIT_ONLY_LACK,
+        (false, true) if ["task show", "task comment", "task close"].iter().any(|v| low.contains(v)) => TASK_VERB_LACK,
         (false, true) => NO_COMMAND_LACK,
         _ => BARE_SEEN_LACK,
     })
@@ -577,27 +607,21 @@ pub(crate) fn has_not_seen_since(row: &Map<String, Value>, since: f64) -> bool {
         })
 }
 
-/// Extract the awaited event from a `"NOT SEEN because: <event>"` comment (case-insensitive, non-empty).
+/// Extract the awaited event from a comment starting with `"NOT SEEN because: <event>"` (leading whitespace/markup
+/// aside, case-insensitive, non-empty), rejecting any comment that also carries a failure verdict on a later line.
 pub(crate) fn not_seen_because_event(text: &str) -> Option<String> {
     const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
     const NEEDLE: &str = "not seen because:";
-    let low = text.to_ascii_lowercase();
-    let bytes = low.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = low[from..].find(NEEDLE) {
-        let at = from + rel;
-        let left_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        from = at + NEEDLE.len();
-        if !left_ok {
-            continue;
-        }
-        let line = text[from..].lines().next().unwrap_or("");
-        let cleaned = line.trim_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
-        if !cleaned.is_empty() {
-            return Some(cleaned.chars().take(200).collect());
-        }
+    let stripped = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+    if !stripped.to_ascii_lowercase().starts_with(NEEDLE) {
+        return None;
     }
-    None
+    if stripped.lines().skip(1).any(|line| wrong_end_reason(line).is_some()) {
+        return None;
+    }
+    let line = stripped[NEEDLE.len()..].lines().next().unwrap_or("");
+    let cleaned = line.trim_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+    (!cleaned.is_empty()).then(|| cleaned.chars().take(200).collect())
 }
 
 /// Latest post-live `"NOT SEEN because: <event>"` comment on `row` written strictly after `since`, unless
@@ -619,6 +643,9 @@ pub(crate) fn not_seen_event_since(row: &Map<String, Value>, since: f64) -> Opti
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
     let text = latest.get("text").and_then(Value::as_str)?;
+    if wrong_end_reason(text).is_some_and(|r| !r.to_ascii_lowercase().starts_with("because:")) {
+        return None;
+    }
     let event = not_seen_because_event(text)?;
     let at = latest.get("at").and_then(Value::as_f64)?;
     let by = latest.get("by").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -726,21 +753,33 @@ pub(crate) fn owner_seen_since(
     (answer == Answer::Seen && at > since && at >= created_floor).then_some((by, at))
 }
 
-pub(crate) fn other_family_seen_since(
-    row: &Map<String, Value>,
-    since: f64,
-    mut is_other_family: impl FnMut(&str) -> bool,
-) -> Option<(String, f64)> {
-    let comments = row.get("comments").and_then(Value::as_array)?;
-    let latest_not_seen = comments
-        .iter()
+fn other_family_floor(row: &Map<String, Value>, since: f64) -> f64 {
+    let latest_not_seen = row
+        .get("comments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(|c| {
             let at = c.get("at").and_then(Value::as_f64)?;
             let text = c.get("text").and_then(Value::as_str)?;
             matches!(proved_answer(row, text), Some(Answer::NotSeen(_))).then_some(at)
         })
         .fold(f64::NEG_INFINITY, f64::max);
-    let floor = since.max(latest_not_seen);
+    since.max(latest_not_seen)
+}
+
+/// The newest other-family SEEN-looking comment on `row` written strictly after `since`, unless superseded by a
+/// later NOT SEEN / NOT MET from anyone. Returns who wrote it, when, and what [`seen_lack`] says it lacks
+/// (`None` when it proves). `proved` selects the proved look (`true`) or the unproved one (`false`); the scan
+/// keeps only comments whose proof status matches, so the newest is taken among the wanted kind alone.
+fn newest_other_family_seen(
+    row: &Map<String, Value>,
+    since: f64,
+    mut is_other_family: impl FnMut(&str) -> bool,
+    proved: bool,
+) -> Option<(String, f64, Option<&'static str>)> {
+    let comments = row.get("comments").and_then(Value::as_array)?;
+    let floor = other_family_floor(row, since);
     comments
         .iter()
         .filter_map(|c| {
@@ -749,13 +788,34 @@ pub(crate) fn other_family_seen_since(
                 return None;
             }
             let text = c.get("text").and_then(Value::as_str)?;
-            if proved_answer(row, text) != Some(Answer::Seen) {
+            if answer_of(text) != Some(Answer::Seen) {
+                return None;
+            }
+            let lack = seen_lack(row, text);
+            if proved != lack.is_none() {
                 return None;
             }
             let by = c.get("by").and_then(Value::as_str).unwrap_or("").trim();
-            (!by.is_empty() && is_other_family(by)).then(|| (by.to_owned(), at))
+            (!by.is_empty() && is_other_family(by)).then(|| (by.to_owned(), at, lack))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+pub(crate) fn other_family_seen_since(
+    row: &Map<String, Value>,
+    since: f64,
+    is_other_family: impl FnMut(&str) -> bool,
+) -> Option<(String, f64)> {
+    newest_other_family_seen(row, since, is_other_family, true).map(|(by, at, _)| (by, at))
+}
+
+pub(crate) fn unproved_other_family_seen_since(
+    row: &Map<String, Value>,
+    since: f64,
+    is_other_family: impl FnMut(&str) -> bool,
+) -> Option<(String, f64, &'static str)> {
+    newest_other_family_seen(row, since, is_other_family, false)
+        .and_then(|(by, at, lack)| lack.map(|lack| (by, at, lack)))
 }
 
 /// The answer a comment BEGINS with, leading markup aside. A "SEEN" further in is prose, not an answer.
@@ -846,11 +906,60 @@ fn reached_main(row: &Map<String, Value>) -> Option<f64> {
         .filter(|t| t.is_finite() && *t > 0.0)
 }
 
+fn cured_by_words(row: &Map<String, Value>) -> Option<(String, Option<f64>)> {
+    let owner = author(row);
+    if owner.is_empty()
+        || crate::finished::trunk_commit(row).is_some()
+        || row.get("reopened_wrong_end").is_some_and(|v| !v.is_null())
+        || row.get("after_freed").is_some_and(|v| !v.is_null())
+        || matches!(answered(row, &owner, 0.0), Answer::NotSeen(_))
+    {
+        return None;
+    }
+    let sha = |text: &str| -> Option<String> {
+        let text = text.trim_start().to_ascii_lowercase();
+        let sha: String = text.strip_prefix("cured on main by ")?.chars().take_while(char::is_ascii_hexdigit).collect();
+        (7..=40).contains(&sha.len()).then_some(sha)
+    };
+    let finite_pos = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0);
+    if let Some(s) = row.get("next").and_then(Value::as_str).and_then(sha) {
+        let at = finite_pos(row.get("next_at")).or_else(|| filed(row));
+        return Some((s, at));
+    }
+    let last = row.get("comments").and_then(Value::as_array).into_iter().flatten().rev()
+        .find(|c| c.get("by").and_then(Value::as_str).is_some_and(|by| by.trim().eq_ignore_ascii_case(&owner)));
+    let s = last.and_then(|c| c.get("text")).and_then(Value::as_str).and_then(sha)?;
+    let at = finite_pos(last.and_then(|c| c.get("at"))).or_else(|| filed(row));
+    Some((s, at))
+}
+
+pub fn ask_after(rows: &BTreeMap<String, Arc<Map<String, Value>>>, told: &mut BTreeSet<String>, tell: &Tell) -> Result<(), String> {
+    for (id, row) in rows {
+        let owner = author(row);
+        if row_ended(row) || owner.is_empty() || super::after::items_of(row).iter().any(|item| item.starts_with("live:")) {
+            continue;
+        }
+        let Some((sha, _)) = cured_by_words(row) else { continue };
+        let key = format!("bones/cured/{id}@{sha}");
+        if !told.contains(&key) {
+            let text = format!("[ACT] @{owner} {id} says its cure {sha} is on main and waits for nothing: fab task update {id} --after live:{sha}");
+            tell_once(tell, told, &owner, &text, key, id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether only the look at the live version is left of `row`: its commit is on main, inside the look's own horizon, and
-/// its owner has not answered that something is missing.
+/// its owner has not answered that something is missing, nor was it opened again as a wrong end since the commit — or
+/// its owner's words say it is cured on main ([`cured_by_words`]) inside the same horizon.
 pub fn awaits_look(row: &Map<String, Value>, now: f64) -> bool {
+    if let Some((_, at)) = cured_by_words(row) {
+        return at.is_some_and(|at| now - at <= HORIZON_H_DEFAULT * 3600.0);
+    }
+    let reopened = row.get("reopened_wrong_end").and_then(|r| r.get("at")).and_then(Value::as_f64);
     crate::finished::trunk_commit(row).is_some()
-        && reached_main(row).is_some_and(|at| now - at <= HORIZON_H_DEFAULT * 3600.0 && !matches!(answered(row, &author(row), at), Answer::NotSeen(_)))
+        && reached_main(row).is_some_and(|at| now - at <= HORIZON_H_DEFAULT * 3600.0 && reopened.is_none_or(|r| r <= at)
+            && !matches!(answered(row, &author(row), at), Answer::NotSeen(_)))
 }
 
 /// Each live row owed a word at `now`, in row order. A row is live when git knows its measured trunk commit as an
@@ -1253,6 +1362,11 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
                 Ok(_) => changed = true,
                 Err(why) => faults.push(why),
             }
+            let told_asks = told.len();
+            if let Err(why) = ask_after(&rows, told, &tell) {
+                faults.push(why);
+            }
+            changed |= told.len() != told_asks;
             if let Err(why) = close_answered(&rows, told, &close) {
                 faults.push(format!("an answered ask did not close ({why})"));
             }
@@ -1310,11 +1424,11 @@ mod tests {
         assert_eq!(k.horizon_s, HORIZON_H_DEFAULT * 3600.0);
     }
 
-    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demond-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demond-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
-    const NOT_MET: &str = "NOT MET: helper of fleet-demoxc-expert, one restart of test agent demond-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demond-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demoxc-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
+    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demoqd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demoqd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
+    const NOT_MET: &str = "NOT MET: helper of fleet-demobd-expert, one restart of test agent demoqd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demoqd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demobd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
 
     const PART_SEEN_LINE: &str = "IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:0";
-    const NOT_MET_LINE: &str = "helper of fleet-demoxc-expert, one restart of test agent demond-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
+    const NOT_MET_LINE: &str = "helper of fleet-demobd-expert, one restart of test agent demoqd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
 
     #[test]
     fn a_partial_look_and_a_seen_before_the_commit_are_no_answer() {
@@ -1375,6 +1489,22 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
         // With no commit time at hand the notice asks as before, only never a partial look.
         assert_eq!(answered(&row("seat-o", vec![(PART_SEEN, 900.0)]), "seat-o", 0.0), Answer::NotSeen(PART_SEEN_LINE.into()));
+
+        // cured_by_words / awaits_look: unowned, after_freed, and past-horizon rows must not stay hidden forever.
+        let now = 2_000_000.0;
+        let cured = |extra: Value| {
+            let mut rec = json!({"owner": "seat-o", "next": "cured on main by d88a8fb9c63: done", "created": now - 60.0});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() { rec[k] = v; }
+            let Value::Object(rec) = rec else { unreachable!() };
+            rec
+        };
+        assert!(awaits_look(&cured(json!({})), now), "owned fresh cured-by-words row awaits its look");
+        assert!(!awaits_look(&cured(json!({"owner": ""})), now), "unowned cured-by-words row must not hide");
+        assert!(!awaits_look(&cured(json!({"after_freed": now - 10.0})), now), "freed --after live:<sha> row must not hide");
+        assert!(!awaits_look(&cured(json!({"created": now - HORIZON_H_DEFAULT * 3600.0 - 1.0})), now), "stale cured-by-words row past horizon must not hide");
+        assert!(!awaits_look(&cured(json!({"created": now - HORIZON_H_DEFAULT * 3600.0 - 1.0, "touched": now})), now), "a touch must not restart the horizon of a cured `next` written past it");
+        // The same row with the stamp the door writes when it changes `next`: fresh words still await their look.
+        assert!(awaits_look(&cured(json!({"created": now - HORIZON_H_DEFAULT * 3600.0 - 1.0, "touched": now, "next_at": now - 60.0})), now), "cured `next` written inside the horizon awaits its look");
     }
 
     /// danger: false-green: without this a bare SEEN closes work nobody tried.

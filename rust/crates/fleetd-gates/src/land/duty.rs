@@ -12,7 +12,7 @@ use super::shared::{
     announce_exit, override_doc, project_root, shell_quote, state_dir_path, trunk_of, RC_REFUSED, RC_USAGE,
 };
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,10 +84,10 @@ type LaneCheck<'a> = dyn Fn(PathBuf) -> Result<BoundLane, CliAnswer> + 'a;
 /// What a served caller with no operator-bound repository is told by a verb that writes or runs in its lane.
 const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then a restart of the server: `systemctl --user restart` with the login service's unit name, or `fleetd --registry-binding-home <checkout>` by hand); `fleet land enter` works in any project whose team names you, and `fleet land meter` answers from the measured checkout";
 
-const LANDPROJ_USAGE: &str = "usage: fleet landproj [--tick | --force | --status] [--json]\n  Whether fleet's land view is current: fleetd's land meter folds every land and keeper verdict on the kernel's own\n  clock (land.meter.every_s), so --tick and --force write nothing and report its last pass; --status prints OK or\n  UNKNOWN with its age against landproj.stale_after_s. `fleet land meter` has the numbers.";
+const LANDPROJ_USAGE: &str = "usage: fleet landproj [--tick | --force | --status] [--json]\n  Whether fleet's land view is current: fleetd's land meter folds every land and keeper verdict on the kernel's own\n  clock (every 120 s), so --tick and --force write nothing and report its last pass; --status prints OK or\n  UNKNOWN with its age against 600 s. `fleet land meter` has the numbers.";
 const LANDPROJ_FLAGS: [&str; 5] = ["--tick", "--force", "--status", "--json", "--install-timer"];
-const LANDPROJ_NO_TIMER: &str = "fleet landproj --install-timer: fleetd's kernel folds every land on its own clock (land.meter.every_s); there is no projection timer to install";
-const LANDPROJ_TIMER_WORDS: &str = "none: fleetd's kernel runs the land meter each land.meter.every_s";
+const LANDPROJ_NO_TIMER: &str = "fleet landproj --install-timer: fleetd's kernel folds every land on its own clock (every 120 s); there is no projection timer to install";
+const LANDPROJ_TIMER_WORDS: &str = "none: fleetd's kernel runs the land meter every 120 s";
 
 fn auth_denied() -> Refusal { Refusal::with("AUTH_DENIED", "the request's identity or actor/project/repository scope is not authorized; use your own already-authorized session for that scope, or ask its administrator") }
 
@@ -147,7 +147,7 @@ pub struct LandDuty {
     fleet_home: PathBuf,
     fab_home: PathBuf,
     tasks: Option<Arc<dyn TaskDoor>>,
-    room_post: Option<Arc<dyn RoomPost>>,
+    pub(super) room_post: Option<Arc<dyn RoomPost>>,
     act_close: Option<Arc<dyn ActClose>>,
     pub(super) holds: Option<Arc<super::ports::Holds>>,
     claims_root: PathBuf,
@@ -246,9 +246,20 @@ impl LandDuty {
         lead::tell_read(&self.fleet_home, &self.fab_home, self.room_post.as_ref(), root, text)
     }
 
+    pub(in crate::land) fn tell_lane(&self, seat: &str, text: &str, key: &str) -> Result<String, String> {
+        lead::tell_lane(self.room_post.as_ref(), seat, text, key)
+    }
+
     pub(in crate::land) fn close_acts(&self, room: &str, project: &str, lane: &str, sha: &str, by: &str) -> Result<(), String> {
         match &self.act_close {
             Some(close) => close.close(room, project, lane, sha, by),
+            None => Ok(()),
+        }
+    }
+
+    pub(in crate::land) fn close_reds(&self, room: &str, project: &str, green: &super::ports::GreenHeads) -> Result<(), String> {
+        match &self.act_close {
+            Some(close) => close.close_reds(room, project, green),
             None => Ok(()),
         }
     }
@@ -392,6 +403,10 @@ impl LandDuty {
             Some(flag) if OLD_PLAIN_FLAGS.contains(&flag) => {
                 removed_refusal("fleet land", "`fleet land enter` (it works in any registered project, with or without a standing engine)", spelling)
             }
+            Some(sub @ ("status" | "list")) => usage_refusal(
+                format!("{spelling} {sub}: one change is asked with `{spelling} where SHA|LANE`, what waits and stands with `{spelling} heads`"),
+                spelling,
+            ),
             Some(other) => usage_refusal(
                 format!("{spelling}: unknown or incomplete argument {}\n{}", shell_quote(other), usage(spelling)),
                 spelling,
@@ -412,8 +427,8 @@ impl LandDuty {
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         const STALE_AFTER_S: i64 = 600;
-        const METER_EVERY_S: i64 = 120;
-        let (bound, interval) = (STALE_AFTER_S, METER_EVERY_S);
+        let bound = STALE_AFTER_S;
+        let interval = crate::watch::METER_EVERY_S;
         let (mut report, mut pass_age) = (None, None);
         let (ok, why) = match self.measured() {
             Err(_) => (false, "no measured checkout (land.meter.repo and keeper_lag.repo are empty and no release tree names its home repository), so there is no land view to read".to_owned()),
@@ -708,16 +723,17 @@ impl Duty for LandDuty {
         4
     }
 
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        Vec::new()
-    }
-
     fn ops(&self) -> &[&'static str] {
         &[]
     }
 
     fn verbs(&self) -> &[&'static str] {
         &["land", "landproj"]
+    }
+
+    fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] {
+        let hands_in = fleetd_infra::duty::words(request).is_some_and(|w| w.len() > 1 && w[0] == "land" && w[1] == "enter");
+        if hands_in { &[fleetd_chat::delivery::HELPER_CALL, fleetd_chat::delivery::HELPER_AGENT_ENV] } else { &[] }
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -874,6 +890,11 @@ mod tests {
                 text.contains("fleet land enter") && text.contains("fleet land undo"),
                 "{sub} must name enter/undo: {text}"
             );
+        }
+
+        for sub in ["status", "list"] {
+            let (rc, text) = ask(&[sub]);
+            assert!(rc == 2 && text.contains("fleet land where SHA|LANE") && !text.contains("fleet land giveup"), "{rc} {text}");
         }
 
         let (rc, text) = ask(&["--not-a-real-flag"]);

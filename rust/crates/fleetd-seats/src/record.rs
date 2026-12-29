@@ -1840,6 +1840,14 @@ pub fn judge_names<'a>(global_dir: &Path, seats: impl IntoIterator<Item = (&'a s
     out
 }
 
+/// A seat `fleet seat add` recorded (it stamps `ts`) that nobody has started: `state` Gone, yet a seat to act on, so
+/// `seat list` and the web console list it. Whatever a start leaves in the record ([`never_started`]), its pane or pid,
+/// and a mark that keeps the seat down, says otherwise.
+pub fn added_never_started(state: &str, record: &Map) -> bool {
+    state == crate::state::GONE && record.contains_key("ts") && never_started(record)
+        && ["handle", "pid", "desired_down"].iter().all(|k| record.get(*k).is_none_or(serde_json::Value::is_null))
+}
+
 /// names.py `never_started`: true when a record carries none of `STARTED`.
 pub fn never_started(record: &Map) -> bool {
     !STARTED.iter().any(|k| match record.get(*k) {
@@ -2336,6 +2344,20 @@ pub fn current_names(global_dir: &Path) -> std::sync::Arc<BTreeMap<String, Strin
         }
     }
     names
+}
+
+/// A seat name written down before a rename (by a process at its start, or in a file), as the name its seat has now
+/// ([`current_names`]). A name stays its own while a seat record in the front's register (`<front_root>/seats`) holds it
+/// or that record will not read: the census's rule (`by_current_names`) and the session title's. The lineage costs one
+/// stat per call; the register is read only for a name the lineage renamed.
+pub fn current_name(global_dir: &Path, front_root: &Path, name: String) -> String {
+    let current = current_names(global_dir);
+    let Some(now) = current.get(&name.to_lowercase()).filter(|now| valid_name(now)) else { return name };
+    let register = Register::new(front_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
+    match register.peek_map(&name) {
+        Ok(None) => now.clone(),
+        Ok(Some(_)) | Err(_) => name,
+    }
 }
 
 /// Seat-keyed entries read by current name: each current seat takes its own entry if the file has one, else the entry
@@ -2893,30 +2915,6 @@ fn vendor_comm_cache_remove(path: &Path) {
     }
 }
 
-/// Process-wide heap census reading for `Register::vendor_comms()`'s per-file stat cache.
-pub fn vendor_comms_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, shallow_hash, shallow_tree, Reading};
-    let Some(cache) = VENDOR_COMM_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "seats.record.vendor_comms",
-        "record.rs:VENDOR_COMM_CACHE",
-        "VENDOR_COMM_CACHE_MAX",
-    )
-    .bound(VENDOR_COMM_CACHE_MAX)
-    .read(cache, |r, held| {
-        let bytes: usize = shallow_hash(&held.entries)
-            + shallow_tree(&held.order)
-            + held
-                .entries
-                .iter()
-                .map(|(k, (_, _, v))| bytes_of(k) as usize + v.iter().map(|name| size_of::<String>() + name.capacity()).sum::<usize>())
-                .sum::<usize>();
-        r.entries(held.entries.len()).bytes(bytes as u64)
-    })]
-}
-
 /// The projects a seat of today names as its own: the records of the seat register this home keeps, those put away
 /// left out, each by the seat's name for it and by the registry's key. A record that does not read names none;
 /// None: the list does not read.
@@ -2951,27 +2949,39 @@ pub fn seat_projects_of(global: &Path) -> Option<BTreeSet<String>> {
 /// (`<state_root>/fleetd-front`, then `<state_root>`), while the registry's names and rename lineage read from
 /// `global`, where they live. The console's own store is this shape (`BackingStore::root` and `global_dir`).
 pub fn seat_projects_at(state_root: &Path, global: &Path) -> Option<BTreeSet<String>> {
-    let front = state_root.join("fleetd-front");
-    // A tree stands where its records stand: a directory holding none answers as none, never as the empty list
-    // `own_names` gives for a missing one, which the shelf would take for a project nobody works on.
-    if holds_records(&front.join("seats")) {
-        return seat_projects(&front, global);
-    }
-    seat_projects(state_root, global)
+    seat_project_counts_at(state_root, global).map(|m| m.into_keys().collect())
 }
 
-/// The projects of one register: every seat it names that is not put away, each by its own word for the project and
-/// by the registry's key for that word. The register's own names answer.
+/// Active non-retired seat counts per project name and registry key, over the register at `state_root`.
+pub fn seat_project_counts_at(state_root: &Path, global: &Path) -> Option<std::collections::BTreeMap<String, usize>> {
+    let front = state_root.join("fleetd-front");
+    let dir = if holds_records(&front.join("seats")) { front } else { state_root.to_path_buf() };
+    let records = dir.join("seats");
+    if !holds_records(&records) {
+        return None;
+    }
+    let register = Register::new(records, global.join("seats")).with_global_dir(global.to_path_buf());
+    seat_project_counts_by(&register, global)
+}
+
 fn seat_projects_by(register: &Register, global: &Path) -> Option<BTreeSet<String>> {
+    seat_project_counts_by(register, global).map(|m| m.into_keys().collect())
+}
+
+fn seat_project_counts_by(register: &Register, global: &Path) -> Option<std::collections::BTreeMap<String, usize>> {
     let registry = crate::team::registered(global).unwrap_or_default();
-    let here = register
+    let mut counts = std::collections::BTreeMap::new();
+    for r in register
         .members_map()
         .ok()?
         .into_values()
-        .filter(|r| !["retired", "archived"].iter().any(|k| r.get(*k).and_then(serde_json::Value::as_bool) == Some(true)));
-    let named: Vec<String> = here.filter_map(|r| r.get("project")?.as_str().map(str::to_owned)).collect();
-    let keys: Vec<String> = named.iter().filter_map(|n| crate::team::registered_as(&registry, n)).map(|(key, _)| key.clone()).collect();
-    Some(named.into_iter().chain(keys).collect())
+        .filter(|r| !["retired", "archived"].iter().any(|k| r.get(*k).and_then(serde_json::Value::as_bool) == Some(true)))
+    {
+        let Some(name) = r.get("project").and_then(serde_json::Value::as_str) else { continue };
+        *counts.entry(name.to_owned()).or_insert(0) += 1;
+        if let Some((key, _)) = crate::team::registered_as(&registry, name).filter(|(k, _)| k.as_str() != name) { *counts.entry(key.clone()).or_insert(0) += 1; }
+    }
+    Some(counts)
 }
 
 #[cfg(test)]

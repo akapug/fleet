@@ -1,7 +1,6 @@
     use super::*;
     use fleetd_infra::duty::Roster;
-    use std::sync::Arc;
-
+    
     struct NoRoster;
     impl Roster for NoRoster {
         fn known(&self, _name: &str) -> Option<bool> {
@@ -302,7 +301,6 @@ export function judge(_facts: any, _host: any) {
             at,
             after: Vec::new(),
             friction: Default::default(),
-            reads: None,
             chat_name: Some("seat-rchar".into()),
             chat_dir: None,
             canonical: None,
@@ -592,73 +590,3 @@ export function judge(_facts: any, host: any) {
     }
 
     // danger: lost-data: missing census coverage hides ~1.5 MiB steady heap owners during memory alarms.
-    #[test]
-    fn hooks_duty_census_reports_after_done_tail_and_retained_maps() {
-        let root = std::env::temp_dir().join(format!(
-            "g5-hooks-census-coverage-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let duty = crate::rulewall::open(&root).expect("open HooksDuty");
-
-        for i in 0..500 {
-            duty.note_after_done(&format!("done-key-{i:04}"));
-        }
-        {
-            let mut tail = duty.tail.lock().unwrap();
-            tail.note(100.0, 10.0, 25.0, false);
-            for i in 0..2000 {
-                tail.note(1000.0 + i as f64 * 0.05, 500.0, 12.0, false);
-            }
-        }
-        duty.afterfx_inflight.lock().unwrap().insert("k-in".into(), Arc::new(AfterfxApply::default()));
-        duty.afterfx_staged.lock().unwrap().insert("k-st".into(), 1);
-        *duty.afterfx_open_attempts.lock().unwrap() = Some(HashMap::from([("k-op".into(), 2)]));
-        duty.aftlog_flight.lock().unwrap().insert("sess-aft".into());
-        duty.devin_spells.lock().unwrap().insert("sess-dev".into(), (Instant::now(), false));
-        duty.friction_tick_report.lock().unwrap().push("rotated 1 line".into());
-
-        let find = |owner: &str| crate::census_row::of(owner, || duty.census());
-
-        let done = find("hooks.after_done");
-        assert_eq!(done.entries, 500);
-        assert_eq!(done.bound, Some(duty.config.after_seen_cap));
-        assert!(done.bytes.unwrap_or(0) > 0);
-
-        let recent = find("hooks.tail.recent");
-        assert_eq!(recent.entries, 2000);
-        assert_eq!(recent.bound, Some(65536));
-        assert!(
-            recent.bytes.unwrap_or(0) >= (2000 * std::mem::size_of::<(f64, u32, bool)>()) as u64,
-            "recent bytes too small: {recent:?}"
-        );
-
-        let minutes = find("hooks.tail.minutes");
-        assert!(minutes.entries >= 2, "{minutes:?}");
-        assert!(minutes.bytes.unwrap_or(0) > 0, "{minutes:?}");
-
-        for (owner, want_entries) in [
-            ("hooks.afterfx.inflight", 1usize),
-            ("hooks.afterfx.staged", 1),
-            ("hooks.afterfx.open_attempts", 1),
-            ("hooks.aftlog_flight", 1),
-            ("hooks.devin_spells", 1),
-            ("hooks.friction_tick_report", 1),
-        ] {
-            let r = find(owner);
-            assert_eq!(r.entries, want_entries, "{owner}: {r:?}");
-            assert!(r.bytes.unwrap_or(0) > 0, "{owner}: {r:?}");
-            assert!(!r.source_field.is_empty() && !r.bound_kind.is_empty(), "{owner}: {r:?}");
-        }
-
-        for owner in ["hooks.history.callers", "hooks.pending_hints", "hooks.grep_hints"] {
-            let r = find(owner);
-            assert!(!r.source_field.is_empty() && !r.bound_kind.is_empty(), "{owner}: {r:?}");
-        }
-
-        let said = crate::census_row::of("hooks.watchrenew.said", crate::heap_census);
-        assert_eq!(said.bound, Some(4096));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }

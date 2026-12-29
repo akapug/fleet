@@ -220,6 +220,38 @@ fn brief_note_for(t: &Tasks, row: &Row, to: &str) -> Option<String> {
     })
 }
 
+pub(crate) fn unstarted_note(root: &Path, state_root: &Path, row: &Row, to: &str) -> Option<String> {
+    use crate::brief::{policy_for_family, GateVerdict, PassCache, Policy};
+    let values = crate::resident::values_arc(root);
+    let words = crate::brief::tier_brief_words(&values);
+    let family = PassCache::default().family(root, state_root, to);
+    if policy_for_family(family.as_deref(), &words) != Policy::Brief || crate::finished::trunk_commit(row).is_some() {
+        return None;
+    }
+    let (check, verdict) = crate::brief::gate_row(root, row, family.as_deref(), &words, crate::brief::grace_hours(&values), crate::clock::now());
+    let id = s(row, "id");
+    let (mut missing, mut calls) = (Vec::new(), Vec::new());
+    if !crate::resident::offer::has_done_criterion(row) {
+        missing.push("a criterion");
+        calls.push(format!("fab task update {id} --criterion TEXT --because TEXT"));
+    }
+    if let GateVerdict::Stop { missing: brief, .. } = verdict {
+        missing.extend(brief);
+        let lines = if check.read_only { "INPUT:, DONE WHEN:, STUCK:" } else { "wrong:, cause: file:line, change:, keep:, test:, ask:" };
+        calls.push(format!("fab task comment {id} --stdin (lines {lines})"));
+    }
+    (!missing.is_empty()).then(|| format!("not started until it has {}{}: {}", missing.join(", "), check.self_brief_note(), calls.join("; ")))
+}
+
+/// [`unstarted_note`] for each row a hand-over moved, its answer's last lines.
+fn say_unstarted<'r>(t: &Tasks, say: &mut Say, to: &str, rows: impl IntoIterator<Item = &'r Row>) {
+    for row in rows {
+        if let Some(note) = unstarted_note(t.root(), &t.seat_domain().state_root, row, to) {
+            say.out(&format!("{}: {note}", s(row, "id")));
+        }
+    }
+}
+
 pub(crate) const READS: [&str; 2] = ["because", "project"];
 
 /// `fab task handoff ID [ID...] SEAT [--because TEXT]` over the native record.
@@ -381,6 +413,7 @@ pub fn handoff(
                 if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
                     say.out(&note);
                 }
+                say_unstarted(t, &mut say, &to, rows.get(rid));
                 say
             }
             Err(why) => say.fail(2, &format!("fab task handoff: {why}")),
@@ -408,6 +441,7 @@ pub fn handoff(
                     if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
                         say.out(&note);
                     }
+                    say_unstarted(t, &mut say, &to, [&row]);
                 }
                 Ok(None) => say.out(&verbs::said(&format!("fab task handoff {rid}"), &format!("{to}'s"))),
                 Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
@@ -426,6 +460,7 @@ pub fn handoff(
         if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
             say.out(&note);
         }
+        say_unstarted(t, &mut say, &to, &moved);
         return Ok(say);
     }
     let rows = union_rows.as_ref().expect("union read for legacy ids");
@@ -474,6 +509,8 @@ pub fn handoff(
         if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
             say.out(&note);
         }
+        let moved = moved_legacy.iter().filter_map(|(id, _)| rows.get(id)).chain(&moved_native);
+        say_unstarted(t, &mut say, &to, moved);
     }
     if !err_ids.is_empty() {
         say.code = 3;
@@ -665,6 +702,22 @@ fn resolve_owner(roster: &dyn Roster, to: &str) -> Result<String, String> {
     }
 }
 
+fn lends(t: &Tasks, row: &Row, by: &str, to: &str) -> Option<(String, String)> {
+    let key = |p: &str| crate::custodyserve::project_key(t.root(), Some(p)).unwrap_or_else(|| p.to_owned());
+    let state_root = t.seat_domain().state_root;
+    let home = |seat: &str| fleetd_seats::keycheck::recorded_lending_facts(t.root(), &state_root, seat).ok().flatten()?.0.map(|p| key(&p));
+    let project = verbs::tagged_project(row)?;
+    let theirs = home(to).filter(|p| *p != key(project))?;
+    let lead = t.project_lead(project).ok()?;
+    let seats_lead = || {
+        let role = fleetd_seats::keycheck::recorded_role(t.root(), &state_root, by).ok().flatten()?;
+        let words = crate::resident::values(t.root()).get("seats.role_grants").cloned();
+        let gives = fleetd_seats::identity::role_grants(words.as_ref(), &role).ok()?;
+        (gives.contains(&fleetd_seats::identity::DELEGATE_BY) && home(by) == Some(theirs)).then_some(())
+    };
+    (by != to && (by.eq_ignore_ascii_case(&lead) || seats_lead().is_some())).then(|| (lead, key(project)))
+}
+
 /// Single, bulk, mixed and sweep writes all take custody before the record. The snapshot used for routing or
 /// batch admission is also the CAS expectation: a later claim or owner change must not be overwritten.
 #[allow(clippy::too_many_arguments)] // the record, settings, row, recipient, actor, authority, note and clock
@@ -730,7 +783,12 @@ fn move_native_with_lander(
             });
         }
         revise_owner(&mut new, to, by, note, now)?;
-        match lander.map(str::trim).filter(|l| !l.is_empty()) {
+        let lent = (authority == Authority::Caller).then(|| lends(t, rec, by, to)).flatten();
+        match &lent {
+            Some((_, project)) => { new.insert("lent".into(), Value::from(format!("{to}@{project}"))); }
+            None => { new.remove("lent"); }
+        }
+        match lent.as_ref().map(|(lead, _)| lead.as_str()).or(lander).map(str::trim).filter(|l| !l.is_empty()) {
             Some(lead) => { new.insert("lander".into(), Value::from(lead)); }
             None => { new.remove("lander"); }
         }
@@ -1006,11 +1064,41 @@ fn keeper_of_row(t: &Tasks, row: &Value, to: &str) -> Option<String> {
     if claims.iter().any(|c| c.seat == to && lies_in(row, c)) {
         return None;
     }
+    let found = keepers(row, &claims, to).find_map(|seat| fleetd_seats::lead::reached(t.root(), Some(&chat), seat, now));
+    found
+}
+
+/// The seats other than `not` whose areas hold a path of `row`, the longest claim first.
+fn keepers<'a>(row: &'a Value, claims: &'a [fleetd_seats::realms::Claim], not: &str) -> impl Iterator<Item = &'a str> {
     let mut held: Vec<(usize, &str)> = paths_of(row)
-        .flat_map(|p| claims.iter().filter(|c| c.seat != to).filter_map(move |c| Some((c.covers(p)?, c.seat.as_str()))))
+        .flat_map(|p| claims.iter().filter(|c| c.seat != not).filter_map(move |c| Some((c.covers(p)?, c.seat.as_str()))))
         .collect();
     held.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    held.into_iter().find_map(|(_, seat)| fleetd_seats::lead::reached(t.root(), Some(&chat), seat, now))
+    held.into_iter().map(|(_, seat)| seat)
+}
+
+/// Who of the area takes `rid` from `owner`, put to rest by order: an awake agent of the row's project or of the owner's
+/// whose area holds a path of the row and that takes handed work. None, the row's project lead: a row with a write grant
+/// follows the authored lead alone.
+fn area_taker(t: &Tasks, rid: &str, owner: &str) -> Option<String> {
+    if write_granted(t.root(), rid) {
+        return None;
+    }
+    let row = Value::Object(t.with_record(|record| {
+        record.refresh()?;
+        record.full(rid)
+    }).ok()??);
+    let state_root = t.seat_domain().state_root;
+    let chat = state_root.join("chat");
+    let now = crate::clock::now();
+    let claims = fleetd_seats::realms::Realms { global: t.root(), state_root: &state_root, chat_dir: Some(&chat), setting: &|_| None, now }.claims();
+    let key = |p: &str| crate::custodyserve::project_key(t.root(), Some(p)).unwrap_or_else(|| p.to_owned());
+    let home = |seat: &str| fleetd_seats::keycheck::recorded_lending_facts(t.root(), &state_root, seat).ok().flatten()?.0.map(|p| key(&p));
+    let of = [row.as_object().and_then(verbs::tagged_project).map(key), home(owner)];
+    let found = keepers(&row, &claims, owner)
+        .filter_map(|seat| fleetd_seats::lead::reached(t.root(), Some(&chat), seat, now))
+        .find(|seat| !seat.eq_ignore_ascii_case(owner) && home(seat).is_some_and(|p| of.contains(&Some(p))) && recipient_refusal(t, seat).is_none());
+    found
 }
 
 /// A directory inside a checkout: three plain segments or more, which no branch name of a lane has.
@@ -1191,6 +1279,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         project: &'a str,
         state: String,
         lead: Result<String, String>,
+        tail: &'static str,
     }
     let mut resolved_rows: Vec<SweepRow<'_>> = Vec::new();
     let mut missing_leads: BTreeSet<String> = BTreeSet::new();
@@ -1245,7 +1334,17 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
                 missing_leads.insert(lead_name.clone());
             }
         }
+        // An ordered rest's row goes to the area's agent in this pass, not to the lead first.
+        let taker = state.starts_with(RESTS_ON).then(|| area_taker(t, id, owner)).flatten();
+        let tail = if taker.is_some() { AREA_TAIL } else { LEAD_TAIL };
+        let lead = taker.map_or(lead, Ok);
+        if let Ok(ref to) = lead {
+            if !seats.contains_key(to) {
+                missing_leads.insert(to.clone());
+            }
+        }
         resolved_rows.push(SweepRow {
+            tail,
             id: id.as_str(),
             owner: owner.as_str(),
             project: project.as_str(),
@@ -1257,7 +1356,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         let missing_vec: Vec<String> = missing_leads.into_iter().collect();
         lead_verdicts.extend(t.seat_states_batch(&missing_vec));
     }
-    for SweepRow { id, owner, project, state, lead } in resolved_rows {
+    for SweepRow { id, owner, project, state, lead, tail } in resolved_rows {
         let lead = match lead {
             Ok(lead) if !lead.eq_ignore_ascii_case(owner) => lead,
             Ok(_) => {
@@ -1284,7 +1383,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
                 None => recipients
                     .entry(lead.clone())
                     .or_default()
-                    .push((id.to_owned(), lead_reason(owner, &state, &lead))),
+                    .push((id.to_owned(), lead_reason(owner, &state, &lead, tail))),
             },
         }
     }
@@ -1376,10 +1475,9 @@ fn stopped_past(t: &Tasks, st: &Settings, seat: &str, state: &str, now: f64) -> 
         return None;
     }
     Some(format!(
-        "is {}, with no live harness for {} ({} {})",
+        "is {}, with no live harness for {} (stopped_seat_rows_h {})",
         state.trim(),
         fleetd_bones::seat_passes::format_span(now - at),
-        crate::settings::STOPPED_SEAT_ROWS_H,
         st.stopped_seat_rows_h
     ))
 }
@@ -1388,6 +1486,8 @@ fn stopped_past(t: &Tasks, st: &Settings, seat: &str, state: &str, now: f64) -> 
 const RESTS_ON: &str = "rests on ";
 /// The tail of every sweep hand-off note, after the lead's name.
 const LEAD_TAIL: &str = " is its project lead";
+/// [`LEAD_TAIL`] of a note whose row went to the area's agent instead.
+const AREA_TAIL: &str = " keeps its area";
 /// The revision kinds that move a row's custody: a hand-off, a claim, and a placement on (or move to) a seat. A comment, an
 /// update, an observation or a revise is none, so a row the lead only read or noted is still the sweep's to return.
 const CUSTODY_EVS: [&str; 4] = ["handoff", "claim", "place", "move"];
@@ -1405,9 +1505,9 @@ pub(crate) fn sweep_rest_handoff(row: &Row) -> Option<(&str, &str)> {
         .flatten()
 }
 
-/// The note the sweep's hand-off writes on each row it gives a lead: the seat it leaves, that seat's state, the lead.
-fn lead_reason(owner: &str, state: &str, lead: &str) -> String {
-    format!("its owner {owner} {state}; {lead}{LEAD_TAIL}")
+/// The note the sweep's hand-off writes on each row it moves: the seat it leaves, that seat's state, the taker and why it.
+fn lead_reason(owner: &str, state: &str, to: &str, tail: &str) -> String {
+    format!("its owner {owner} {state}; {to}{tail}")
 }
 
 /// The seat an ordered rest's hand-off took a row from and the lead it gave it to, read back from that hand-off's note
@@ -1415,7 +1515,7 @@ fn lead_reason(owner: &str, state: &str, lead: &str) -> String {
 fn rest_hand_off(note: &str) -> Option<(&str, &str)> {
     let (seat, rest) = note.strip_prefix("its owner ")?.split_once(' ')?;
     let (state, tail) = rest.rsplit_once("; ")?;
-    let lead = tail.strip_suffix(LEAD_TAIL)?;
+    let lead = tail.strip_suffix(LEAD_TAIL).or_else(|| tail.strip_suffix(AREA_TAIL))?;
     (state.starts_with(RESTS_ON) && !seat.is_empty() && !lead.is_empty()).then_some((seat, lead))
 }
 
@@ -2175,6 +2275,7 @@ mod start_note_tests {
         let line = format!("NOTE: seat-b is WALLED until {clock}; awake with room, same strength: seat-d");
         let (code, walled) = add("three");
         assert!(code == 0 && walled.contains(&line), "add: {walled}");
+        assert!(walled.trim_end().lines().last().is_some_and(|l| l.starts_with("filed: task/6")), "callers keep the last line: {walled}");
         let (code, refused) = said("handoff", &["task/1", "seat-b"]);
         assert!(code == 3 && refused.contains(&line), "the refused hand-off: {refused}");
 
@@ -2186,6 +2287,14 @@ mod start_note_tests {
         set("seat-b", "Working");
         let (code, working) = said("handoff", &["task/3", "seat-b"]);
         assert!(code == 0 && !working.contains("NOTE:"), "an owner at work gives no line: {working}");
+        set("seat-d", "Working");
+        let last = |said: &str| said.trim_end().lines().last().unwrap_or("").to_owned();
+        let (_, bare) = said("add", &["four", "--act", "x", "--due", "1d", "--owner", "seat-d"]);
+        assert!(last(&bare).starts_with("filed: task/7; not started until it has a criterion, ") && last(&bare).contains("fab task update task/7 --criterion"), "{bare}");
+        let (_, handed) = said("handoff", &["task/1", "seat-d"]);
+        assert!(last(&handed).starts_with("task/1: not started until it has a criterion, "), "{handed}");
+        let (_, strong) = said("add", &["five", "--act", "x", "--due", "1d", "--owner", "seat-c"]);
+        assert_eq!(last(&strong), "filed: task/8", "{strong}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

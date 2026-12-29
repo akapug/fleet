@@ -15,7 +15,6 @@ use std::sync::{Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256;
 use fleetd_infra::filecache::FileStamp;
-use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
 const SKILLS_FRONT_KEY: &str = "skills.front";
@@ -360,12 +359,14 @@ fn extract_owner_named_in_text(text: &str, global_dir: &Path, out: &mut Vec<Stri
 pub(crate) fn extract_owner_named_skills(global_dir: &Path, words: &[super::owners::OwnerWord]) -> Vec<String> {
     let mut out = Vec::new();
     let newest_first = words.len() >= 2 && words[0].ts > words[words.len() - 1].ts;
+    // What he said by phone he typed nowhere: it names no skill.
+    let words = words.iter().filter(|w| w.family != super::lineage::BY_PHONE);
     if newest_first {
         for w in words {
             extract_owner_named_in_text(&w.text, global_dir, &mut out);
         }
     } else {
-        for w in words.iter().rev() {
+        for w in words.rev() {
             extract_owner_named_in_text(&w.text, global_dir, &mut out);
         }
     }
@@ -386,7 +387,7 @@ pub(crate) fn owner_named_skills_for_session(
     if words.is_empty() {
         return Vec::new();
     }
-    let withdrawn = super::condense::active_withdrawals(global_dir, settings, session, None);
+    let withdrawn = super::condense::active_withdrawals(global_dir, settings);
     let words = super::condense::substitute_withdrawn_owner_words(&words, &withdrawn);
     extract_owner_named_skills(global_dir, &words)
 }
@@ -430,13 +431,6 @@ struct CachedScan<E> {
     trailing_partial: Vec<u8>,
 }
 
-impl<E> CachedScan<E> {
-    fn approx_bytes(&self, ev_bytes: impl Fn(&E) -> usize) -> usize {
-        let evs: usize = self.events.iter().map(|(_, e)| std::mem::size_of::<(u64, E)>() + ev_bytes(e)).sum();
-        std::mem::size_of::<Self>() + evs + self.trailing_partial.capacity()
-    }
-}
-
 #[derive(Default)]
 struct SkillScanCache {
     tick: u64,
@@ -475,44 +469,6 @@ static SKILL_SCAN_CACHE: OnceLock<Mutex<SkillScanCache>> = OnceLock::new();
 
 fn skill_scan_cache() -> &'static Mutex<SkillScanCache> {
     SKILL_SCAN_CACHE.get_or_init(Default::default)
-}
-
-pub(super) fn census() -> Reading {
-    let base = Reading::new(
-        "hooks.powercompact.skills_scan",
-        "powercompact/skills.rs:SKILL_SCAN_CACHE",
-        "SKILL_SCAN_CACHE_CAP (64 per family) incremental transcript skill-event cursors",
-    )
-    .bound(SKILL_SCAN_CACHE_CAP * 2);
-    match SKILL_SCAN_CACHE.get() {
-        None => base.entries(0).bytes(0),
-        Some(cache) => base.read(cache, |r, c| {
-            let claude_b: usize = c
-                .claude
-                .iter()
-                .map(|((p, g), e)| {
-                    p.as_os_str().len()
-                        + g.as_os_str().len()
-                        + e.approx_bytes(|ev| match ev {
-                            ClaudeSkillEvent::Boundary => 0,
-                            ClaudeSkillEvent::Restored(s) | ClaudeSkillEvent::Used(s) => s.capacity(),
-                        })
-                })
-                .sum();
-            let agy_b: usize = c
-                .agy
-                .iter()
-                .map(|(p, e)| {
-                    p.as_os_str().len()
-                        + e.approx_bytes(|ev| match ev {
-                            AgySkillEvent::Checkpoint(_) => 0,
-                            AgySkillEvent::Used(s) => s.capacity(),
-                        })
-                })
-                .sum();
-            r.entries(c.claude.len() + c.agy.len()).bytes((claude_b + agy_b) as u64)
-        }),
-    }
 }
 
 fn read_skill_probe(fh: &mut fs::File, complete_end: u64) -> Option<[u8; 32]> {
@@ -765,67 +721,6 @@ fn claude_covers(entry: &CachedScan<ClaudeSkillEvent>, win_start: u64) -> bool {
         >= 2
 }
 
-pub(super) fn has_claude_cache_entry(path: &Path, global_dir: &Path, stamp: FileStamp, win_start: u64) -> bool {
-    let key = (path.to_path_buf(), global_dir.to_path_buf());
-    skill_scan_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .claude
-        .get(&key)
-        .is_some_and(|e| e.stamp == stamp && claude_covers(e, win_start))
-}
-
-pub(super) fn push_claude_skill_line(
-    line: &[u8],
-    line_start: u64,
-    has_nl: bool,
-    global_dir: &Path,
-    events: &mut VecDeque<(u64, ClaudeSkillEvent)>,
-    trailing: &mut Vec<u8>,
-) {
-    if has_nl {
-        let stripped = line.strip_suffix(b"\n").unwrap_or(line);
-        let mut tmp = Vec::new();
-        parse_claude_line(stripped, global_dir, &mut tmp);
-        for ev in tmp {
-            events.push_back((line_start, ev));
-        }
-    } else if line.len() <= MAX_LINE_CARRY_BYTES {
-        *trailing = line.to_vec();
-    }
-}
-
-/// Seed `SKILL_SCAN_CACHE` from another full-window transcript scan (e.g. PreCompact `sync_transcript_withdrawals`)
-/// so the subsequent `SessionStart(compact)` `compaction-block` hits incremental append-delta instead of re-reading 16 MiB.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn seed_claude_cache(
-    path: &Path,
-    global_dir: &Path,
-    fh: &mut fs::File,
-    stamp: FileStamp,
-    window_start: u64,
-    complete_end: u64,
-    events: VecDeque<(u64, ClaudeSkillEvent)>,
-    trailing_partial: Vec<u8>,
-) {
-    let Some(probe) = read_skill_probe(fh, complete_end) else {
-        return;
-    };
-    let key = (path.to_path_buf(), global_dir.to_path_buf());
-    skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(
-        key,
-        CachedScan {
-            tick: 0,
-            stamp,
-            window_start,
-            complete_end,
-            probe,
-            events,
-            trailing_partial,
-        },
-    );
-}
-
 pub(crate) fn scan_claude_transcript(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -913,14 +808,11 @@ pub(crate) fn scan_claude_transcript(
         }
     }
 
-    // Cold miss / rewrite / widened window: progressive 1 MiB backward scan, then populate cache
-    // (and seed `condense::TRANSCRIPT_WITHDRAWAL_CACHE` when the full 16 MiB window was covered).
+    // Cold miss / rewrite / widened window: progressive 1 MiB backward scan, then populate cache.
     let mut chunks: Vec<Vec<(u64, ClaudeSkillEvent)>> = Vec::new();
-    let mut wd_chunks: Vec<Vec<super::condense::IndexedWithdrawalEvent>> = Vec::new();
     let mut seen_boundaries = 0usize;
     let scanned = scan_tail_chunks_backward(path, settings, scan_bytes, Some((fh, fsize)), |chunk_start, slice| {
         let mut events = Vec::new();
-        let mut wd_events = Vec::new();
         let mut pos = 0usize;
         let mut tmp = Vec::new();
         while pos < slice.len() {
@@ -936,14 +828,10 @@ pub(crate) fn scan_claude_transcript(
                     }
                     events.push((line_off, ev));
                 }
-                if let Some(wd) = super::condense::parse_withdrawal_line_indexed(raw_line, line_off) {
-                    wd_events.push(wd);
-                }
             }
             pos = if line_end < slice.len() { line_end + 1 } else { slice.len() };
         }
         chunks.push(events);
-        wd_chunks.push(wd_events);
         seen_boundaries >= 2
     });
     let Some((lowest_start, scanned_size, complete_end, trailing_partial)) = scanned else {
@@ -961,20 +849,6 @@ pub(crate) fn scan_claude_transcript(
         if let Ok(pmeta) = pfh.metadata() {
             let pstamp = FileStamp::from_meta(&pmeta);
             if pmeta.file_type().is_file() && pstamp.len == scanned_size {
-                if lowest_start <= scanned_size.saturating_sub(super::condense::TRANSCRIPT_WITHDRAW_SCAN_BYTES) {
-                    let wd_all: Vec<super::condense::IndexedWithdrawalEvent> =
-                        wd_chunks.into_iter().rev().flatten().collect();
-                    let wd_eof = super::condense::parse_withdrawal_line_indexed(&trailing_partial, complete_end);
-                    super::condense::seed_transcript_withdrawal_cache(
-                        path,
-                        &mut pfh,
-                        pstamp,
-                        lowest_start,
-                        complete_end,
-                        wd_all,
-                        wd_eof,
-                    );
-                }
                 if let Some(probe) = read_skill_probe(&mut pfh, complete_end) {
                     skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(
                         key,
@@ -1502,6 +1376,13 @@ mod tests {
                 "text": "use /SOP please",
             }))
             .unwrap(),
+            super::super::owners::OwnerWord::of_row(&json!({
+                "id": "w3",
+                "ts": "2026-12-22T11:56:57Z",
+                "family": "phone",
+                "text": "and /fix the gate",
+            }))
+            .unwrap(),
         ];
         seed_hub(&dir, &["reframe", "sop", "orca-cli", "build", "fix"]);
         let named = extract_owner_named_skills(&dir, &owner_words);
@@ -1706,72 +1587,6 @@ mod tests {
         let da = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(ba);
         assert_eq!(ua, vec!["rust".to_string()]);
         assert!(da < 128 * 1024, "append-only AGY skill scan must read only delta (got {da} B)");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    // danger: stuck: compaction-block scans the same 16 MiB transcript twice (skills::scan_claude_transcript then condense::active_withdrawals, 33.45 MB/call live) and PreCompact sync_transcript_withdrawals fails to seed SKILL_SCAN_CACHE.
-    #[test]
-    fn compaction_block_fuses_skills_and_withdrawals_transcript_scans() {
-        use std::io::Write as _;
-        let dir = std::env::temp_dir().join(format!(
-            "fleet-pc-fused-skills-withdrawals-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let pad = "p".repeat(4000);
-        let pad_line = format!("{}\n", json!({"type":"user","message":{"role":"user","content":pad}}));
-        let settings = BTreeMap::new();
-        let write_tr = |name: &str, skill: &str, wid: &str, with_boundary: bool| {
-            let p = dir.join(name);
-            let mut body = String::with_capacity(5 * 1024 * 1024);
-            body.push_str(&format!(
-                "{}\n{}\n",
-                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":skill}}]}}),
-                json!({"type":"withdrawal","act":"withdraw","id":wid,"because":"retracted"})
-            ));
-            for _ in 0..1250 {
-                body.push_str(&pad_line);
-            }
-            if with_boundary {
-                body.push_str(&format!("{}\n", json!({"type":"system","subtype":"compact_boundary"})));
-            }
-            fs::write(&p, &body).unwrap();
-            p
-        };
-
-        // A: Cold SessionStart(compact): skills scan seeds withdrawal cache so active_withdrawals reads < 64 KiB.
-        let tr_a = write_tr("cold-sessionstart.jsonl", "away", "w-a", true);
-        let tr_a_s = tr_a.to_str().unwrap();
-
-        let scan_a = scan_claude_for_carry(&dir, &settings, tr_a_s, &[]);
-        assert_eq!(scan_a.used_before, vec!["away".to_string()]);
-        let ba = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let wd_a = crate::powercompact::condense::active_withdrawals(&dir, &settings, "sess-a", Some(tr_a_s));
-        let da = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(ba);
-        assert!(wd_a.contains_key("w-a"), "withdrawal w-a must be found");
-        assert!(da < 64 * 1024, "active_withdrawals after cold skills scan must reuse cached scan (< 64 KiB), read {da} B");
-
-        // B: PreCompact sync_transcript_withdrawals seeds skills cache so SessionStart(compact) reads only delta.
-        let tr_b = write_tr("precompact-then-start.jsonl", "build", "w-b", false);
-        let tr_b_s = tr_b.to_str().unwrap();
-
-        crate::powercompact::condense::sync_transcript_withdrawals(&dir, &settings, "sess-b", tr_b_s);
-        let mut f = OpenOptions::new().append(true).open(&tr_b).unwrap();
-        writeln!(f, "{}", json!({"type":"system","subtype":"compact_boundary"})).unwrap();
-        writeln!(f, "{}", json!({"type":"attachment","attachment":{"type":"invoked_skills","skills":[{"name":"fix"}]}})).unwrap();
-        drop(f);
-
-        let bb = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let scan_b = scan_claude_for_carry(&dir, &settings, tr_b_s, &[]);
-        let wd_b = crate::powercompact::condense::active_withdrawals(&dir, &settings, "sess-b", Some(tr_b_s));
-        let db = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(bb);
-        assert_eq!(scan_b.used_before, vec!["build".to_string()]);
-        assert!(scan_b.restored_after.contains("fix"));
-        assert!(wd_b.contains_key("w-b"), "withdrawal w-b must be found");
-        assert!(db < 128 * 1024, "SessionStart(compact) after PreCompact sync must read only delta (< 128 KiB), read {db} B");
         let _ = fs::remove_dir_all(&dir);
     }
 }

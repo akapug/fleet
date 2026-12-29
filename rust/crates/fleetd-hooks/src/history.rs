@@ -6,10 +6,14 @@
 mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use fleetd_infra::fs::{open_no_follow, LockGuard};
 use serde_json::{json, Map, Value};
 
 /// Under the global root: one row a builder's start, a search, a delivery and a use. `tools/start-history` counts it by day.
@@ -43,8 +47,6 @@ struct Found {
     at: Instant,
 }
 
-fleetd_infra::heap_size!(Found; note, ids, handles);
-fleetd_infra::heap_size!(Caller; ready, told);
 
 #[derive(Clone, Default)]
 pub(crate) struct History {
@@ -70,11 +72,6 @@ fn text<'a>(payload: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 impl History {
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("hooks.history.callers", "history.rs:History::callers", "MAX_CALLERS (4096)")
-            .bound(MAX_CALLERS)
-            .read(&self.callers, |r, m| r.of(m.len(), m))
-    }
     /// What a finished search found for this helper; its first tool result starts the search.
     pub(crate) fn note(&self, global: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, seat: impl Fn() -> Option<String>) -> Option<String> {
         if !setting(settings, "assistant.start_history")?.as_bool()? {
@@ -176,7 +173,114 @@ pub fn stamped_machine(payload: &Map<String, Value>) -> bool {
 
 fn record(global: &Path, mut row: Value) {
     row["ts"] = json!(fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0));
-    crate::fireobserve::append_observation(&global.join(LEDGER), &row, LEDGER_MAX_BYTES);
+    append_observation(&global.join(LEDGER), &row, LEDGER_MAX_BYTES);
+}
+
+const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(5);
+const LEDGER_LOCK_STEP: Duration = Duration::from_millis(5);
+
+fn rotate_if_full(path: &Path, need: u64, max_bytes: u64) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.len().saturating_add(need) <= max_bytes => return true,
+        Err(e) if e.kind() == ErrorKind::NotFound => return true,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let Ok(_held) = LockGuard::exclusive_until(&lock_path, Instant::now() + LEDGER_LOCK_WAIT, LEDGER_LOCK_STEP)
+    else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.is_file() && meta.len().saturating_add(need) > max_bytes {
+        let rotated = PathBuf::from(format!("{}.1", path.display()));
+        let _ = fs::rename(path, rotated);
+    }
+    true
+}
+
+/// Append one compact JSONL row to `path`, rotating to `.1` past `max_bytes`.
+fn append_observation(path: &Path, row: &Value, max_bytes: u64) -> bool {
+    if max_bytes == 0 {
+        return false;
+    }
+    let mut data = match serde_json::to_vec(row) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    data.push(b'\n');
+    let need = data.len() as u64;
+    if need > max_bytes {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !parent.exists() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(parent).is_err() {
+            return false;
+        }
+    }
+    if !rotate_if_full(path, need, max_bytes) {
+        return false;
+    }
+    let mut create_opts = OpenOptions::new();
+    create_opts
+        .write(true)
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(0o4000); // O_NONBLOCK on Linux
+    let (mut file, created) = match open_no_follow(path, &mut create_opts, true) {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).append(true).custom_flags(0o4000);
+            match open_no_follow(path, &mut open_opts, true) {
+                Ok(f) => (f, false),
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    let Ok(info) = file.metadata() else {
+        return false;
+    };
+    if !info.is_file() || info.nlink() != 1 || (info.mode() & 0o022) != 0 {
+        return false;
+    }
+    if info.len().saturating_add(need) > max_bytes.saturating_mul(2) {
+        return false;
+    }
+    let written = match file.write(&data) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if written != data.len() {
+        return false;
+    }
+    if file.sync_all().is_err() {
+        return false;
+    }
+    if created {
+        // fail-open-allow: best-effort parent directory fsync after the row itself is already fsynced
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    let rotated = PathBuf::from(format!("{}.1", path.display()));
+    for candidate in [path, rotated.as_path()] {
+        if let Ok(retained) = fs::symlink_metadata(candidate) {
+            if (retained.dev(), retained.ino()) == (info.dev(), info.ino()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn answered_cache() -> &'static fleetd_infra::filecache::AppendLogCache<BTreeSet<String>> {

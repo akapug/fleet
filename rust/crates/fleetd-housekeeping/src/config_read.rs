@@ -115,7 +115,7 @@ pub fn run_with_prev(
             let already_told = prev_told.contains(&(path_str.clone(), line.clone()));
             let mut told = already_told;
             if apply && !already_told {
-                match post(&settings.text("gcloop.room"), &text) {
+                match post(crate::settings::GCLOOP_ROOM, &text) {
                     Ok(()) => {
                         told = true;
                         got.acts.push((path_str.clone(), format!("keeper told: {why}")));

@@ -449,7 +449,7 @@ fn the_room_a_near_refill_would_strand_steps_the_lanes_up() {
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     let first = &seen[0].row;
     let waste = first["waste"]["pct"].as_f64().unwrap_or_default();
-    let share = s.number("capacity.mode.refill_waste_pct").unwrap_or_default();
+    let share = modes::REFILL_WASTE_PCT;
     assert!(waste > share, "the reading strands {waste}% at its refill, past capacity.mode.refill_waste_pct {share}: {first}");
     assert!(seen.iter().all(|x| x.mode == "MIDDLE"), "the reading stays MIDDLE: {:?}", seen.iter().map(|x| &x.mode).collect::<Vec<_>>());
     // The tooth: the stranded room moves the lanes up, and says so.
@@ -475,8 +475,7 @@ fn the_room_a_near_refill_would_strand_steps_the_lanes_up() {
 #[test]
 fn inside_its_window_the_reserve_no_longer_holds_the_stranded_room_back() {
     // Owner canon (store claude-pool-ration-to-the-reset): near the reset spend every remaining percent.
-    let s = Settings::empty();
-    let (reserve, share) = (crate::publisher::RESERVE_PCT, s.number("capacity.mode.refill_waste_pct").unwrap_or_default());
+    let (reserve, share) = (crate::publisher::RESERVE_PCT, modes::REFILL_WASTE_PCT);
     let seen = team_replay("waste-reserve-in", "near", Some(reserve), 0.0, json!({}));
     assert!(seen[0].row["waste"]["pct"].as_f64().unwrap_or_default() > share, "{}", seen[0].row);
     assert!(lifted(&seen) && !waste_events(&seen).is_empty(), "at the reserve inside the window the stranded room moved no lane: {:?}",
@@ -485,12 +484,14 @@ fn inside_its_window_the_reserve_no_longer_holds_the_stranded_room_back() {
 
 #[test]
 fn outside_its_window_or_stale_or_behind_a_long_wall_the_stranded_room_moves_nothing() {
-    let s = Settings::empty();
-    let (reserve, share) = (crate::publisher::RESERVE_PCT, s.number("capacity.mode.refill_waste_pct").unwrap_or_default());
+    let (reserve, share) = (crate::publisher::RESERVE_PCT, modes::REFILL_WASTE_PCT);
     let max_age = 1800.0_f64;
     let short_wall_h = modes::MODE_SHORT_WALL_H;
-    // The same reading at the reserve, its refill 11.5h out, past a window drawn at 6h: the reserve stands.
-    let reserve_out = team_replay("waste-reserve-out", "near", Some(reserve), 0.0, json!({"capacity.mode.refill_waste_within_h": 6}));
+    // Reading at the reserve, its refill 28h out (past the 24h window across the full 3h replay): the reserve stands.
+    let r = team_reading("near");
+    let (start, reset) = (r["at"].as_f64().unwrap(), r["reset_at"].as_f64().unwrap());
+    let reserve_out = team_replay_with("waste-reserve-out", &r,
+        &[("member-t", reserve, start + 28.0 * crate::publisher::kernel::HOUR)], r["burn"].as_f64().unwrap(), 0.0, json!({}));
     assert!(reserve_out[0].row["waste"]["pct"].as_f64().unwrap_or_default() > share, "{}", reserve_out[0].row);
     // A stale reading: the same room, read one pass past capacity.mode.refill_waste_max_age_s ago.
     let stale = team_replay("waste-stale", "near", None, max_age + PASS_S, json!({}));
@@ -499,8 +500,6 @@ fn outside_its_window_or_stale_or_behind_a_long_wall_the_stranded_room_moves_not
     assert!(far[0].row["waste"]["pct"].as_f64().unwrap_or_default() > share, "{}", far[0].row);
     // The near member still strands 25 of the pool's 200 points at its refill, and the pool then runs dry about 36h
     // before the second member's refill, far past capacity.mode.short_wall_h: the wall outranks the waste.
-    let r = team_reading("near");
-    let (start, reset) = (r["at"].as_f64().unwrap(), r["reset_at"].as_f64().unwrap());
     let members = [("member-t", r["left"].as_f64().unwrap(), reset), ("member-w", 2.0, start + 150.0 * crate::publisher::kernel::HOUR)];
     let wall = team_replay_with("waste-wall", &r, &members, 1.0, 0.0, json!({}));
     let first = &wall[0].row;

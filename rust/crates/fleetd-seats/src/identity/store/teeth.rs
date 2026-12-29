@@ -95,23 +95,6 @@ fn opened(tag: &str, mut script: fake::Script) -> (TempRoot, Opened<fake::Record
 }
 
 #[test]
-fn an_unlinked_driver_refuses_runtime_unsupported_and_says_what_to_link() {
-    // Fail closed, tooth 2 (the engine half): a caller that binds no engine must never read as an open
-    // store. The real engine is linked in this build; `Unlinked` is what a build without it binds.
-    let root = TempRoot::new("unlinked");
-    let err = match open::open(root.path(), super::super::driver::Unlinked, &Limits::default()) {
-        Ok(_) => panic!("an unlinked driver must not open"),
-        Err(err) => err,
-    };
-    assert_eq!(err.code, code::RUNTIME_UNSUPPORTED);
-    assert!(
-        err.text().contains("rusqlite"),
-        "the refusal names what to link: {}",
-        err.text()
-    );
-}
-
-#[test]
 fn an_enrolment_missing_a_capability_it_asks_for_is_refused_before_any_write() {
     let mut request = add_request("seat-c");
     request.insert("capabilities".to_owned(), json!(["seats.manage"]));
@@ -177,7 +160,6 @@ fn an_unwritable_root_refuses_before_any_row() {
         Ok(_) => panic!("a file where the root belongs must refuse"),
         Err(err) => err,
     };
-    assert_ne!(err.code, code::RUNTIME_UNSUPPORTED);
     assert!(matches!(err.code, code::UNSAFE_PATH | code::STORAGE_IO));
 }
 

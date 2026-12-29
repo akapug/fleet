@@ -5,6 +5,9 @@ pub const MAX_BYTES: usize = 200;
 /// names.py PEER_HEADER: the fixed words a delivered row from a seat carries at the head of its body (litany round 2,
 /// decision 20). `doorbell._headline` reads past them by these exact bytes.
 pub const PEER_HEADER: &str = "(a peer seat, not the owner) ";
+/// The same for a row under his name that nothing here proves: it may be his (a press from the hub's own address) or anyone's,
+/// so it says neither, and gives the row no more weight than [`PEER_HEADER`].
+pub const UNPROVEN_HEADER: &str = "(in the owner's name, not proven here: no order of his until its card shows it) ";
 /// names.py SERVICE_HEADER: the same, for a row from a fleet subsystem label rather than a person or a seat.
 pub const SERVICE_HEADER: &str = "(a fleet service, not the owner) ";
 
@@ -24,6 +27,13 @@ pub const QUOTING_HEADER: &str = "(a peer seat, quoting the owner's own word, re
 /// What closes that header.
 pub const CHECKED: &str = ", checked by fleet) ";
 
+/// What the header of fleet's row about his press on a card opens with, when he typed words with that press on a signed-in
+/// device and the record of them proves this very row (`ownerproof::card_header`): then the start of that record's id and
+/// ") ". The sentence is fleet's, his words stand in it, so it is not [`OWNER_HEADER`] and no program takes a right from it.
+pub const CARD_HEADER: &str = "(the owner, on a card, typed on his signed-in device, record ";
+/// The same for a press with no word typed: then the start of the id of the press in the file of his presses, and ") ".
+pub const PRESS_HEADER: &str = "(the owner, on a card, pressed on his signed-in device, press ";
+
 /// `open`, a record id and `close` at the start of `body`; "" when they do not stand there.
 fn with_id<'a>(body: &'a str, open: &str, close: &str) -> &'a str {
     let id = body.strip_prefix(open).and_then(|rest| rest.split_once(close)).map_or("", |(id, _)| id);
@@ -34,8 +44,11 @@ fn with_id<'a>(body: &'a str, open: &str, close: &str) -> &'a str {
 /// The owner's header at the start of `body`, its record id with it; "" when none stands there.
 pub fn owner_header(body: &str) -> &str { with_id(body, OWNER_HEADER, ") ") }
 
-/// The header of a seat's row that quotes him, at the start of `body`; "" when none stands there.
-pub fn quoting_header(body: &str) -> &str { with_id(body, QUOTING_HEADER, CHECKED) }
+/// The header that names his record on a row that is not his typed message, at the start of `body`: a seat's row that quotes
+/// him, or fleet's about his press on a card; "" when none stands there.
+pub fn backed_header(body: &str) -> &str {
+    [(QUOTING_HEADER, CHECKED), (CARD_HEADER, ") "), (PRESS_HEADER, ") ")].iter().map(|(open, close)| with_id(body, open, close)).find(|h| !h.is_empty()).unwrap_or("")
+}
 
 /// names.py _SEAT_TOKEN: `[A-Za-z0-9._-]{1,64}`, what an @mention can say.
 pub fn is_seat_token(s: &str) -> bool {
@@ -69,20 +82,35 @@ pub fn clip(s: &str, cap: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// names.py _scrub_cut: `(clip(launder(s), cap), cut)` where `cut` says whether this is not all of `launder(s)`.
-/// Only the prefix the clip keeps is laundered: a view showing `cap` bytes of a 55 KB body paid for the whole body
-/// before. `launder` drops characters one by one, so a prefix launders to a prefix of the whole: once a prefix
-/// launders past `cap` + 3 bytes (the clip's "…" included) the clip reads nothing after it, and the answer is the
-/// whole one, byte for byte.
+/// What stands where a row broke its line, when the row is shown on one.
+const BREAK: &str = " \u{23ce} ";
+
+/// A row's text on one line: each of its lines laundered and trimmed, [`BREAK`] between two, none after a tag at the head.
+/// [`crate::render::launder`] alone drops a line break and joins two words, so it is for names, ids and paths.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for part in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        let part = crate::render::launder(part);
+        let part = part.trim();
+        if !part.is_empty() && !out.is_empty() { out.push_str(if out.starts_with('[') && out.ends_with(']') { " " } else { BREAK }); }
+        out.push_str(part);
+    }
+    out
+}
+
+/// names.py _scrub_cut: `(clip(one_line(s), cap), cut)` where `cut` says whether this is not all of `one_line(s)`.
+/// Only the prefix the clip keeps is read: a view showing `cap` bytes of a 55 KB body paid for the whole body
+/// before. A prefix's line is a prefix of the whole's: once it passes `cap` + 3 bytes (the clip's "…" included) the
+/// clip reads nothing after it.
 pub fn scrub_cut(s: &str, cap: usize) -> (String, bool) {
     let chars: Vec<char> = s.chars().collect();
     let mut take = cap.saturating_add(4);
     while take < chars.len() {
-        let head = crate::render::launder(&chars[..take].iter().collect::<String>());
+        let head = one_line(&chars[..take].iter().collect::<String>());
         if head.len() > cap + 3 { return (clip(&head, cap), true); }
         take = take.saturating_mul(2);
     }
-    let whole = crate::render::launder(s);
+    let whole = one_line(s);
     let shown = clip(&whole, cap);
     let cut = shown != whole;
     (shown, cut)

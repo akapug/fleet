@@ -851,7 +851,7 @@ impl Body for Tick {
         let now = fleetd_bones::kernel::secs(ctx.now);
         let v = values_arc(&self.global);
         let every = num(v.get("bones.lanecap.sample_s").unwrap_or(&Value::Null), 60.0).max(1.0);
-        ctx.wake_in(safe_duration(every));
+        ctx.wake_on(safe_duration(every));
         if v.get("bones.lanecap.enabled").and_then(Value::as_bool) == Some(false) {
             return Outcome::Unchanged;
         }

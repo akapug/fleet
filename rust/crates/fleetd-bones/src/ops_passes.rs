@@ -197,19 +197,6 @@ pub mod fabbind {
 
     fn fabbind_files_cache() -> &'static std::sync::Mutex<Vec<CachedFabbindEntry>> {
         FABBIND_FILES_CACHE.get_or_init(|| {
-            fleetd_infra::heap::register(|| {
-                use fleetd_infra::heap::Reading;
-                let r = Reading::new(
-                    "bones.ops_passes.fabbind_files",
-                    "fleetd-bones/src/ops_passes.rs:FABBIND_FILES_CACHE",
-                    "stat-keyed settings/registry cache for fabbind probe_checkout",
-                )
-                .bound(FABBIND_FILES_CAP);
-                let Some(held) = FABBIND_FILES_CACHE.get() else {
-                    return Some(vec![r.entries(0)]);
-                };
-                Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-            });
             std::sync::Mutex::new(Vec::new())
         })
     }
@@ -424,15 +411,10 @@ pub mod acts {
     pub struct ActRecord {
         pub id: String, pub from: String, pub to: Vec<String>, pub room: String,
         pub dm: bool, pub head: String, pub at: f64, pub closed: BTreeMap<String, ActClose>,
-        /// The asked seats that replied under it and heard nothing from its author since.
-        #[serde(default)]
-        pub answered: BTreeSet<String>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct ActsProjection {
         pub acts: BTreeMap<String, ActRecord>, pub early: BTreeMap<String, Vec<ActClose>>,
-        /// Each asked seat's reply, by its row id: (the ask, the seat).
-        pub replies: BTreeMap<String, (String, String)>,
     }
 
     fn apply_close(rec: &mut ActRecord, close: ActClose) {
@@ -462,25 +444,6 @@ pub mod acts {
             if let Some(rec) = self.acts.get_mut(ask) { apply_close(rec, close); }
             else { self.early.entry(ask.to_string()).or_default().push(close); }
             self.early.retain(|_, rows| !rows.iter().all(|r| r.at < cut));
-        }
-        /// Row `row` of `from`, posted under row `to` (an ask, or a seat's reply to one): an asked seat's reply answers the ask
-        /// for that seat; its author's next word under the ask, or under that reply, opens it again. Never a close.
-        pub fn apply_reply(&mut self, row: &str, to: &str, from: &str) {
-            let from = from.trim().to_lowercase();
-            let (ask, by) = match self.replies.get(to) {
-                Some((ask, by)) => (ask.clone(), Some(by.clone())),
-                None => (to.to_string(), None),
-            };
-            let Some(rec) = self.acts.get_mut(&ask) else { return };
-            if rec.to.contains(&from) {
-                rec.answered.insert(from.clone());
-                self.replies.insert(row.to_string(), (ask, from));
-            } else if rec.from.trim().eq_ignore_ascii_case(&from) {
-                match by {
-                    Some(seat) => { rec.answered.remove(&seat); }
-                    None => rec.answered.clear(),
-                }
-            }
         }
         pub fn open_for(&self, seat: &str, now: f64, horizon_s: f64) -> Vec<&ActRecord> {
             let target = seat.to_lowercase();

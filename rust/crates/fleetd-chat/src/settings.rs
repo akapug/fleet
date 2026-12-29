@@ -44,15 +44,6 @@ type Held = Mutex<HashMap<PathBuf, (crate::statkey::Stamp, Arc<Map<String, Value
 /// Holds only valid settled files (or proven-absent files); corrupt or unreadable files are never cached.
 static HELD: OnceLock<Held> = OnceLock::new();
 
-/// The held settings overrides.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(held) = HELD.get() else { return Vec::new() };
-    vec![fleetd_infra::heap::Reading::new("chat.settings.held", "settings.rs:HELD", "HELD_ROOTS_MAX").bound(HELD_ROOTS_MAX).read(held, |r, held| {
-        let bytes: usize = held.iter().map(|(p, (_, map))| fleetd_infra::heap::HeapSize::heap_bytes(p) + fleetd_infra::heap::HeapSize::heap_bytes(&**map)).sum();
-        r.entries(held.len()).bytes(bytes as u64)
-    })]
-}
-
 impl Settings {
     pub fn new(state_root: &Path) -> Self {
         Self { file: state_root.join("settings.json"), pinned: None }
@@ -170,16 +161,6 @@ impl Settings {
         let ov = self.overrides();
         fleetd_infra::settings_spec::SpecReader::from_map(&ov, crate::readop::now_epoch() as f64).bool(spec)
     }
-
-    pub fn spec_int(&self, spec: &'static fleetd_infra::settings_spec::SettingSpec) -> i64 {
-        let ov = self.overrides();
-        fleetd_infra::settings_spec::SpecReader::from_map(&ov, crate::readop::now_epoch() as f64).int(spec)
-    }
-
-    pub fn spec_words(&self, spec: &'static fleetd_infra::settings_spec::SettingSpec) -> Vec<String> {
-        let ov = self.overrides();
-        fleetd_infra::settings_spec::SpecReader::from_map(&ov, crate::readop::now_epoch() as f64).words(spec)
-    }
 }
 
 /// Is `v` a value this catalog row admits: its type, and for numbers its bounds and integrality.
@@ -212,12 +193,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let s = Settings::new(&dir);
         assert_eq!(s.int("chat.search_max_rows"), 200);
-        assert_eq!(s.int("chat.wait_hold_ms"), 25_000);
         assert_eq!(s.number("chat.shared_lock_wait_s"), 30.0);
         assert_eq!(s.words("chat.join_reserved_names"), ["owner", "all", "here", "everyone", "anyone"]);
-        std::fs::write(dir.join("settings.json"), br#"{"chat.search_max_rows": 7, "chat.read_row_chars": 5}"#).unwrap();
+        std::fs::write(dir.join("settings.json"), br#"{"chat.search_max_rows": 7, "chat.read_budget_bytes": 5}"#).unwrap();
         assert_eq!(s.int("chat.search_max_rows"), 7);
-        assert_eq!(s.int("chat.read_row_chars"), 1200, "below the catalog's min: the default stands");
+        assert_eq!(s.int("chat.read_budget_bytes"), 10240, "below the catalog's min: the default stands");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -240,13 +220,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.json"), serde_json::json!({
-            "chat.wait.wake_kinds": {"add": ["custom-kind"], "drop": ["dm"]},
+            "chat.join_reserved_names": {"add": ["custom-name"], "drop": ["anyone"]},
             "custody.any_project_seats": {"add": ["helper-seat"], "drop": []},
         }).to_string()).unwrap();
         let s = Settings::new(&dir);
-        let kinds_val = crate::ownerproof::setting(&s, "chat.wait.wake_kinds");
-        let kinds: Vec<&str> = kinds_val.as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(kinds.contains(&"custom-kind") && !kinds.contains(&"dm") && kinds.contains(&"owner"));
+        let names_val = crate::ownerproof::setting(&s, "chat.join_reserved_names");
+        let names: Vec<&str> = names_val.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(names.contains(&"custom-name") && !names.contains(&"anyone") && names.contains(&"owner"));
         assert_eq!(s.lookup("custody.any_project_seats"), Some(serde_json::json!(["helper-seat"])));
         let _ = std::fs::remove_dir_all(&dir);
     }

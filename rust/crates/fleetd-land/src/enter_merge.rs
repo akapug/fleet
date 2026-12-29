@@ -6,6 +6,10 @@
 //! when `Before::counts` says so. One whose pass was lost is checked again and holds nobody back meanwhile; with its new pass it
 //! gets a turn: until it is in or out, nobody goes in before it who touches what it touches. All others go on.
 //!
+//! Its look (`Before::scan`) is of one merge, and another that lands can make it owe a new one. Those that have passed and wait
+//! stand one on another for that, in the order of their turns, and are looked at there side by side. Who goes in after one that
+//! its look depends on (`Before::crosses`) waits for it, and stands in the line right behind it: one push brings them all.
+//!
 //! A check that takes longer than the time between two landings would so never count. After `road_after` lost passes a change
 //! has the road: until it is in or out, or its time is over, nobody else goes in. A take-out waits for none of this.
 //!
@@ -38,7 +42,7 @@ mod memory;
 pub(crate) use memory::Asked;
 pub use join::{Join, Json};
 pub use line::Passing;
-pub(crate) use line::Sent;
+pub(crate) use line::{Push, Sent};
 
 /// What became of one that had passed with others ([Merger::join_all]).
 pub(crate) enum Stood {
@@ -167,6 +171,15 @@ pub trait Before: Send + Sync {
     fn stands_back(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
         !theirs.is_disjoint(&merged.paths) || !self.apart(merged, theirs)
     }
+    /// The same between two that have passed and wait only for a look and the push: whether one of them would take away what the
+    /// look at the other said. No less than [Self::stands_back], unless the project says that a pass counts on a newer head.
+    fn crosses(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
+        self.stands_back(merged, theirs)
+    }
+    /// So many that have passed are looked at at once. None: all that wait.
+    fn looks_at_once(&self) -> Option<usize> {
+        None
+    }
     /// Whether the pass of `was` still counts for `next`, the same change on a newer head, after others changed `theirs`.
     /// `strange`: it brings what no check of it has seen, and not by the lines of others in a file that both change.
     fn counts(&self, was: &Merged, next: &Merged, theirs: &BTreeSet<String>, strange: bool) -> bool {
@@ -186,6 +199,8 @@ pub trait Before: Send + Sync {
     }
     /// Called when it begins to wait for this one.
     fn behind(&self, _who: &str, _take_out: bool) {}
+    /// Called when that wait is over.
+    fn waited(&self, _who: &str, _ms: u64) {}
     /// The longest that this change may have the road.
     fn road_ms(&self) -> u64 {
         0
@@ -308,8 +323,16 @@ pub struct Merger {
     /// `git merge-tree --attr-source`, which Git 2.41 added: 0 unasked, 1 it knows it, 2 it does not.
     attr_git: AtomicU8,
     lines: line::Lines,
+    /// The pushes since the last time somebody took them to write them down.
+    pushes: Mutex<Vec<Push>>,
     turns: Mutex<Turns>,
     gone: Condvar,
+    /// Held while one that has passed is merged on top of those before it, so that the next one sees it there.
+    stacks: Mutex<()>,
+    looks: Mutex<Looks>,
+    looked: Condvar,
+    /// Who has passed is looked at only after those before it, one after the other ([crate::enter::Looks::wait]).
+    pub looks_wait: bool,
     /// After so many lost passes a change has the road. 0: never, and it keeps its turn after [KEEPS_ITS_TURN].
     pub road_after: u32,
     /// A landing has no second parent: the change's tip is not on main ([crate::kinds::Commits::Squash]).
@@ -346,8 +369,29 @@ struct Stands {
     who: String,
     /// It stands in the chain, and nobody waits for its turn alone.
     chained: bool,
-    /// What the next one in the chain is merged onto. None: it is being made.
+    /// It has passed, and waits for its look or for those before it.
+    passed: bool,
+    /// Nothing is left to do for it but to go, when those before it are gone.
+    ready: bool,
+    /// What the next one in the chain is merged onto, and what one that has passed is looked at as. None: it is being made.
     commit: Option<Oid>,
+}
+
+/// Who is looked at now, and who waits for that, by their turns.
+#[derive(Default)]
+struct Looks {
+    now: usize,
+    wait: BTreeSet<u64>,
+}
+
+/// A look that goes on, until this is dropped.
+struct Looking<'a>(&'a Merger);
+
+impl Drop for Looking<'_> {
+    fn drop(&mut self) {
+        held(&self.0.looks).now -= 1;
+        self.0.looked.notify_all();
+    }
 }
 
 struct Holder {
@@ -415,6 +459,8 @@ impl Drop for Turn<'_> {
         turns.over.take_if(|(id, _)| *id == self.1);
         drop(turns);
         self.0.gone.notify_all();
+        // A push may wait for it to come ([Merger::settled]).
+        self.0.wake();
     }
 }
 
@@ -539,8 +585,13 @@ impl Merger {
             merge_eof: AtomicBool::new(false),
             attr_git: AtomicU8::new(0),
             lines: line::Lines::default(),
+            pushes: Mutex::default(),
             turns: Mutex::default(),
             gone: Condvar::new(),
+            stacks: Mutex::default(),
+            looks: Mutex::default(),
+            looked: Condvar::new(),
+            looks_wait: false,
             road_after: 0,
             squash: false,
             noting: Mutex::default(),
@@ -579,8 +630,10 @@ impl Merger {
         let mut passed = false;
         // The merges of it that were looked at, and whether this one brings what none of them had.
         let (mut looked, mut fresh) = (Vec::new(), false);
+        // As it stands on top of those before it.
+        let mut on_top: Option<Merged> = None;
         if !first && self.road_after > 0 && again >= keeps && !before.held_back() {
-            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind)? {
+            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, &mut behind)? {
                 return Ok(end);
             }
         }
@@ -622,7 +675,7 @@ impl Merger {
                 match end {
                     Pass::Yes => {
                         passed = true;
-                        (looked, fresh) = (vec![merged.place.clone()], false);
+                        (looked, fresh, on_top) = (vec![merged.place.clone()], false, None);
                     }
                     Pass::On(_) => return Ok(Went::Unknown("a pass is one merge".into())),
                     Pass::In(merged) => return Ok(Went::In { merged: *merged, lost, behind }),
@@ -645,27 +698,8 @@ impl Merger {
                     Pass::Unknown(why) => return Ok(Went::Unknown(why)),
                 }
                 if again > 0 {
-                    turn.get_or_insert_with(|| self.take_turn(&merged.paths, false, before));
-                }
-            }
-            if fresh {
-                match before.scan(&merged) {
-                    Pass::Yes => {
-                        fresh = false;
-                        looked.push(merged.place.clone());
-                    }
-                    // On top of one that did not get in: that says nothing of this change.
-                    Pass::Red(_) if !self.is_in(&merged.place.parent)? => {
-                        merged = match self.merge(&self.head()?, take) {
-                            Merge::Clean(m) => m,
-                            other => return Ok(ended(other)),
-                        };
-                        passed = false;
-                        continue;
-                    }
-                    Pass::Red(why) => return Ok(Went::Red(why)),
-                    Pass::Unknown(why) => return Ok(Went::Unknown(why)),
-                    Pass::In(_) | Pass::Again | Pass::On(_) => return Ok(Went::Unknown("a scan says yes or no".into())),
+                    let mine = turn.get_or_insert_with(|| self.take_turn(&merged.paths, false, before)).1;
+                    self.has_turn(mine, true);
                 }
             }
             // It waits before it comes to the push: nobody stands behind it, and main is merged again after.
@@ -678,7 +712,7 @@ impl Merger {
             // One of ours at a time merges onto the end of the line. No check runs under this lock, and no push.
             {
                 let _way = (!first).then(|| before.way().unwrap_or_else(|| self.on_the_way()));
-                let (me, mut line) = self.comes();
+                let (me, mut line) = self.comes_by(turn.as_ref().map(|t| t.1));
                 // A push of ours that was split moved nothing: it is no lost swap.
                 let mut split = false;
                 loop {
@@ -691,13 +725,21 @@ impl Merger {
                     if before.superseded(&head)? {
                         return Ok(Went::Red(String::new()));
                     }
-                    let mut goes = true;
-                    if head != merged.place.parent {
+                    // The line can end where this was merged, and nobody has looked at it: then it does not go.
+                    let mut goes = !fresh;
+                    let as_looked_at = on_top.take_if(|m| m.place.parent == head);
+                    if head == merged.place.parent {
+                        // It can have been looked at on top of another since.
+                        if fresh {
+                            fresh = self.unseen(&looked, &merged, &merged, &BTreeSet::new(), before)?.fresh;
+                            goes = !fresh;
+                        }
+                    } else {
                         lost += u32::from(!split);
                         if lost > self.repo.swaps {
                             return Ok(Went::Unknown(format!("main moved {lost} times under this change")));
                         }
-                        let next = match self.merge(&head, take) {
+                        let next = match as_looked_at.map_or_else(|| self.merge(&head, take), Merge::Clean) {
                             Merge::Clean(m) => m,
                             // What it does not fit has to be on main before that is an answer.
                             other => match on_its_way {
@@ -723,7 +765,7 @@ impl Merger {
                         passed = false;
                         goes = false;
                     }
-                    if !goes || self.before_me(turn.as_ref().map_or(u64::MAX, |t| t.1), &merged, before).is_some() {
+                    if !goes || self.before_me(turn.as_ref().map_or(u64::MAX, |t| t.1), &merged, before, true).is_some() {
                         if let Some(load) = on_its_way {
                             drop(self.settled(line, &me, &load));
                         }
@@ -739,10 +781,18 @@ impl Merger {
                         }
                         continue;
                     }
+                    // Under the line's lock: whoever waited for it stands right behind it.
+                    let gave = turn.as_ref().filter(|t| self.gives_turn(t.1));
                     let (guard, sent) = self.stand(line, &me, &merged.place.commit);
                     match sent {
                         Sent::In => return Ok(Went::In { merged, lost, behind }),
-                        Sent::Again | Sent::Split => (line, split) = (guard, sent == Sent::Split),
+                        Sent::Again | Sent::Split => {
+                            (line, split) = (guard, sent == Sent::Split);
+                            if let Some(t) = gave {
+                                self.stand_again(t.1, &merged.paths, before);
+                                self.has_turn(t.1, true);
+                            }
+                        }
                         Sent::Refused(why) => return Ok(Went::Refused(why)),
                         Sent::Unknown(why) => return Ok(Went::Unknown(why)),
                     }
@@ -752,19 +802,105 @@ impl Merger {
             if let Some(t) = &turn {
                 self.stand_again(t.1, &merged.paths, before);
                 self.made(t.1, passed.then_some(&merged.place.commit));
+                self.has_turn(t.1, passed);
             }
-            if !passed {
-                again += 1;
-                // In its check it holds nobody back, until it has lost so often that it would never get in.
-                if !first && again < keeps {
-                    turn = turn.filter(|t| self.turns_now().chain().any(|c| c.id == t.1));
-                    continue;
+            if passed {
+                if let Some(end) = self.on_those_before(take, before, &mut turn, &merged, &mut looked, &mut on_top, &mut behind)? {
+                    return Ok(end);
                 }
+                continue;
             }
-            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind)? {
+            again += 1;
+            // In its check it holds nobody back, until it has lost so often that it would never get in.
+            if !first && again < keeps {
+                turn = turn.filter(|t| self.turns_now().chain().any(|c| c.id == t.1));
+                continue;
+            }
+            if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, &mut behind)? {
                 return Ok(end);
             }
         }
+    }
+
+    /// One that has passed and is not to go yet: it is merged on top of those before it that have passed too, and looked at there
+    /// beside their looks where it owes one. Then it waits for whoever goes before it. Some: it ends here.
+    #[allow(clippy::too_many_arguments)]
+    fn on_those_before<'t>(
+        &'t self,
+        take: &Take,
+        before: &dyn Before,
+        turn: &mut Option<Turn<'t>>,
+        merged: &Merged,
+        looked: &mut Vec<Place>,
+        on_top: &mut Option<Merged>,
+        behind: &mut Behind,
+    ) -> Said<Option<Went>> {
+        let mine = turn.get_or_insert_with(|| self.take_turn(&merged.paths, false, before)).1;
+        self.has_turn(mine, true);
+        let mut waits = |all: bool| {
+            let from = Instant::now();
+            behind.take_out_ms += self.wait_behind(mine, merged, before, all);
+            let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+            behind.ms += ms;
+            behind.after_pass_ms += ms;
+        };
+        // One that is checked again is in or out only after a check, and by then a look at this one is old.
+        waits(self.looks_wait);
+        let (below, on_it) = {
+            let _one = held(&self.stacks);
+            let below = match self.top_below(mine) {
+                Some(commit) => commit,
+                None => self.line_end()?,
+            };
+            let on_it = match merged.place.parent == below {
+                true => Merge::Clean(merged.clone()),
+                false => self.merge(&below, take),
+            };
+            if let Merge::Clean(on_it) = &on_it {
+                self.is_on_top(mine, &on_it.place.commit);
+            }
+            (below, on_it)
+        };
+        // What does not fit there may fit on main. That is asked when they are in or out.
+        let Merge::Clean(on_it) = on_it else {
+            let from = Instant::now();
+            self.wait_gone(&below);
+            let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+            behind.ms += ms;
+            behind.after_pass_ms += ms;
+            return Ok(None);
+        };
+        let theirs = self.between(&merged.place.parent, &below)?;
+        if self.unseen(looked, merged, &on_it, &theirs, before)?.fresh {
+            // What the line asks of this commit takes long the first time, and there all others would wait for it.
+            let end = std::thread::scope(|s| {
+                // The one below may need this slot before a red look can wait for it.
+                let _look = self.turn_to_look(mine, before.looks_at_once());
+                s.spawn(|| before.apart(&on_it, &BTreeSet::new()));
+                before.scan(&on_it)
+            });
+            match end {
+                Pass::Yes => looked.push(on_it.place.clone()),
+                Pass::Red(why) => {
+                    if !self.is_in(&below)? {
+                        self.wait_gone(&below);
+                        self.line_sent()?;
+                    }
+                    // On top of one that did not get in: that says nothing of this change.
+                    return Ok(self.is_in(&below)?.then_some(Went::Red(why)));
+                }
+                Pass::Unknown(why) => return Ok(Some(Went::Unknown(why))),
+                Pass::In(_) | Pass::Again | Pass::On(_) => return Ok(Some(Went::Unknown("a scan says yes or no".into()))),
+            }
+        }
+        *on_top = Some(on_it);
+        if self.before_me(mine, merged, before, true).is_some() {
+            // Whoever is checked together may begin meanwhile.
+            drop(before.way());
+        }
+        self.is_ready(mine);
+        waits(true);
+        Ok(None)
     }
 
     /// Those that passed their one check together, each merged onto the one before it, onto main as it is now: in their order,
@@ -775,17 +911,21 @@ impl Merger {
         if all.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let blocked = |merged: &Merged, before: &dyn Before| self.before_me(u64::MAX, merged, before).is_some();
         let mut lost = 0;
+        // One turn for all of them, from when they have to wait: whoever passes after that stands behind them.
+        let paths = all.iter().flat_map(|(_, was, _)| was.paths.iter().cloned()).collect();
+        let mut turn: Option<Turn> = None;
+        let mine = |turn: &Option<Turn>| turn.as_ref().map_or(u64::MAX, |t| t.1);
         // For each the merges of it that were looked at, and None when that look did not end well.
         let mut looked: Vec<Option<Vec<Place>>> = all.iter().map(|(_, was, _)| Some(vec![was.place.clone()])).collect();
         // The merges made so far, by the member's place in the group. One onto the same commit again is that one.
         let mut made: BTreeMap<usize, Merged> = BTreeMap::new();
         'again: loop {
             for &(_, was, before) in all {
-                if blocked(was, before) {
+                if self.before_me(mine(&turn), was, before, true).is_some() {
                     waits();
-                    let _ = self.wait_behind(u64::MAX, was, before);
+                    self.turn_of_all(&mut turn, &paths, all[0].2);
+                    let _ = self.wait_behind(mine(&turn), was, before, true);
                 }
             }
             let (me, line) = self.comes();
@@ -830,10 +970,11 @@ impl Merger {
                         },
                     };
                     match next {
-                        Ok((next, _)) if blocked(&next, before) => {
+                        Ok((next, _)) if self.before_me(mine(&turn), &next, before, true).is_some() => {
                             drop((line, me));
                             waits();
-                            let _ = self.wait_behind(u64::MAX, &next, before);
+                            self.turn_of_all(&mut turn, &paths, all[0].2);
+                            let _ = self.wait_behind(mine(&turn), &next, before, true);
                             continue 'again;
                         }
                         Ok((next, new)) => {
@@ -857,9 +998,20 @@ impl Merger {
                 }
                 drop((line, me));
                 waits();
+                self.turn_of_all(&mut turn, &paths, all[0].2);
+                if let Some(t) = &turn {
+                    self.is_on_top(t.1, &below);
+                }
                 lost += 1;
                 let ends: Vec<(usize, Place, Pass)> = std::thread::scope(|s| {
-                    let scan = |(n, next, _): (usize, Merged, bool)| (n, next.place.clone(), s.spawn(move || all[n].2.scan(&next)));
+                    let scan = |(n, next, _): (usize, Merged, bool)| {
+                        let (at, mine) = (next.place.clone(), AUTHORS + self.temp.fetch_add(1, Ordering::Relaxed));
+                        let look = move || {
+                            let _look = self.turn_to_look(mine, all[n].2.looks_at_once());
+                            all[n].2.scan(&next)
+                        };
+                        (n, at, s.spawn(look))
+                    };
                     let all: Vec<_> = going.into_iter().filter(|(_, _, new)| *new).map(scan).collect();
                     all.into_iter().map(|(n, at, t)| (n, at, t.join().unwrap_or_else(|_| Pass::Unknown("the scan ended".into())))).collect()
                 });
@@ -879,6 +1031,9 @@ impl Merger {
                 }
                 going.iter().for_each(|(n, next, _)| all[*n].2.going(next));
                 line.holds(&me, going.len());
+                if let Some(t) = &turn {
+                    self.gives_turn(t.1);
+                }
                 self.stand(line, &me, &below).1
             };
             match sent {
@@ -901,6 +1056,16 @@ impl Merger {
             let mut going = going.into_iter();
             return Ok(Some(out.into_iter().filter_map(|stood| stood.or_else(|| going.next().map(|(_, next, _)| Stood::In(next)))).collect()));
         }
+    }
+
+    /// The turn of those that go together, who have all passed.
+    fn turn_of_all<'t>(&'t self, turn: &mut Option<Turn<'t>>, paths: &BTreeSet<String>, first: &dyn Before) {
+        if self.looks_wait {
+            return;
+        }
+        let id = turn.get_or_insert_with(|| self.take_turn(paths, false, first)).1;
+        self.stand_again(id, paths, first);
+        self.has_turn(id, true);
     }
 
     /// What [join_all](Self::join_all) will merge, each onto the one before it, made before it judges them one after the other: what
@@ -937,43 +1102,32 @@ impl Merger {
         }
     }
 
-    /// Before its next check, or before main when it has passed: behind those who came first, and with the road when it is checked
-    /// again. Some: it does not fit on main any more.
-    fn line_up<'t>(&'t self, take: &Take, before: &dyn Before, turn: &mut Option<Turn<'t>>, merged: &mut Merged, passed: bool, behind: &mut Behind) -> Said<Option<Went>> {
+    /// Before its next check: behind those who came first, and with the road. Some: it does not fit on main any more.
+    fn line_up<'t>(&'t self, take: &Take, before: &dyn Before, turn: &mut Option<Turn<'t>>, merged: &mut Merged, behind: &mut Behind) -> Said<Option<Went>> {
         let from = Instant::now();
         let mine = turn.get_or_insert_with(|| self.take_turn(&merged.paths, false, before)).1;
-        let road = !passed && !before.first() && self.road_after > 0;
+        let road = !before.first() && self.road_after > 0;
         if road {
             self.chain(mine);
             if self.turns_now().under(mine).is_some() {
                 return Ok(None);
             }
         }
-        behind.take_out_ms += self.wait_behind(mine, merged, before);
+        behind.take_out_ms += self.wait_behind(mine, merged, before, true);
         if road {
             self.take_road(mine, before);
             // Those that are checked together began before it was in the chain, and go in first.
             drop(self.on_the_way());
             // Whoever stood in the line before that goes in first; nobody comes to it any more.
-            let (me, line) = self.comes();
-            let (line, _, on_its_way) = self.end_of(line, &me)?;
-            if let Some(load) = on_its_way {
-                drop(self.settled(line, &me, &load));
-            }
+            self.line_sent()?;
         }
-        let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
-        behind.ms += ms;
-        if passed {
-            behind.after_pass_ms += ms;
-        }
-        if !passed {
-            let head = self.head()?;
-            if head != merged.place.parent {
-                *merged = match self.merge(&head, take) {
-                    Merge::Clean(m) => m,
-                    other => return Ok(Some(ended(other))),
-                };
-            }
+        behind.ms += u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let head = self.head()?;
+        if head != merged.place.parent {
+            *merged = match self.merge(&head, take) {
+                Merge::Clean(m) => m,
+                other => return Ok(Some(ended(other))),
+            };
         }
         Ok(None)
     }
@@ -989,41 +1143,115 @@ impl Merger {
         // By number, so that of two there is always one that waits for nobody.
         let at = turns.all.partition_point(|t| t.id < id);
         if turns.all.get(at).is_none_or(|t| t.id != id) {
-            turns.all.insert(at, Stands { id, paths: paths.clone(), who: before.name(), chained: false, commit: None });
+            turns.all.insert(at, Stands { id, paths: paths.clone(), who: before.name(), chained: false, passed: false, ready: false, commit: None });
         }
     }
 
+    /// Whether it has passed. Those in the chain go by the rules of the chain. It keeps what it was looked at as until it is
+    /// merged again: who stands on that has been looked at with it.
+    fn has_turn(&self, id: u64, passed: bool) {
+        for t in held(&self.turns).all.iter_mut().filter(|t| t.id == id && !t.chained) {
+            (t.passed, t.ready) = (passed, false);
+            t.commit.take_if(|_| !passed);
+        }
+        self.gone.notify_all();
+    }
+
+    fn is_on_top(&self, id: u64, commit: &Oid) {
+        let passed = |t: &&mut Stands| t.id == id && t.passed && !self.looks_wait;
+        held(&self.turns).all.iter_mut().filter(passed).for_each(|t| t.commit = Some(commit.clone()));
+    }
+
+    fn is_ready(&self, id: u64) {
+        held(&self.turns).all.iter_mut().filter(|t| t.id == id && t.passed && !self.looks_wait).for_each(|t| t.ready = true);
+    }
+
+    /// It stands in the line now, and its turn is over: who comes after it stands behind it there. A take-out keeps its turn
+    /// until main has it, and so does whoever is in the chain.
+    fn gives_turn(&self, id: u64) -> bool {
+        let mut turns = held(&self.turns);
+        let before = turns.all.len();
+        turns.all.retain(|t| t.id != id || !t.passed || t.id < AUTHORS || self.looks_wait);
+        self.gone.notify_all();
+        turns.all.len() < before
+    }
+
+    /// The last of those before this one that have passed: what this one is merged onto for its look.
+    fn top_below(&self, mine: u64) -> Option<Oid> {
+        let turns = held(&self.turns);
+        let me = turns.all.iter().find(|t| t.id == mine).filter(|t| t.passed)?;
+        turns.all.iter().rfind(|t| t.id < me.id && t.passed && t.commit.is_some()).and_then(|t| t.commit.clone())
+    }
+
+    /// Waits until nobody has a turn as this commit.
+    fn wait_gone(&self, commit: &Oid) {
+        let stands = |t: &mut Turns| t.all.iter().any(|t| t.passed && t.commit.as_ref() == Some(commit));
+        drop(self.gone.wait_while(self.turns_now(), stands).unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Whether the first of all that have a turn took it before `due` and has nothing left to do but to go: then it comes at once.
+    fn next_comes(&self, due: u64) -> bool {
+        let turns = held(&self.turns);
+        turns.road.is_none() && turns.all.iter().find(|t| !t.chained).is_some_and(|t| t.ready && t.id.checked_sub(AUTHORS).is_some_and(|n| n < due))
+    }
+
+    /// Waits until fewer than `most` are looked at and nobody with an earlier turn waits for that.
+    fn turn_to_look(&self, mine: u64, most: Option<usize>) -> Looking<'_> {
+        let mut looks = held(&self.looks);
+        looks.wait.insert(mine);
+        let full = |l: &mut Looks| most.is_some_and(|most| l.now >= most.max(1)) || l.wait.first() != Some(&mine);
+        looks = self.looked.wait_while(looks, full).unwrap_or_else(PoisonError::into_inner);
+        looks.wait.remove(&mine);
+        looks.now += 1;
+        self.looked.notify_all();
+        Looking(self)
+    }
+
     /// Who has the road, else the first turn before this one that touches what this change touches. A take-out sees no road,
-    /// and who stands in the chain waits here for take-outs alone.
-    fn before_me(&self, mine: u64, merged: &Merged, before: &dyn Before) -> Option<u64> {
-        let others: Vec<Stands> = {
+    /// and who stands in the chain waits here for take-outs alone. Of two that have passed the later waits only where one takes
+    /// away the look at the other ([Before::crosses]), and not at all if not `all` are asked for.
+    fn before_me(&self, mine: u64, merged: &Merged, before: &dyn Before, all: bool) -> Option<u64> {
+        let both = |t: &Stands, passed: bool| passed && t.passed && t.id >= AUTHORS && !self.looks_wait;
+        let (others, passed): (Vec<Stands>, bool) = {
             let turns = self.turns_now();
+            // Who has no turn comes to the line, so it has passed.
+            let passed = !turns.all.iter().any(|t| t.id == mine && !t.passed);
             let chained = turns.chain().any(|t| t.id == mine);
             if let Some(road) = turns.road.as_ref().filter(|_| mine >= AUTHORS && !chained) {
                 return Some(road.id);
             }
             let until = if chained { AUTHORS } else { mine };
-            turns.all.iter().take_while(|t| t.id < until).filter(|t| !t.chained).cloned().collect()
+            (turns.all.iter().take_while(|t| t.id < until).filter(|t| !t.chained).cloned().collect(), passed)
         };
-        others.into_iter().find(|t| before.stands_back(merged, &t.paths)).map(|t| t.id)
+        let waits = |t: &Stands| match both(t, passed) {
+            true => all && before.crosses(merged, &t.paths),
+            false => before.stands_back(merged, &t.paths),
+        };
+        others.into_iter().find(waits).map(|t| t.id)
     }
 
     /// How long of it was behind a take-out.
-    fn wait_behind(&self, mine: u64, merged: &Merged, before: &dyn Before) -> u64 {
+    fn wait_behind(&self, mine: u64, merged: &Merged, before: &dyn Before, all: bool) -> u64 {
         let mut take_out_ms = 0;
-        while let Some(other) = self.before_me(mine, merged, before) {
+        while let Some(other) = self.before_me(mine, merged, before, all) {
             let turns = held(&self.turns);
-            if let Some(who) = turns.all.iter().find(|t| t.id == other).map(|t| &t.who) {
+            let who = turns.all.iter().find(|t| t.id == other).map(|t| t.who.clone());
+            if let Some(who) = &who {
                 before.behind(who, other < AUTHORS);
             }
             let from = Instant::now();
             if let Some(left) = turns.road.as_ref().filter(|r| r.id == other).map(Holder::left) {
                 drop(self.gone.wait_timeout_while(turns, left, |t| t.road.as_ref().is_some_and(|r| r.id == other)));
             } else {
-                drop(self.gone.wait_while(turns, |t| t.all.iter().any(|t| t.id == other && !t.chained)));
+                let passed = turns.all.iter().any(|t| t.id == other && t.passed);
+                drop(self.gone.wait_while(turns, |t| t.all.iter().any(|t| t.id == other && !t.chained && t.passed == passed)));
+            }
+            let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(who) = &who {
+                before.waited(who, ms);
             }
             if other < AUTHORS {
-                take_out_ms += u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+                take_out_ms += ms;
             }
         }
         take_out_ms
@@ -1075,10 +1303,12 @@ impl Merger {
     /// Waits until the one that is this commit is in, is out or is made anew. One whose time is over leaves the chain.
     fn wait_under(&self, commit: &Oid, before: &dyn Before) -> u64 {
         let (from, most) = (Instant::now(), Duration::from_millis(before.road_ms()));
+        let mut behind = None;
         loop {
             let mut turns = self.turns_now();
             let Some((id, who)) = turns.chain().find(|t| t.commit.as_ref() == Some(commit)).map(|t| (t.id, t.who.clone())) else { break };
             before.behind(&who, false);
+            behind = Some(who);
             let left = most.saturating_sub(from.elapsed());
             if left.is_zero() {
                 turns.all.retain(|t| t.id != id);
@@ -1088,7 +1318,11 @@ impl Merger {
             let left = turns.road.as_ref().map_or(left, |r| r.left().min(left));
             drop(self.gone.wait_timeout(turns, left));
         }
-        u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(who) = &behind {
+            before.waited(who, ms);
+        }
+        ms
     }
 
     fn is_in(&self, commit: &Oid) -> Said<bool> {
@@ -2287,6 +2521,246 @@ mod tests {
         }
     }
 
+    /// Passes, and has its look made again after every landing of a "guard" file. `back` runs once, at the last moment before the push,
+    /// when another has landed since its last merge.
+    struct Late<P: Fn() + Send + Sync, B: Fn() -> bool + Send + Sync> {
+        pass: P,
+        back: B,
+        waits: AtomicBool,
+        waited: Mutex<Vec<String>>,
+        looked: Mutex<Vec<Oid>>,
+    }
+    impl<P: Fn() + Send + Sync, B: Fn() -> bool + Send + Sync> Before for Late<P, B> {
+        fn pass(&self, _: &Merged) -> Pass {
+            (self.pass)();
+            Pass::Yes
+        }
+        fn counts(&self, _: &Merged, _: &Merged, _: &BTreeSet<String>, strange: bool) -> bool {
+            !strange
+        }
+        fn scan_changed(&self, theirs: &BTreeSet<String>) -> bool {
+            theirs.iter().any(|p| p.starts_with("guard"))
+        }
+        fn scan(&self, merged: &Merged) -> Pass {
+            held(&self.looked).push(merged.place.commit.clone());
+            Pass::Yes
+        }
+        fn behind(&self, _: &str, _: bool) {
+            self.waits.store(true, Ordering::SeqCst);
+        }
+        fn waited(&self, who: &str, _: u64) {
+            held(&self.waited).push(who.into());
+        }
+        fn held_back(&self) -> bool {
+            (self.back)()
+        }
+    }
+
+    /// danger: secret: a merge that nobody looked at goes in, when the line comes back to where it was merged
+    #[test]
+    fn a_passed_change_is_looked_at_once_where_the_line_ends_and_never_goes_in_unlooked() {
+        for (name, comes_back) in [("waits", false), ("comes-back", true)] {
+            let at = Stage::new(name);
+            let (merger, free) = (&at.merger, PassHook(|| ()));
+            let [one, two, mine] = ["guard1.txt", "guard2.txt", "mine.txt"].map(|f| at.change(&at.start, f));
+            let land = |take: &Take| {
+                let Went::In { merged, .. } = merger.enter(take, &free) else { panic!("{name}: {} is not in", take.message) };
+                merged.place.commit
+            };
+            // The first guard lands while it is checked, and then one stands before it that touches the same.
+            let (first, turn) = (Mutex::new(None), Mutex::new(None));
+            let pass = || {
+                *held(&first) = Some(land(&one));
+                *held(&turn) = Some(merger.take_turn(&BTreeSet::from(["mine.txt".into()]), false, &free));
+            };
+            let second = Mutex::new(None);
+            // As when the push it was looked at on brings nothing: main is again where it was merged before that.
+            let back = || {
+                if held(&second).take().is_some_and(|_: Oid| comes_back) {
+                    let first = held(&first).clone().unwrap();
+                    git_in(&at.bare, &["update-ref", "refs/heads/main", first.as_str()]);
+                    assert_eq!(merger.head().unwrap(), first);
+                }
+                false
+            };
+            let late = Late { pass, back, waits: AtomicBool::new(false), waited: Mutex::default(), looked: Mutex::default() };
+            let went = std::thread::scope(|s| {
+                let t = s.spawn(|| merger.enter(&mine, &late));
+                crate::testwait::until("it waits for the turn before it", || late.waits.load(Ordering::SeqCst));
+                *held(&second) = Some(land(&two));
+                drop(held(&turn).take());
+                t.join().unwrap()
+            });
+            let Went::In { merged, .. } = went else { panic!("{name}: {went:?}") };
+            let looked = held(&late.looked).clone();
+            assert_eq!((looked.last(), looked.len()), (Some(&merged.place.commit), 1 + usize::from(comes_back)), "{name}: the last look is at what went in");
+            assert_eq!((held(&late.waited).len(), merger.take_pushes().iter().map(|p| (p.changes, p.landed)).collect::<Vec<_>>()), (1, vec![(1, Some(true)); 3]), "{name}");
+            drop(turn);
+            let _ = std::fs::remove_dir_all(&at.dir);
+        }
+    }
+
+    /// One of a project where a pass counts on a newer head. What a look asks stands in "guard" files, and it owes a new one
+    /// after every landing of such a file.
+    struct Sees<'a> {
+        passes: &'a (dyn Fn() + Sync),
+        look: &'a (dyn Fn(&Merged) -> Pass + Sync),
+        first: bool,
+        one_way: bool,
+        waits: AtomicBool,
+        looked: Mutex<Vec<Oid>>,
+    }
+    impl<'a> Sees<'a> {
+        fn new(passes: &'a (dyn Fn() + Sync), look: &'a (dyn Fn(&Merged) -> Pass + Sync)) -> Self {
+            Self { passes, look, first: false, one_way: false, waits: AtomicBool::new(false), looked: Mutex::default() }
+        }
+    }
+    impl Before for Sees<'_> {
+        fn pass(&self, _: &Merged) -> Pass {
+            (self.passes)();
+            Pass::Yes
+        }
+        fn first(&self) -> bool {
+            self.first
+        }
+        fn exact(&self, _: &Merged) -> bool {
+            self.one_way
+        }
+        fn road_ms(&self) -> u64 {
+            60_000
+        }
+        fn stands_back(&self, _: &Merged, _: &BTreeSet<String>) -> bool {
+            !self.first
+        }
+        fn crosses(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
+            !self.first && (self.scan_changed(theirs) || self.scan_changed(&merged.paths))
+        }
+        fn counts(&self, _: &Merged, _: &Merged, _: &BTreeSet<String>, strange: bool) -> bool {
+            !strange && !self.one_way
+        }
+        fn scan_changed(&self, theirs: &BTreeSet<String>) -> bool {
+            theirs.iter().any(|p| p.starts_with("guard"))
+        }
+        fn scan(&self, merged: &Merged) -> Pass {
+            held(&self.looked).push(merged.place.commit.clone());
+            (self.look)(merged)
+        }
+        fn behind(&self, _: &str, _: bool) {
+            self.waits.store(true, Ordering::SeqCst);
+        }
+    }
+
+    type Passes<'a> = Box<dyn Fn() + Sync + 'a>;
+    type Looks<'a> = Box<dyn Fn(&Merged) -> Pass + Sync + 'a>;
+
+    /// danger: secret: of those that wait and are looked at side by side one goes in that nobody looked at as it is, or takes others with it that its red does not concern
+    #[test]
+    fn those_that_wait_are_looked_at_one_on_another_and_go_in_with_one_push() {
+        // Red, and what else happens while the first is still looked at.
+        for case in ["all", "one by one", "red in the middle", "red with the one below it", "planted under a new rule", "refused by the hook", "a take-out", "one way"] {
+            let mut at = Stage::new(&format!("side-{}", case.replace(' ', "-")));
+            at.merger.road_after = 2;
+            at.merger.looks_wait = case == "one by one";
+            program(&at.dir.join("hooks/pre-push"), "#!/bin/sh\nwhile read -r _ new _ _; do git cat-file -e \"$new:guard-bad.txt\" 2>/dev/null && { echo 'no such file here' >&2; exit 1; }; done; exit 0\n");
+            let merger = &at.merger;
+            let files = ["guard-1.txt", if case == "refused by the hook" { "guard-bad.txt" } else { "guard-2.txt" }, "mine.txt"];
+            let (zero, other) = (at.change(&at.start, "guard-0.txt"), at.change(&at.start, "other.txt"));
+            let takes = files.map(|f| at.change(&at.start, f));
+            let has = |m: &Merged, file: &str| merger.contents(&format!("{}:{file}", m.place.tree.as_str())).is_ok();
+            let (passed, open, go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+            let until = |what: &str, is: &dyn Fn() -> bool| crate::testwait::until(&format!("{case}: {what}"), is);
+            let passes: Vec<Passes> = (0..3).map(|n| {
+                let (passed, open, until) = (&passed, &open, &until);
+                Box::new(move || {
+                    passed.fetch_add(1, Ordering::SeqCst);
+                    until("another lands while they are checked", &|| open.load(Ordering::SeqCst) > n);
+                }) as Passes
+            }).collect();
+            let red = AtomicBool::new(false);
+            let looks: Vec<Looks> = (0..3).map(|n| {
+                let (go, red, until, has) = (&go, &red, &until, &has);
+                Box::new(move |m: &Merged| {
+                    if n == 0 {
+                        until("the first is looked at as long as the others need", &|| go.load(Ordering::SeqCst));
+                    }
+                    let below = case == "red with the one below it";
+                    let no = ((below || case == "red in the middle") && n == 1) || (below && n == 2 && has(m, "guard-2.txt")) || (case == "planted under a new rule" && n == 2 && has(m, "guard-1.txt"));
+                    red.fetch_or(no, Ordering::SeqCst);
+                    if no { Pass::Red("no".into()) } else { Pass::Yes }
+                }) as Looks
+            }).collect();
+            let sees: Vec<Sees> = passes.iter().zip(&looks).map(|(p, l)| Sees::new(p, l)).collect();
+            let looked = |n: usize| held(&sees[n].looked).clone();
+            let free = PassHook(|| ());
+            let land = |take: &Take, before: &dyn Before| match merger.enter(take, before) {
+                Went::In { merged, .. } => merged,
+                went => panic!("{case}: {}: {went:?}", take.message),
+            };
+            let (went, begun) = std::thread::scope(|s| {
+                let all: Vec<_> = takes.iter().zip(&sees).map(|(take, sees)| s.spawn(move || merger.enter(take, sees))).collect();
+                until("all three are checked", &|| passed.load(Ordering::SeqCst) == 3);
+                let main = land(&zero, &free).place.commit;
+                for (n, it) in sees.iter().enumerate() {
+                    open.store(n + 1, Ordering::SeqCst);
+                    until("it is looked at or waits", &|| !held(&it.looked).is_empty() || it.waits.load(Ordering::SeqCst));
+                }
+                if let "a take-out" | "one way" = case {
+                    let unasked = |_: &Merged| panic!("{case}: it was checked on this very main");
+                    let mut goes = Sees::new(&|| (), &unasked);
+                    (goes.first, goes.one_way) = (case == "a take-out", case == "one way");
+                    assert_eq!(land(&other, &goes).place.parent, main, "{case}: it stands on nobody who is still looked at");
+                }
+                until("the others have only the first before them", &|| (1..3).all(|n| sees[n].waits.load(Ordering::SeqCst) || red.load(Ordering::SeqCst) && looked(n).len() == 1));
+                let begun = (0..3).filter(|n| !looked(*n).is_empty()).count();
+                go.store(true, Ordering::SeqCst);
+                (all.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>(), begun)
+            });
+            let landed = |n: usize| match &went[n] {
+                Went::In { merged, .. } => Some(merged.place.commit.clone()),
+                _ => None,
+            };
+            let pushes: Vec<(usize, Option<bool>)> = merger.take_pushes().iter().skip(1).map(|p| (p.changes, p.landed)).collect();
+            let counts = [0, 1, 2].map(|n| looked(n).len());
+            let main = git_in(&at.bare, &["ls-tree", "--name-only", "main"]);
+            let on_main = files.map(|f| main.lines().any(|l| l == f));
+            assert_eq!(on_main, [0, 1, 2].map(|n| landed(n).is_some()), "{case}: {went:?}");
+            assert_eq!(begun, if case == "one by one" { 1 } else { 3 }, "{case}: so many are looked at at once");
+            match case {
+                "all" => assert_eq!((pushes, counts, on_main), (vec![(3, Some(true))], [1, 1, 1], [true; 3]), "{case}"),
+                "one by one" => assert_eq!((pushes, counts, on_main), (vec![(1, Some(true)); 3], [1, 1, 1], [true; 3]), "{case}"),
+                // Whoever stood on the red one is looked at again without the rule that it brought.
+                "red in the middle" | "red with the one below it" => assert_eq!((counts, on_main, &went[1]), ([1, 1, 2], [true, false, true], &Went::Red("no".into())), "{case}"),
+                "planted under a new rule" => assert_eq!((counts, on_main, &went[2]), ([1, 1, 1], [true, true, false], &Went::Red("no".into())), "{case}"),
+                "refused by the hook" => assert!(on_main == [true, false, true] && matches!(&went[1], Went::Refused(why) if why.contains("no such file here")), "{case}: {went:?}"),
+                _ => assert_eq!((pushes, counts, on_main), (vec![(1, Some(true)), (3, Some(true))], [1, 1, 1], [true; 3]), "{case}"),
+            }
+            if !matches!(case, "a take-out" | "one way") {
+                (0..3).filter(|n| on_main[*n]).for_each(|n| assert_eq!(landed(n), looked(n).last().cloned(), "{case}: {n} went in as it was looked at last"));
+            }
+            let _ = std::fs::remove_dir_all(&at.dir);
+        }
+    }
+
+    #[test]
+    fn no_more_are_looked_at_at_once_than_are_to_be_and_the_earlier_turn_goes_first() {
+        let at = Stage::new("looks");
+        let (merger, order) = (&at.merger, Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            let first = merger.turn_to_look(9, Some(1));
+            for id in [8, 7] {
+                let order = &order;
+                s.spawn(move || {
+                    let _look = merger.turn_to_look(id, Some(1));
+                    held(order).push((id, held(&merger.looks).now));
+                });
+            }
+            crate::testwait::until("both wait", || held(&merger.looks).wait.len() == 2);
+            drop(first);
+        });
+        assert_eq!(*held(&order), [(7, 1), (8, 1)]);
+        let _ = std::fs::remove_dir_all(&at.dir);
+    }
+
     /// danger: stuck: holding Mutex<Line> across remote ls-remote or polling ls-remote on every moved main stalls the push pipeline
     #[test]
     fn end_of_reuses_known_main_preserves_swap_head_drops_lock_on_remote_poll_and_handles_rewind() {
@@ -2384,10 +2858,10 @@ mod tests {
 
         // No push of ours takes a commit out of main, whoever asks for it.
         let main = merger.head().unwrap();
-        assert_eq!(merger.push_whole(&main, &first.tip), Sent::Again);
+        assert_eq!(merger.push_whole(&main, &first.tip, 1), Sent::Again);
         assert_eq!(merger.head().unwrap(), main);
         let local = Merger::new(Repo { store: bare.clone(), remote: None, trunk: "main".into(), joins: BTreeMap::new(), name: "t".into(), email: "t@example.invalid".into(), swaps: 5, guard: None });
-        assert_eq!(local.push_whole(&main, start), Sent::Again);
+        assert_eq!(local.push_whole(&main, start, 1), Sent::Again);
         assert_eq!(local.head().unwrap(), main);
         let _ = std::fs::remove_dir_all(dir);
     }

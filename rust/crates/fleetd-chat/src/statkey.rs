@@ -163,21 +163,6 @@ impl<T: Clone> StatCache<T> {
         }
     }
 
-    /// Non-blocking heap-census reading for this cache, using `val_bytes` to measure each held value.
-    pub(crate) fn census_reading(
-        &self,
-        name: &'static str,
-        field: &'static str,
-        bound: &'static str,
-        val_bytes: impl Fn(&T) -> usize,
-    ) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{sampled, shallow_hash, Reading};
-        Reading::new(name, field, bound).bound(self.cap).read(&self.inner, |r, held| {
-            let vals = sampled(held.map.len(), held.map.values(), |(_, _, v, _)| val_bytes(v));
-            let bytes = shallow_hash(&held.map).saturating_add(vals);
-            r.entries(held.map.len()).bytes(bytes as u64)
-        })
-    }
 }
 
 impl<T: Clone> Default for StatCache<T> {
@@ -251,23 +236,8 @@ impl<K: Eq + std::hash::Hash + Clone, V> Lru<K, V> {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
-        self.map.values().map(|(_, v)| v)
-    }
 }
 
-impl<K: fleetd_infra::heap::HeapSize, V: fleetd_infra::heap::HeapSize> fleetd_infra::heap::HeapSize
-    for Lru<K, V>
-{
-    fn heap_bytes(&self) -> usize {
-        fleetd_infra::heap::HeapSize::heap_bytes(&self.map)
-            .saturating_add(fleetd_infra::heap::HeapSize::heap_bytes(&self.order))
-    }
-}
 
 #[cfg(test)]
 mod tests {

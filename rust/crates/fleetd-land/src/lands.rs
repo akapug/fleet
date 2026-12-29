@@ -2,7 +2,7 @@
 //! when. The room cleaner, the blame, the release follower and the readings of a seat ask here.
 
 use crate::desk::{branch_of, seat_of};
-use crate::kinds::{ChangeId, Danger, Fault, Oid};
+use crate::kinds::{ChangeId, Danger, Fault, Names, Oid};
 use crate::log::{Entry, Event, Tail};
 use crate::project::Kept;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,9 @@ pub struct Land {
     /// When it was taken out; 0 while it stands.
     #[serde(default)]
     pub out_at_ms: u64,
+    /// So long it was held for its author's reader (`Landed::reader_ms`); 0 when it was not.
+    #[serde(default, skip_serializing_if = "crate::kinds::none_of_it")]
+    pub reader_ms: u64,
     /// Dangers touched by this landing (from `Landed::touched.dangers`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dangers: BTreeSet<Danger>,
@@ -42,8 +45,8 @@ pub struct Land {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
     /// Up to 8 touched paths (for a plain one-sentence summary on the console Work veto list).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "crate::kinds::Names::is_none")]
+    pub paths: Names,
     /// Author's model family as known at ask time (for attributing later other-family reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_family: Option<String>,
@@ -92,7 +95,7 @@ struct SeenRead {
 pub struct Lands {
     tail: Tail,
     /// Oldest first; a commit that takes a change out is no landing of its own.
-    pub landed: Vec<Land>,
+    pub landed: Vec<Arc<Land>>,
     /// Oldest first.
     pub back: Vec<Back>,
     open: BTreeMap<String, (ChangeId, Oid, u64)>,
@@ -164,6 +167,7 @@ impl Lands {
                     at_ms,
                     out: None,
                     out_at_ms: 0,
+                    reader_ms: l.reader_ms,
                     dangers: l.touched.dangers,
                     danger_where: l.touched.danger_where,
                     unread: l.unread,
@@ -178,9 +182,9 @@ impl Lands {
                 for r in &seen_reads {
                     Self::apply_read(&mut land, r);
                 }
-                self.landed.push(land);
+                self.landed.push(Arc::new(land));
             }
-            Event::Read { tip, by, family } => {
+            Event::Read { tip, by, family, .. } => {
                 let who = seat_of(&by).to_owned();
                 self.record_read(&tip, SeenRead { by: who, family, at_ms, finding: false, fix: None });
             }
@@ -201,6 +205,7 @@ impl Lands {
             }
             Event::TakenOut { change, commit, .. } => {
                 if let Some(l) = self.landed.iter_mut().rev().find(|l| l.change == change) {
+                    let l = Arc::make_mut(l);
                     l.out = Some(commit);
                     l.out_at_ms = at_ms;
                 }
@@ -242,7 +247,7 @@ impl Lands {
         for l in &mut self.landed {
             if l.commit == *oid || l.asked.as_ref().is_some_and(|(t, _)| *t == *oid) {
                 matched = true;
-                Self::apply_read(l, &read);
+                Self::apply_read(Arc::make_mut(l), &read);
             }
         }
         if !matched {
@@ -253,12 +258,6 @@ impl Lands {
             }
             self.reads.entry(oid.clone()).or_default().push(read);
         }
-    }
-
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (self.landed.capacity() * std::mem::size_of::<Land>()
-            + self.back.capacity() * std::mem::size_of::<Back>()
-            + self.open.len() * std::mem::size_of::<(String, (ChangeId, Oid, u64))>()) as u64
     }
 
     fn answered(&mut self, id: &ChangeId) -> Option<(Oid, u64)> {
@@ -363,7 +362,7 @@ impl Every {
 
     /// Every landing with its project, a project's oldest first.
     pub fn landed(&self) -> impl Iterator<Item = (&str, &Land)> {
-        self.0.iter().flat_map(|(name, lands)| lands.landed.iter().map(move |l| (name.as_str(), l)))
+        self.0.iter().flat_map(|(name, lands)| lands.landed.iter().map(move |l| (name.as_str(), &**l)))
     }
 
     pub fn open(&self) -> impl Iterator<Item = &Oid> {
@@ -582,10 +581,10 @@ mod tests {
         // 1. Same-family read does not set clean_read_at_ms; cross-family read does.
         let (t1, m1) = (oid('1'), oid('a'));
         lands.add(land_rows("lane/one", "claude", &t1, &m1, 1_000));
-        lands.take(Entry::new(3, 2_000, Event::Read { tip: m1.clone(), by: "bob".into(), family: "anthropic".into() }));
+        lands.take(Entry::new(3, 2_000, Event::Read { tip: m1.clone(), by: "bob".into(), family: "anthropic".into() , said: None , why: None}));
         assert!(lands.landed[0].clean_read_at_ms.is_none());
         assert!(lands.landed[0].read_by.is_empty());
-        lands.take(Entry::new(4, 3_000, Event::Read { tip: m1.clone(), by: "codex".into(), family: "gpt".into() }));
+        lands.take(Entry::new(4, 3_000, Event::Read { tip: m1.clone(), by: "codex".into(), family: "gpt".into() , said: None , why: None}));
         assert_eq!(lands.landed[0].clean_read_at_ms, Some(3_000));
         assert_eq!(lands.landed[0].read_by, vec!["codex"]);
 
@@ -596,22 +595,22 @@ mod tests {
         }));
         assert_eq!(lands.landed[0].clean_read_at_ms, None);
         assert_eq!(lands.landed[0].finding_by, vec!["gem"]);
-        lands.take(Entry::new(6, 5_000, Event::Read { tip: m1, by: "other".into(), family: "deepseek".into() }));
+        lands.take(Entry::new(6, 5_000, Event::Read { tip: m1, by: "other".into(), family: "deepseek".into() , said: None , why: None}));
         assert_eq!(lands.landed[0].clean_read_at_ms, None);
 
         // 3. Unknown author_family requires two distinct known families before clean_read_at_ms is set.
         let (t2, m2) = (oid('2'), oid('b'));
         lands.add(land_rows("lane/unknown-fam", "unknown", &t2, &m2, 10_000));
-        lands.take(Entry::new(7, 11_000, Event::Read { tip: m2.clone(), by: "r1".into(), family: "codex".into() }));
+        lands.take(Entry::new(7, 11_000, Event::Read { tip: m2.clone(), by: "r1".into(), family: "codex".into() , said: None , why: None}));
         assert_eq!(lands.landed[1].clean_read_at_ms, None, "one reader is not enough for unknown author family");
-        lands.take(Entry::new(8, 12_000, Event::Read { tip: m2.clone(), by: "r2".into(), family: "openai".into() }));
+        lands.take(Entry::new(8, 12_000, Event::Read { tip: m2.clone(), by: "r2".into(), family: "openai".into() , said: None , why: None}));
         assert_eq!(lands.landed[1].clean_read_at_ms, None, "two names of one family are not two families");
-        lands.take(Entry::new(9, 13_000, Event::Read { tip: m2, by: "r3".into(), family: "gemini".into() }));
+        lands.take(Entry::new(9, 13_000, Event::Read { tip: m2, by: "r3".into(), family: "gemini".into() , said: None , why: None}));
         assert_eq!(lands.landed[1].clean_read_at_ms, Some(13_000), "second distinct family completes clean read");
 
         // 4. Pre-landing read on the asked tip carries onto the Land when Landed arrives.
         let (t3, m3) = (oid('3'), oid('c'));
-        lands.take(Entry::new(10, 19_500, Event::Read { tip: t3.clone(), by: "codex".into(), family: "gpt".into() }));
+        lands.take(Entry::new(10, 19_500, Event::Read { tip: t3.clone(), by: "codex".into(), family: "gpt".into() , said: None , why: None}));
         lands.add(land_rows("lane/pre-read", "claude", &t3, &m3, 20_000));
         assert_eq!(lands.landed[2].clean_read_at_ms, Some(19_500));
         assert_eq!(lands.landed[2].read_by, vec!["codex"]);
@@ -625,19 +624,19 @@ mod tests {
         let mut lands = Lands::default();
         let no_beat = |seq: u64, at: u64, tip: &Oid, by: &str, family: &str, why: &str| {
             let no = crate::words::No { tip: tip.clone(), by: by.into(), family: family.into(), why: why.into(), hand: None };
-            Entry::new(seq, at, Event::Beat { part: "enter".into(), round: 0, did: crate::words::say_no(&no), ended: None })
+            Entry::new(seq, at, Event::Beat { tally: None, part: "enter".into(), round: 0, did: crate::words::say_no(&no), ended: None })
         };
 
         // 1. Clean read then `--no` on the lane tip -> clears clean_read_at_ms, records finding_by;
         //    later clean read by a third family cannot restore clean_read_at_ms.
         let (t1, m1) = (oid('1'), oid('a'));
         lands.add(land_rows("lane/clean-then-no-tip", "claude", &t1, &m1, 1_000));
-        lands.take(Entry::new(3, 2_000, Event::Read { tip: t1.clone(), by: "codex".into(), family: "gpt".into() }));
+        lands.take(Entry::new(3, 2_000, Event::Read { tip: t1.clone(), by: "codex".into(), family: "gpt".into() , said: None , why: None}));
         assert_eq!(lands.landed[0].clean_read_at_ms, Some(2_000));
         lands.take(no_beat(4, 3_000, &t1, "gem", "gemini", "breaks invariant"));
         assert_eq!(lands.landed[0].clean_read_at_ms, None, "--no on lane tip must clear clean_read_at_ms");
         assert_eq!(lands.landed[0].finding_by, vec!["gem"]);
-        lands.take(Entry::new(5, 4_000, Event::Read { tip: m1, by: "deep".into(), family: "deepseek".into() }));
+        lands.take(Entry::new(5, 4_000, Event::Read { tip: m1, by: "deep".into(), family: "deepseek".into() , said: None , why: None}));
         assert_eq!(lands.landed[0].clean_read_at_ms, None, "later clean read must not restore clean_read_at_ms");
 
         // 2. `--no` on the landed merge commit FIRST, then clean read -> stays a finding.
@@ -646,7 +645,7 @@ mod tests {
         lands.take(no_beat(6, 11_000, &m2, "gem", "gemini", "bad merge"));
         assert_eq!(lands.landed[1].finding_by, vec!["gem"]);
         assert_eq!(lands.landed[1].clean_read_at_ms, None);
-        lands.take(Entry::new(7, 12_000, Event::Read { tip: m2, by: "codex".into(), family: "gpt".into() }));
+        lands.take(Entry::new(7, 12_000, Event::Read { tip: m2, by: "codex".into(), family: "gpt".into() , said: None , why: None}));
         assert_eq!(lands.landed[1].clean_read_at_ms, None);
         assert_eq!(lands.landed[1].finding_by, vec!["gem"]);
 
@@ -662,7 +661,7 @@ mod tests {
         lands.add(land_rows("lane/same-fam-no", "claude", &t4, &m4, 30_000));
         lands.take(no_beat(9, 31_000, &t4, "bob", "anthropic", "same family"));
         assert!(lands.landed[3].finding_by.is_empty());
-        lands.take(Entry::new(10, 32_000, Event::Read { tip: m4, by: "codex".into(), family: "gpt".into() }));
+        lands.take(Entry::new(10, 32_000, Event::Read { tip: m4, by: "codex".into(), family: "gpt".into() , said: None , why: None}));
         assert_eq!(lands.landed[3].clean_read_at_ms, Some(32_000));
     }
 

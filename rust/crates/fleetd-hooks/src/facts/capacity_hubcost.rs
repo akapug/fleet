@@ -1,5 +1,4 @@
-//! Hub-cost, capacity, stack, team, proxy, subagent-cap, and
-//! family-lanes fact readers.
+//! Hub-cost, capacity, stack, subagent-cap, and family-lanes fact readers.
 
 use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,10 +20,9 @@ use serde_json::{json, Map, Value};
 use super::git::{find_checkout, git_common_dir};
 use super::{realpath, LiveFactContext, LiveReader};
 
-/// The hub-cost, capacity, stack, team, proxy, subagent-cap and family-lanes readers, by fact name
-/// ([`super::live_reader`]).
+/// The hub-cost, capacity, stack, subagent-cap and family-lanes readers, by fact name ([`super::live_reader`]).
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
-    ("hubcost.env", read_hubcost_env), ("hubcost.live_trap", read_hubcost_live_trap),
+    ("hubcost.env", read_hubcost_env),
     ("hubcost.owner_lifted", read_hubcost_owner_lifted), ("hubcost.scan", |_, _| Ok(json!({ "native": true }))),
     ("hubcost.tree", read_hubcost_tree), ("hubcost.pa_search", read_hubcost_pa_search), ("hubcost.book_entries", read_hubcost_book_entries),
     ("hubcost.trap_env", read_hubcost_trap_env), ("hubcost.commands", read_hubcost_commands),
@@ -42,8 +40,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("stack.board", read_stack_board),
     ("stack.current", read_stack_current),
     ("stack.phrase", read_stack_phrase), ("stack.layer_index", read_stack_layer_index),
-    ("stack.named_layers", read_stack_named_layers), ("team.roles", read_team_roles),
-    ("proxy.qualified_width_bound", read_qualified_width_bound),
+    ("stack.named_layers", read_stack_named_layers),
     ("subagents.resumes", |_, _| Ok(Value::Bool(false))), ("subagents.live", |_, _| Ok(unwired_census())), ("subagents.full", |_, _| Ok(Value::Null)),
     ("subagent_cap.qualification", |c, a| Ok(cap_fact(c, a, "qualification"))),
     ("subagent_cap.limit", |c, a| Ok(cap_fact(c, a, "limit"))),
@@ -77,10 +74,6 @@ fn read_stack_current(c: &LiveFactContext, _: &Value) -> Result<Value, String> {
     Ok(fresh_stack(c, "current"))
 }
 
-fn read_qualified_width_bound(c: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    Ok(Value::Bool(c.global_dir.join(".state/proxy/qualified_width.json").is_file()))
-}
-
 fn nodes_has_hub(ctx: &LiveFactContext) -> Result<bool, &'static str> {
     let parsed = match super::git::cached_fab_nodes(ctx) {
         Ok(Some(p)) => p,
@@ -101,14 +94,6 @@ fn read_hubcost_env(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
         env["as_typed"] = json!(true);
     }
     Ok(env)
-}
-
-fn read_hubcost_live_trap(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let live = args.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()).is_some_and(|id| {
-        let dir = ctx.state_root.join(".state/hub-cost");
-        dir.join(id).exists() || dir.join(format!("{id}.k")).exists() || dir.join(format!("{id}.stop")).exists()
-    });
-    Ok(json!({ "live": live }))
 }
 
 fn read_hubcost_owner_lifted(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -300,11 +285,6 @@ struct CachedBook {
     doc: Arc<Value>,
 }
 
-impl fleetd_infra::heap::HeapSize for CachedBook {
-    fn heap_bytes(&self) -> usize {
-        self.path.heap_bytes().saturating_add(self.doc.heap_bytes())
-    }
-}
 
 static BOOK_CACHE: OnceLock<Mutex<Vec<CachedBook>>> = OnceLock::new();
 
@@ -638,10 +618,13 @@ fn read_hubcost_trap_env(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
 }
 
 fn read_hubcost_commands(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let conf = crate::hubcost::book::BookConf::from_settings(&ctx.settings);
     let out: Vec<Value> = ctx.shell_read()?.commands.iter().enumerate().map(|(idx, cmd)| {
         let prog = cmd.program();
-        let shape = if matches!(prog, "" | "echo" | "cd" | "true" | "false" | "printf") { Value::Null } else { Value::String(prog.to_string()) };
-        let key = shape.as_str().map(|s| json!([s, 0, Value::Null])).unwrap_or(Value::Null);
+        let shape = crate::hubcost::book::keys_of_cmd(cmd, &conf)
+            .map(Value::String)
+            .or_else(|| matches!(prog, "" | "echo" | "cd" | "true" | "false" | "printf").then(|| Value::Null));
+        let key = shape.as_ref().and_then(Value::as_str).map(|s| json!([s, 0, Value::Null])).unwrap_or(Value::Null);
         let words: Vec<Value> = cmd.words.iter().map(|w| json!({ "text": w.text, "dynamic": w.dynamic, "glob": w.glob, "split": w.split })).collect();
         let stdin = cmd.stdin_body.as_ref().map(|(t, _)| json!([t])).unwrap_or(Value::Null);
         json!({ "id": idx + 1, "piped_from": cmd.piped_from.map(|p| p + 1), "shape": [shape, 0, 1], "key": key, "origin": cmd.origin, "root": cmd.cwd, "cwd": cmd.cwd, "program": prog, "words": words, "stdin_body": stdin, "reason": null, "host": cmd.host })
@@ -651,7 +634,7 @@ fn read_hubcost_commands(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
 
 fn read_hubcost_conf(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let num = |k: &str, d: f64| ctx.settings.get(k).and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(d);
-    Ok(json!({ "heavy_cpu_s": num("hub_cost.heavy_cpu_s", 180.0), "background_wall_s": num("hub_cost.background_wall_s", 30.0) }))
+    Ok(json!({ "heavy_cpu_s": num("hub_cost.heavy_cpu_s", 180.0), "background_wall_s": crate::hubcost::BACKGROUND_WALL_S }))
 }
 
 fn read_hubcost_host(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -973,28 +956,18 @@ fn read_stack_named_layers(_: &LiveFactContext, args: &Value) -> Result<Value, S
     Ok(json!(stack_pass::named_layers(args.as_str().unwrap_or(""))))
 }
 
-fn read_team_roles(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let Some(p) = args.as_str().filter(|s| !s.is_empty()) else { return Ok(Value::Null); };
-    let Ok(Some(doc)) = super::seat::read_json_cached(&ctx.global_dir.join("teams").join(format!("{p}.json"))) else { return Ok(Value::Null); };
-    let Some(map) = doc.as_object() else { return Ok(Value::Null); };
-    let mut roles = Map::new();
-    for (s, v) in map {
-        if let Some(r) = v.as_str().or_else(|| v.get("role").and_then(Value::as_str)) { roles.insert(s.to_lowercase(), Value::String(r.to_string())); }
-    }
-    Ok(Value::Object(roles))
-}
-
 fn unwired_census() -> Value {
     json!({ "live": null, "why": { "reader": "census", "what": "the live subagent census", "how": "duty 10's census is not wired into this rule host" }, "parts": {} })
 }
 
 const SNAP_ENABLED_KEY: &str = "bones.snapshot_publish.enabled";
-const SNAP_CADENCE_KEY: &str = "bones.snapshot_publish_s";
+/// Seconds between snapshot publisher rounds on the shared look clock.
+const SNAP_CADENCE_S: f64 = 30.0;
 const CAP_TTL_S: f64 = 60.0;
 const CAP_SNAPSHOT_VERSION: i64 = 1;
 const CAP_SNAPSHOT_SETTINGS_KEYS: &[&str] = &[
     "capacity.one_ceiling", "capacity.provider_families", "clock.zone", "seats.native_family",
-    "subagent_cap.by_family", "subagent_cap.ceiling", "subagent_cap.declared_uncapped_width", "subagent_cap.default",
+    "subagent_cap.by_family", "subagent_cap.ceiling", "subagent_cap.default",
     "subagent_cap.family_lanes",
 ];
 
@@ -1365,102 +1338,9 @@ fn scheduler() -> &'static Arc<SnapScheduler> {
     })
 }
 
-/// Heap census readings for the learned hub-cost book(s) and the foreign-book read cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, over_budget, peek, take_sampled, Reading, Skip};
-
-    let book_reading = Reading::new(
-        "hooks.hubcost.book",
-        "hubcost/book.rs:SharedBook::book",
-        "hub_cost.book_max_shapes",
-    )
-    .bound(50_000);
-
-    let book_reading = if over_budget() {
-        book_reading.skipped(Skip::OverBudget)
-    } else {
-        let mut arcs: Vec<Arc<std::sync::RwLock<crate::hubcost::book::Book>>> = Vec::new();
-        let mut skipped: Option<Skip> = None;
-        if let Some(sched) = SCHED.get() {
-            match peek(&sched.entries) {
-                Ok(entries) => {
-                    for slot in entries.values() {
-                        arcs.push(slot.book.book_arc());
-                    }
-                }
-                Err(why) => skipped = Some(why),
-            }
-        }
-        if skipped.is_none() {
-            match crate::published::books_snapshot() {
-                Ok(published_books) => arcs.extend(published_books),
-                Err(why) => skipped = Some(why),
-            }
-        }
-        if let Some(why) = skipped {
-            book_reading.skipped(why)
-        } else {
-            let mut seen_ptrs: BTreeSet<*const std::sync::RwLock<crate::hubcost::book::Book>> = BTreeSet::new();
-            let mut total_entries = 0usize;
-            let mut total_bytes = 0u64;
-            let mut any_sampled = false;
-            take_sampled();
-            for arc in arcs {
-                if !seen_ptrs.insert(Arc::as_ptr(&arc)) {
-                    continue;
-                }
-                if over_budget() {
-                    skipped = Some(Skip::OverBudget);
-                    break;
-                }
-                match arc.try_read() {
-                    Ok(guard) => {
-                        total_entries = total_entries
-                            .saturating_add(guard.shape_count())
-                            .saturating_add(guard.program_count());
-                        total_bytes = total_bytes.saturating_add(bytes_of(&*guard));
-                        any_sampled |= take_sampled();
-                    }
-                    Err(std::sync::TryLockError::Poisoned(p)) => {
-                        let guard = p.into_inner();
-                        total_entries = total_entries
-                            .saturating_add(guard.shape_count())
-                            .saturating_add(guard.program_count());
-                        total_bytes = total_bytes.saturating_add(bytes_of(&*guard));
-                        any_sampled |= take_sampled();
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        skipped = Some(Skip::Busy);
-                        break;
-                    }
-                }
-            }
-            if let Some(why) = skipped {
-                book_reading.skipped(why)
-            } else {
-                let r = book_reading.entries(total_entries).bytes(total_bytes);
-                if any_sampled { r.estimate() } else { r }
-            }
-        }
-    };
-
-    let cache_reading = Reading::new(
-        "hooks.hubcost.book_cache",
-        "facts/capacity_hubcost.rs:BOOK_CACHE",
-        "BOOK_CACHE_MAX",
-    )
-    .bound(BOOK_CACHE_MAX);
-    let cache_reading = match BOOK_CACHE.get() {
-        Some(cache) => cache_reading.read(cache, |r, held| r.of(held.len(), held)),
-        None => cache_reading.entries(0).bytes(0),
-    };
-
-    vec![book_reading, cache_reading]
-}
-
 /// One tick of the look clock: the rulehost snapshots (under `bones.snapshot_publish.enabled`) and, always, the hub-cost
-/// book the hub-cost rule reads (tailing ledgers, feeding `hub_cost.fab_cost_journal` past its cursor, compacting when
-/// due, and publishing in short `PUBLISH_BATCH` holds), so neither is read missing or stale while the front runs.
+/// book the hub-cost rule reads (tailing ledgers, compacting when due, and publishing in short `PUBLISH_BATCH` holds),
+/// so neither is read missing or stale while the front runs.
 fn publish_on_clock(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -1471,7 +1351,6 @@ fn publish_on_clock(
     if enabled { publish_rulehost_snapshots(global_dir, settings, now); }
     let conf = crate::hubcost::book::BookConf::from_settings(settings);
     book.tail(&conf);
-    let _ = book.feed_fab_cost(&conf);
     if book.fold_due(&conf) {
         if let Err(why) = book.compact_batched(&conf, now) {
             eprintln!("fleetd-hooks: hub-cost book not compacted: {why}");
@@ -1503,7 +1382,7 @@ impl SnapshotClock {
     pub(crate) fn start(global_dir: PathBuf, settings: BTreeMap<String, Value>) -> Self {
         let hooks_state = global_dir.join(".state/hooks");
         let live = Arc::new(crate::facts::LiveSettings::new(global_dir.clone(), None, settings));
-        Self::start_with_root(global_dir, hooks_state, live)
+        Self::start_with_root(global_dir, hooks_state, live, None)
     }
 
     /// `start` with the hook chain's own state root (`ChainConfig::state_root`, where `hubcost.trap_env` points the rule
@@ -1513,10 +1392,11 @@ impl SnapshotClock {
         global_dir: PathBuf,
         hooks_state: PathBuf,
         live: Arc<crate::facts::LiveSettings>,
+        cadence_s: Option<f64>,
     ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let settings = live.current();
-        let cad = fleetd_infra::time::safe_duration_secs(settings.get(SNAP_CADENCE_KEY).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(30.0).clamp(1.0, 50.0));
+        let cad = fleetd_infra::time::safe_duration_secs(cadence_s.filter(|v| v.is_finite()).unwrap_or(SNAP_CADENCE_S).clamp(1.0, 50.0));
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
         let book_conf = crate::hubcost::book::BookConf::from_settings(&settings);
         let book = Arc::new(crate::hubcost::book::SharedBook::load(&hooks_state, &book_conf));
@@ -1650,7 +1530,7 @@ mod snapshot_clock_shutdown_tests {
         fs::write(root.join("settings.json"), r#"{"door.rules":["read-pane"]}"#).unwrap();
         let initial = crate::facts::load_effective_settings_in_release(&root, None);
         let live = Arc::new(crate::facts::LiveSettings::new(root.clone(), None, initial));
-        let clock = SnapshotClock::start_with_root(root.clone(), root.join(".state/hooks"), Arc::clone(&live));
+        let clock = SnapshotClock::start_with_root(root.clone(), root.join(".state/hooks"), Arc::clone(&live), None);
         scheduler().publish_slot_live(clock.id, 10.0);
         assert!(crate::door_index::health(&root, &live.current(), 10.0).folder_found, "initial scope published");
 
@@ -2169,7 +2049,7 @@ mod cap_snapshot_tests {
     }
 
     #[test]
-    fn hubcost_book_single_shared_copy_no_30s_deep_clone_and_censused() {
+    fn hubcost_book_single_shared_copy_no_30s_deep_clone() {
         let dir = std::env::temp_dir().join(format!("hubcost-single-copy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let global = dir.join("global");
@@ -2289,78 +2169,6 @@ mod cap_snapshot_tests {
                 .get()
                 .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.path == path)),
             "in-process fast path must evict stale BOOK_CACHE entry for path"
-        );
-
-        // 5. heap_census reports hooks.hubcost.book (deduped across SCHED + published::BOOKS),
-        // hooks.hubcost.book_cache, and hooks.published.docs.
-        let read_census = || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let list = crate::heap_census();
-                let target_skipped = list.iter().any(|r| {
-                    matches!(
-                        r.owner.as_str(),
-                        "hooks.hubcost.book" | "hooks.hubcost.book_cache" | "hooks.published.docs"
-                    ) && r.skipped.is_some()
-                });
-                if !target_skipped || Instant::now() >= deadline {
-                    return list;
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-        };
-        let before_list = read_census();
-        let before_book = before_list
-            .iter()
-            .find(|r| r.owner == "hooks.hubcost.book")
-            .expect("hooks.hubcost.book in heap_census")
-            .clone();
-        assert!(before_book.entries >= 8_000, "expected >= 8000 entries, got {before_book:?}");
-        assert!(
-            before_book.bytes.is_some_and(|b| b > 1_000_000),
-            "expected > 1_000_000 bytes, got {before_book:?}"
-        );
-        assert_eq!(before_book.bound, Some(50_000));
-
-        let book_cache = before_list
-            .iter()
-            .find(|r| r.owner == "hooks.hubcost.book_cache")
-            .expect("hooks.hubcost.book_cache in heap_census");
-        assert_eq!(book_cache.bound, Some(BOOK_CACHE_MAX));
-        assert!(book_cache.bytes.is_some());
-
-        let pub_docs = before_list
-            .iter()
-            .find(|r| r.owner == "hooks.published.docs")
-            .expect("hooks.published.docs in heap_census");
-        assert_eq!(pub_docs.bound, Some(32));
-        assert!(pub_docs.bytes.is_some());
-
-        let slot_id = u64::MAX - 17;
-        let (active, _done) = mpsc::channel();
-        let slot = SnapSlot {
-            root: global.clone(),
-            settings: Arc::new(crate::facts::LiveSettings::new(global.clone(), None, settings)),
-            book: Arc::clone(&shared),
-            cadence: Duration::from_secs(3600),
-            next: Instant::now() + Duration::from_secs(3600),
-            active,
-            rounds: Arc::new(AtomicUsize::new(0)),
-        };
-        scheduler().entries.lock().unwrap_or_else(|e| e.into_inner()).insert(slot_id, slot);
-        let after_list = read_census();
-        scheduler().entries.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot_id);
-        let after_book = after_list
-            .iter()
-            .find(|r| r.owner == "hooks.hubcost.book")
-            .expect("hooks.hubcost.book after SCHED insert");
-        assert!(
-            after_book.entries < before_book.entries + 4_000,
-            "shared Arc in both SCHED and published::BOOKS must be deduped: before={before_book:?}, after={after_book:?}"
-        );
-        assert!(
-            after_book.bytes.unwrap_or(0) < before_book.bytes.unwrap_or(0).saturating_add(1_000_000),
-            "shared Arc bytes must not double-count: before={before_book:?}, after={after_book:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

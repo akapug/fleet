@@ -74,7 +74,7 @@ func testFlagTakesValue(flag string) bool {
 		"--input", "--artifact", "--hub-port", "--require", "--serves", "--send", "--host", "--exclude-host", "--role", "--strict",
 		"--executor", "--isolated-network", "--isolated-toolchain", "--supersede-key", "--key",
 		"--priority", "--min-core-speed", "--compiler-use",
-		"--again", "--job-id", "--control", "--rerun-since", "--state":
+		"--again", "--job-id", "--state":
 		return true
 	}
 	return false

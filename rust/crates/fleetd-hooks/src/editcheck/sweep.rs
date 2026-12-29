@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::turnnote::owner_key;
 
 /// The edited file a PostToolUse names: `file_path`, `notebook_path` or `path`, whichever the edit tool carries.
 pub(super) fn edited_path(payload: &Map<String, Value>) -> Option<String> {
@@ -9,16 +10,6 @@ pub(super) fn edited_path(payload: &Map<String, Value>) -> Option<String> {
         .map(str::trim)
         .find(|p| !p.is_empty())
         .map(str::to_string)
-}
-
-/// The state-dir key a payload's findings belong to: the session alone for the seat's own turns (byte-identical
-/// to `session_dir(sid)`), and `sid/agents/<agent>` for a subagent, whose findings are its own to hear.
-pub(super) fn owner_key(sid: &str, agent: &str) -> String {
-    if agent.is_empty() {
-        sid.to_string()
-    } else {
-        format!("{sid}/agents/{agent}")
-    }
 }
 
 /// The session a scheduled check answers to, resolved once per event: the state key findings land under
@@ -272,7 +263,18 @@ pub fn note_tool_failure(global_dir: &Path, settings: &BTreeMap<String, Value>, 
 /// from the chain's PostToolUse arm on an Allow verdict — the settlement path has no caller environment, and the
 /// check must run under the seat's, so the snapshot is taken here where `environ` is in hand.
 pub fn observe(global_dir: &Path, front_root: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>, payload: &Map<String, Value>) {
-    let Some(knobs) = knobs(settings) else { return };
+    observe_with(global_dir, front_root, settings, environ, payload, EditCheckOverrides::default());
+}
+
+pub fn observe_with(
+    global_dir: &Path,
+    front_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    overrides: EditCheckOverrides,
+) {
+    let Some(knobs) = knobs(settings, overrides) else { return };
     let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
     if tool == "Bash" || tool == "Monitor" {
         // A provably read-only shell call changed no file: skip the off-clock git sweep and keep the turn clean.
@@ -812,7 +814,19 @@ pub fn sweep(
     payload: &Map<String, Value>,
     turn_end: bool,
 ) {
-    let Some(knobs) = knobs(settings) else { return };
+    sweep_with(global_dir, front_root, settings, environ, payload, turn_end, EditCheckOverrides::default());
+}
+
+pub fn sweep_with(
+    global_dir: &Path,
+    front_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    turn_end: bool,
+    overrides: EditCheckOverrides,
+) {
+    let Some(knobs) = knobs(settings, overrides) else { return };
     if knobs.sweep_max == 0 {
         return;
     }

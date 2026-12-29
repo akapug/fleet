@@ -436,13 +436,10 @@ func TestWaitMuxLegacyCancelClosesOnlyThatRead(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("legacy wait never reached peer")
 	}
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled legacy read returned %v", err)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("legacy cancellation did not interrupt read")
+	// No clock of its own: a read the cancel did not interrupt ends with the peer's deadline, and peerEOF then says
+	// timeout, not EOF.
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled legacy read returned %v", err)
 	}
 	select {
 	case err := <-peerEOF:

@@ -129,7 +129,7 @@ impl Standing {
     }
 }
 
-/// Home's Projects tile counts (`green`, `active`, `total`) over the registry document, applying the same `registry-authored.json` overlay for `light` and `retired` that `/projects` uses without running per-card worktree, land, claims, or task scans.
+/// Home's Projects tile counts (each light's colour above zero, `green`, `active`, `total`) over the registry document, applying the same `registry-authored.json` overlay for `light` and `retired` that `/projects` uses without running per-card worktree, land, claims, or task scans.
 pub(crate) fn home_counts(store: &BackingStore, doc: &Value) -> Value {
     let rows = doc
         .get("rows")
@@ -137,7 +137,7 @@ pub(crate) fn home_counts(store: &BackingStore, doc: &Value) -> Value {
         .or_else(|| doc.get("projects").and_then(Value::as_array))
         .map_or(&[][..], Vec::as_slice);
     let stand = Standing::read(store, &store.global_dir());
-    let (mut green, mut total) = (0usize, 0usize);
+    let (mut lights, mut total) = (std::collections::BTreeMap::<&str, usize>::new(), 0usize);
     for r in rows {
         let key = [str_of(r, "project"), str_of(r, "name")]
             .into_iter()
@@ -149,24 +149,26 @@ pub(crate) fn home_counts(store: &BackingStore, doc: &Value) -> Value {
             continue;
         }
         total += 1;
-        let is_green = if r.get("light").is_some_and(|v| !v.is_null()) {
-            crate::pages_ops_supply::proj_light(r).0 == "green"
-        } else if let Some(c) = entry
-            .and_then(|e| e.get("state"))
-            .and_then(Value::as_object)
-            .and_then(|s| s.get("colour"))
-            .and_then(Value::as_str)
-            .filter(|c| LIGHTS.contains(c))
-        {
-            c == "green"
+        let colour = if r.get("light").is_some_and(|v| !v.is_null()) {
+            crate::pages_ops_supply::proj_light(r).0
         } else {
-            crate::pages_ops_supply::proj_light(r).0 == "green"
+            entry
+                .and_then(|e| e.get("state"))
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("colour"))
+                .and_then(Value::as_str)
+                .filter(|c| LIGHTS.contains(c))
+                .unwrap_or_else(|| crate::pages_ops_supply::proj_light(r).0)
         };
-        if is_green {
-            green += 1;
+        if LIGHTS.contains(&colour) {
+            *lights.entry(colour).or_default() += 1;
         }
     }
-    json!({"state": "ok", "green": green, "active": total, "total": total})
+    let mut out = json!({"state": "ok", "green": 0, "active": total, "total": total});
+    for (colour, n) in lights {
+        out[colour] = json!(n);
+    }
+    out
 }
 
 fn ship_record(project: &str, raw: &Value, now: f64) -> Option<Value> {
@@ -277,6 +279,12 @@ fn open_work(tasks: Option<&TaskRows>, live: &LiveSources) -> Option<Work> {
     })
 }
 
+/// Newest landing unix timestamp per repo/project name, as `/projects` reads it.
+pub fn newest_land_by_repo(state_root: &Path, global: &Path) -> BTreeMap<String, i64> {
+    let store = BackingStore::new(state_root, crate::ReadLimits::from_settings(&ConsoleSettings::default())).with_global_root(global);
+    crate::estate_readers::newest_land_by_repo(&store).unwrap_or_default()
+}
+
 /// The Projects page data: the registry read enriched in place. A row that already carries a card field keeps it.
 pub(crate) fn read(
     store: &BackingStore, _settings: &ConsoleSettings, tasks: Option<&TaskRows>, task_health: Option<&TaskHealth>, live: &LiveSources,
@@ -297,16 +305,27 @@ pub(crate) fn read(
     let age_rows: Vec<(String, String, (u64, u64, u64))> = age.as_ref().map_or_else(Vec::new, |snap| {
         snap.by_project.iter().map(|(name, fig)| (name.clone(), fleetd_tasks::health::known(&global, name), fig.old_tasks())).collect()
     });
+    // A project can hold tasks under several names the registry folds to it (a retired name's
+    // successor, a checkout basename): its count is every matching tag's rows summed — the page
+    // total's own sum — never the first match's part.
     let age_for = |key: &str| -> Option<(u64, u64, u64)> {
         let ck = fleetd_tasks::health::known(&global, key);
-        age_rows.iter().find(|(n, c, _)| n.as_str() == key || c == &ck)
-            .or_else(|| age_rows.iter().find(|(n, _, _)| n.as_str() == ck.as_str()))
-            .map(|(_, _, t)| *t)
+        let mut sum = None;
+        for (n, c, t) in &age_rows {
+            if n.as_str() == key || c == &ck || n.as_str() == ck.as_str() {
+                let s = sum.get_or_insert((0u64, 0u64, 0u64));
+                s.0 += t.0;
+                s.1 += t.1;
+                s.2 += t.2;
+            }
+        }
+        sum
     };
     // The canonical names of the projects this page itself calls working (not retired, not shelved);
     // the page-level count sums only those, so parked projects' old rows stay out of it.
     let mut working: BTreeSet<String> = BTreeSet::new();
-    let lands = crate::estate_readers::newest_land_by_repo(store);
+    // No record at all means nothing has landed yet, not a read that failed.
+    let lands = crate::estate_readers::newest_land_by_repo(store).or_else(|why| if why == crate::backing::ReadError::NotFound.to_string() { Ok(BTreeMap::new()) } else { Err(why) });
     let mut settings_map = read_json_document(&store.global_path("settings.json"), limit)
         .ok()
         .and_then(|(v, _)| v.as_object().cloned())
@@ -375,11 +394,6 @@ pub(crate) fn read(
                 row.insert("ship".into(), rec.clone());
             }
         }
-        if !row.contains_key("last_seen_age_s") {
-            if let Some(seen) = row.get("last_seen").and_then(Value::as_f64) {
-                row.insert("last_seen_age_s".into(), json!(((now - seen).max(0.0)) as i64));
-            }
-        }
     }
     // The page's own number: the same counts summed over the projects the page calls working.
     // Health read or not decides whether the field stands at all; a read with nothing old still
@@ -409,6 +423,9 @@ pub(crate) fn read(
         }
         if lands.is_ok() || !root.contains_key("lands_read") {
             root.insert("lands_read".into(), json!(lands.is_ok()));
+        }
+        if lands.as_ref().is_err_and(|why| why != crate::engine_lands::STILL_READING) {
+            root.insert("lands_failed".into(), json!(true));
         }
         if !ships.is_empty() || settings_map.contains_key("ship.mode_by_project") {
             root.insert("ship".into(), json!({"state": "ok", "modes": Value::Object(ships)}));

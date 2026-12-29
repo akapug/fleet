@@ -1,9 +1,9 @@
 //! The record of what is unread (unread.rs), filled from git, the review rows and the chat: each commit and each row once.
 
-use crate::kinds::{Fault, Oid};
+use crate::kinds::{Fault, Oid, Text};
 use crate::enter::squash;
 use crate::log::{self, Entry, Event, IncrementalCache};
-use crate::unread::{self, Change, Commit, Count, Row, Said, Settings, Verdict};
+use crate::unread::{self, Change, Commit, Count, Row, Settings, Spoken, Verdict};
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::fs::LockGuard;
 use fleetd_infra::time::UtcTimestamp;
@@ -25,22 +25,10 @@ struct CachedUnreadRows {
     whole_len: u64,
 }
 
-impl CachedUnreadRows {
-    fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64 + (self.rows.capacity() * std::mem::size_of::<Row>()) as u64 + self.rows.iter().map(Row::text_bytes).sum::<u64>()
-    }
-}
-
 fn unread_rows_cache() -> &'static IncrementalCache<CachedUnreadRows> {
     static CACHE: OnceLock<IncrementalCache<CachedUnreadRows>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        IncrementalCache::new(
-            UNREAD_ROWS_CACHE_CAP,
-            "land.unread_book.rows",
-            "unread_book.rs:UNREAD_ROWS_CACHE",
-            "unread_book.rs:UNREAD_ROWS_CACHE_CAP",
-            CachedUnreadRows::approx_bytes,
-        )
+        IncrementalCache::new(UNREAD_ROWS_CACHE_CAP)
     })
 }
 
@@ -82,13 +70,7 @@ struct CachedLastCounted {
 fn last_counted_cache() -> &'static IncrementalCache<CachedLastCounted> {
     static CACHE: OnceLock<IncrementalCache<CachedLastCounted>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        IncrementalCache::new(
-            LAST_COUNTED_CACHE_CAP,
-            "land.unread_book.last",
-            "unread_book.rs:LAST_COUNTED_CACHE",
-            "unread_book.rs:LAST_COUNTED_CACHE_CAP",
-            |_| std::mem::size_of::<CachedLastCounted>() as u64,
-        )
+        IncrementalCache::new(LAST_COUNTED_CACHE_CAP)
     })
 }
 
@@ -134,6 +116,8 @@ pub struct Book<'a> {
     path: PathBuf,
     rows: Vec<Row>,
     log: Vec<Entry>,
+    /// The landing log itself, whose last entry the readings of the log are read up to.
+    log_at: PathBuf,
     /// NAME.said.jsonl beside the record: its Said rows, and how far it has read the chat for them. Kept apart, so that
     /// a program from before them still opens the record.
     said: PathBuf,
@@ -197,7 +181,19 @@ fn rows_of(path: &Path) -> Result<(Vec<Row>, u64), Fault> {
     unread_rows_cache().read(
         path,
         |file, read_to, state| {
-            scan_unread_rows(path, file, read_to, &mut state.lines, |row| state.rows.push(row))?;
+            scan_unread_rows(path, file, read_to, &mut state.lines, |mut row| {
+                // A list as it is read has room for four at the least, and most of these hold one.
+                match &mut row {
+                    Row::Commit(c) => {
+                        c.parents.shrink_to_fit();
+                        c.files.shrink_to_fit();
+                    }
+                    Row::Verdict(v) => v.saw.shrink_to_fit(),
+                    Row::Said(s) => s.tips.shrink_to_fit(),
+                    Row::ReadTo { .. } | Row::Counted { .. } => {}
+                }
+                state.rows.push(row);
+            })?;
             unread::drop_spent(&mut state.rows);
             state.whole_len = *read_to;
             Ok(())
@@ -261,14 +257,22 @@ pub fn kept(s: &Settings, log: &Path, now_ms: u64) -> Result<Count, Fault> {
     Ok(unread::count(&rows, &entries, s, now_ms))
 }
 
+/// The changes a name means: those whose own id begins so; only when there is none, those carrying a commit that does.
+fn meant(name: &str, changes: impl Iterator<Item = Change>) -> Vec<Change> {
+    let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
+    let (own, carried): (Vec<_>, Vec<_>) = changes.filter(|c| fits(&c.id) || c.commits.iter().any(fits)).partition(|c| fits(&c.id));
+    if own.is_empty() { carried } else { own }
+}
+
 impl<'a> Book<'a> {
     /// Reads the record and brings it up to main. `project` names the draw of the day's sample. Nothing is locked while
     /// the log, the record, git and the chat are read; the lock is taken only to keep what is new, and whoever holds it is
     /// not waited for: the answer is the same, and the next call keeps the rows.
     pub fn open(s: &'a Settings, log: &Path, project: &str, now_ms: u64) -> Result<Self, Fault> {
         let path = of(log);
+        let log_at = log.to_path_buf();
         let (rows, said_to, said, log) = held(log)?;
-        let mut book = Self { s, path, rows, log, said, said_to, keeps: true, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        let mut book = Self { s, path, rows, log, log_at, said, said_to, keeps: true, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
         book.fill()?;
         // A verdict is held against what main had when it was given, so main comes first.
         if book.missing == 0 {
@@ -340,23 +344,21 @@ impl<'a> Book<'a> {
         open
     }
 
-    /// The change that an open found row names, so that `fix CHANGE COMMIT WHY` can end it: a found read has left the
-    /// unread already, and [`Book::named`] cannot name it then.
+    /// The change that `fix CHANGE COMMIT WHY` ends: the open found row the name means, which has left the unread
+    /// already, else any change on main.
     pub fn found_named(&self, name: &str) -> Result<Change, Fault> {
-        let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
-        let mut fits: Vec<Change> = self.found().into_iter().filter(|(c, ..)| fits(&c.id) || c.commits.iter().any(fits)).map(|(c, ..)| c).collect();
+        let mut fits = meant(name, self.found().into_iter().map(|(c, ..)| c));
         match fits.len() {
             1 => Ok(fits.remove(0)),
-            0 => Err(Fault(format!("{name} names no unread change, and none whose cure is under way"))),
+            0 => self.named(name),
             n => Err(Fault(format!("{name} fits {n} changes whose cure is under way: {}. Next: name the one that is meant", fits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")))),
         }
     }
 
-    /// The one change on main whose id, or that of one of its commits, starts so: every landing of the project,
+    /// The one change on main that the name means: every landing of the project,
     /// read or not, drawn or not. found, clean and fix take any change on main; the sample decides only who is asked.
     pub fn named(&self, name: &str) -> Result<Change, Fault> {
-        let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
-        let mut found: Vec<Change> = self.count.unread.iter().filter(|c| fits(&c.id) || c.commits.iter().any(fits)).cloned().collect();
+        let mut found = meant(name, self.count.unread.iter().cloned());
         if found.is_empty() {
             let of_landing = |l: &crate::unread::Landing| Change {
                 id: l.id.clone(),
@@ -370,7 +372,13 @@ impl<'a> Book<'a> {
                 engine: false,
                 held: None,
             };
-            found = self.count.landings.iter().filter(|l| fits(&l.id) || l.commits.iter().any(fits)).map(of_landing).collect();
+            let by_id = |id: &str| meant(id, self.count.landings.iter().map(of_landing));
+            found = by_id(name);
+            if found.is_empty() {
+                if let Some(landed) = self.landed_as(name)? {
+                    found = by_id(landed.as_str());
+                }
+            }
         }
         match found.len() {
             1 => Ok(found.remove(0)),
@@ -379,15 +387,57 @@ impl<'a> Book<'a> {
         }
     }
 
+    /// The commit on main that the tip a lane was asked with landed as, by the landing log: a tip that only joins main holds
+    /// nothing to read, and one that was squashed is not on main.
+    fn landed_as(&self, name: &str) -> Result<Option<&Oid>, Fault> {
+        if !crate::desk::is_sha(name) {
+            return Ok(None);
+        }
+        let mut asked = HashMap::new();
+        let mut tips = BTreeSet::new();
+        let mut landed = None;
+        for e in &self.log {
+            match &e.event {
+                Event::Asked(c) if c.through.is_none() => drop(asked.insert(&c.id, &c.tip)),
+                Event::Landed(l) => {
+                    if let Some(tip) = asked.remove(&l.change).filter(|tip| tip.as_str().starts_with(name)) {
+                        tips.insert(tip.clone());
+                        landed = Some(&l.place.commit);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if tips.len() > 1 {
+            return Err(crate::desk::two_fit(name, &tips));
+        }
+        Ok(landed)
+    }
+
     /// What is said of a change that went out of main: no reading is owed of it any more, and by which commit it went.
     fn went_out(&self, name: &str) -> Option<String> {
         let full = self.commit(name).ok().filter(|_| name.len() >= 7)?;
         let after = self.git(&["rev-list", "--topo-order", "--reverse", "--ancestry-path", &format!("{}..{}", full.as_str(), self.s.main)], None).ok()?;
         let landings: Vec<_> = self.log.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).collect();
         let (at, landed) = std::iter::once(full.as_str()).chain(after.lines()).find_map(|c| landings.iter().enumerate().find(|(_, l)| l.place.commit.as_str() == c))?;
-        let out = landings[at..].iter().find(|l| landed.undoes.is_none() && l.undoes.as_ref() == Some(&landed.change))?;
+        let Some(out) = landings[at..].iter().find(|l| landed.undoes.is_none() && l.undoes.as_ref() == Some(&landed.change)) else {
+            return self.carried_by(name, full.as_str(), &landed.place);
+        };
         Some(format!("{name} is not on main: {} was taken out by {}, so no reading of it is owed. Once it lands again it is read as that landing. Next: fleet land where {name}",
             landed.change.0, &out.place.commit.as_str()[..12]))
+    }
+
+    /// A commit a landing brought in that is no change itself (a lane's merge of main): the changes that landing carried.
+    fn carried_by(&self, name: &str, full: &str, place: &crate::kinds::Place) -> Option<String> {
+        let range = format!("{}..{}", place.parent.as_str(), place.commit.as_str());
+        let brought = self.git(&["rev-list", &range], None).ok()?;
+        brought.lines().any(|c| c == full).then_some(())?;
+        let ids: BTreeSet<&str> = brought.lines().flat_map(|c| {
+            let unread = self.count.unread.iter().filter(move |u| u.id.as_str() == c || u.commits.iter().any(|o| o.as_str() == c)).map(|u| u.id.as_str());
+            unread.chain(self.count.landings.iter().filter(move |l| l.id.as_str() == c || l.commits.iter().any(|o| o.as_str() == c)).map(|l| l.id.as_str()))
+        }).collect();
+        (!ids.is_empty()).then(|| format!("{name} is no change by itself: the landing {} brought it in, and that carried {}. Next: name the one that is meant",
+            &place.commit.as_str()[..12], ids.into_iter().collect::<Vec<_>>().join(", ")))
     }
 
     /// The full id of a commit this clone has. A name it does not hold says WHICH of the two commits that is: `--quiet`
@@ -534,12 +584,30 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
+    /// What each reading said of what it opened, from the landing log: each `Read` past the last entry read (its number
+    /// kept as a mark in the one file of the marks) that holds its own `said`, and that last number.
+    fn reads_told(&self) -> (Vec<Row>, u64) {
+        let seen = self.said_to.iter().filter_map(|r| if let Row::ReadTo { file, byte } = r { (file == &self.log_at).then_some(*byte) } else { None }).max().unwrap_or(0);
+        let last = self.log.iter().map(|e| e.seq).max().unwrap_or(0);
+        let said = self.log.iter().filter(|e| e.seq > seen).filter_map(|e| match &e.event {
+            // As `heard` does: what the log compares is the first word of the name, not the name whole (unread.rs:421).
+            Event::Read { tip, by, said: Some(s), .. } => Some(Spoken { at_ms: e.at_ms, room: s.room.as_str().into(), by: by.split(' ').next().unwrap_or(by).into(), tips: vec![tip.to_string()], line: true, file: s.file }),
+            _ => None,
+        }).filter(|s| s.at_ms >= self.s.since_ms).map(Row::Said).collect();
+        (said, last)
+    }
+
     /// The verdicts that others wrote elsewhere: review rows, and chat rows that open with one.
     fn hear(&mut self) -> Result<(), Fault> {
         let (mut found, mut marks) = (Vec::new(), Vec::new());
         let (mut said, mut said_marks) = (Vec::new(), Vec::new());
         if let Some(file) = &self.s.reviews {
             marks.push(since(&self.rows, file, |line| found.extend(review(line)))?);
+        }
+        let (own, last) = self.reads_told();
+        said.extend(own);
+        if last > 0 {
+            said_marks.push(Some((self.log_at.clone(), last)));
         }
         if let Some(dir) = &self.s.chat {
             let day = |ms: u64| UtcTimestamp::from_unix_parts((ms / 1000) as i64, 0).map(|t| t.format_utc_date()).unwrap_or_default();
@@ -562,7 +630,7 @@ impl<'a> Book<'a> {
             self.said_to.extend(said_marks);
             self.rows.extend(said);
         }
-        let mut told: HashSet<(String, String, String)> = self.rows.iter().filter_map(|r| if let Row::Verdict(v) = r { Some((v.by.clone(), v.tip.clone(), v.word.clone())) } else { None }).collect();
+        let mut told: HashSet<(Text, String, String)> = self.rows.iter().filter_map(|r| if let Row::Verdict(v) = r { Some((v.by.clone(), v.tip.clone(), v.word.clone())) } else { None }).collect();
         found.retain(|v: &Verdict| v.at_ms >= self.s.since_ms && self.s.family(&v.by).is_some() && told.insert((v.by.clone(), v.tip.clone(), v.word.clone())));
         self.look(&mut found)?;
         let mut rows: Vec<Row> = found.into_iter().map(Row::Verdict).collect();
@@ -609,7 +677,7 @@ impl<'a> Book<'a> {
                 if came.get(id).is_some_and(|c| *c < before) || !done.insert(id) {
                     continue;
                 }
-                v.saw.push((Oid::try_from(id.to_owned()).map_err(Fault)?, *written, (*subject).to_owned()));
+                v.saw.push((Oid::try_from(id.to_owned()).map_err(Fault)?, *written, (*subject).into()));
                 open.extend(up);
             }
         }
@@ -661,7 +729,7 @@ fn commit(text: &str, came: &HashMap<&str, u64>, by: &HashMap<String, String>) -
     let files = files.lines().filter_map(|l| {
         let [more, less, path] = l.splitn(3, '\t').collect::<Vec<_>>()[..] else { return None };
         // A binary file has no lines; it counts as one.
-        Some((path.to_owned(), more.parse::<u64>().unwrap_or(1) + less.parse::<u64>().unwrap_or(0)))
+        Some((path.into(), more.parse::<u64>().unwrap_or(1) + less.parse::<u64>().unwrap_or(0)))
     });
     let reverts = body.split("This reverts commit ").nth(1).filter(|_| subject.starts_with("Revert")).and_then(|r| r.get(..40)).and_then(|r| oid(r).ok());
     let message = format!("{subject} {body}").to_lowercase();
@@ -670,8 +738,8 @@ fn commit(text: &str, came: &HashMap<&str, u64>, by: &HashMap<String, String>) -
         id: oid(id)?,
         parents: up.split_whitespace().map(oid).collect::<Result<_, _>>()?,
         came_ms: came.get(id).copied().ok_or_else(torn)?,
-        seat: Some(seat.rsplit(',').next().unwrap_or_default().trim()).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| squash::line(body).and_then(|(_, tip)| tip).and_then(|_| by.get(id).cloned())).unwrap_or_default(),
-        subject: subject.to_owned(),
+        seat: Some(seat.rsplit(',').next().unwrap_or_default().trim()).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| squash::line(body).and_then(|(_, tip)| tip).and_then(|_| by.get(id).cloned())).unwrap_or_default().into(),
+        subject: subject.into(),
         written: written.parse().map_err(|_| torn())?,
         files: files.collect(),
         reverts,
@@ -731,7 +799,7 @@ const DOOR: [&str; 5] = ["from another family. ", "by itself now. ", "nothing to
 
 /// One line of a day log, for Said. A message of many lines has its room on the first and itself whole, as JSON, on the
 /// last; `room` carries the one to the other.
-fn heard(line: &str, room: &mut String) -> Option<Said> {
+fn heard(line: &str, room: &mut String) -> Option<Spoken> {
     if let Some((at, rest)) = line.split_once(" [") {
         if ms(at).is_some() {
             *room = rest.split(']').next().unwrap_or_default().to_owned();
@@ -758,7 +826,7 @@ fn heard(line: &str, room: &mut String) -> Option<Said> {
         }
         (from, tips, true)
     };
-    Some(Said { at_ms: ms(word("ts")?)?, room: room.clone(), by: by.split(' ').next()?.to_owned(), tips, line: line_of.is_some(), file })
+    Some(Spoken { at_ms: ms(word("ts")?)?, room: room.as_str().into(), by: by.split(' ').next()?.into(), tips, line: line_of.is_some(), file })
 }
 
 #[cfg(test)]
@@ -775,10 +843,9 @@ mod tests {
         let by = HashMap::from([(id.clone(), "ann".to_owned())]);
         let seat = |record: &str| commit(&format!("{id}\x02\x021\x02\x02Count\x02Why.\n\nLand-Record: {record}\x03"), &came, &by).unwrap().seat;
         // A commit that takes a change out has no tip, and is nobody's to have written.
-        assert_eq!((seat(&format!("2 {id}")), seat("2")), ("ann".into(), String::new()));
+        assert_eq!((seat(&format!("2 {id}")), seat("2")), ("ann".into(), "".into()));
     }
 
-    // danger: false-green: a typed line is counted as a reading of the code, or a reading with its finding as typed
     #[test]
     fn a_read_line_is_bare_when_neither_it_nor_a_row_beside_it_names_a_file() {
         let row = |from: &str, at: &str, text: &str| {
@@ -809,6 +876,26 @@ mod tests {
         left.extend(heard(&row("other", "2026-01-02T10:00:00Z", &format!("{}: main.go:4 leaks", tip('f'))), &mut room).map(Row::Said));
         unread::drop_spent(&mut left);
         assert_eq!((unread::bare_reads(&left), left.len()), (bare, rows.len()), "{left:?}");
+        let log = std::env::temp_dir().join(format!("read-said-{}.jsonl", std::process::id()));
+        let rows_of = crate::log::Rows::open(&log).unwrap();
+        let said = |file: bool| Some(unread::Said { room: "shop".into(), file });
+        let oid = |c: char| crate::kinds::Oid::try_from(c.to_string().repeat(40)).unwrap();
+        rows_of.append_all(1_700_000_000_000, vec![
+            Event::Read { tip: oid('a'), by: "bare".into(), family: "g".into(), said: None , why: None},
+            Event::Read { tip: oid('b'), by: "path".into(), family: "g".into(), said: said(true) , why: None},
+            Event::Read { tip: oid('c'), by: "none".into(), family: "g".into(), said: said(false) , why: None},
+        ]).unwrap();
+        let entries: Vec<Entry> = std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let settings: Settings = serde_json::from_value(serde_json::json!({"repo": std::env::temp_dir(), "main": "main", "since_ms": 0, "first": [], "last": [], "families": [], "wide": 1, "hold_ms": 0, "due_ms": 0, "words": [], "at_once": 1, "fill_ms": 60000})).unwrap();
+        let book = Book { s: &settings, path: of(&log), rows: Vec::new(), log: entries, log_at: log.clone(), said: log.with_extension("said.jsonl"), said_to: vec![Row::ReadTo { file: log.clone(), byte: 1 }], keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        let (told, last) = book.reads_told();
+        assert_eq!(last, 3, "{told:?}");
+        let told = told.iter().filter_map(|r| if let Row::Said(s) = r { Some((s.by.as_str(), s.file, s.tips[0].clone(), s.clone())) } else { None }).collect::<Vec<_>>();
+        assert_eq!(told.iter().map(|(by, file, tip, _)| (*by, *file, tip.as_str())).collect::<Vec<_>>(), vec![("path", true, tip('b').as_str()), ("none", false, tip('c').as_str())], "{told:?}");
+        // Both arms of the bare answer, from the log alone: one that named a file is not bare, one that named none is.
+        let spoken: Vec<Row> = told.into_iter().map(|(_, _, _, s)| Row::Said(s)).collect();
+        assert_eq!(unread::bare_reads(&spoken), HashSet::from([("none", tip('c').as_str())]), "{spoken:?}");
+        let _ = std::fs::remove_dir_all(&log);
     }
 
     // danger: false-green: unread_book fails to decode catalog-indexed Landed/Listed or PassedBatch rows in a mixed long+short log
@@ -830,7 +917,7 @@ mod tests {
             let seed = [
                 Entry::new(1, 100, Event::Listed { place: at_head(1), reads: vec![(test_a.clone(), Some("d1".into())), (test_b.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
                 Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })),
-                Entry::new(3, 120, Event::Read { tip: make_oid(11), by: "bob".into(), family: "f".into() }),
+                Entry::new(3, 120, Event::Read { tip: make_oid(11), by: "bob".into(), family: "f".into() , said: None , why: None}),
             ];
             for e in &seed {
                 writeln!(f, "{}", serde_json::to_string(e).unwrap()).unwrap();
@@ -848,7 +935,7 @@ mod tests {
                     Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }),
                     Event::Answered(Proof { check: Check::Test(test_a.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 , tests_ms: 0 }),
                     Event::Answered(Proof { check: Check::Test(test_b.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 , tests_ms: 0 }),
-                    Event::Read { tip: make_oid(12), by: "dee".into(), family: "g".into() },
+                    Event::Read { tip: make_oid(12), by: "dee".into(), family: "g".into() , said: None , why: None},
                 ],
             )
             .unwrap();
@@ -887,7 +974,7 @@ mod tests {
                     parents: Vec::new(),
                     came_ms: 1_700_000_000_000 + i * 1000,
                     seat: "ann".into(),
-                    subject: format!("commit {i} {pad}"),
+                    subject: format!("commit {i} {pad}").into(),
                     written: 1_700_000_000 + i,
                     files: vec![("src/lib.rs".into(), 1)],
                     reverts: None,

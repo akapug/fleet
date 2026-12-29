@@ -32,7 +32,7 @@ func TestAReadOfAnUnknownProjectSaysSoAndNeverOnboards(t *testing.T) {
 	}
 	for rel, body := range map[string]string{
 		"bin/fabc-client":          "#!/bin/sh\necho \"client root=$FABD_CLIENT_ROOT project=$FABD_PROJECT $*\"\n",
-		"fleetd/defaults.json":     `{"keys": {"fabd_route.unknown_exit": {"type": "int", "default": 90, "min": 1, "max": 255}}}`,
+		"fleetd/defaults.json":     `{"keys": {}}`,
 		"fleetd/fab-defaults.json": string(catalog),
 	} {
 		path := filepath.Join(release, rel)

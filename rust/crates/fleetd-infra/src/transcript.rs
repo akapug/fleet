@@ -14,15 +14,19 @@
 use crate::filecache::FileStamp;
 use serde_json::Value;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek, SeekFrom};
+use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// `seats.transcript_tail_bytes`'s shipped default: how much of a transcript's end a reader that holds no settings reads.
+/// Default tail bytes a reader that holds no settings reads.
 pub const TAIL_BYTES: usize = 64 * 1024;
 const MODEL_MEMO_CAP: usize = 2048;
 /// Shared bounded cache for decoded tails of packed (`.jsonl.zst`) transcripts so every crate
@@ -35,7 +39,6 @@ const PACKED_TAIL_WINDOW_CAP: u64 = 4 << 20;
 /// first decode so a 256 KiB tail read followed by a 1 MiB observed-context read never decodes twice.
 const PACKED_LARGE_ZST_BYTES: u64 = 4 << 20;
 const PACKED_LARGE_MIN_STORE: u64 = 1 << 20;
-
 
 const MODEL_MEMO_PROBE_BYTES: usize = 64;
 
@@ -145,7 +148,9 @@ fn store_packed_tail(packed: &Path, mut entry: PackedTailEntry) {
 /// Shared bounded LRU incremental cache of plain transcripts' tail windows (`hooks.transcript_tail.windows`)
 /// shared across every crate (`fleetd-hooks`, `fleetd-tasks`, `fleetd-planner`, `fleetd-seats`, `fleetd-infra`),
 /// replacing the former duplicate `PLAIN_TAIL_CACHE` so transcript tails are never held twice.
-pub const DEFAULT_HOLD_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_HOLD_BYTES: usize = 32 * 1024 * 1024;
+/// The end of a prompt search's window that is held on: the widest window the Stop readers ask for (`state_claim`).
+const WARM_TAIL_BYTES: usize = 4 << 20;
 pub const MAX_HOLD_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_VERIFY_BYTES: usize = 4096;
 pub const MAX_TAIL_ENTRIES: usize = 256;
@@ -398,35 +403,12 @@ impl TailCache {
 static TAIL_CACHE: OnceLock<Mutex<TailCache>> = OnceLock::new();
 
 fn tail_cache() -> &'static Mutex<TailCache> {
-    TAIL_CACHE.get_or_init(Default::default)
-}
-
-/// Process-wide heap census reading for the unified plain transcript tail window cache.
-pub fn tail_cache_census(owner: &str, source_field: &str) -> crate::heap::Reading {
-    use crate::heap::Reading;
-    let reading = Reading::new(
-        owner,
-        source_field,
-        "punt.tail_hold_bytes LRU transcript tails (punt.tail_hold_idle_s / 10m idle TTL)",
-    )
-    .bound(MAX_TAIL_ENTRIES)
-    .bound_bytes(MAX_HOLD_BYTES as u64);
-    let Some(c) = TAIL_CACHE.get() else {
-        return reading.bound_bytes(DEFAULT_HOLD_BYTES as u64).entries(0).bytes(0);
-    };
-    reading.read_mut(c, |r, held| {
-        let idle = if held.last_idle_set { held.last_idle } else { Some(PLAIN_TAIL_IDLE) };
-        held.prune_idle(Instant::now(), idle, false);
-        let bound = if held.last_budget > 0 {
-            held.last_budget.min(MAX_HOLD_BYTES) as u64
-        } else {
-            DEFAULT_HOLD_BYTES as u64
-        };
-        let meta_overhead = held.entries.len() * 192;
-        r.bound(MAX_TAIL_ENTRIES)
-            .bound_bytes(bound)
-            .entries(held.entries.len())
-            .bytes(held.total_bytes.saturating_add(meta_overhead) as u64)
+    TAIL_CACHE.get_or_init(|| {
+        crate::heap::sweep_static(tail_cache, |held| {
+            let idle = if held.last_idle_set { held.last_idle } else { Some(PLAIN_TAIL_IDLE) };
+            held.prune_idle(Instant::now(), idle, false);
+        });
+        Mutex::default()
     })
 }
 
@@ -512,7 +494,8 @@ pub fn read_full_tail(
     })
 }
 
-/// Insert an already-read bounded tail window into the unified cache (e.g. from a prompt-index cold scan).
+/// Insert the last [`WARM_TAIL_BYTES`] of an already-read tail window into the unified cache (e.g. from a prompt-index
+/// cold scan).
 pub fn put_warm_tail(
     path: PathBuf,
     tail: &TailRead,
@@ -523,18 +506,20 @@ pub fn put_warm_tail(
     idle: Option<Duration>,
 ) {
     let now = Instant::now();
+    let cut = tail.bytes.len().saturating_sub(WARM_TAIL_BYTES);
+    let bytes = if cut == 0 { Arc::clone(&tail.bytes) } else { Arc::new(tail.bytes[cut..].to_vec()) };
     tail_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
         path,
         TailEntry {
             dev: tail.dev,
             ino: tail.ino,
             size: tail.size,
-            file_start: tail.file_start,
+            file_start: tail.file_start + cut as u64,
             mtime_ns,
             ctime_ns,
             settled_proof,
             last_access: now,
-            bytes: Arc::clone(&tail.bytes),
+            bytes,
         },
         hold_budget,
         idle,
@@ -551,21 +536,10 @@ pub fn read_tail_if_warm_with(
     verify_len: usize,
     idle: Option<Duration>,
 ) -> Option<TailRead> {
-    if budget == 0 || limit == 0 {
+    if limit == 0 {
         return None;
     }
-    let want_len = usize::try_from(limit).ok()?;
-    let covers = TAIL_CACHE.get().is_some_and(|c| {
-        c.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(path)
-            .is_some_and(|(_, e)| e.file_start == 0 || e.bytes.len() >= want_len)
-    });
-    if !covers {
-        return None;
-    }
-    read_tail_with(path, limit, budget, verify_len, idle).ok()
+    read_warm(path, Some(limit), budget, verify_len, idle)
 }
 
 /// Return whatever warm suffix `path` already holds in the unified tail cache without a cold read.
@@ -575,20 +549,38 @@ pub fn read_warm_suffix_with(
     verify_len: usize,
     idle: Option<Duration>,
 ) -> Option<TailRead> {
-    if budget == 0 {
+    read_warm(path, None, budget, verify_len, idle)
+}
+
+enum TailSource {
+    Warm(TailEntry),
+    ReadThrough { record_idle: bool },
+}
+
+fn read_warm(
+    path: &Path,
+    limit: Option<u64>,
+    budget: usize,
+    verify_len: usize,
+    idle: Option<Duration>,
+) -> Option<TailRead> {
+    if budget == 0 || is_packed(path) {
         return None;
     }
-    let held_len = TAIL_CACHE.get().and_then(|c| {
-        c.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(path)
-            .map(|(_, e)| e.bytes.len() as u64)
-    })?;
-    if held_len == 0 {
-        return None;
-    }
-    read_tail_with(path, held_len, budget, verify_len, idle).ok()
+    // Don't promote a non-covering entry. A touch can itself expire, trim or evict it, so
+    // require coverage on the returned snapshot too. Never hold the lock across file I/O.
+    let covers = |entry: &TailEntry| {
+        !entry.bytes.is_empty() && (entry.file_start == 0 || limit.is_none_or(|n| n <= entry.bytes.len() as u64))
+    };
+    let entry = {
+        let mut cache = TAIL_CACHE.get()?.lock().unwrap_or_else(|e| e.into_inner());
+        if !covers(&cache.entries.get(path)?.1) {
+            return None;
+        }
+        cache.touch_and_clone(path, budget, idle, true, Instant::now()).filter(covers)?
+    };
+    let limit = limit.unwrap_or(entry.bytes.len() as u64);
+    read_tail_inner(path, limit, budget, verify_len, idle, TailSource::Warm(entry)).ok()
 }
 
 /// Read the last `limit` bytes of `path` using the unified bounded incremental tail cache.
@@ -599,7 +591,7 @@ pub fn read_tail_with(
     verify_len: usize,
     idle: Option<Duration>,
 ) -> std::io::Result<TailRead> {
-    read_tail_inner(path, limit, hold_budget, verify_len, idle, true)
+    read_tail_inner(path, limit, hold_budget, verify_len, idle, TailSource::ReadThrough { record_idle: true })
 }
 
 fn read_tail_inner(
@@ -608,7 +600,7 @@ fn read_tail_inner(
     hold_budget: usize,
     verify_len: usize,
     idle: Option<Duration>,
-    record_idle: bool,
+    source: TailSource,
 ) -> std::io::Result<TailRead> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -619,6 +611,12 @@ fn read_tail_inner(
     }
     let stamp = FileStamp::from_meta(&meta);
     let (dev, ino, size) = (stamp.dev, stamp.ino, stamp.len);
+    // Only read_warm requests this mode. A stale snapshot is a cache miss (None), including
+    // truncation to zero, which would otherwise succeed in the empty-window fast path.
+    let warm_only = matches!(source, TailSource::Warm(_));
+    if warm_only && size == 0 {
+        return Err(ErrorKind::NotFound.into());
+    }
     let make_read = |bytes: Arc<Vec<u8>>, slice_start: usize, file_start: u64| TailRead {
         bytes,
         slice_start,
@@ -654,6 +652,14 @@ fn read_tail_inner(
     }
 
     let now = Instant::now();
+    let (cached, record_idle) = match source {
+        TailSource::Warm(entry) => (Some(entry), true),
+        TailSource::ReadThrough { record_idle } => {
+            let entry = tail_cache().lock().unwrap_or_else(|e| e.into_inner())
+                .touch_and_clone(path, hold_budget, idle, record_idle, now);
+            (entry, record_idle)
+        }
+    };
     let store_entry = |bytes: &Arc<Vec<u8>>, file_start: u64, settled_proof: bool, allow: bool| {
         let mut guard = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
         if allow && bytes.capacity() <= max_tail_entry(hold_budget) {
@@ -672,11 +678,6 @@ fn read_tail_inner(
         guard.remove(path);
         guard.evict_to(hold_budget);
     };
-
-    let cached = tail_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .touch_and_clone(path, hold_budget, idle, record_idle, now);
 
     if let Some(entry) = cached {
         if entry.dev == dev && entry.ino == ino {
@@ -846,6 +847,9 @@ fn read_tail_inner(
         }
     }
 
+    if warm_only {
+        return Err(ErrorKind::NotFound.into());
+    }
     let got = read_full_tail(&mut fh, dev, ino, size, stamp, limit)?;
     store_entry(&got.bytes, got.file_start, settled, got.bytes.len() == want_len);
     Ok(got)
@@ -867,7 +871,7 @@ pub fn tail_window(path: &Path, max: u64) -> std::io::Result<Option<(Vec<u8>, Fi
         .get()
         .and_then(|c| c.lock().ok().and_then(|g| g.last_idle_set.then_some(g.last_idle)))
         .unwrap_or(Some(PLAIN_TAIL_IDLE));
-    let got = read_tail_inner(&plain, max, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, idle, false)?;
+    let got = read_tail_inner(&plain, max, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, idle, TailSource::ReadThrough { record_idle: false })?;
     Ok(Some((got.as_slice().to_vec(), got.stamp)))
 }
 
@@ -922,21 +926,173 @@ pub fn in_folder(folder: &Path, session: &str) -> Option<(PathBuf, std::fs::Meta
     })
 }
 
+/// One project folder: its stamp when it was listed (none while it may still change under that stamp, so it is listed
+/// again) and the sessions its files name (none when it does not list: then it is asked itself).
+struct ProjectFolder {
+    stamp: Option<FileStamp>,
+    sessions: Option<HashSet<String>>,
+}
+
+type Projects = BTreeMap<OsString, Arc<ProjectFolder>>;
+
+/// The `projects` trees looked in, by real path: the homes of many seats are links to one tree. A refresh costs one stat
+/// a folder and lists again only the folders whose stamp moved.
+static PROJECTS: Mutex<BTreeMap<PathBuf, Arc<Projects>>> = Mutex::new(BTreeMap::new());
+/// Trees kept; past it all are dropped and read again.
+const PROJECTS_MAX: usize = 64;
+/// A pass that holds [`list_once`] for longer looks again: a session begun meanwhile is found.
+const LISTED_FOR: Duration = Duration::from_secs(1);
+
+/// What a [`list_once`] guard's thread has read since the guard began.
+#[derive(Default)]
+struct Look {
+    /// Each home's `projects` path to its real one.
+    real: HashMap<PathBuf, PathBuf>,
+    /// Each real tree and when it was refreshed.
+    trees: HashMap<PathBuf, (Instant, Arc<Projects>)>,
+    /// Each sub-agent folder's files.
+    agents: HashMap<PathBuf, (Instant, Rc<Vec<AgentFile>>)>,
+}
+
+thread_local! {
+    static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+}
+
+/// Ends the look [`list_once`] began; one taken inside another ends nothing.
+pub struct ListOnce {
+    inner: bool,
+    /// The look is its thread's own.
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for ListOnce {
+    fn drop(&mut self) {
+        if !self.inner {
+            LOOK.set(None);
+        }
+    }
+}
+
+/// Until the guard drops, this thread refreshes each tree of project folders once ([`newest_transcript`]) and lists
+/// each sub-agent folder once ([`agent_files`]). For a pass that asks for every seat: asked one by one, each of a
+/// pass's 66 questions cost two stats in each of 958 folders.
+pub fn list_once() -> ListOnce {
+    let inner = LOOK.with_borrow_mut(|look| {
+        let inner = look.is_some();
+        look.get_or_insert_default();
+        inner
+    });
+    ListOnce { inner, _thread: PhantomData }
+}
+
+fn sessions_in(folder: &Path) -> Option<HashSet<String>> {
+    let mut held = HashSet::new();
+    for entry in std::fs::read_dir(folder).ok()? {
+        held.extend(entry.ok()?.file_name().to_str().and_then(stem).map(str::to_owned));
+    }
+    Some(held)
+}
+
+/// The tree at `real` as it stands now. No lock is held while the folders are read.
+fn refreshed(real: &Path) -> Option<Arc<Projects>> {
+    let kept = || PROJECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(entries) = std::fs::read_dir(real) else {
+        kept().remove(real);
+        return None;
+    };
+    let before = kept().get(real).cloned().unwrap_or_default();
+    let mut tree = Projects::new();
+    for entry in entries.flatten() {
+        let (name, path) = (entry.file_name(), entry.path());
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let Some(meta) = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_dir) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
+        let folder = before.get(&name).filter(|folder| folder.stamp == Some(stamp)).cloned();
+        let folder = folder.unwrap_or_else(|| Arc::new(ProjectFolder { stamp: stamp.settled().then_some(stamp), sessions: sessions_in(&path) }));
+        tree.insert(name, folder);
+    }
+    let (tree, mut kept) = (Arc::new(tree), kept());
+    if kept.len() >= PROJECTS_MAX && !kept.contains_key(real) {
+        kept.clear();
+    }
+    kept.insert(real.to_path_buf(), tree.clone());
+    Some(tree)
+}
+
+/// The folders under `projects` that hold a file of `session`'s name, by the caller's own path to them.
+fn folders_of(projects: &Path, session: &str) -> Option<Vec<PathBuf>> {
+    let real = LOOK.with_borrow(|look| look.as_ref()?.real.get(projects).cloned());
+    let real = real.or_else(|| std::fs::canonicalize(projects).ok())?;
+    let looked = LOOK.with_borrow(|look| look.as_ref()?.trees.get(&real).filter(|(at, _)| at.elapsed() < LISTED_FOR).map(|(_, tree)| tree.clone()));
+    let tree = looked.or_else(|| refreshed(&real))?;
+    LOOK.with_borrow_mut(|look| {
+        if let Some(look) = look {
+            look.trees.entry(real.clone()).and_modify(|held| if !Arc::ptr_eq(&held.1, &tree) { *held = (Instant::now(), tree.clone()) }).or_insert_with(|| (Instant::now(), tree.clone()));
+            look.real.entry(projects.to_path_buf()).or_insert(real);
+        }
+    });
+    let named = tree.iter().filter(|(_, folder)| folder.sessions.as_ref().is_none_or(|held| held.contains(session)));
+    Some(named.map(|(name, _)| projects.join(name)).collect())
+}
+
 /// `transcripts.newest_transcript(home, session)`: the newest regular file `<home>/projects/*/<session>.jsonl`, or its
 /// packed twin ([`in_folder`]), by mtime; dot-folders and non-files (a link included) never count.
 pub fn newest_transcript(home: &str, session: &str) -> Option<PathBuf> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(Path::new(home).join("projects")).ok()?.flatten() {
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let Some((candidate, st)) = in_folder(&entry.path(), session) else { continue };
+    for folder in folders_of(&Path::new(home).join("projects"), session)? {
+        let Some((candidate, st)) = in_folder(&folder, session) else { continue };
         let mtime = st.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         if newest.as_ref().is_none_or(|(best, _)| mtime > *best) {
             newest = Some((mtime, candidate));
         }
     }
     newest.map(|(_, path)| path)
+}
+
+/// One sub-agent's transcript: `agent-<id>.jsonl`, or its packed twin where no plain file is.
+#[derive(Clone, Debug)]
+pub struct AgentFile {
+    pub id: String,
+    pub path: PathBuf,
+    /// The entry's own, never a link's target.
+    pub meta: std::fs::Metadata,
+}
+
+/// The sub-agent transcripts in `folder`, by id. A file gone since it was listed is left out; `TimedOut` past `deadline`.
+pub fn agent_files(folder: &Path, deadline: Option<Instant>) -> std::io::Result<Rc<Vec<AgentFile>>> {
+    let held = LOOK.with_borrow(|look| look.as_ref()?.agents.get(folder).filter(|(at, _)| at.elapsed() < LISTED_FOR).map(|(_, files)| files.clone()));
+    if let Some(files) = held {
+        return Ok(files);
+    }
+    let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_prefix("agent-").and_then(stem) else { continue };
+        if !name.ends_with(".zst") || !by_id.contains_key(id) {
+            by_id.insert(id.to_owned(), entry.path());
+        }
+    }
+    let mut files = Vec::with_capacity(by_id.len());
+    for (id, path) in by_id {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => files.push(AgentFile { id, path, meta }),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+    let files = Rc::new(files);
+    LOOK.with_borrow_mut(|look| {
+        if let Some(look) = look {
+            look.agents.insert(folder.to_path_buf(), (Instant::now(), files.clone()));
+        }
+    });
+    Ok(files)
 }
 
 /// The Antigravity (`agy`) transcript for `session` under `home`:
@@ -1877,6 +2033,27 @@ mod tests {
         assert_eq!(std::fs::read(&plain).unwrap(), whole);
         assert_eq!((restore(root, "s-1").unwrap(), newest_transcript(root, "s-1")), (None, Some(plain.clone())), "a plain file is never written over");
         assert_eq!(restore(root, "s-2").unwrap(), None);
+        // One listing for a whole look finds what the folder-by-folder search finds, and ends with its guard.
+        std::fs::create_dir_all(home.join("projects/-later")).unwrap();
+        {
+            let _listed = list_once();
+            drop(list_once());
+            assert_eq!([newest_transcript(root, "s-1"), newest_transcript(root, "s-2")], [Some(plain.clone()), None]);
+        }
+        let later = home.join("projects/-later/s-2.jsonl");
+        std::fs::write(&later, session).unwrap();
+        assert_eq!(newest_transcript(root, "s-2"), Some(later.clone()));
+        // A home whose `projects` is a link to that tree answers by its own path, and a newer copy in another folder wins.
+        let linked = home.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(home.join("projects"), linked.join("projects")).unwrap();
+        assert_eq!(newest_transcript(linked.to_str().unwrap(), "s-2"), Some(linked.join("projects/-later/s-2.jsonl")));
+        let newer = folder.join("s-2.jsonl");
+        std::fs::write(&newer, "{}\n").unwrap();
+        File::options().write(true).open(&newer).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(newest_transcript(root, "s-2"), Some(newer.clone()));
+        std::fs::remove_file(&newer).unwrap();
+        assert_eq!(newest_transcript(root, "s-2"), Some(later));
 
         std::fs::write(&packed, [session, session].concat()).unwrap();
         std::fs::remove_file(&plain).unwrap();

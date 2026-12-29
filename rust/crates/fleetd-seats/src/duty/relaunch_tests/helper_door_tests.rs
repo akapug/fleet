@@ -74,6 +74,37 @@ fn time_is_up(env: &Env) {
 
 fn typed(env: &Env) -> bool { env.events().iter().any(|e| e == "send \"/exit\" enter=true") }
 
+// danger: lost-data: a timed-out second typer reads or changes the first typer's unfinished line.
+#[test]
+fn pane_turn_timeout_holds_a_line_without_reading_the_box() {
+    let env = Env::claude("turn-timeout-line", &quiet_session());
+    let handle = "turn-timeout-line";
+    let _owner = crate::host::pane_turn(handle);
+    let result = crate::host::Gated::new(&env.host, None, 0.0).with_harness(Some("claude-native"))
+        .type_into("me", handle, "second line", &mut |_| {});
+    assert!(matches!(result, crate::host::Typed::Held { .. }), "{result:?}");
+    assert_eq!(env.host.seen.lock().unwrap().draft_calls, 0);
+    assert!(!env.events().iter().any(|e| e.starts_with("send ")));
+}
+
+// danger: refusal: a relaunch that outwaits a wake must remain owed, not be dropped or typed into that wake.
+#[test]
+fn pane_turn_timeout_queues_the_press_and_the_next_look_types_once() {
+    let env = Env::claude("turn-timeout-press", &quiet_session());
+    fs::create_dir_all(helpers(&env)).unwrap();
+    let handle = "turn-timeout-press";
+    env.host.seen.lock().unwrap().pane = Some(Pane { handle: handle.into(), alive: true, leader: Some(i64::from(LEADER)), ..Pane::default() });
+    env.census.lock().unwrap().rows[0].pane = Some(handle.into());
+    let owner = crate::host::pane_turn(handle);
+    let (rc, text) = env.relaunch(&["--force"]);
+    assert!(rc == 0 && env.queued() && !typed(&env), "{text} {:?}", env.events());
+    assert_eq!(env.host.seen.lock().unwrap().draft_calls, 0);
+    assert_eq!(queue_doc(&env)[crate::relaunchqueue::TURN_END], true);
+    drop(owner);
+    let said = env.tick();
+    assert_eq!(env.events().iter().filter(|e| *e == "send \"/exit\" enter=true").count(), 1, "{said:?} {:?}", env.events());
+}
+
 // danger: lost-data: a helper started after /exit is cut with the old process.
 #[test]
 fn a_quiet_seat_admits_no_helpers_once_exit_was_typed() {
@@ -707,9 +738,12 @@ fn a_cut_helper_is_told_the_fab_jobs_of_its_lane() {
 // danger: stuck: a second exit lands in the first one's dialog, or in the box of the session that comes after it
 #[test]
 fn a_restart_asked_again_joins_the_exit_already_typed() {
-    let env = lead("door-again", 0.0, 0.0);
+    let env = lead("door-again", 900.0, 120.0);
     assert_eq!(env.relaunch(&[]).0, 0);
-    env.tick();
+    for _ in 0..2 {
+        time_is_up(&env);
+        env.tick();
+    }
     let exits = |env: &Env| env.events().iter().filter(|e| e.contains("/exit")).count();
     assert_eq!(exits(&env), 1, "{:?}", env.events());
     env.screen(EXIT_DIALOG);
@@ -870,13 +904,10 @@ fn a_crash_leaves_the_list_and_the_next_start_carries_it() {
 #[test]
 fn a_helper_that_never_came_back_is_counted_lost_by_name() {
     let env = lead("door-lost", 900.0, 120.0);
-    let path = env.root.join("_global/settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings["seats.restart_helpers_back_s"] = json!(0);
-    fs::write(&path, settings.to_string()).unwrap();
     env.exit();
     let (rc, text) = env.relaunch(&[]);
     assert_eq!(rc, 0, "{text}");
+    time_is_up(&env);
     let said = env.tick();
     assert!(said.iter().any(|s| s.contains("lost 3: ") && s.contains(&format!("cure the parser ({EDITS})"))), "{said:?}");
 }
@@ -1089,11 +1120,6 @@ fn a_fleet_drain_leaves_the_list_the_next_start_carries() {
 fn a_fleet_drain_answers_the_exit_dialog_within_its_bound_with_helpers_listed() {
     let env = lead("door-drain-dialog", 900.0, 120.0);
     env.transcript(&quiet_session());
-    let path = env.root.join("_global/settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings["fleet_drain.exit_wait_s"] = json!(0.3);
-    settings["fleet_drain.poll_s"] = json!(0.1);
-    fs::write(&path, settings.to_string()).unwrap();
     let (dir, census) = (helpers(&env), Arc::clone(&env.census));
     {
         let mut seen = env.host.seen.lock().unwrap();
@@ -1217,7 +1243,6 @@ fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
         let mut env = lead(tag, wait_s, cut_s);
         let path = env.root.join("_global/settings.json");
         let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        settings["seats.node_drain_poll_s"] = json!(0.05);
         settings["seats.relaunch_drain_s"] = json!(0.5);
         fs::write(&path, settings.to_string()).unwrap();
         closing(&mut env);
@@ -1276,14 +1301,32 @@ fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
         assert!(line.contains("Finished by themselves before it") && line.contains(id) && !line.contains(&format!("\"to\":\"{id}\"")), "{id}: {line}");
     }
 
+    let expire_door = |seats_dir: &std::path::Path| {
+        let path = seats_dir.join("me.helpers.json");
+        let Ok(bytes) = fs::read(&path) else { return };
+        let Ok(mut doc) = serde_json::from_slice::<Value>(&bytes) else { return };
+        if doc.get("until").and_then(Value::as_f64).is_some_and(|u| u > now() - 0.5) {
+            doc["until"] = json!(now() - 1.0);
+            let tmp = path.with_extension("tmp");
+            let _ = fs::write(&tmp, doc.to_string()).and_then(|()| fs::rename(&tmp, &path));
+        }
+    };
+
     // 3. Helpers outliving wait_s + cut_s are told to commit in Phase::Cut, then cut (cut_due) and named on restart.
-    let env = node("door-node-wait-cut", 0.1, 0.2);
+    let env = node("door-node-wait-cut", 900.0, 120.0);
     let quiet = std::time::SystemTime::now() - Duration::from_secs(600);
     for entry in fs::read_dir(helpers(&env)).unwrap() {
         fs::File::options().write(true).open(entry.unwrap().path()).unwrap().set_modified(quiet).unwrap();
     }
-    let (done, saw, bg) = watch(env.root.join("_global/fleetd-front/seats"), Box::new(|seats_dir| {
-        crate::helperdoor::tell(seats_dir, "me", EDITS, now()).as_deref().is_some_and(|n| n.contains("Commit"))
+    let (done, saw, bg) = watch(env.root.join("_global/fleetd-front/seats"), Box::new(move |seats_dir| {
+        let Some(d) = crate::helperdoor::read(seats_dir, "me") else { return false; };
+        if d.phase == crate::helperdoor::Phase::Cut {
+            let told = crate::helperdoor::tell(seats_dir, "me", EDITS, now()).as_deref().is_some_and(|n| n.contains("Commit"));
+            expire_door(seats_dir);
+            return told;
+        }
+        expire_door(seats_dir);
+        false
     }));
     let dir = helpers(&env);
     env.host.seen.lock().unwrap().at_end = Some(Box::new(move || finishes(&dir)));
@@ -1295,9 +1338,16 @@ fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
     names_each(&env);
 
     // 4. Unreadable helper count past the door's bound still refuses and leaves no door open.
-    let env = node("door-node-wait-unread", 0.05, 0.0);
+    let env = node("door-node-wait-unread", 900.0, 120.0);
     torn(&env, EDITS);
+    let (done, _, bg) = watch(env.root.join("_global/fleetd-front/seats"), Box::new(move |seats_dir| {
+        expire_door(seats_dir);
+        false
+    }));
     let (rc, text) = wire(&env, "lead", &[]);
+    done.store(true, Ordering::Relaxed);
+    let _ = fs::write(env.root.join("_global/fleetd-front/seats/.wake"), b"");
+    let _ = bg.join();
     assert!(rc == 1 && text.contains(EDITS) && text.contains("did not read") && env.old_alive() && !door_open(&env, "me"), "{text} {:?}", env.events());
 
     // 5. Owner, --force, and WALL_SWITCH skip the 900s helper wait and proceed at once.
@@ -1737,7 +1787,9 @@ fn opener_as(env: &mut Env, asked_by: &str, words: &[&str]) {
     let caller = json!({"name": asked_by, "capabilities": ["seats.manage"]});
     let (rc, text) = env.words_as(&caller, words, None, Duration::from_secs(60));
     assert_eq!(rc, 0, "the start that proves its opener: {text}");
-    assert_eq!(seat_record(env, "me").get(crate::record::OPENED_BY), Some(&json!(asked_by)), "the record names the opener its start proved: {}", seat_record(env, "me"));
+    if asked_by != "me" {
+        assert_eq!(seat_record(env, "me").get(crate::record::OPENED_BY), Some(&json!(asked_by)), "the record names the opener its start proved: {}", seat_record(env, "me"));
+    }
 }
 
 /// The seat's process goes and the census knows nothing of it: the boot pass's own case, a power outage bringing the
@@ -1784,16 +1836,25 @@ fn a_stop_with_helpers_owed_its_opener_one_row_once() {
     assert!(to == "clover" && body.contains("me") && body.contains("Wake it: `fleet seat relaunch me`")
         && [DONE, EDITS, WAITS].iter().all(|id| body.contains(id)) && key.starts_with("seat-stop-me-"), "{to}: {body} ({key})");
     assert!(rows.is_empty(), "the row went, so none is owed: {rows:?}");
-    // A seat that opened ITSELF is told nothing about itself: the row falls to the paging order's name, `tester`.
-    let mut self_opened = lead("cuts-self", 900.0, 120.0);
-    closing(&mut self_opened);
-    opener_as(&mut self_opened, "me", &["seat", "relaunch", "me", "--no-drain", "--force"]);
-    let sent = tell(&mut self_opened, false);
-    let (rc, text) = self_opened.words(&["seat", "stop", "me", "--force"]);
-    assert!(rc == 0, "{text:?}");
-    let sent = asked(&sent);
-    assert_eq!(sent.len(), 1, "one row for a seat that opened itself: {sent:?}");
-    assert_eq!(sent[0].0, "tester", "the paging order answers for a seat that opened itself: {sent:?}");
+    // A seat's restart of ITSELF keeps the opener it has; an opener whose record is gone is passed over, and the paging
+    // order's name, `tester`, answers.
+    for (opener, record, want) in [("clover", true, "clover"), ("gone", false, "tester")] {
+        let mut again = lead("cuts-self", 900.0, 120.0);
+        closing(&mut again);
+        let path = owed_dir(&again).join("me.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc[crate::record::OPENED_BY] = json!(opener);
+        fs::write(&path, doc.to_string()).unwrap();
+        if record { fs::write(owed_dir(&again).join(format!("{opener}.json")), json!({"seat": opener, "harness": "claude"}).to_string()).unwrap(); }
+        opener_as(&mut again, "me", &["seat", "relaunch", "me", "--no-drain", "--force"]);
+        assert_eq!(seat_record(&again, "me").get(crate::record::OPENED_BY), Some(&json!(opener)), "a restart of itself keeps the opener");
+        let sent = tell(&mut again, false);
+        let (rc, text) = again.words(&["seat", "stop", "me", "--force"]);
+        assert!(rc == 0, "{text:?}");
+        let sent = asked(&sent);
+        assert_eq!(sent.len(), 1, "one row for {opener}: {sent:?}");
+        assert_eq!(sent[0].0, want, "who is told for {opener}: {sent:?}");
+    }
     // A BOOT RESUME of a STOPPED seat keeps the opener a hand proved. The boot pass runs as `seat-wake`, a name that is
     // spelled like a seat (valid_name passes it) and has no record of its own, so the lookup is what tells it apart and
     // the opener stands.

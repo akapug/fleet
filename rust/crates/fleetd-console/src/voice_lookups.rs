@@ -3,7 +3,8 @@
 //! Failed or empty look-ups return an explicit anti-hallucination ready sentence (Contract §0e #1).
 
 use crate::pages_people_trace::Seen;
-use crate::voice_stream::{LookCmd, LookKind};
+use crate::voice_call::now_epoch_ms;
+use crate::voice_stream::{compact_alnum, LookCmd, LookKind};
 use fleetd_chat::render::{truthy, Row};
 use fleetd_chat::rows::parse as parse_rows;
 use fleetd_chat::store::ChatStore;
@@ -22,6 +23,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 const LOOKUP_MAX_BYTES: usize = 6 * 1024;
 /// How much of a room's end a look-up reads: the busiest room is 35 MB, and there are hundreds.
 const ROOM_TAIL_BYTES: u64 = 256 * 1024;
+const ROOM_FIRST_BYTES: u64 = 32 * 1024;
 /// What a look-up with nothing to tell begins with. It is for the model and never spoken.
 pub(crate) const READY: &str = "Answer with this and nothing from memory: ";
 /// Bounded read cap for individual seat files.
@@ -367,24 +369,28 @@ pub(crate) fn told_plainly(results: &[LookResult]) -> String {
     said.join(" ")
 }
 
-/// The newest `keep` rows of a room, newest first, from its end alone.
+/// The newest `keep` rows of a room, newest first, from its end alone: more of it is read only where the first look holds
+/// fewer. Never held: a redaction rewrites a room, and a word taken out must be gone from the next look.
 pub(crate) fn recent_rows(store: &ChatStore, room: &str, keep: usize) -> Vec<Row> {
     use std::io::{Read, Seek, SeekFrom};
-    let read = || -> std::io::Result<Vec<u8>> {
+    let read = |tail: u64| -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = fleetd_infra::fs::open_no_follow(&store.room_path(room), std::fs::OpenOptions::new().read(true), true)?;
-        let from = file.metadata()?.len().saturating_sub(ROOM_TAIL_BYTES);
+        let from = file.metadata()?.len().saturating_sub(tail);
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
-        file.take(ROOM_TAIL_BYTES).read_to_end(&mut bytes)?;
+        file.take(tail).read_to_end(&mut bytes)?;
         if from > 0 {
             let whole = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |at| at + 1);
             bytes.drain(..whole);
         }
-        Ok(bytes)
+        Ok((bytes, from > 0))
     };
     // fail-open-allow: a room that does not read is not searched; the others are
-    let bytes = read().unwrap_or_default();
-    parse_rows(&bytes).refs().into_iter().rev().take(keep).cloned().collect()
+    let look = |tail: u64| read(tail).map_or((Vec::new(), false), |(bytes, cut)| (parse_rows(&bytes).refs().into_iter().rev().take(keep).cloned().collect(), cut));
+    match look(ROOM_FIRST_BYTES) {
+        (rows, true) if rows.len() < keep => look(ROOM_TAIL_BYTES).0,
+        (rows, _) => rows,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -424,8 +430,8 @@ pub(crate) fn means_what_waits(store: &ChatStore, lead_seat: &str, cmd: &LookCmd
 }
 
 /// Active spoken + raw project names for receiver matching (`classify_pass_policy`).
-pub(crate) fn active_project_receivers(store: &ChatStore, default_fleet_lead: &str) -> Vec<String> {
-    let projects = discover_projects(store, default_fleet_lead);
+pub(crate) fn active_project_receivers(store: &ChatStore, default_fleet_demojc: &str) -> Vec<String> {
+    let projects = discover_projects(store, default_fleet_demojc);
     let mut out = Vec::new();
     for p in projects.values().filter(|p| !p.retired && !p.name.starts_with('.')) {
         out.push(p.name.clone());
@@ -439,8 +445,8 @@ pub(crate) fn active_project_receivers(store: &ChatStore, default_fleet_lead: &s
 
 /// Sorted, deduplicated spoken names of active projects for the static `talk` prompt prefix
 /// (Fault A: keeps the model aware of active projects without exposing internal suffixes).
-pub(crate) fn active_project_spoken_names(store: &ChatStore, default_fleet_lead: &str) -> Vec<String> {
-    let projects = discover_projects(store, default_fleet_lead);
+pub(crate) fn active_project_spoken_names(store: &ChatStore, default_fleet_demojc: &str) -> Vec<String> {
+    let projects = discover_projects(store, default_fleet_demojc);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for p in projects.values().filter(|p| !p.retired && !p.name.starts_with('.')) {
@@ -455,15 +461,15 @@ pub(crate) fn active_project_spoken_names(store: &ChatStore, default_fleet_lead:
 
 /// Natural spoken label for a replying seat (Fault D: never speak raw seat IDs like
 /// `lead-seat-next` when the seat is a known project or fleet lead).
-pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_lead: &str, seat: &str) -> String {
+pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_demojc: &str, seat: &str) -> String {
     let seat_trim = seat.trim();
     if seat_trim.is_empty() {
         return "The lead".to_owned();
     }
-    if !default_fleet_lead.is_empty() && seat_trim.eq_ignore_ascii_case(default_fleet_lead) {
+    if !default_fleet_demojc.is_empty() && seat_trim.eq_ignore_ascii_case(default_fleet_demojc) {
         return "The fleet lead".to_owned();
     }
-    let projects = discover_projects(store, default_fleet_lead);
+    let projects = discover_projects(store, default_fleet_demojc);
     for info in projects.values().filter(|p| !p.retired) {
         if info.leads.iter().any(|l| l.eq_ignore_ascii_case(seat_trim)) {
             let proj = spoken_project_name(&info.name);
@@ -482,7 +488,7 @@ pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_lead: &str, sea
 
 /// The registered projects and their authored leads ([`crate::said::population`]); one retired or on the shelf is
 /// left out of what the voice names.
-pub(crate) fn discover_projects(store: &ChatStore, default_fleet_lead: &str) -> BTreeMap<String, ProjectInfo> {
+pub(crate) fn discover_projects(store: &ChatStore, default_fleet_demojc: &str) -> BTreeMap<String, ProjectInfo> {
     let mut projects: BTreeMap<String, ProjectInfo> = crate::said::population(store)
         .into_iter()
         .map(|p| {
@@ -492,12 +498,12 @@ pub(crate) fn discover_projects(store: &ChatStore, default_fleet_lead: &str) -> 
         .collect();
 
     // The configured fleet lead ensures `fleet` is known, and leads it where no authored team does.
-    if !default_fleet_lead.is_empty() {
+    if !default_fleet_demojc.is_empty() {
         let info = projects
             .entry("fleet".to_owned())
             .or_insert_with(|| ProjectInfo { name: "fleet".to_owned(), ..Default::default() });
         if info.leads.is_empty() {
-            info.leads.push(default_fleet_lead.to_owned());
+            info.leads.push(default_fleet_demojc.to_owned());
         }
     }
 
@@ -783,7 +789,7 @@ fn group_head(before: Option<bool>, ended: Option<bool>) -> &'static str {
 }
 
 /// A landing that changed only notes, by the paths on its record; where they are none or cut, by its subject.
-fn only_notes(paths: &[String], subject: &str) -> bool {
+fn only_notes(paths: &fleetd_land::kinds::Names, subject: &str) -> bool {
     if (1..8).contains(&paths.len()) {
         paths.iter().all(|p| p.ends_with(".md") || p.split('/').any(|d| matches!(d, "docs" | "journal" | "results")))
     } else {
@@ -792,9 +798,9 @@ fn only_notes(paths: &[String], subject: &str) -> bool {
 }
 
 /// Up to three of `lands` (newest first) as what they do: the title of the task a landing names (else what he asked for), else the subject of its commit.
-fn things_landed(store: &ChatStore, lookups: &VoiceLookups, projects: &BTreeMap<String, ProjectInfo>, logs: &[String], lands: &[(u64, &str, &fleetd_land::lands::Land)], newest: bool) -> Vec<Thing> {
+fn things_landed(store: &ChatStore, lookups: &VoiceLookups, projects: &BTreeMap<String, ProjectInfo>, logs: &[String], lands: &[(u64, &str, &std::sync::Arc<fleetd_land::lands::Land>)], newest: bool) -> Vec<Thing> {
     let lands: Vec<_> = lands.iter().filter(|(.., l)| l.out.is_none()).take(WEIGHED).collect();
-    let asked: Vec<_> = lands.iter().map(|(_, project, l)| (*project, *l)).collect();
+    let asked: Vec<_> = lands.iter().map(|(_, project, l)| (*project, &***l)).collect();
     let subjects = crate::veto::first_lines(store.fleet_global(), &asked);
     let lands: Vec<_> = lands.into_iter().map(|(at, project, l)| {
         let subject = subjects.get(crate::veto::tip_of(l)).map_or("", String::as_str);
@@ -1044,11 +1050,13 @@ fn look_tasks(store: &ChatStore, lookups: &VoiceLookups, raw_words: &str, time: 
     let words = |text: &str| -> Vec<String> {
         text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 2).map(|w| w.to_ascii_lowercase().trim_end_matches('s').to_owned()).collect()
     };
-    let tokens = words(&raw_words
-        .split_whitespace()
-        .filter(|t| !is_stopword(&t.to_ascii_lowercase()) && !["a", "an", "in", "is", "of", "on", "to", "task", "tasks"].contains(&t.to_ascii_lowercase().as_str()))
-        .collect::<Vec<_>>()
-        .join(" "));
+    let tokens: Vec<String> = raw_words
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !is_stopword(t) && !["a", "an", "in", "is", "of", "on", "to", "task", "tasks"].contains(&t.as_str()))
+        .map(|t| t.trim_end_matches('s').to_owned())
+        .collect();
 
     // How well it fits, its line, its title.
     let mut matches: Vec<(usize, String, String)> = Vec::new();
@@ -1197,12 +1205,12 @@ fn is_project_name(projects: &BTreeMap<String, ProjectInfo>, raw: &str) -> bool 
 fn look_lead(
     store: &ChatStore,
     lookups: &VoiceLookups,
-    default_fleet_lead: &str,
+    default_fleet_demojc: &str,
     raw_project: &str,
     time: &AskedTime,
 ) -> (bool, String, String) {
     // First hold the spoken name against active agents' own names, only then against projects.
-    let projects = discover_projects(store, default_fleet_lead);
+    let projects = discover_projects(store, default_fleet_demojc);
     if let Some(agent_seat) = match_active_agent_name(store, raw_project, None).filter(|_| !is_project_name(&projects, raw_project)) {
         let mut lines = Vec::new();
         if let Some(statuses_fn) = &lookups.statuses {
@@ -1693,13 +1701,6 @@ fn strip_project_qualifiers(raw: &str) -> String {
     s.to_owned()
 }
 
-fn compact_alnum(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn project_distinguishing_words(name: &str) -> Vec<String> {
     const GENERIC: &[&str] = &[
         "platform", "inc", "repo", "app", "dev", "service", "services", "core", "cli", "web",
@@ -1728,6 +1729,19 @@ fn project_match_keys(name: &str) -> Vec<String> {
         }
     }
     keys
+}
+
+/// For each of `names`, whether `text` names it; a word two of them share names neither.
+pub(crate) fn named_in_text(names: &[&str], text: &str) -> Vec<bool> {
+    let norm = crate::voice_call::normalize_sentence(text);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    // A name of several words is one key: "local ai" is `localai`.
+    let said: std::collections::HashSet<String> = (1..=3).flat_map(|n| words.windows(n).map(|run| run.concat())).collect();
+    let keys: Vec<Vec<String>> = names.iter().map(|name| project_match_keys(name)).collect();
+    let own = |i: usize, key: &String| {
+        *key == compact_alnum(&spoken_project_name(names[i])) || *key == compact_alnum(names[i]) || keys.iter().filter(|k| k.contains(key)).count() == 1
+    };
+    (0..names.len()).map(|i| keys[i].iter().any(|key| said.contains(key) && own(i, key))).collect()
 }
 
 fn join_or_spoken(names: &[String]) -> String {
@@ -1824,17 +1838,8 @@ fn clip_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes.saturating_sub(3));
     format!("{}...", &s[..end])
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn now_epoch_s() -> f64 {
@@ -2124,6 +2129,8 @@ mod tests {
         assert!(ok1 && text1.contains("task/101") && text1.contains("lander"), "{text1}");
         let (ok2, text2, _) = look_tasks(&store, &lookups, "project-a-platform", &AskedTime::of(&store, ""));
         assert!(ok2 && text2.contains("pa/42") && text2.contains("invite mail"), "{text2}");
+        let (ok_open, text_open, _) = look_tasks(&store, &lookups, "what tasks are open?", &AskedTime::of(&store, ""));
+        assert!(ok_open && text_open.contains("task/101") && text_open.contains("pa/42"), "trailing punctuation must not leak a stopword as a required token: {text_open}");
 
         let failing = VoiceLookups {
             tasks: Some(Arc::new(|| Err("task store unavailable".into()))),

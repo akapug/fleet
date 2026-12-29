@@ -677,7 +677,11 @@ mod tests {
 
     #[test]
     fn an_unsafe_root_is_refused_before_any_engine_call() {
-        let err = match open(Path::new("relative/root"), super::super::driver::Unlinked, &Limits::default()) {
+        let err = match open(
+            Path::new("relative/root"),
+            super::super::sqlite::Sqlite::new(Limits::default()),
+            &Limits::default(),
+        ) {
             Ok(_) => panic!("a relative root must be refused"),
             Err(err) => err,
         };
@@ -890,7 +894,7 @@ mod tests {
                 panic!("FLEETD_TEST_REQUIRE_REAL_DISK set, but no writable non-tmpfs directory was found");
             }
             // skip-vacuity-allow: tmpfs-only sandboxes have no block device for POSIX_FADV_DONTNEED; real-disk runs enforce via FLEETD_TEST_REQUIRE_REAL_DISK=1
-            eprintln!("[METRIC prewarm_real_disk_read_bytes] SKIPPED (all writable dirs are tmpfs/ramfs)");
+            fleetd_infra::not_run_here!("needs a writable directory on a real disk");
             return;
         };
         let Some(_) = thread_drive_read_bytes() else {

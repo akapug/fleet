@@ -100,7 +100,6 @@ pub struct ObjectStoreStamp {
     base_fan: Option<DirStamp>,
     tip_fan: Option<DirStamp>,
 }
-crate::heap_opaque!(ObjectStoreStamp);
 
 #[derive(Clone)]
 struct CacheEntry {
@@ -173,19 +172,6 @@ static ANCESTOR_CACHE: OnceLock<Mutex<OidPairCache<bool>>> = OnceLock::new();
 
 fn ancestor_cache() -> &'static Mutex<OidPairCache<bool>> {
     ANCESTOR_CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            use crate::heap::Reading;
-            let r = Reading::new(
-                "infra.revlist_cache.ancestor_cache",
-                "revlist_cache.rs:ANCESTOR_CACHE",
-                "immutable commit-pair merge-base --is-ancestor cache",
-            )
-            .bound(ANCESTOR_CACHE_CAP);
-            let Some(held) = ANCESTOR_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(OidPairCache::default())
     })
 }
@@ -235,19 +221,6 @@ static MERGE_BASE_CACHE: OnceLock<Mutex<OidPairCache<Option<String>>>> = OnceLoc
 
 fn merge_base_cache() -> &'static Mutex<OidPairCache<Option<String>>> {
     MERGE_BASE_CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            use crate::heap::Reading;
-            let r = Reading::new(
-                "infra.revlist_cache.merge_base_cache",
-                "revlist_cache.rs:MERGE_BASE_CACHE",
-                "immutable commit-pair merge-base cache",
-            )
-            .bound(MERGE_BASE_CACHE_CAP);
-            let Some(held) = MERGE_BASE_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(OidPairCache::default())
     })
 }
@@ -277,19 +250,6 @@ static COMMIT_TIME_CACHE: OnceLock<Mutex<OidPairCache<i64>>> = OnceLock::new();
 
 fn commit_time_cache() -> &'static Mutex<OidPairCache<i64>> {
     COMMIT_TIME_CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            use crate::heap::Reading;
-            let r = Reading::new(
-                "infra.revlist_cache.commit_time_cache",
-                "revlist_cache.rs:COMMIT_TIME_CACHE",
-                "immutable commit-time cache",
-            )
-            .bound(ANCESTOR_CACHE_CAP);
-            let Some(held) = COMMIT_TIME_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(OidPairCache::default())
     })
 }
@@ -317,19 +277,6 @@ static COMMIT_EXISTS_CACHE: OnceLock<Mutex<OidPairCache<()>>> = OnceLock::new();
 
 fn commit_exists_cache() -> &'static Mutex<OidPairCache<()>> {
     COMMIT_EXISTS_CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            use crate::heap::Reading;
-            let r = Reading::new(
-                "infra.revlist_cache.commit_exists_cache",
-                "revlist_cache.rs:COMMIT_EXISTS_CACHE",
-                "immutable positive commit-existence cache",
-            )
-            .bound(ANCESTOR_CACHE_CAP);
-            let Some(held) = COMMIT_EXISTS_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(OidPairCache::default())
     })
 }
@@ -757,7 +704,7 @@ pub fn certain_toplevel(dir: &Path) -> Option<PathBuf> {
 /// could refuse. `bare_ignored`: the common config of a linked worktree, whose `core.bare` git does not apply to it.
 fn config_keeps_toplevel(path: &Path, bare_ignored: bool) -> bool {
     const EXTENSIONS: [&str; 5] = ["worktreeconfig", "objectformat", "refstorage", "partialclone", "relativeworktrees"];
-    let Some(raw) = read_bounded_regular(path, CONFIG_MAX) else { return false };
+    let Ok(raw) = crate::filecache::read_bounded(path, CONFIG_MAX) else { return false };
     let Ok(text) = std::str::from_utf8(&raw) else { return false };
     let mut extensions = false;
     for line in text.lines() {

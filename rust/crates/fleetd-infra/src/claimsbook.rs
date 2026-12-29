@@ -77,31 +77,7 @@ static PLACE_CACHE: OnceLock<Mutex<Vec<PlaceEntry>>> = OnceLock::new();
 
 fn place_cache() -> &'static Mutex<Vec<PlaceEntry>> {
     PLACE_CACHE.get_or_init(|| {
-        crate::heap::register(|| Some(vec![place_cache_census()]));
         Mutex::new(Vec::new())
-    })
-}
-
-fn place_cache_census() -> crate::heap::Reading {
-    let r = crate::heap::Reading::new(
-        "infra.claimsbook.place_cache",
-        "claimsbook.rs:PLACE_CACHE",
-        "PLACE_CACHE_CAP (16) settled settings.json claimsbook place cache",
-    )
-    .bound(PLACE_CACHE_CAP);
-    let Some(cache) = PLACE_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, held| {
-        let bytes: usize = held
-            .capacity()
-            .saturating_mul(std::mem::size_of::<PlaceEntry>())
-            .saturating_add(
-                held.iter()
-                    .map(|(p, _, pl)| p.as_os_str().len() + pl.chat_dir.len() + pl.file.len() + pl.mode.len())
-                    .sum::<usize>(),
-            );
-        r.entries(held.len()).bytes(bytes as u64)
     })
 }
 

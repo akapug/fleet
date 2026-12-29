@@ -4,14 +4,15 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// `console.chat_image_max_bytes`: its default, and the most it may be set to.
+/// Maximum bytes one pasted chat picture may hold (5 MiB).
 pub(crate) const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
-pub(crate) const MAX_BYTES_CAP: usize = 16 * 1024 * 1024;
-/// `console.chat_images_max_total_bytes`: what all kept pictures may hold together.
+/// Maximum bytes all kept pasted chat pictures may hold together (200 MiB).
 pub(crate) const DEFAULT_MAX_TOTAL: usize = 200 * 1024 * 1024;
-pub(crate) const MAX_TOTAL_CAP: usize = 10 * 1024 * 1024 * 1024;
-/// `console.chat_images_keep_days`: how old a kept picture may get.
+/// How many days a kept picture may remain before sweep.
 pub(crate) const DEFAULT_KEEP_DAYS: usize = 30;
+
+/// Where a kept picture is read back, by its name.
+pub(crate) const PATH: &str = "/chat-image/";
 
 const ENDINGS: [&str; 3] = ["png", "jpg", "webp"];
 
@@ -27,6 +28,43 @@ fn is_kept(name: &OsStr) -> bool {
     name.to_str().and_then(|n| n.split_once('.')).is_some_and(|(stem, end)| {
         stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && ENDINGS.contains(&end)
     })
+}
+
+/// The words of a message and the pictures between them: each piece of words with the name of the picture behind it, "" for
+/// one whose address was cut short with the text.
+pub(crate) fn pieces(text: &str) -> Vec<(&str, Option<&str>)> {
+    const OPEN: &str = "[image ";
+    let (mut out, mut from, mut at) = (Vec::new(), 0, 0);
+    while let Some(found) = text[at..].find(OPEN).map(|i| at + i) {
+        let tail = &text[found + OPEN.len()..];
+        let (path, end) = tail.find(']').map_or((tail, None), |i| (&tail[..i], Some(i)));
+        at = found + OPEN.len();
+        let name = match end {
+            Some(_) => path.rsplit_once("/chat-images/").map(|(_, name)| name).filter(|name| is_kept(OsStr::new(name))),
+            None => (path.starts_with(['/', '~']) && !path.contains(char::is_whitespace)).then_some(""),
+        };
+        let Some(name) = name else { continue };
+        out.push((&text[from..found], Some(name)));
+        at = end.map_or(text.len(), |i| at + i + 1);
+        from = at;
+    }
+    out.push((&text[from..], None));
+    out
+}
+
+/// A message's words where only a line of them fits: a picture is a word, not its address.
+pub(crate) fn named(text: &str) -> String {
+    pieces(text).into_iter().map(|(words, picture)| words.to_owned() + picture.map_or("", |_| "[picture]")).collect()
+}
+
+/// One kept picture and its kind, by the name [`keep`] gave it; none when there is no such picture (any more).
+pub(crate) fn read(global: &Path, name: &str) -> std::io::Result<Option<(Vec<u8>, &'static str)>> {
+    if !is_kept(OsStr::new(name)) { return Ok(None); }
+    match fleetd_infra::fs::read_no_follow(&global.join("console/chat-images").join(name), DEFAULT_MAX_BYTES as u64, false) {
+        Ok((bytes, _)) => Ok(ending(&bytes).map(|end| (bytes, match end { "png" => "image/png", "jpg" => "image/jpeg", _ => "image/webp" }))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Clear the kept pictures past `keep_days`, then the oldest until all together hold at most `max_total` bytes. `new`,

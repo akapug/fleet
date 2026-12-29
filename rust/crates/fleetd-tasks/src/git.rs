@@ -68,11 +68,16 @@ pub struct How<'a> {
 /// Default per-file read cap for direct `Git::run` / `Git::call` in-process answers (`work.git_file_bytes` default).
 const DEFAULT_GIT_FILE_BYTES: usize = 64 << 20;
 
+// Preserve the request site for child::git_callers. A cache miss inside a closure
+// remains attributed to the specific cache loader, not to the common executor.
 impl Git {
+    #[track_caller]
     pub fn run(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, false) }
 
+    #[track_caller]
     pub fn run_remote(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, true) }
 
+    #[track_caller]
     fn run_with(&self, dir: &Path, args: &[&str], remote: bool) -> Ran {
         if !remote && !has_git_bin_override() {
             let how = How::default();
@@ -87,6 +92,7 @@ impl Git {
     }
 
     /// A call shaped by `how`.
+    #[track_caller]
     pub fn call(&self, dir: &Path, args: &[&str], how: How) -> Ran {
         if !has_git_bin_override() {
             if let Some(ran) = crate::gitfiles::answer(dir, args, how, DEFAULT_GIT_FILE_BYTES)
@@ -101,6 +107,7 @@ impl Git {
     /// Spawn `git` directly without re-checking `crate::gitfiles` (used by callers that already checked
     /// `gitfiles::answer` under their own `work.git_file_bytes` setting, including rollback `0`).
     /// Immutable commit-pair `merge-base` reads still ride `fleetd_infra::revlist_cache` (goal/12).
+    #[track_caller]
     pub(crate) fn call_exec(&self, dir: &Path, args: &[&str], how: How) -> Ran {
         if !has_git_bin_override() {
             if let Some(ran) = self.cached_merge_base(dir, args, how) {
@@ -110,6 +117,7 @@ impl Git {
         self.spawn_call(dir, args, how)
     }
 
+    #[track_caller]
     fn spawn_call(&self, dir: &Path, args: &[&str], how: How) -> Ran {
         let mut cmd = command(dir, args, false, std::env::var_os("GIT_CONFIG_GLOBAL").as_deref());
         if how.read { cmd.env("GIT_OPTIONAL_LOCKS", "0"); }
@@ -181,6 +189,7 @@ impl Git {
 
     /// Pipe a read-only `producer` git command's stdout directly into `consumer`'s stdin via OS kernel pipe,
     /// so large diffs (e.g. `git log -p | git patch-id`) never enter the front's memory or `rchar`.
+    #[track_caller]
     pub fn pipe_read(&self, dir: &Path, producer: &[&str], consumer: &[&str]) -> Ran {
         let global = std::env::var_os("GIT_CONFIG_GLOBAL");
         let mut prod = command(dir, producer, false, global.as_deref());
@@ -200,6 +209,7 @@ impl Git {
         Ran { code: got.code().unwrap_or(-1), out: got.out_text().trim().to_owned(), err: err.trim().to_owned() }
     }
 
+    #[track_caller]
     fn exec(&self, mut cmd: Command, args: &[&str], how: How) -> Ran {
         #[cfg(test)]
         THREAD_GIT_EXECS.with(|c| c.set(c.get() + 1));

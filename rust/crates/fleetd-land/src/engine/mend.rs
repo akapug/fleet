@@ -134,22 +134,23 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Whether the newest head can go unasked until the next look: changes at the door need the places, and nothing speaks
-    /// against it. It stands for the whole of its belief ([BELIEVED_MS]), and not two checks less: taking that off left it
-    /// barely waiting under load, while the changes at the door stood behind it. A time is known for such a check, or the
-    /// head goes first at once, as it does when anybody has said red since.
+    /// Whether the newest head can go unasked until the next look: nothing speaks against it, and nobody is served by asking
+    /// sooner. It stands for the whole of its belief ([BELIEVED_MS]), and not two checks less: taking that off left it barely
+    /// waiting under load, while the changes at the door stood behind it. Where nobody waits at the door it stands too, for
+    /// the 30 core-seconds a landing spent on a question nobody needed. A time is known for such a check, or the head goes
+    /// first at once, as it does when anybody has said red since, or one of them was not by the door.
     fn may_stand(&self, builds: &Builds, parts: &BTreeSet<String>) -> bool {
         let Some(since) = builds.unproven_since() else { return false };
-        if self.types.usual_ms(&Check::Types(parts.clone())).is_none() { return false }
+        if self.types.usual_ms(&Check::Types(parts.clone().into())).is_none() { return false }
         let until = since.saturating_add(BELIEVED_MS);
-        self.time.now_ms().saturating_add(self.conf.look_ms) < until && (self.types.full() || self.enter.waiting() > 0)
+        self.time.now_ms().saturating_add(self.conf.look_ms) < until
     }
 
     fn build(&self, builds: &Builds, head: &Place, parts: &BTreeSet<String>) -> Result<Proof, Fault> {
         if let Some(said) = builds.said(&head.commit).filter(|p| matches!(&p.check, Check::Types(of) if parts.is_subset(of))) {
             return Ok(said.clone());
         }
-        let ask = Ask { check: Check::Types(parts.clone()), place: head.clone(), why: For::Main, change: None, wall_ms: self.types_wall_ms };
+        let ask = Ask { check: Check::Types(parts.clone().into()), place: head.clone(), why: For::Main, change: None, wall_ms: self.types_wall_ms };
         let said = self.types.run(std::slice::from_ref(&ask)).into_iter().find(|p| p.check == ask.check && p.place == ask.place).ok_or_else(|| Fault("a type check was asked and nobody answered".into()))?;
         self.log.append(self.time.now_ms(), Event::Answered(said.clone()))?;
         Ok(said)
@@ -574,7 +575,7 @@ impl<'a> Search<'a> {
             // This head once more on another box is the question whether main builds, and that box may be at it already.
             let has_box = not_on.iter().any(|r| crate::take_out::box_of(r).is_some());
             let whom = |n: usize| if has_box && places[n] == *self.head { For::Main } else { For::Out };
-            let asks: Vec<Ask> = open.iter().map(|&n| Ask { check: Check::Types(self.parts.clone()), place: places[n].clone(), why: whom(n), change: None, wall_ms: e.types_wall_ms }).collect();
+            let asks: Vec<Ask> = open.iter().map(|&n| Ask { check: Check::Types(self.parts.clone().into()), place: places[n].clone(), why: whom(n), change: None, wall_ms: e.types_wall_ms }).collect();
             for p in e.types.run_but(&asks, not_on) {
                 let Some(at) = (0..asks.len()).find(|&n| asks[n].place == p.place && asks[n].check == p.check && !answers.contains_key(&open[n])) else { continue };
                 e.log.append(e.time.now_ms(), Event::Answered(p.clone()))?;

@@ -206,30 +206,7 @@ static SUBJECT_CACHE: OnceLock<Mutex<SubjectCache>> = OnceLock::new();
 
 fn subject_cache() -> &'static Mutex<SubjectCache> {
     SUBJECT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![subject_cache_census()]));
         Mutex::new(SubjectCache::default())
-    })
-}
-
-fn subject_cache_census() -> fleetd_infra::heap::Reading {
-    let r = fleetd_infra::heap::Reading::new(
-        "console.veto.subjects",
-        "veto.rs:SUBJECT_CACHE",
-        "SUBJECT_CACHE_MAX (2048) LRU commit subject cache",
-    )
-    .bound(SUBJECT_CACHE_MAX);
-    let Some(cache) = SUBJECT_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| {
-        let bytes: usize = st
-            .entries
-            .iter()
-            .map(|((p, s), (_, v))| {
-                p.as_os_str().len() + s.capacity() + v.as_ref().map_or(0, String::capacity) + 96
-            })
-            .sum();
-        r.entries(st.entries.len()).bytes(bytes as u64)
     })
 }
 
@@ -417,7 +394,7 @@ fn prefetch_under_live(repo: &Path, live_sha: &str, commits: &[&str]) {
     }
 }
 
-fn landing_live_status(global: &Path, project: &str, landed_all: &[Land], idx: usize, live: Option<&LiveRelease>) -> LiveStatus {
+fn landing_live_status(global: &Path, project: &str, landed_all: &[std::sync::Arc<Land>], idx: usize, live: Option<&LiveRelease>) -> LiveStatus {
     let Some(live) = live else { return LiveStatus::Unknown };
     let landing = &landed_all[idx];
     let commit = landing.commit.as_str();

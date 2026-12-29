@@ -177,7 +177,6 @@ fn an_unwritable_database_refuses_before_any_row() {
         Ok(_) => panic!("a read-only database file must refuse"),
         Err(err) => err,
     };
-    assert_ne!(err.code, code::RUNTIME_UNSUPPORTED);
     assert!(
         matches!(
             err.code,

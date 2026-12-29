@@ -7,6 +7,10 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+// What a release builds is rust/ships.args, which the landing door type-checks too (fleet's row of land.next.projects),
+// so that a program that does not build without the tests' features stays off main.
+// With --compiler-use rust, the worker may put the target outside the checkout. Do not
+// reach that warm target if cargo failed: it can still hold another commit's binaries.
 const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fleet-land\" ../out/";
 pub(super) const ARTIFACT_BASE: &str = ".fab-artifacts";
 /// The `Confirmed` state of a build that SUCCEEDED and whose files fab says it no longer holds.
@@ -351,39 +355,6 @@ pub(super) fn prebuild(
         .map_err(|detail| BuildFailure::Retryable { key, job: None, detail })
 }
 
-/// Every button of the console, pressed in a toy fleet (fleetd-front tests/console_presses.rs, whose head has this command).
-const PRESSES: &str = "cd rust && cargo test -p fleetd-front --test suite_b console_presses -- --ignored --nocapture";
-
-/// Submit the commit's one run of it, detached, under a key made of the sha. -> the fab job.
-pub(super) fn presses(mut run: impl FnMut(&[String], &Path) -> (i32, String), repo: &Path, scratch: &Path, sha: &str) -> Result<String, String> {
-    let (key, repo) = (format!("presses-{sha}"), repo.to_str().ok_or("release repo path is not UTF-8")?);
-    let argv = ["fab", "test", "--repo", repo, "--ref", sha, "--key", &key, "--compiler-use", "rust", "--cores", "4", "--require", "browser=chromium_headless_shell-1255",
-        "--detach", "--json", "--quiet", "--no-supersede", "--", "sh", "-c", PRESSES].map(str::to_owned);
-    submit_once(&mut run, &argv, scratch, &key).map(|r| r.job)
-}
-
-/// How that run went, for its version's record; None while it lives or did not read (one `fab job get` a tick). Red is a
-/// press line that says NO, or a run that failed without one: a page that never loads presses nothing.
-pub(super) fn pressed(mut run: impl FnMut(&[String], &Path) -> (i32, String), scratch: &Path, job: &str) -> Option<String> {
-    let words = |verb: &str| ["fab", "job", verb, job].map(str::to_owned);
-    let (code, text) = run(&words("get"), scratch);
-    let doc = (code == 0).then(|| first_json::<JobDoc>(&text)).flatten().filter(|d| d.job_id == job && d.terminal)?;
-    Some(match doc.state {
-        JobState::Succeeded => "passed".to_owned(),
-        JobState::Failed => {
-            let (code, log) = run(&words("log"), scratch);
-            let press = log.lines().filter_map(|l| l.find("PRESS ").map(|at| &l[at..])).find(|l| l.contains("| as said: NO"));
-            match press {
-                Some(line) => format!("red: {}", line.chars().take(600).collect::<String>()),
-                None if code != 0 => return None,
-                None => "red: the run failed before any press said NO, as where the page never loads".to_owned(),
-            }
-        }
-        JobState::Cancelled => "not run: the job was cancelled".to_owned(),
-        JobState::Unconfirmed => "not run: fab lost the job".to_owned(),
-    })
-}
-
 /// Whether fab says this very pre-build ended without a release: failed or cancelled. An answer that does not read says no.
 pub(super) fn ended_red(mut run: impl FnMut(&[String], &Path) -> (i32, String), scratch: &Path, job: &str) -> bool {
     let argv: Vec<String> = ["fab", "job", "get", job].into_iter().map(str::to_owned).collect();
@@ -500,11 +471,9 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_door_checks_what_the_release_builds() {
+    fn the_release_builds_what_ships_args_names() {
         let ships = include_str!("../../../ships.args");
-        let rows = fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"));
-        assert!(rows.contains("cargo check --offline --locked $(cat ships.args) "), "the door's type check reads rust/ships.args");
-        assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "so does the release");
+        assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "the release reads rust/ships.args");
         for name in ["fleetd", "fabd", "fleet-land"] {
             assert!(ships.contains(&format!("--bin {name}")) && super::BUILD.contains(&format!("\"$T/release/{name}\"")), "{name}");
         }

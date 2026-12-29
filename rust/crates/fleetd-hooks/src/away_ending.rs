@@ -1,7 +1,7 @@
 //! Reads:
 //! - `away.ending_mode`, `away.ending_enforced`, `away.ending_max_chars`, `away.turn_marker`
 //! - `away.ending_tz`, `away.ending_journal_clock`, `away.ending_headline_format`, `away.ending_headline_legend`
-//! - `away.midturn_owner_present`, `away.ending_refuses_idle_act`
+//! - `away.ending_refuses_idle_act`
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -625,6 +625,7 @@ fn chat_delivery_body(line: &str) -> Option<&str> {
     let (_, after_sender) = after_bracket.split_once(": ")?;
     let body = after_sender
         .strip_prefix(fleetd_chat::names::PEER_HEADER)
+        .or_else(|| after_sender.strip_prefix(fleetd_chat::names::UNPROVEN_HEADER))
         .or_else(|| after_sender.strip_prefix(fleetd_chat::names::SERVICE_HEADER))
         .or_else(|| {
             after_sender
@@ -632,7 +633,7 @@ fn chat_delivery_body(line: &str) -> Option<&str> {
                 .and_then(|rest| rest.strip_prefix(' '))
         })
         .unwrap_or_else(|| {
-            let quoting = fleetd_chat::names::quoting_header(after_sender).len();
+            let quoting = fleetd_chat::names::backed_header(after_sender).len();
             &after_sender[quoting.max(fleetd_chat::names::owner_header(after_sender).len())..]
         });
     Some(strip_lead_mention_cut(body))
@@ -739,7 +740,7 @@ pub(crate) fn stop_ending(
     if !owner_door(settings, environ) {
         return None;
     }
-    let admit_midturn = setting_bool(settings, "away.midturn_owner_present");
+    let admit_midturn = true;
     let turn = OnceCell::new();
     let read_turn = || turn.get_or_init(|| StopTurn::read(payload, settings));
     let machine = OnceCell::new();
@@ -891,6 +892,15 @@ mod tests {
         assert!(asks_an_act(&line, &[]));
         let body = line.split_once("] sam: ").unwrap().1;
         assert_eq!(crate::lookup::row_words(body).as_deref(), Some("is the pump running"));
+        let card = line.replace(fleetd_chat::names::OWNER_HEADER, fleetd_chat::names::CARD_HEADER);
+        assert_eq!(chat_delivery_body(&card), Some("[ACT] @demo is the pump running"));
+        assert_eq!(crate::lookup::row_words(card.split_once("] sam: ").unwrap().1).as_deref(), Some("is the pump running"));
+        let press = line.replace(fleetd_chat::names::OWNER_HEADER, fleetd_chat::names::PRESS_HEADER);
+        let unproven = line.replace(&format!("{}1a2b3c4d) ", fleetd_chat::names::OWNER_HEADER), fleetd_chat::names::UNPROVEN_HEADER);
+        for line in [press, unproven] {
+            assert_eq!(chat_delivery_body(&line), Some("[ACT] @demo is the pump running"), "{line}");
+            assert_eq!(crate::lookup::row_words(line.split_once("] sam: ").unwrap().1).as_deref(), Some("is the pump running"), "{line}");
+        }
         let checked = "(a peer seat, quoting the owner's own word, record 1a2b3c4d, checked by fleet) ";
         let line = line.replace(&format!("{}1a2b3c4d) ", fleetd_chat::names::OWNER_HEADER), checked);
         assert!(asks_an_act(&line, &["demo".to_string()]) && !asks_an_act(&line.replace("[ACT]", "[FYI]"), &[]), "{line}");
@@ -1094,7 +1104,7 @@ mod tests {
     fn a_row_that_says_a_seat_has_no_part_in_it_asks_that_seat_nothing() {
         let dir = scratch("nopart");
         let settings = headline(&[]);
-        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demoxb-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demojc the one change of code for it. @fleet-demoxb-codex no part in it. @fleet-demonc-qwen-2 one line each.</event>\n</task-notification>";
+        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demoxb-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demokc the one change of code for it. @fleet-demoxb-codex no part in it. @fleet-demoqc-qwen-2 one line each.</event>\n</task-notification>";
 
         // The seat the row tells it has no part in it owes nothing, and its turn ends.
         let p = payload(&dir, row, 0);
@@ -1109,8 +1119,8 @@ mod tests {
         );
 
         // A seat the row does put work on is still asked, and so is the reader of an [ACT] that names no one.
-        assert!(asks_an_act(row, &["fleet-demojc".to_string()]), "the seat the row gives the change to is asked");
-        assert!(asks_an_act(row, &["fleet-demonc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
+        assert!(asks_an_act(row, &["fleet-demokc".to_string()]), "the seat the row gives the change to is asked");
+        assert!(asks_an_act(row, &["fleet-demoqc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
         let plain = row.replace("@fleet-demoxb-codex no part in it. ", "");
         assert!(asks_an_act(&plain, &["fleet-demoxb-codex".to_string()]), "an [ACT] that names no one still asks its reader");
 

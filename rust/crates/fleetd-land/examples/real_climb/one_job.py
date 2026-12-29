@@ -83,27 +83,14 @@ def begins(rung):
     return at, len(rows) - at
 
 
-shipped = json.load(open(os.path.join(SRC, "rust/crates/fleetd-store/src/settings/shipped_fleet.json")))
-
-
-def find(doc, key):
-    if isinstance(doc, dict):
-        if key in doc:
-            return doc[key]
-        for value in doc.values():
-            if (got := find(value, key)) is not None:
-                return got
-    return None
-
-
-# Match the live landing door's single workspace check rather than shipped_fleet.json's two-pass ships.args check.
+# Match the live landing door's single workspace check.
 LIVE_TYPES = [
     "sh",
     "-c",
     "cd rust && export CARGO_INCREMENTAL=1 && exec cargo check --offline --locked --workspace --all-targets --keep-going --message-format short",
 ]
 # What was a danger has been read in its time: history landed it. No hook stands before a private copy.
-project = json.loads((find(shipped, "land.next.projects") or {})["default"][0].split("=", 1)[1])
+project = json.load(open(os.path.join(SRC, "rust/crates/fleetd-land/examples/real_climb/project.json")))
 project.update(name="copy", trunk="main", types=LIVE_TYPES, dangers={}, guard=None, tests=[], job=[], jobs={})
 # The look at names and secrets as it was asked before it had a script of its own: a main of the past does not hold that script.
 LEAK = 'l=$(mktemp) && cd checks && git diff -z --name-only --diff-filter=d "$1" "$2" >"$l" && xargs -0 -r go run . --only leak --root .. --settings "$PWD/settings.json" --base "$1" --files <"$l"; c=$?; rm -f "$l"; exit $c'

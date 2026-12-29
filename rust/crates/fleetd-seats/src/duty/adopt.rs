@@ -201,7 +201,7 @@ pub fn from_launch_sh(text: &str, directory: Option<&std::path::Path>) -> Result
 
 const OLD_LAUNCHER: &str = "launch.sh";
 
-pub(crate) fn import_reader(global_dir: std::path::PathBuf, proc_root: std::path::PathBuf) -> crate::record::LaunchWords {
+pub(crate) fn import_reader(_global_dir: std::path::PathBuf, proc_root: std::path::PathBuf) -> crate::record::LaunchWords {
     use serde_json::Value;
     crate::record::LaunchWords(std::sync::Arc::new(move |seat, directory, record, origin| {
         let harness = record.get("harness").and_then(Value::as_str).map(str::to_owned);
@@ -216,9 +216,26 @@ pub(crate) fn import_reader(global_dir: std::path::PathBuf, proc_root: std::path
                 return Ok(Some((words, launcher.to_string_lossy().into_owned())));
             }
             if harness.as_deref() == Some(crate::recipe::CLAUDE_NATIVE) {
-                let settings = super::start_settings_map(&global_dir)?;
-                let names: Vec<String> = settings.get("seats.adopt_env_names").and_then(Value::as_array).into_iter().flatten()
-                    .filter_map(Value::as_str).map(str::to_owned).collect();
+                const ADOPT_ENV_NAMES: &[&str] = &[
+                    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+                    "CLAUDE_CODE_SUBAGENT_MODEL",
+                    "CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS",
+                    "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
+                    "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                    "DISABLE_BUG_COMMAND",
+                    "DISABLE_FEEDBACK_COMMAND",
+                    "DREGG_PROFILE",
+                    "FLEET_AGENT_HARNESS",
+                    "FLEET_CELL_BIN",
+                    "FLEET_CELL_PROFILE",
+                    "FLEET_MODEL_FAMILY",
+                    "FLEET_SEAT_ROLE",
+                    "FLEET_SEAT_STORAGE",
+                ];
+                let names: Vec<String> = ADOPT_ENV_NAMES.iter().map(|s| (*s).to_owned()).collect();
                 let proc = crate::census::RealProc { root: proc_root.clone() };
                 for pid in launchers(&proc).remove(seat).unwrap_or_default() {
                     if let Ok(words) = from_proc(seat, pid, &names, &proc) {

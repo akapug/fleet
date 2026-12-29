@@ -2,7 +2,7 @@
 use super::{
     heaviest_project, line, memo_path, proxylog, read_memo, records, sources, split_text,
     transcript::NodeReader, verdict, walls, Held, Journal, JournalFollower, Reader, Row, Rows,
-    BREACH, OVERLOAD, SHARE_KEY,
+    BREACH, OVERLOAD,
 };
 use crate::agentcost::Tell;
 use crate::settings::Settings;
@@ -40,8 +40,8 @@ fn who(row: &Row) -> String {
 
 fn line_name(row: &Row) -> String {
     match row.provider.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) => format!("bones.key429.share.{p}"),
-        None => SHARE_KEY.to_owned(),
+        Some(p) => p.to_owned(),
+        None => "default".to_owned(),
     }
 }
 
@@ -322,7 +322,6 @@ impl Pass {
             return Ok(false);
         }
         let window: i64 = 10;
-        let default_share = s.number(SHARE_KEY).unwrap_or(0.01);
         let floor: u64 = 100;
         let min_429: u64 = 10;
         let sustain: i64 = 3;
@@ -353,12 +352,11 @@ impl Pass {
             let seat = project.as_ref().and_then(|p| map.get(p)).cloned().or_else(|| page_fallback.clone());
             (project, seat)
         };
-        let setting = s.effective_at(now);
         let mut seen = BTreeSet::new();
         for row in &mut read.rows {
             let ident = row.cred.clone();
             seen.insert(ident.clone());
-            let (share, provider) = line(row, &setting, default_share);
+            let (share, provider) = line(row);
             let known = verdict(row, share, floor, min_429, false);
             let bounded = verdict(row, share, floor, min_429, true);
             let v = if known == BREACH || bounded == BREACH { BREACH } else { bounded };
@@ -447,7 +445,7 @@ impl Pass {
         self.alarms.retain(|k, _| seen.contains(k));
         self.overloads.retain(|k, _| seen.contains(k));
         let doc = json!({
-            "at": now, "window_min": window, "share": default_share, "floor": floor, "min_429": min_429,
+            "at": now, "window_min": window, "share": super::DEFAULT_SHARE, "floor": floor, "min_429": min_429,
             "sustain_windows": sustain, "keys": read.rows, "alarms": self.alarms, "overloads": self.overloads,
             "unseen": read.unseen, "walls": walls, "endings": self.endings_held,
         });
@@ -523,8 +521,7 @@ mod hardening_w3_tests {
         let dir = std::env::temp_dir().join(format!("g5-w3-key429-ovf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut doc = serde_json::Map::new();
-        doc.insert(SHARE_KEY.into(), json!(0.01));
+        let doc = serde_json::Map::new();
         let s = Settings::from_doc(doc);
 
         let read: ReadHook = Box::new(|_| Rows {

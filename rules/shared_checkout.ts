@@ -34,7 +34,6 @@ export const descriptor: RungDescriptor = {
     "setting:shared_checkout.refuse_shallow",
     "setting:shared_checkout.clean_ff",
     "setting:shared_checkout.clean_ff_branch",
-    "setting:shared_checkout.wt_room_globs",
     "setting:shared_checkout.write_verbs",
     "git.calls",
     "git.head",
@@ -316,7 +315,7 @@ function followedWrite(host: Host, call: ReturnType<typeof gitCall>, args: reado
     const fast = call.verb === "merge" || call.verb === "pull";
     if (fast && cleanFf(host, top, call.verb, call.rest)) continue;
     if (homeDoor(host, place, call.verb, call.rest)) continue;
-    if (call.verb === "commit" && host.fact("shared.opted_in", { top, projects: settingWords(host) })) continue;
+    if (call.verb === "commit" && place === call.at && host.fact("shared.opted_in", { top, projects: settingWords(host) })) continue;
     const why = call.places.includes(place) ? (call.at === place ? "" : ", where a `cd` before it that names a folder not there leaves the shell")
       : ", as far as can be told: the folder it names cannot be read, and the call starts there";
     return {
@@ -1067,18 +1066,19 @@ function roomOf(path: readonly string[], globs: readonly string[]): string | nul
   return null;
 }
 
+const WT_ROOM_GLOBS: readonly string[] = ["*-wt/*"];
+
 function handRoom(facts: Facts, host: Host, sharedTop: (at: string) => string | null): Verdict | null {
   if (facts.command === null || !WORKTREE_ADD.test(facts.command)) return null;
   const calls = host.fact("git.calls", { verbs: ["worktree"] });
   if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
-  let globs: readonly string[] | null = null;
   let note: Verdict | null = null;
   for (const entry of calls) {
     const call = gitCall(entry);
     if (call.help) continue;
     const add = worktreeAdd(call.rest);
     if (add === null) continue;
-    const claim = "`fab work claim <lane>` makes a room that is held for you (shared_checkout.wt_room_globs).";
+    const claim = "`fab work claim <lane>` makes a room that is held for you.";
     if (add.forces) {
       const common = call.at === null ? null : commonTop(host, call.at);
       if (call.at !== null && (common === null || sharedTop(common) === null)) continue;
@@ -1089,14 +1089,9 @@ function handRoom(facts: Facts, host: Host, sharedTop: (at: string) => string | 
           "commits. Add it without the force, under a branch name of its own; " + claim,
       };
     }
-    if (globs === null) {
-      const raw = host.fact("setting", "shared_checkout.wt_room_globs");
-      globs = Array.isArray(raw) ? raw.filter((g): g is string => typeof g === "string" && g.trim() !== "").map((g) => g.trim()) : [];
-    }
-    if (globs.length === 0) continue;
     const path = add.path;
     if (path.dynamic || path.glob || (call.at === null && !path.text.startsWith("/"))) continue;
-    const room = roomOf(segments(path.text, call.at ?? "/"), globs);
+    const room = roomOf(segments(path.text, call.at ?? "/"), WT_ROOM_GLOBS);
     if (room === null) continue;
     if (note === null) {
       note = { kind: "note", text: "The room " + path.text + " has no claim, so `fab work gc` may take it once it is clean, pushed and idle. " + claim };

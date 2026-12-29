@@ -96,6 +96,8 @@ function headers(){
 function follow(url){
   const stop=new AbortController(), heard={};let wait=5000;
   (async()=>{
+    // A wait the stream told us lasts for this one ask: a stream that does not answer it (the console gone, a restart)
+    // brings the long wait back, so a told 100 ms never turns into ten asks a second at a server that is not there.
     while(!stop.signal.aborted){
       let sent;
       try{sent=headers()}catch{return}
@@ -109,7 +111,10 @@ function follow(url){
           for(const one of said){wait=+(/retry: (\d+)/.exec(one)?.[1]??wait);const [,name,data]=/event: (.*)\ndata: (.*)/.exec(one)||[];heard[name]?.({data})}
         }
       }catch{}
-      await new Promise(go=>setTimeout(go,wait));
+      // What this stream told us spends itself on the one ask that follows; the long wait stands ready for an ask the
+      // console does not answer (gone, restarting), so a told 100 ms never becomes ten asks a second at nothing.
+      const at=wait;wait=5000;
+      await new Promise(go=>setTimeout(go,at));
     }
   })();
   return {addEventListener:(name,f)=>{heard[name]=f},close:()=>stop.abort()};

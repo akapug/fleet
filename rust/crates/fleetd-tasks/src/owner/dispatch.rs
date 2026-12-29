@@ -20,7 +20,6 @@ pub(super) const LEDGER: &str = "dispatches.jsonl";
 /// older ended dispatches beyond this cap are kept cold on disk via compact byte-span indexing
 /// and rehydrated losslessly from `dispatches.jsonl` on demand.
 pub(crate) const ENDED_CAP: usize = 256;
-pub(crate) const CENSUS_BOUND: &str = "dispatches (active + active chains + at most 256 recent ended in RAM; older ended cold on disk)";
 
 pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] [--plan-cases PATH [--part PART] [--plan-rev REV]] [--to-named] (or OMIT the message and pipe the body on stdin)
        fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build --new-work --repo PATH --unit task/<parent>:<op> (requires bound unit authority)
@@ -32,7 +31,7 @@ pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <mes
        fab dispatch cancel <row-id-prefix> [<reason...>]
        fab dispatch melds [--hours N]
        fab dispatch weekly [--days N] [--json]
-A read is asked in the pair's room; a row is its record (docs/meld-first.md).";
+A read is asked in the pair's room; a row is its record.";
 
 fn unknown_command(op: &str, args: &[String]) -> Say {
     const FLAGS: crate::argv::FlagSpec = crate::argv::FlagSpec {
@@ -247,10 +246,6 @@ impl Book {
         self.cold_dead_spans = 0;
     }
 
-    pub(super) fn total_len(&self) -> usize {
-        self.rows.len() + self.cold.len()
-    }
-
     fn spans_of(&self, entry: &ColdEntry) -> &[EventSpan] {
         let start = entry.span_start as usize;
         let end = start.saturating_add(entry.span_len as usize).min(self.cold_spans.len());
@@ -287,6 +282,7 @@ impl Book {
         if tail.reset {
             self.clear();
         }
+        let first = self.rows.is_empty();
         for ((event, offset), size) in tail.rows.into_iter().zip(tail.offsets).zip(tail.sizes) {
             let event = event.ok_or("unreadable dispatch event; nothing was written")?;
             let len = u32::try_from(size).map_err(|_| "dispatch event span exceeds u32".to_owned())?;
@@ -320,6 +316,12 @@ impl Book {
             apply_event(&mut self.rows, &Value::Object(event));
         }
         self.evict_excess();
+        if first {
+            // The rows a whole read leaves mostly stand as they are: without the room their events grew.
+            for fields in self.rows.values_mut().filter_map(Value::as_object_mut) {
+                *fields = std::mem::take(fields).into_iter().collect();
+            }
+        }
         Ok(())
     }
 
@@ -409,7 +411,7 @@ impl Book {
     }
 
     /// Fold the lines this writer just appended into `self` while still holding the chain and
-    /// book locks, so readers and `Duty::census` see the new state immediately without re-reading
+    /// book locks, so readers see the new state immediately without re-reading
     /// the whole file.
     pub(super) fn absorb_tail(&mut self) {
         let Ok(tail) = self.ledger.read() else { return };
@@ -485,37 +487,6 @@ impl Book {
             full.insert(entry.id.to_string(), row);
         }
         Ok(full)
-    }
-
-    fn heap_bytes(&self) -> u64 {
-        use fleetd_infra::heap::{bytes_of, shallow_hash, shallow_tree};
-        let rows_b = bytes_of(&self.rows);
-        let hot_spans_b = shallow_hash(&self.hot_spans) as u64
-            + self.hot_spans.values().map(|v| (v.capacity() * std::mem::size_of::<EventSpan>()) as u64).sum::<u64>();
-        let touched_b = shallow_hash(&self.touched) as u64;
-        let cold_b = shallow_tree(&self.cold) as u64
-            + self.cold.values().map(|e| e.id.len() as u64).sum::<u64>();
-        let cold_spans_b = (self.cold_spans.capacity() * std::mem::size_of::<EventSpan>()) as u64;
-        rows_b
-            .saturating_add(hot_spans_b)
-            .saturating_add(touched_b)
-            .saturating_add(cold_b)
-            .saturating_add(cold_spans_b)
-    }
-
-    pub(crate) fn census(slot: &std::sync::Mutex<Option<Book>>) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{peek, take_sampled, Reading};
-        let reading = Reading::new("tasks.dispatches", "lib.rs:Tasks::dispatches", CENSUS_BOUND).bound(ENDED_CAP);
-        match peek(slot) {
-            Ok(held) => match held.as_ref() {
-                Some(book) => {
-                    take_sampled();
-                    reading.entries(book.total_len()).bytes(book.heap_bytes())
-                }
-                None => reading.bytes(0),
-            },
-            Err(why) => reading.skipped(why),
-        }
     }
 }
 
@@ -676,7 +647,7 @@ impl Tasks {
     }
 }
 
-/// Return an owned snapshot so a preread never holds a dispatch lock across a provider call.
+/// Return an owned snapshot, so no reader holds a dispatch lock past its read.
 /// Consumers must resolve again at publication and reject changed provenance.
 pub(super) fn lookup(t: &Tasks, prefix: &str) -> Result<Value, String> {
     t.with_dispatch_book(|book, _| book.resolve_owned(prefix))?
@@ -1076,60 +1047,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn census_skips_busy_dispatches_and_owed_locks() {
-        use fleetd_infra::duty::Duty;
-        let root = std::env::temp_dir().join(format!("dispatch-census-busy-{}", super::super::new_id().unwrap()));
-        fs::create_dir_all(&root).unwrap();
-        let tasks = std::sync::Arc::new(Tasks::open(&root));
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder = {
-            let tasks = std::sync::Arc::clone(&tasks);
-            std::thread::spawn(move || {
-                let _disp = tasks.dispatches.lock().unwrap();
-                let _owed = tasks.owed.lock_for_test();
-                locked_tx.send(()).unwrap();
-                // A census that waits for these locks is let go in the end, and then reads no "skipped: busy".
-                let _ = release_rx.recv_timeout(Duration::from_secs(120));
-            })
-        };
-        locked_rx.recv().unwrap();
-        let readings = tasks.census();
-        let disp = readings
-            .iter()
-            .find(|r| r.owner == "tasks.dispatches")
-            .expect("tasks.dispatches reading");
-        let owed = readings
-            .iter()
-            .find(|r| r.owner == "tasks.owed")
-            .expect("tasks.owed reading");
-        assert_eq!(disp.skipped.as_deref(), Some("skipped: busy"), "{disp:?}");
-        assert_eq!(disp.bytes, None, "{disp:?}");
-        assert_eq!(owed.skipped.as_deref(), Some("skipped: busy"), "{owed:?}");
-        assert_eq!(owed.bytes, None, "{owed:?}");
-        assert_eq!(owed.bound, Some(super::super::dispatchread::OWED_CENSUS_BOUND), "{owed:?}");
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
-
-        let free = tasks.census();
-        let disp_free = free
-            .iter()
-            .find(|r| r.owner == "tasks.dispatches")
-            .expect("tasks.dispatches reading");
-        let owed_free = free
-            .iter()
-            .find(|r| r.owner == "tasks.owed")
-            .expect("tasks.owed reading");
-        assert_eq!((disp_free.skipped.as_deref(), disp_free.bytes), (None, Some(0)), "{disp_free:?}");
-        assert_eq!((owed_free.skipped.as_deref(), owed_free.bytes), (None, Some(0)), "{owed_free:?}");
-        let _ = fs::remove_dir_all(&root);
-    }
-
     /// danger: stuck: tasks.dispatches retains all ended dispatches as full JSON Values unbounded in RAM (46.7 MiB live, bound=None)
     #[test]
     fn ended_dispatches_stay_bounded_in_ram_and_rehydrate_losslessly_from_disk() {
-        use fleetd_infra::duty::{Duty, Roster};
+        use fleetd_infra::duty::Roster;
         use std::io::Write as _;
         struct Open;
         impl Roster for Open {
@@ -1185,11 +1106,6 @@ mod tests {
         let open_list = read(&tasks, &call, &["list".into(), "--open".into()]).unwrap();
         assert_eq!(open_list.code, 0);
         assert!(open_list.stdout().contains("10 rows"), "{}", open_list.stdout());
-
-        let disp = crate::census_row::of("tasks.dispatches", || tasks.census());
-        assert!(disp.bound.is_some(), "tasks.dispatches must report explicit bound, got {disp:?}");
-        let bytes = disp.bytes.expect("bytes");
-        assert!(bytes < 2_500_000, "bounded tasks.dispatches over 1200 ended rows must stay < 2.5 MB, got {bytes} B: {disp:?}");
 
         // Lossless cold detail lookup, prefix ambiguity, tip lookup, full list, and cold mutation (verify).
         let shown = read(&tasks, &call, &["show".into(), "cold0000000000000000000000000000".into()]).unwrap();

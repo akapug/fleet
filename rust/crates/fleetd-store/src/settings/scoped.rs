@@ -145,14 +145,11 @@ fn validate_team(said: &PyJson, min: i64, max: i64, roles: &[String]) -> Result<
 
 pub fn teams(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult) -> Vec<(String, Vec<TeamMember>)> {
     let Some(rows) = registry.and_then(|r| r.authored_snapshot().ok()).filter(|r| !r.is_empty()) else { return Vec::new() };
-    let (Some(min), Some(max)) = (
-        lookup("project_state.share_min").policy_value().and_then(val::as_i64),
-        lookup("project_state.share_max").policy_value().and_then(val::as_i64),
-    ) else { return Vec::new() };
+    let (min, max) = (0, 100);
     let roles_res = lookup("project_state.team_roles");
     let roles: Vec<String> = roles_res.policy_value().and_then(val::as_list)
         .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    if min > max || roles.is_empty() { return Vec::new(); }
+    if roles.is_empty() { return Vec::new(); }
     rows.into_iter().filter_map(|(key, _, authored)| {
         let said = authored.filter(|s| matches!(s, PyJson::Object(_)) && s.get("team").is_some())?;
         validate_team(&said, min, max, &roles).ok().map(|m| (key, m))
@@ -527,6 +524,7 @@ const EXCLUDED_KEY_TOKENS: &[(&str, &str)] = &[
     ("ssl", "account"), ("trust", "account"), ("trusted", "account"), ("bind", "guard"),
     ("port", "guard"), ("ports", "guard"), ("tailnet", "guard"), ("lan", "guard"),
     ("exe", "guard"), ("bin", "guard"), ("cmd", "guard"), ("argv", "guard"),
+    ("plugin", "guard"), ("plugins", "guard"),
     // Money / billing
     ("money", "money"), ("billing", "money"), ("bill", "money"), ("cost", "money"),
     ("costs", "money"), ("spend", "money"), ("budget", "money"), ("budgets", "money"),
@@ -813,8 +811,6 @@ mod tests {
 
     fn default_policy_lookup(key: &str) -> LookupResult {
         match key {
-            "project_state.share_min" => LookupResult::Qualified(Value::Int("0".into()), "default".into()),
-            "project_state.share_max" => LookupResult::Qualified(Value::Int("100".into()), "default".into()),
             "project_state.team_roles" => LookupResult::Qualified(
                 Value::Array(vec![
                     Value::Str("lead".into()),
@@ -938,10 +934,10 @@ mod tests {
         )
         .unwrap();
         let reg = Registry::new(&reg_p, &auth_p).unwrap();
-        let share_min_calls = RefCell::new(0usize);
+        let team_roles_calls = RefCell::new(0usize);
         let lookup = |k: &str| {
-            if k == "project_state.share_min" {
-                *share_min_calls.borrow_mut() += 1;
+            if k == "project_state.team_roles" {
+                *team_roles_calls.borrow_mut() += 1;
             }
             default_policy_lookup(k)
         };
@@ -949,7 +945,7 @@ mod tests {
         assert!(allowed);
         assert!(roster_seats.contains("lead-a"));
         assert!(roster_seats.contains("peer-b"));
-        assert_eq!(*share_min_calls.borrow(), 1, "write_scope must fold teams once instead of 3x");
+        assert_eq!(*team_roles_calls.borrow(), 1, "write_scope must fold teams once instead of 3x");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -971,8 +967,8 @@ mod tests {
         )]);
 
         assert!(area_key_refusal("console.voice_kokoro_url", &plain).is_none());
-        assert!(area_key_refusal("console.voice_front_max_tokens", &plain).is_none());
-        assert!(area_key_refusal("console.lands_shown", &with_steers_nothing).is_none());
+        assert!(area_key_refusal("console.voice_front_timeout_s", &plain).is_none());
+        assert!(area_key_refusal("console.chat_rooms_shown", &with_steers_nothing).is_none());
 
         for (key, entry, want_cat) in [
             ("console.fabd_client_root", &with_write_auth, "rights"),
@@ -982,6 +978,9 @@ mod tests {
             ("judge.rungs", &plain, "guard"),
             ("land.bnw_lease", &plain, "guard"),
             ("console.write_routes", &plain, "guard"),
+            ("precompute.cv_plugin", &plain, "guard"),
+            ("carry.plugin_dir", &plain, "guard"),
+            ("console.extra_plugins", &plain, "guard"),
             ("autoswitch.account_copy_auto_send", &plain, "account"),
             ("accounts.unused_retired_days", &plain, "account"),
             ("console.tls_key", &plain, "account"),

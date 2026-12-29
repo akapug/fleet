@@ -349,6 +349,7 @@ mod tests {
         );
         assert_eq!(rc, 1, "should refuse routing prior over 0.70 cap");
         assert!(err.contains("0.70"), "err={err}");
+        assert!(!err.contains("store.routing_confidence_cap"), "err={err}");
 
         // cmd_add allows at 0.50 when dated and project-scoped.
         let (_out, err, rc) = cmd_add(

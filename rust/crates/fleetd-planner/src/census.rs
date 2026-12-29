@@ -1,11 +1,13 @@
 
 use crate::{machinewait, settings::Settings};
 use fleetd_seats::{
+    agyledger::{self, ident},
     atrest::HelperVerdict,
-    helperdoor::{
-        background_starts, is_shell_id, lookup_parent_stop, open_bg_shells_cached, paused_for_own_work_at, read_at, task_ids, BgStartLookup, BgStartStore,
-        OpenBgLookup, Runs, StopLookup, StopSettings, StopSince,
+    followers::{
+        background_starts, is_shell_id, lookup_parent_stop, open_bg_shells_cached, read_at, task_ids, BgStartLookup, OpenBgLookup,
+        ShellStarts, StopLookup, StopSince,
     },
+    helperdoor::{paused_for_own_work_at, Runs, StopSettings},
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -48,7 +50,7 @@ pub fn helpers_of(global: &Path, record: &Map<String, Value>, pids: &[i32], proc
     }
     // A reader asked by hand, which no hook waits on: the hourly list's budget, never the spawn door's. This read starts
     // cold, and the door's budget does not walk a long agy conversation (900 children) once.
-    let budget = Settings::load(global).map_err(|why| format!("settings unread ({why})"))?.number("runnext.count_budget_s").unwrap_or_default();
+    let budget = HOURLY_COUNT_BUDGET_S;
     let census = std::sync::Mutex::new(Census::default());
     let list = |session: &str, path: &str| {
         with_count_budget(budget, || {
@@ -273,10 +275,7 @@ pub fn helper_census_with_carried(
     };
     let carried_rows: fleetd_seats::atrest::ClaudeHelperRows = {
         let (global, census) = (global.to_path_buf(), Arc::clone(&shared_census));
-        Arc::new(move |dir: &Path| match hourly_count_budget(&global) {
-            Some(budget) => with_count_budget(budget, || claude_rows_with(&global, &census, dir, true)),
-            None => claude_rows_with(&global, &census, dir, true),
-        })
+        Arc::new(move |dir: &Path| with_count_budget(HOURLY_COUNT_BUDGET_S, || claude_rows_with(&global, &census, dir, true)))
     };
     let devin_sessions: fleetd_seats::atrest::DevinSessions = Arc::new(devin_sessions_of);
     let seat_helpers: fleetd_seats::atrest::SeatHelpers = {
@@ -464,16 +463,11 @@ pub(crate) fn with_count_budget<T>(seconds: f64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The budget a reader that is no spawn door counts with ([`with_count_budget`]): `runnext.count_budget_s`, the hourly
-/// list's. None when the settings do not read or name no usable budget, so the caller keeps the door's own.
-fn hourly_count_budget(global: &Path) -> Option<f64> {
-    Settings::load(global)
-        .ok()?
-        .number("runnext.count_budget_s")
-        .filter(|n| n.is_finite() && *n > 0.0)
-}
+/// The budget a reader that is no spawn door counts with ([`with_count_budget`]).
+pub const HOURLY_COUNT_BUDGET_S: f64 = 10.0;
 
 const SHELL_SEARCH_MAX: usize = 400;
+const SHELL_MEMO_MAX: usize = 4096;
 const NOTIFY_SCAN_MAX: u64 = 64;
 const REPORTED_QUIET_S: f64 = 600.0;
 const QUIET_TASK_S: f64 = 1800.0;
@@ -488,7 +482,7 @@ impl Knobs {
             notify_window_bytes: fleetd_seats::helperdoor::DEFAULT_NOTIFY_WINDOW_BYTES,
             notify_scan_max: NOTIFY_SCAN_MAX,
             stop_statuses: fleetd_seats::helperdoor::DEFAULT_STOP_STATUSES.iter().map(|w| (*w).to_owned()).collect(),
-            interrupt_marker: s.text("subagent_cap.interrupt_marker"),
+            interrupt_marker: fleetd_infra::SUBAGENT_INTERRUPT_MARKER.to_owned(),
             waiting_marker: fleetd_seats::helperdoor::DEFAULT_WAITING_MARKER.to_owned(),
             reported_quiet_s: REPORTED_QUIET_S,
             quiet_task_s: QUIET_TASK_S,
@@ -503,9 +497,9 @@ impl Knobs {
             count_budget_s: OWN_BUDGET_S.get().unwrap_or_else(|| n("subagent_cap.count_budget_s")).max(0.0),
             shell_search_max: SHELL_SEARCH_MAX,
             shell_snapshot_s: n("subagent_cap.shell_snapshot_s").max(0.0),
-            shell_memo_max: n("subagent_cap.shell_memo_max").max(1.0) as usize,
+            shell_memo_max: SHELL_MEMO_MAX,
             reserve_root: std::path::PathBuf::new(),
-            reserve_ttl_s: n("subagent_cap.reservation_ttl_s").max(1.0),
+            reserve_ttl_s: fleetd_infra::spawnreserve::RESERVATION_TTL_S,
         }
     }
 
@@ -650,7 +644,7 @@ struct TailMemo {
 pub struct Census {
     owners: HashMap<(PathBuf, String), PathBuf>,
     /// Each transcript's background shell starts (`shell_started`, bounded by `Knobs::shell_memo_max`).
-    starts: BgStartStore,
+    starts: ShellStarts,
     /// Per-transcript earliest head timestamp cache (`transcript_head_ts`), keyed by path + `FileStamp`.
     head_ts: HashMap<PathBuf, (FileStamp, Option<f64>)>,
     settled: HashMap<PathBuf, (FileStamp, bool)>,
@@ -755,15 +749,6 @@ impl SharedWalk {
 fn shared_walk_table() -> &'static Mutex<HashMap<PathBuf, SharedWalk>> {
     static TABLE: OnceLock<Mutex<HashMap<PathBuf, SharedWalk>>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "planner.census.shared_walk",
-                "census.rs:SHARED_WALK_TABLE",
-                "task/23906: per-transcript running verdicts shared across this process's walk-enabled censuses for SHARED_WALK_S",
-            )
-            .bound(SHARED_WALK_MAX);
-            Some(vec![r.read(shared_walk_table(), |r, c| r.entries(c.len()))])
-        });
         Mutex::new(HashMap::new())
     })
 }
@@ -1897,7 +1882,7 @@ impl Census {
         max: usize,
         deadline: Option<Instant>,
     ) -> Result<Option<bool>, Unread> {
-        match self.starts.shell_started(path, window, shell, started, OWNER_SLACK_S, max, deadline) {
+        match self.starts.lock().shell_started(path, window, shell, started, OWNER_SLACK_S, max, deadline) {
             BgStartLookup::Found(yes) => Ok(Some(yes)),
             BgStartLookup::TimedOut => Err(Unread("budget".into())),
             BgStartLookup::Unread => Ok(None),
@@ -2305,7 +2290,7 @@ fn py_g(x: f64) -> String {
 fn unread_words(what: String, start: Instant, walked: Option<u64>, k: &Knobs) -> String {
     if what == "budget" {
         let ms = start.elapsed().as_millis();
-        let key = if OWN_BUDGET_S.get().is_some() { "runnext.count_budget_s" } else { "subagent_cap.count_budget_s" };
+        let key = if OWN_BUDGET_S.get().is_some() { "hourly count budget" } else { "subagent_cap.count_budget_s" };
         return match walked {
             Some(n) => format!(
                 "passed {key} ({} s) after {ms} ms, {n} transcripts in",
@@ -2422,7 +2407,6 @@ impl PlannerTailCache {
 static PLANNER_TAIL_CACHE: OnceLock<Mutex<PlannerTailCache>> = OnceLock::new();
 
 fn planner_tail_cache() -> &'static Mutex<PlannerTailCache> {
-    let _ = agy_spawn_cache();
     PLANNER_TAIL_CACHE.get_or_init(Default::default)
 }
 
@@ -2716,7 +2700,7 @@ fn asked_in(
 ) -> Option<Asked> {
     content_blocks(rec.get("message")).into_iter().flatten()
         .filter(|b| b["type"].as_str() == Some("tool_result")
-            && b["tool_use_id"].as_str().and_then(|id| names.get(id)).is_some_and(|t| t == "Poll" || crate::codemode::REPL_TOOLS.contains(&t.as_str())))
+            && b["tool_use_id"].as_str().and_then(|id| names.get(id)).is_some_and(|t| t == "Poll" || fleetd_infra::transcript::REPL_TOOLS.contains(&t.as_str())))
         .find_map(|b| {
             let text = match &b["content"] {
                 Value::String(s) => s.clone(),
@@ -3227,39 +3211,23 @@ fn transcripts(sess: &Path, now: f64, deadline: Option<Instant>, k: &Knobs) -> R
         if budget() {
             return Err(Unread("budget".into()));
         }
-        let entries = match fs::read_dir(&folder) {
-            Ok(e) => e,
+        let files = match fleetd_infra::transcript::agent_files(&folder, deadline) {
+            Ok(files) => files,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(Unread("budget".into())),
             Err(_) => return Err(Unread(folder.display().to_string())),
         };
-        let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_prefix("agent-").and_then(fleetd_infra::transcript::stem) else { continue };
-            let path = entry.path();
-            if !fleetd_infra::transcript::is_packed(&path) || !by_id.contains_key(id) {
-                by_id.insert(id.to_owned(), path);
-            }
-        }
-        for (id, path) in by_id {
-            if budget() {
-                return Err(Unread("budget".into()));
-            }
-            let st = match fs::symlink_metadata(&path) {
-                Ok(st) => st,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(Unread(path.display().to_string())),
-            };
+        for fleetd_infra::transcript::AgentFile { id, path, meta: st } in files.iter() {
             if !st.file_type().is_file() {
                 continue;
             }
-            if now - mtime(&st) >= k.live_max_age_s {
+            if now - mtime(st) >= k.live_max_age_s {
                 continue;
             }
             if !seen.insert((st.dev(), st.ino())) {
                 continue;
             }
-            out.push((format!("{prefix}{id}"), path, st));
+            out.push((format!("{prefix}{id}"), path.clone(), st.clone()));
         }
     }
     Ok(out)
@@ -3619,32 +3587,6 @@ fn agy_transcript(brain: &Path, cid: &str) -> PathBuf {
     brain.join(cid).join(".system_generated/logs/transcript.jsonl")
 }
 
-fn ident(s: &str) -> usize {
-    s.bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')).count()
-}
-
-fn spawn_ids(content: &str) -> Vec<String> {
-    const HEAD: &str = "Created the following subagent:";
-    let (mut out, mut from) = (Vec::new(), 0);
-    while let Some(at) = content[from..].find(HEAD).map(|i| from + i) {
-        from = at + 1;
-        let rest = content[at + HEAD.len()..].trim_start();
-        let Some(body) = rest.strip_prefix('{') else { continue };
-        let window: String = body.chars().take_while(|c| *c != '}').take(4001).collect();
-        let window = &window[..window.char_indices().nth(4000).map_or(window.len(), |(i, _)| i)];
-        let found = window.match_indices("\"conversationId\"").find_map(|(i, key)| {
-            let tail = body[i + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-            let n = ident(tail);
-            (n > 0 && tail[n..].starts_with('"')).then(|| (tail[..n].to_owned(), body.len() - tail.len() + n + 1))
-        });
-        if let Some((cid, end)) = found {
-            out.push(cid);
-            from = content.len() - body.len() + end;
-        }
-    }
-    out
-}
-
 fn sender_of(content: &str) -> Option<String> {
     content.match_indices("[Message]").find_map(|(at, m)| {
         let line = content[at + m.len()..].split('\n').next().unwrap_or_default();
@@ -3676,120 +3618,6 @@ fn stamp_settled(st: &fs::Metadata) -> bool {
     now_ns.is_some_and(|now| i128::from(now) - i128::from(mtime_ns.max(ctime_ns)) > i128::from(AGY_RACY_NS))
 }
 
-struct AgySpawnEntry {
-    tick: u64,
-    dev: u64,
-    ino: u64,
-    cursor: u64,
-    stamp: FileStamp,
-    proof: Vec<u8>,
-    ledger: AgyLedger,
-}
-
-impl AgySpawnEntry {
-    fn approx_bytes(&self) -> u64 {
-        let ids_b: u64 = self.ledger.ids.iter().map(|s| s.capacity() as u64 + 24).sum();
-        128 + self.proof.capacity() as u64 + ids_b + 8 * self.ledger.open.capacity() as u64
-    }
-}
-
-/// What an agy transcript has said so far: the conversations it spawned, in order, and the background tasks of its own
-/// (agy's `<conversation>/task-<n>`: a command it left running, a timer) that started and have not ended.
-#[derive(Clone, Default)]
-struct AgyLedger {
-    ids: Vec<String>,
-    open: Vec<u64>,
-}
-
-/// The task number of `<me>/task-<n>` at the start of `at`, and the text after it.
-fn agy_task_at<'a>(at: &'a str, me: &str) -> Option<(u64, &'a str)> {
-    let rest = at.strip_prefix(me)?.strip_prefix("/task-")?;
-    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-    Some((rest[..n].parse().ok()?, &rest[n..]))
-}
-
-impl AgyLedger {
-    /// Reads `buf` to its last whole line; returns the bytes read. `me` is the transcript's own conversation id.
-    fn read(&mut self, buf: &[u8], me: &str) -> usize {
-        let cut = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        for line in buf[..cut].split(|b| *b == b'\n') {
-            // A record is JSON, so one that is not UTF-8 would not parse below either.
-            let Ok(text) = std::str::from_utf8(line) else { continue };
-            let spawn = text.contains("Created the following subagent:");
-            let task = !me.is_empty() && text.contains("/task-");
-            if !spawn && !task {
-                continue;
-            }
-            let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
-            let Some(content) = rec.get("content").and_then(Value::as_str) else { continue };
-            if let Some(content) = fleetd_tasks::lane_census::agy_spawn_text(&rec).filter(|_| spawn) {
-                for cid in spawn_ids(content) {
-                    if !self.ids.contains(&cid) {
-                        self.ids.push(cid);
-                    }
-                }
-            }
-            if task {
-                self.task_record(rec["type"].as_str().unwrap_or_default(), rec["status"].as_str().unwrap_or_default(), content, me);
-            }
-        }
-        cut
-    }
-
-    /// One record's word on this conversation's own background tasks. A RUNNING step "running as a background task with
-    /// task id: <me>/task-<n>" opens one. It ends when a message from it is delivered (its result, its cancel, a timer's
-    /// prompt; never the "still running" notice), a kill answers `Task "<me>/task-<n>" cancelled.`, or a status check reads
-    /// other than RUNNING.
-    fn task_record(&mut self, kind: &str, status: &str, content: &str, me: &str) {
-        let at = |pat: &'static str| content.match_indices(pat).filter_map(move |(i, p)| agy_task_at(&content[i + p.len()..], me));
-        if kind == "GENERIC" && status == "RUNNING" {
-            for (n, _) in at("running as a background task with task id: ") {
-                if !self.open.contains(&n) {
-                    self.open.push(n);
-                }
-            }
-        }
-        let mut ended = Vec::new();
-        if kind == "SYSTEM_MESSAGE" {
-            for (n, rest) in at("sender=") {
-                let line = rest.split('\n').next().unwrap_or_default();
-                if line.find(" content=").is_some_and(|c| !line[c + 9..].starts_with("Background command is still running")) {
-                    ended.push(n);
-                }
-            }
-        }
-        if kind == "GENERIC" {
-            ended.extend(at("Task \"").filter(|(_, rest)| rest.starts_with("\" cancelled")).map(|(n, _)| n));
-            ended.extend(at("Task: ").filter(|(_, rest)| rest.strip_prefix("\nStatus: ").is_some_and(|s| !s.starts_with("RUNNING"))).map(|(n, _)| n));
-        }
-        self.open.retain(|n| !ended.contains(n));
-    }
-}
-
-/// The conversation id an agy transcript path `<brain>/<id>/.system_generated/logs/transcript.jsonl` belongs to.
-fn agy_me(path: &Path) -> String {
-    path.ancestors().nth(3).and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-#[derive(Default)]
-struct AgySpawnCache {
-    tick: u64,
-    entries: HashMap<PathBuf, AgySpawnEntry>,
-}
-
-impl AgySpawnCache {
-    fn upsert(&mut self, path: PathBuf, mut entry: AgySpawnEntry) {
-        if !self.entries.contains_key(&path) && self.entries.len() >= AGY_CACHE_CAP {
-            if let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-                self.entries.remove(&oldest);
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        entry.tick = self.tick;
-        self.entries.insert(path, entry);
-    }
-}
-
 struct AgyHeadEntry {
     tick: u64,
     dev: u64,
@@ -3799,13 +3627,6 @@ struct AgyHeadEntry {
     proof: Vec<u8>,
     complete: bool,
     candidates: Vec<String>,
-}
-
-impl AgyHeadEntry {
-    fn approx_bytes(&self) -> u64 {
-        let c_b: u64 = self.candidates.iter().map(|s| s.capacity() as u64 + 24).sum();
-        128 + self.proof.capacity() as u64 + c_b
-    }
 }
 
 #[derive(Default)]
@@ -3846,185 +3667,15 @@ impl AgyMsgCache {
     }
 }
 
-static AGY_SPAWN_CACHE: OnceLock<Mutex<AgySpawnCache>> = OnceLock::new();
 static AGY_HEAD_CACHE: OnceLock<Mutex<AgyHeadCache>> = OnceLock::new();
 static AGY_MSG_CACHE: OnceLock<Mutex<AgyMsgCache>> = OnceLock::new();
 
-fn agy_spawn_cache() -> &'static Mutex<AgySpawnCache> {
-    AGY_SPAWN_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(agy_caches_census()));
-        Mutex::new(AgySpawnCache::default())
-    })
-}
-
 fn agy_head_cache() -> &'static Mutex<AgyHeadCache> {
-    let _ = agy_spawn_cache();
     AGY_HEAD_CACHE.get_or_init(|| Mutex::new(AgyHeadCache::default()))
 }
 
 fn agy_msg_cache() -> &'static Mutex<AgyMsgCache> {
-    let _ = agy_spawn_cache();
     AGY_MSG_CACHE.get_or_init(|| Mutex::new(AgyMsgCache::default()))
-}
-
-/// Heap-census readings for the bounded Antigravity transcript caches (reported via `fleetd_infra::heap::registered`).
-pub fn agy_caches_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let mut out = Vec::with_capacity(3);
-    let spawns = Reading::new("planner.census.agy_spawns", "census.rs:AGY_SPAWN_CACHE", "agy parent spawn cursors")
-        .bound(AGY_CACHE_CAP);
-    out.push(match AGY_SPAWN_CACHE.get() {
-        Some(c) => spawns.read(c, |r, held| {
-            let bytes: u64 = held.entries.iter().map(|(p, e)| p.as_os_str().len() as u64 + e.approx_bytes()).sum();
-            r.entries(held.entries.len()).bytes(bytes).estimate()
-        }),
-        None => spawns.entries(0).bytes(0),
-    });
-    let heads = Reading::new("planner.census.agy_head_senders", "census.rs:AGY_HEAD_CACHE", "agy head sender caches")
-        .bound(AGY_CACHE_CAP);
-    out.push(match AGY_HEAD_CACHE.get() {
-        Some(c) => heads.read(c, |r, held| {
-            let bytes: u64 = held.entries.iter().map(|(p, e)| p.as_os_str().len() as u64 + e.approx_bytes()).sum();
-            r.entries(held.entries.len()).bytes(bytes).estimate()
-        }),
-        None => heads.entries(0).bytes(0),
-    });
-    let msgs = Reading::new("planner.census.agy_msg_senders", "census.rs:AGY_MSG_CACHE", "agy messages dir sender caches")
-        .bound(AGY_CACHE_CAP);
-    out.push(match AGY_MSG_CACHE.get() {
-        Some(c) => msgs.read(c, |r, held| {
-            let bytes: u64 = held
-                .entries
-                .iter()
-                .map(|(p, (_, _, s))| {
-                    p.as_os_str().len() as u64 + 96 + s.iter().map(|x| x.capacity() as u64 + 24).sum::<u64>()
-                })
-                .sum();
-            r.entries(held.entries.len()).bytes(bytes).estimate()
-        }),
-        None => msgs.entries(0).bytes(0),
-    });
-    let tails = Reading::new(
-        "planner.census.claude_tails",
-        "census.rs:PLANNER_TAIL_CACHE",
-        "PLANNER_TAIL_CAP (1024) incremental sliding-window child transcript tails",
-    )
-    .bound(PLANNER_TAIL_CAP)
-    .bound_bytes(PLANNER_TAIL_MAX_BYTES as u64);
-    out.push(match PLANNER_TAIL_CACHE.get() {
-        Some(c) => tails.read(c, |r, held| {
-            let meta: u64 = held.entries.iter().map(|(p, _)| p.as_os_str().len() as u64 + 160).sum();
-            r.entries(held.entries.len()).bytes((held.total_bytes as u64).saturating_add(meta))
-        }),
-        None => tails.entries(0).bytes(0),
-    });
-    let settled = Reading::new(
-        "planner.census.settled_walks",
-        "census.rs:PLANNER_SETTLED_WALK",
-        "MEMO_MAX (4096) compact settled finished subagent walk verdicts",
-    )
-    .bound(MEMO_MAX);
-    out.push(match PLANNER_SETTLED_WALK.get() {
-        Some(c) => settled.read(c, |r, held| {
-            let bytes: u64 = held
-                .entries
-                .iter()
-                .map(|(p, e)| p.as_os_str().len() as u64 + e.interrupt_marker.capacity() as u64 + 128)
-                .sum();
-            r.entries(held.entries.len()).bytes(bytes).estimate()
-        }),
-        None => settled.entries(0).bytes(0),
-    });
-    out
-}
-
-fn tail_proof(slice: &[u8]) -> Vec<u8> {
-    let n = slice.len().min(AGY_PROOF_BYTES);
-    slice[slice.len() - n..].to_vec()
-}
-
-/// How much of an agy transcript one step reads. What a step read is kept, so a parent too big for one count's
-/// budget is read to its end over the next ones instead of from its start each time.
-const AGY_STEP_BYTES: u64 = 8 << 20;
-
-/// Incremental ledger shared by `agy_has_child`, `Census::agy_ids` and `agy_is_running`: reads 0 bytes on settled unchanged
-/// transcripts, 64-byte proof on active unchanged >4 KiB ones, and O(delta) on append-only growth. A read past `deadline` is
-/// "budget", and the next one goes on from where it stopped.
-fn agy_ledger_cached(parent: &Path, deadline: Option<Instant>) -> Result<AgyLedger, Unread> {
-    let unread = || Unread(parent.to_string_lossy().into_owned());
-    let st = match fs::symlink_metadata(parent) {
-        Ok(st) if st.file_type().is_file() => st,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(mut c) = agy_spawn_cache().lock() {
-                c.entries.remove(parent);
-            }
-            return Ok(AgyLedger::default());
-        }
-        _ => {
-            if let Ok(mut c) = agy_spawn_cache().lock() {
-                c.entries.remove(parent);
-            }
-            return Err(unread());
-        }
-    };
-    let stamp = file_stamp(&st);
-    let settled = stamp_settled(&st);
-    let len = st.len();
-    let held = agy_spawn_cache().lock().ok().and_then(|mut c| {
-        let matched = c.entries.get(parent).is_some_and(|e| e.dev == st.dev() && e.ino == st.ino());
-        if !matched {
-            return None;
-        }
-        c.tick = c.tick.wrapping_add(1);
-        let tick = c.tick;
-        let e = c.entries.get_mut(parent)?;
-        e.tick = tick;
-        Some((e.cursor, e.stamp, e.proof.clone(), e.ledger.clone()))
-    });
-
-    let (mut cursor, mut proof, mut ledger) = (0u64, Vec::new(), AgyLedger::default());
-    if let Some((held_cursor, cached_stamp, held_proof, held_ledger)) = held {
-        if len == held_cursor && cached_stamp == stamp && settled {
-            return Ok(held_ledger);
-        }
-        let proven = !held_proof.is_empty() && held_cursor >= held_proof.len() as u64 && {
-            let mut check = vec![0u8; held_proof.len()];
-            open_regular(parent).is_ok_and(|(mut f, _)| {
-                f.seek(SeekFrom::Start(held_cursor - held_proof.len() as u64)).is_ok() && f.read_exact(&mut check).is_ok()
-            }) && check == held_proof
-        };
-        if proven && len == held_cursor && len > 4096 {
-            return Ok(held_ledger);
-        }
-        if proven && len > held_cursor {
-            (cursor, proof, ledger) = (held_cursor, held_proof, held_ledger);
-        }
-    }
-
-    let (mut f, _) = open_regular(parent).map_err(|_| unread())?;
-    f.seek(SeekFrom::Start(cursor)).map_err(|_| unread())?;
-    let (me, mut buf) = (agy_me(parent), Vec::new());
-    loop {
-        let got = (&mut f).take(AGY_STEP_BYTES).read_to_end(&mut buf).map_err(|_| unread())?;
-        let cut = ledger.read(&buf, &me);
-        if cut > 0 {
-            cursor += cut as u64;
-            proof = tail_proof(&buf[..cut]);
-            buf.drain(..cut);
-        }
-        if let Ok(mut c) = agy_spawn_cache().lock() {
-            c.upsert(
-                parent.to_path_buf(),
-                AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor, stamp, proof: proof.clone(), ledger: ledger.clone() },
-            );
-        }
-        if (got as u64) < AGY_STEP_BYTES {
-            return Ok(ledger);
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(Unread("budget".into()));
-        }
-    }
 }
 
 pub fn agy_has_child(parent: &str, cid: &str) -> bool {
@@ -4035,7 +3686,7 @@ pub fn agy_has_child(parent: &str, cid: &str) -> bool {
         return false;
     }
     up(&parent, 3).join(".system_generated/subagents").join(format!("{cid}.json")).is_file()
-        || agy_ledger_cached(Path::new(&parent), None).is_ok_and(|l| l.ids.iter().any(|i| i == cid))
+        || agyledger::read(Path::new(&parent), None).is_ok_and(|l| l.ids.iter().any(|i| i == cid))
 }
 
 fn read_head(path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -4289,7 +3940,7 @@ fn agy_is_running(path: &Path, k: &Knobs, deadline: Option<Instant>) -> Result<(
     if !last.is_some_and(|r| r["type"] == "PLANNER_RESPONSE" && r["status"] == "DONE" && falsy(&r["tool_calls"])) {
         return Ok((true, false));
     }
-    let waiting = !agy_ledger_cached(path, deadline)?.open.is_empty();
+    let waiting = !agyledger::read(path, deadline).map_err(Unread)?.open.is_empty();
     if !waiting {
         evict_planner_tail(path);
     }
@@ -4323,7 +3974,7 @@ pub fn agy_session(pid: i64, proc: &Path) -> Option<Map<String, Value>> {
 
 impl Census {
     fn agy_ids(&mut self, parent: &Path, deadline: Option<Instant>) -> Result<Vec<String>, Unread> {
-        agy_ledger_cached(parent, deadline).map(|l| l.ids)
+        agyledger::read(parent, deadline).map(|l| l.ids).map_err(Unread)
     }
 
     fn agy_killed_cached(&mut self, parent_dir: &Path, cid: &str) -> bool {
@@ -5000,7 +4651,7 @@ mod tests {
 
     #[test]
     fn a_legacy_envelope_names_its_shell_and_quoted_output_names_none() {
-        use fleetd_seats::helperdoor::bg_start;
+        use fleetd_seats::followers::bg_start;
         assert_eq!(bg_start("Command running in background with ID: abc_1.").as_deref(), Some("abc_1"));
         assert_eq!(
             bg_start("Command did not complete within its 120.5s timeout and was moved to the background (ID: x9). Output is being written to: /t/x9.output").as_deref(),
@@ -5038,7 +4689,6 @@ mod tests {
             json!({
                 "subagent_cap.count_budget_s": 1e-9,
                 "subagent_cap.live_max_age_s": 0.0,
-                "runnext.count_budget_s": 600.0,
             })
             .to_string(),
         )
@@ -5579,32 +5229,43 @@ mod tests {
             let want: BTreeMap<String, Option<PathBuf>> = ids.map(|i| (format!("b{i}"), Some(transcript(i)))).collect();
             assert_eq!(owners, want, "each shell's owner is the transcript that started it");
         };
-        let Value::Object(two) = json!({"subagent_cap.shell_memo_max": 2}) else { unreachable!() };
-        let two = Knobs::of(&Settings::from_doc(two));
-        let mut census = Census::default();
+        let mut two = knobs();
+        two.shell_memo_max = 2;
+        let apart = || Census { starts: ShellStarts::apart(), ..Census::default() };
+        let mut census = apart();
         for i in (1..=5).chain(1..=5) {
             read(&mut census, i..=i, &two);
             assert!(census.owners.len() <= 2, "the owner memo holds {} rows past its bound of 2", census.owners.len());
-            assert!(census.starts.len() <= 2, "{} start indexes are held past the bound of 2", census.starts.len());
+            assert!(census.starts.lock().len() <= 2, "the start indexes are held past the bound of 2");
         }
         read(&mut census, 1..=5, &two);
-        assert_eq!((census.owners.len(), census.starts.len()), (2, 2), "one count of five shells fills both tables to the bound");
+        assert_eq!((census.owners.len(), census.starts.lock().len()), (2, 2), "one count of five shells fills both tables to the bound");
         // The control: the shipped bound holds them all, and a bound lowered under a full memo is kept at the next row.
-        let mut wide = Census::default();
+        let mut wide = apart();
         read(&mut wide, 1..=5, &knobs());
         assert_eq!(wide.owners.len(), 5);
         read(&mut wide, 6..=6, &two);
-        assert!(wide.owners.len() <= 2 && wide.starts.len() <= 2, "{} owners, {} start indexes", wide.owners.len(), wide.starts.len());
+        assert!(wide.owners.len() <= 2 && wide.starts.lock().len() <= 2, "{} owners, or more start indexes", wide.owners.len());
+        // Two censuses of one process: what the first read of a transcript, the second does not read again.
+        let pad = json!({"type": "assistant", "message": {"content": "x".repeat(4000)}}).to_string() + "\n";
+        for i in 1..=6 {
+            let mut f = fs::OpenOptions::new().append(true).open(transcript(i)).unwrap();
+            std::io::Write::write_all(&mut f, pad.repeat(200).as_bytes()).unwrap();
+        }
+        let spent = |census: &mut Census| {
+            let from = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            read(census, 1..=5, &knobs());
+            fleetd_infra::proc::thread_read_bytes().expect("rchar") - from
+        };
+        let (first, second) = (spent(&mut Census::default()), spent(&mut Census::default()));
+        assert!(first > 3_000_000 && second < first / 4, "the first census read {first} bytes, the second {second}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_shell_memo_bound_ships_at_4096() {
-        let shipped: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
-        let row = &shipped["keys"]["subagent_cap.shell_memo_max"];
-        assert_eq!((&row["type"], &row["default"], &row["min"], &row["max"]), (&json!("int"), &json!(4096), &json!(1), &json!(1_000_000)));
-        assert_eq!(Settings::empty().get("subagent_cap.shell_memo_max"), json!(4096), "the planner's own default is the shipped one");
-        assert_eq!(knobs().shell_memo_max, 4096);
+        assert_eq!(knobs().shell_memo_max, SHELL_MEMO_MAX);
+        assert_eq!(SHELL_MEMO_MAX, 4096);
     }
 
     /// Eight children a parent spawned one after another, each first met by its own walk (`agent_alive`), read the
@@ -6258,9 +5919,9 @@ mod hardening_tests {
         fs::write(&parent, spawn("first") + &pad.repeat(17) + &spawn("last")).unwrap();
         let past = Some(Instant::now());
         for _ in 0..2 {
-            assert_eq!(agy_ledger_cached(&parent, past).map(|l| l.ids).map_err(|Unread(how)| how), Err("budget".to_owned()));
+            assert_eq!(agyledger::read(&parent, past).map(|l| l.ids), Err("budget".to_owned()));
         }
-        let ids = agy_ledger_cached(&parent, past).map(|l| l.ids).map_err(|Unread(how)| how);
+        let ids = agyledger::read(&parent, past).map(|l| l.ids);
         assert_eq!(ids, Ok(vec!["first".to_owned(), "last".to_owned()]));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -6270,7 +5931,6 @@ mod hardening_tests {
     ///    reads the parent once (cold) then O(delta) on growth and ~0 B steady-state across 20 recounts
     ///    instead of re-reading 4 MiB from byte 0 on every `agy_has_child` call.
     /// 2. `Census::agy_count` caches settled `agy_is_running` child tails and `agy_killed` descriptors.
-    /// 3. `agy_caches_census()` reports all 3 bounded caches via `fleetd_infra::heap::registered()`.
     #[test]
     fn p3_agy_parent_has_child_and_count_cut_steady_state_rchar_and_track_growth() {
         use std::io::Write;
@@ -6386,13 +6046,6 @@ mod hardening_tests {
             growth_rchar < 256 << 10,
             "growth recount must read only O(delta) (< 256 KiB), got {growth_rchar} B"
         );
-
-        // Verify heap_census registration with finite bounds.
-        let reg = fleetd_infra::heap::registered();
-        for owner in ["planner.census.agy_spawns", "planner.census.agy_head_senders", "planner.census.agy_msg_senders"] {
-            let r = reg.iter().find(|r| r.owner == owner).unwrap_or_else(|| panic!("missing {owner} in heap::registered"));
-            assert_eq!(r.bound, Some(AGY_CACHE_CAP));
-        }
 
         let _ = fs::remove_dir_all(&dir);
     }

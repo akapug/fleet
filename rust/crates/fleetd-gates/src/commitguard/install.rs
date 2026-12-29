@@ -84,9 +84,11 @@ pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<
     let patterns = get("secret_guard.patterns")?.as_str().ok_or("secret_guard.patterns UNKNOWN")?.to_owned();
     fleetd_infra::regex::secret_patterns(&patterns)?;
     let admit = get("secret_guard.admit_file")?.as_str().ok_or("secret_guard.admit_file UNKNOWN")?.to_owned();
+    const EDIT_CHECKS_TIMEOUT_S: u64 = 30;
+    const COMMIT_NOTES_CARRY: &str = "clones";
     let freeze = get("pushhook.freeze_hooks_dir")?.as_bool().ok_or("pushhook.freeze_hooks_dir UNKNOWN")?;
     let catch_up = get("shared_history.catch_up_timeout_s")?.as_u64().ok_or("shared_history.catch_up_timeout_s UNKNOWN")?;
-    let edit_checks_timeout = get("commit_guard.edit_checks_timeout_s")?.as_u64().ok_or("commit_guard.edit_checks_timeout_s UNKNOWN")?;
+    let edit_checks_timeout = EDIT_CHECKS_TIMEOUT_S;
     let private_name_min_len_in_code = get("private_names.min_len_in_code")?
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -95,10 +97,36 @@ pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<
     let notes = hooks::Notes {
         on: get("work.commit_notes")?.as_bool().ok_or("work.commit_notes UNKNOWN")?,
         reference: text("work.commit_notes_ref")?,
-        carry: text("work.commit_notes_carry")?,
+        carry: COMMIT_NOTES_CARRY.to_owned(),
     };
-    let land_mains = std::fs::canonicalize(global.join("land").join("mains")).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
+    let land_mains = canonicalize_missing(&global.join("land").join("mains")).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
     Ok(Baked { allowed, patterns, admit, freeze, catch_up, edit_checks_timeout, private_name_min_len_in_code, notes, land_mains })
+}
+
+/// Canonicalize `path`, or on `NotFound` walk up to the nearest existing ancestor (failing closed on dangling symlinks)
+/// and re-append the missing tail components.
+fn canonicalize_missing(path: &Path) -> std::io::Result<PathBuf> {
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::canonicalize(cur) {
+            Ok(mut base) => {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return Ok(base);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if cur.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(e);
+                }
+                let Some(name) = cur.file_name() else { return Err(e) };
+                tail.push(name.to_os_string());
+                cur = cur.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub(crate) fn read_following(path: &Path) -> std::io::Result<Vec<u8>> {

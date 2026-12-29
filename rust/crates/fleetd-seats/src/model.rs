@@ -27,7 +27,6 @@ pub(super) const TIER_MODELS_KEY: &str = "seat.model_tier_models";
 const WINDOWS_KEY: &str = "seat.model_windows";
 const AUTO_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 const QUIET_KEY: &str = "seats.rest_quiet_s";
-const TAIL_KEY: &str = "seats.transcript_tail_bytes";
 /// The capabilities that let a caller other than the seat or its authored project lead switch its model.
 const SWITCH_CAPS_KEY: &str = "seat.model_switch_caps";
 const OPTIONS: &str = "additionalModelOptionsCache";
@@ -81,7 +80,7 @@ impl Knobs {
             windows: words(WINDOWS_KEY, &["devin/swe-2-flash=262000", "devin/deepseek-v4-1-flash-1017-high=1050000", "deepseek-v4.1-flash-free=1000000"]),
             auto_window: int(AUTO_WINDOW_KEY, 1_000_000),
             quiet_s: num(QUIET_KEY, 30.0),
-            tail_bytes: s.get(TAIL_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(64 * 1024),
+            tail_bytes: crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT,
             // A missing setting takes the shipped grant. Never silently add a grant or
             // salvage part of the list when a present policy does not read as words.
             switch_caps: match s.get(SWITCH_CAPS_KEY) {
@@ -863,7 +862,7 @@ fn note_unapplied(duty: &SeatsDuty, seat: &str, row: &Map<String, Value>, record
 /// One keyed line to the seat's lead ([`crate::lead::candidates`]), never to the seat itself. -> whether it was delivered.
 fn tell_lead(duty: &SeatsDuty, seat: &str, row: &Map<String, Value>, record: &Map<String, Value>, why: &str) -> bool {
     let (Some(tell), Ok(settings)) = (&duty.seat_tell, read_settings_map(&duty.global_dir)) else { return false };
-    let setting = |key: &str| settings.get(key).cloned().or_else(|| (key == "proxywatch.outbox_lead_project").then(|| json!("fleet")));
+    let setting = |key: &str| settings.get(key).cloned();
     let leads = crate::lead::candidates(&duty.global_dir, duty.chat_dir.as_deref(), record, &setting, crate::record::now_epoch());
     let Some(lead) = leads.into_iter().find(|name| !name.eq_ignore_ascii_case(seat)) else { return false };
     let model = text(row, "model").unwrap_or("");

@@ -1,6 +1,6 @@
-//! No measured pace, or a reading past orcaread.max_age_s: autoswitch.wall_pace_default_min stands in, and the line says so.
+//! No measured pace, or a reading past `orcaread::MAX_AGE_S`: autoswitch.wall_pace_default_min stands in, and the line says so.
 //! A whole-percent setting (99, 100) computes nothing. A refusal still answers whatever this missed. The timer passes every
-//! five minutes, so from [`WALL_LOOK_PCT`] on Kicker::watch_wall looks every autoswitch.wall_look_every_s.
+//! five minutes, so from [`WALL_LOOK_PCT`] on Kicker::watch_wall looks every 60s.
 
 use super::{email_of, rule, Pass};
 use serde_json::{json, Value};
@@ -27,8 +27,7 @@ pub struct Near {
 }
 
 /// When an account whose reading `percent` the host first saw at `seen_at` is left for a wall of `bar` at `pace_s`
-/// seconds a percent. Counted from the sighting, never from when a pass read it: the copy comes up to
-/// usageread.interval_s later.
+/// seconds a percent. Counted from the sighting, never from when a pass read it: the copy comes up to 600 s later.
 pub fn due_at(bar: f64, percent: f64, seen_at: f64, pace_s: f64, margin_s: f64) -> f64 {
     let reached = seen_at + (bar - percent).max(0.0) * pace_s;
     reached.min(seen_at + (100.0 - percent + ROUNDING) * pace_s - margin_s)
@@ -38,10 +37,10 @@ impl Pass<'_> {
     /// The computed use of `account` against a weekly wall of `bar`. Records when the host first saw each percent.
     pub fn near_wall(&mut self, account: &str, bar: f64) -> Near {
         let entry = self.usage_entry(account).unwrap_or_default();
-        let limit = self.num("orcaread.max_age_s");
+        let limit = crate::orcaread::MAX_AGE_S;
         let mut held = self.usage(account).1;
-        // The reader takes an observation up to usageread.interval_s after the host made it, so a reading past its age
-        // limit is first looked for in the host's own record.
+        // The reader takes an observation up to 600 s after the host made it, so a reading past its age limit is first
+        // looked for in the host's own record.
         if held.is_none_or(|h| self.now - h.2 > limit) {
             let host = self.host_reading(account).and_then(|(r, at)| Some((r.percent?, r.resets_at, at)));
             held = held.into_iter().chain(host).max_by(|a, b| a.2.total_cmp(&b.2));
@@ -71,7 +70,7 @@ impl Pass<'_> {
             None => {
                 let min = 5.0_f64;
                 (min * 60.0, format!("{} min a percent, the default (autoswitch.wall_pace_default_min): {}", rule::g(min), if stale {
-                    format!("the reading is {:.0} min old, past orcaread.max_age_s {}", (self.now - seen) / 60.0, rule::g(limit))
+                    format!("the reading is {:.0} min old, past the {}s max age", (self.now - seen) / 60.0, rule::g(limit))
                 } else {
                     "no pace was measured".into()
                 }))

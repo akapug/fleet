@@ -53,6 +53,12 @@ pub(super) struct FilesFold {
 }
 
 impl FilesFold {
+    /// Hold nothing, as when made; the count of its reads goes on.
+    pub(super) fn let_go(&self) {
+        *relock(&self.state) = Self::new(self.depth1).state.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.words.let_go();
+    }
+
     pub(super) fn new(depth1: bool) -> Self {
         Self {
             depth1,
@@ -281,6 +287,12 @@ pub(super) struct RoomsFold {
 }
 
 impl RoomsFold {
+    /// Hold nothing, as when made; the count of its reads goes on.
+    pub(super) fn let_go(&self) {
+        *relock(&self.state) = Self::new().state.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.words.let_go();
+    }
+
     pub(super) fn new() -> Self {
         Self {
             words: Words::new(),
@@ -616,6 +628,12 @@ pub(super) fn task_text(rid: &str, row: &TaskValue) -> String {
 }
 
 impl TasksFold {
+    /// Hold nothing, as when made; the count of its reads goes on.
+    pub(super) fn let_go(&self) {
+        *relock(&self.state) = Self::new().state.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.words.let_go();
+    }
+
     pub(super) fn new() -> Self {
         Self {
             words: Words::new(),
@@ -721,14 +739,6 @@ pub(super) struct CommitKey {
     pub(super) subject_low: String,
     pub(super) project: Option<String>,
     pub(super) path: String,
-}
-
-impl CommitKey {
-    /// The bytes of its own text.
-    pub(super) fn text_bytes(&self) -> usize {
-        [&self.name, &self.sha, &self.subject, &self.subject_low, &self.path].map(String::capacity).iter().sum::<usize>()
-            + self.project.as_ref().map_or(0, String::capacity)
-    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -913,6 +923,12 @@ pub(super) fn format_ymd_utc(ts: i64) -> String {
 }
 
 impl CommitsFold {
+    /// Hold nothing, as when made; the count of its reads goes on.
+    pub(super) fn let_go(&self) {
+        *relock(&self.state) = Self::new().state.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.words.let_go();
+    }
+
     pub(super) fn new() -> Self {
         Self {
             words: Words::new(),

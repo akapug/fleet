@@ -13,7 +13,7 @@ use crate::ghosttip::{self, normalize, settle_after, turn_line, what_next};
 use crate::heldwall::{step_wall, HeldStep, STATE_WALL_MS, STORE_WALL_MS};
 use crate::inject_format::{
     entry_content_fp, is_cooled, lean_keeps, pointer_line, prompt_budget, prompt_pinned_budget,
-    render_jit_entry, window_cap,
+    render_jit_entry, render_jit_entry_capped, window_cap,
 };
 use crate::pinned::{order_by_prompt, pinned_admission, pinned_alarm, PinnedConfig, PinnedEntry, PinnedLane};
 use crate::pinnedlane::PinnedSource;
@@ -186,17 +186,19 @@ fn away_midturn_owner_present_toggles_stop_ending_refusal() {
     payload.insert("transcript_path".into(), json!(transcript.to_string_lossy()));
     payload.insert("last_assistant_message".into(), json!("Long multi-line prose reply\nwith details."));
 
-    let mut settings = BTreeMap::from([
+    let settings = BTreeMap::from([
         ("away.ending_mode".into(), json!("headline")),
         ("away.ending_enforced".into(), json!(true)),
-        ("away.midturn_owner_present".into(), json!(true)),
     ]);
     let admitted = stop_ending(&dir, &settings, &BTreeMap::new(), &payload, None, 1_797_530_400);
     assert!(admitted.is_none(), "midturn owner message makes turn present: {admitted:?}");
 
-    settings.insert("away.midturn_owner_present".into(), json!(false));
-    let refused = stop_ending(&dir, &settings, &BTreeMap::new(), &payload, None, 1_797_530_400);
-    assert!(refused.as_deref().is_some_and(|r| r.contains("AWAY(ownerwords)")), "{refused:?}");
+    let turn = crate::settle::owner_provenance::StopTurn::read(&payload, &settings).expect("stop turn reads");
+    assert_eq!(
+        turn.provenance(&dir, &settings, false),
+        crate::settle::owner_provenance::StopTurnProvenance::Machine,
+        "without midturn admission the turn remains machine-opened"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -205,13 +207,12 @@ fn away_midturn_owner_present_toggles_stop_ending_refusal() {
 #[test]
 fn away_ghost_tip_seats_log_max_chars_and_next_max_bytes() {
     let dir = scratch("ghosttip");
-    let log_name = "custom-ghost.jsonl";
+    let log_name = "away-ghost-tips.jsonl";
     let transcript = dir.join("sess-gt.jsonl");
     fs::write(&transcript, "").unwrap();
 
     let settings = BTreeMap::from([
         ("away.ghost_tip_seats".into(), json!(["seat-a"])),
-        ("away.ghost_tip_log".into(), json!(log_name)),
     ]);
 
     let mut payload = Map::new();
@@ -355,7 +356,7 @@ fn inject_index_projects_max_bounds_pinned_source_cache() {
 }
 
 // =========================================================================
-// 17-22. inject.jit_entry_chars, cut_marker, cut_exception_words,
+// 17-22. 200-character JIT entry cap, cut_marker, cut_exception_words,
 //        entry_render, pointer_gloss_chars, cooldown_escape_pct
 // =========================================================================
 
@@ -365,14 +366,13 @@ fn inject_jit_entry_chars_cut_marker_and_cut_exception_words() {
     let entry = sample_entry("land-door", long_stmt, "");
 
     // Default: cut marker enabled, exception word detected from trailing sentence.
-    let mut s = BTreeMap::from([("inject.jit_entry_chars".into(), json!(120))]);
-    let rendered = render_jit_entry(&entry, &s, false);
-    assert!(rendered.chars().count() <= 120, "must fit jit_entry_chars=120: {rendered}");
+    let s = BTreeMap::new();
+    let rendered = render_jit_entry_capped(&entry, &s, false, 120);
+    assert!(rendered.chars().count() <= 120, "must fit cap=120: {rendered}");
     assert!(rendered.contains("[cut +2 sentences: exception 'only when']"), "{rendered}");
 
-    // Tightening inject.jit_entry_chars to 60 shortens the output.
-    s.insert("inject.jit_entry_chars".into(), json!(60));
-    let short = render_jit_entry(&entry, &s, false);
+    // Tightening cap to 60 shortens the output.
+    let short = render_jit_entry_capped(&entry, &s, false, 60);
     assert!(short.chars().count() <= 60 && short.ends_with('…'), "{short}");
 }
 
@@ -420,10 +420,7 @@ fn inject_cooldown_escape_pct_controls_refire_threshold() {
 
 #[test]
 fn inject_window_cap_ladder_picks_tier_or_keeps_flat() {
-    let s = BTreeMap::from([(
-        "inject.window_cap_ladder".into(),
-        json!(["600000:9000", "250000:6000", "100000:4500", "0:3000"]),
-    )]);
+    let s = BTreeMap::new();
     assert_eq!(window_cap(&s, Some(1_000_000), 5500), 9000);
     assert_eq!(window_cap(&s, Some(400_000), 5500), 6000);
     assert_eq!(window_cap(&s, Some(180_000), 5500), 4500);

@@ -249,6 +249,7 @@ pub(crate) enum LookOutcome {
     Reopened { closer: String, reason: String },
     Looked,
     EventCame,
+    Waits { event: String },
     None,
 }
 
@@ -256,6 +257,7 @@ pub(crate) enum LookOutcome {
 /// - A wrong-end look (`NOT SEEN:`, `NOT MET:`, `SEEN IN PART`, `WRONG END:`, line-anchored `still broken`) opens the
 ///   row again by itself with the reason and records `reopened_wrong_end` + increments `wrong_end_reopens`.
 /// - A proved `SEEN:` from another model family clears `"ended, look owed"` to `"looked"`.
+/// - A comment that starts `"NOT SEEN because: <event>"` waits for that event: nobody was wrong, the look stays owed.
 /// - On an event-waiting `"ended, look owed"` row, `"EVENT CAME: ..."` (start of comment/line, case-insensitive) or a
 ///   proved `SEEN:` from the ending agent stamps `closed.look.event_came_at` (kept in slimmed rows for `health`,
 ///   `burn`, and `planlead`) so the row enters look pairing.
@@ -270,6 +272,18 @@ pub(crate) fn apply_look_comment(
         return LookOutcome::None;
     }
     if let Some(reason) = crate::resident::liveseen::wrong_end_reason(note) {
+        // The reason of a plain "NOT SEEN because: X" is "because: X"; anything else is a wrong end.
+        let waits = reason.to_ascii_lowercase().starts_with("because:");
+        if let Some(event) = waits.then(|| crate::resident::liveseen::not_seen_because_event(note)).flatten() {
+            if look_state(row) == Some(ENDED_LOOK_OWED) {
+                if let Some(look) = row.get_mut("closed").and_then(|c| c.get_mut("look")).and_then(Value::as_object_mut) {
+                    look.insert("look_event".into(), json!(event));
+                    look.remove("event_came_at");
+                    look.remove("event_came_by");
+                }
+            }
+            return LookOutcome::Waits { event };
+        }
         let closer = record_reopen_of_provisional(row, by, check.looker_family.as_deref(), &reason, now);
         row.insert("state".into(), Value::from("open"));
         row.remove("close_proposal");
@@ -374,17 +388,6 @@ pub(crate) fn record_reopen_of_provisional(
     closer
 }
 
-/// The label the owner-ask pages read, from this root's settings — the same read `resident::ownerwait::Knobs::of` makes
-/// (`resident::values_arc` over `<root>/settings.json`), so the page and this wake never disagree on what an ask is.
-fn owner_ask_label(root: &std::path::Path) -> String {
-    crate::resident::values_arc(root)
-        .get("console.owner_ask_label")
-        .and_then(Value::as_str)
-        .unwrap_or("owner-ask")
-        .trim()
-        .to_owned()
-}
-
 /// Tell the project's lead, once, that `id` carries a close proposal an owner-ask row cannot wait on. Returns the line
 /// the caller prints about it, or None when the row carries no owner-ask label (every other row's way in is the lead's
 /// digest, `stale::proposals`).
@@ -392,8 +395,8 @@ fn owner_ask_label(root: &std::path::Path) -> String {
 /// The lead is the project's authored lead (`Tasks::project_lead`, the read `resident::ownerwait` composes with); the
 /// text is the caller's own answer line, so what the seat read and what the lead is told are the same words.
 pub(crate) fn wake_lead(t: &crate::Tasks, row: &Row, project: Option<&str>, id: &str, said: &str) -> Option<String> {
-    let label = owner_ask_label(t.root());
-    if !crate::resident::ownerwait::is_owner_ask(row, &label) {
+    let label = fleetd_infra::owner_wait::OWNER_ASK_LABEL;
+    if !crate::resident::ownerwait::is_owner_ask(row, label) {
         return None;
     }
     // The project `close::decide` resolved, else the row's own label; both read through the row's own fields.

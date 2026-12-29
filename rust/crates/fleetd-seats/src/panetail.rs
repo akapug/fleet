@@ -100,7 +100,7 @@ impl PaneTails {
             }
         }
         // One read serves every reader of this pane: it takes the most lines any reader kept (the trust-dialog check reads
-        // 200, the seat-health pane sensor seats.pane_tail_lines), so a pane that wrote costs one host call, not one a reader.
+        // 200, the seat-health pane sensor PANE_TAIL_LINES_DEFAULT), so a pane that wrote costs one host call, not one a reader.
         let want = self.kept.get(&key).map_or(lines, |k| k.lines.max(lines));
         self.reads += 1;
         // A pane whose last output the list names is read now: it wrote since its kept tail, and a screen the host holds

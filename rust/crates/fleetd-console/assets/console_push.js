@@ -1,6 +1,6 @@
-// fleet console: register the push worker and run the "this device" button. Load on every console page.
-// The page draws one element when its viewer is a signed-in owner device:
-//   <div id="push" data-push-key="<public key, base64url>"><button type="button"></button> <span role="status"></span></div>
+// fleet console: register the push worker and run the menu's line "Messages on this device". Load on every console page.
+// The menu holds one element when its viewer is a signed-in owner device (render.rs): the switch, the test, a sentence.
+//   <div id="push" data-push-key="<public key, base64url>"><button>…</button> <button hidden>…</button> <span role="status"></span></div>
 (() => {
 if (!("serviceWorker" in navigator)) return;
 // At once, never on window load: an iPhone home-screen app does not reliably fire load (README.md, lesson 2).
@@ -22,11 +22,11 @@ const box = document.getElementById("push"), key = document.body.dataset.key;
 if (!box || !key) return;
 // The worker cannot read the page: leave it the key its "shown" is sent with.
 globalThis.caches?.open("fleet-push").then((c) => c.put("/push-page-key", new Response(key))).catch(() => {});
-const button = box.querySelector("button"), status = box.querySelector("[role=status]");
+const [button, tester] = box.querySelectorAll("button"), status = box.querySelector("[role=status]");
 const say = (text) => { status.textContent = text; };
 if (!("PushManager" in window) || !("Notification" in window)) {
   button.hidden = true;
-  say("On an iPhone or iPad: Share, Add to Home Screen, then open fleet from there.");
+  say("Messages on this device: on an iPhone or iPad, Share, Add to Home Screen, then open fleet from there.");
   return;
 }
 const bytes = (b64) => Uint8Array.from(atob(b64.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
@@ -49,10 +49,14 @@ const enrol = (sub, action = "subscribe") => {
   if (!endpoint || !keys?.p256dh || !keys?.auth) throw new Error("This browser gave an incomplete subscription.");
   return post({ action, endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth }, installed: matchMedia("(display-mode: standalone)").matches });
 };
-// What the button does is what it says: act is set together with the text and never worked out again at the press.
+// The line says how it stands and a press switches it: act is set together with the text and never worked out again at
+// the press. The sentence is there only for what the line cannot say, and the test only where a message can arrive.
 let act = null;
-const show = (next, label, text) => { act = next; button.textContent = label; button.hidden = !next; button.disabled = !next; say(text); };
-const GET = "Get messages on this device", STOP = "Stop messages on this device", TEST = "Send a test message", AGAIN = "Try again";
+const show = (next, stands, text = "") => {
+  act = next; button.textContent = "Messages on this device: " + stands; button.disabled = !next;
+  tester.hidden = next !== "stop" || Notification.permission !== "granted"; tester.disabled = false; say(text);
+};
+const BLOCKED = "Notifications are blocked for fleet in this device's settings.";
 
 async function forget(sub) {
   // The console first: a row it keeps after the browser forgot is a phone that looks subscribed and is not.
@@ -65,13 +69,12 @@ async function draw() {
     // Asked on every open. "renew" never adds a device: one the owner removed elsewhere, or one the console
     // dropped after a 404 or 410, must not come back by itself. Only a plain yes or no counts as an answer.
     const { known } = await enrol(sub, "renew");
-    if (known === true) return show("stop", STOP, Notification.permission === "granted"
-      ? "This device gets fleet's messages." : "Notifications are blocked for fleet in this device's settings.");
+    if (known === true) return show("stop", "on", Notification.permission === "granted" ? "" : BLOCKED);
     if (known !== false) throw new Error("The console did not say whether it knows this device.");
-    return show("get", GET, "Fleet does not send to this device. Press to start.");
+    return show("get", "off");
   }
-  if (Notification.permission === "denied") return show(null, GET, "Notifications are blocked for fleet in this device's settings.");
-  show("get", GET, sub ? "The key changed: press to subscribe this device again." : "This device is not subscribed.");
+  if (Notification.permission === "denied") return show(null, "off", BLOCKED);
+  show("get", "off", sub ? "The key changed: press to switch them on again." : "");
 }
 async function get() {
   // First await in the press: iOS shows the question only straight from a tap.
@@ -87,8 +90,8 @@ async function test() {
   if (!sub) return draw();
   try {
     await post({ action: "test", endpoint: sub.endpoint });
-    show("stop", STOP, "Subscribed. A test message is on its way to this device.");
-  } catch (err) { show("test", TEST, "Subscribed, but the test failed: " + err.message); }
+    show("stop", "on", "A test message is on its way.");
+  } catch (err) { show("stop", "on", "The test failed: " + err.message); }
 }
 async function stop() {
   const sub = await current();
@@ -96,9 +99,10 @@ async function stop() {
   await draw();
 }
 const run = async (what) => {
-  button.disabled = true;
-  try { await what(); } catch (err) { show("look", AGAIN, err.message); }
+  button.disabled = tester.disabled = true;
+  try { await what(); } catch (err) { show("look", "not known", err.message + " Press to look again."); }
 };
-button.addEventListener("click", () => { const what = { get, stop, test, look: draw }[act]; if (what) run(what); });
+button.addEventListener("click", () => { const what = { get, stop, look: draw }[act]; if (what) run(what); });
+tester.addEventListener("click", () => run(test));
 run(draw);
 })();

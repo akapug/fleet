@@ -174,7 +174,7 @@ pub(crate) fn signed_in_line(device: Option<&str>, away: Option<&str>) -> String
     out.push_str("</p>");
     if let Some(state) = away.filter(|s| matches!(*s, "away" | "present")) {
         let (says, to, word) = if state == "away" {
-            ("You are here. Agents still work as if you were away.", "back", "Tell them I’m back")
+            ("You are here. The record still says you are away.", "back", "Tell them I’m back")
         } else {
             ("You are here, and agents know it.", "away", "I’m going away")
         };
@@ -273,8 +273,8 @@ pub fn render_html_with_meta(
     if mentions > 0 { let _ = write!(html, "({} in chat) ", capped(mentions)); }
     let home_css = if page.key == "home" && opts.style.is_empty() { HOME_CSS } else { "" };
     let mode = if opts.advanced { "advanced" } else { "basic" };
-    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{home_css}{}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
-        esc(page.title), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), opts.style, theme.css);
+    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{}{home_css}{}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
+        esc(page.title), CSS.as_str(), if opts.push_key.is_some() { PUSH_CSS.as_str() } else { "" }, column_css(settings), PALETTE_CSS.as_str(), opts.style, theme.css);
     if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\" data-rel=\"{}\"", esc(token), esc(&RELEASE)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
     html.push_str("><header class=\"bar\">");
@@ -283,6 +283,9 @@ pub fn render_html_with_meta(
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
     let board = !opts.extras.is_empty();
     nav_into(page, meta.badges, board, Some(opts.advanced), &mut html);
+    if let Some(key) = opts.push_key {
+        let _ = write!(html, "<div class=\"group device\"><button type=\"button\">This device</button><div class=\"drop\"><div id=\"push\" data-push-key=\"{}\"><button type=\"button\" disabled>Messages on this device</button> <button type=\"button\" hidden>Send a test message</button> <span role=\"status\"></span></div></div></div>", esc(key));
+    }
     html.push_str(
         "</nav>\
          <button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
@@ -295,10 +298,13 @@ pub fn render_html_with_meta(
     let stamp = meta.stamp.unwrap_or_else(|| Stamp::from_page_data(data, None, UtcTimestamp::now()));
     let zone = display_zone(settings);
     stamp_into(&stamp, &zone, &mut html);
-    html.push_str("</span></header>");
-    if let Some(key) = opts.push_key {
-        let _ = write!(html, "<div id=\"push\" data-push-key=\"{}\"><button type=\"button\"></button> <span role=\"status\"></span></div>", esc(key));
+    // What is not loaded is named where the header counts it: a phone shows no title.
+    let missing: Vec<String> = data.sources.iter().filter(|s| s.state != "ok").map(|s| s.name.replace('_', " ")).collect();
+    if let (true, [first, rest @ ..], Some(at)) = (stamp.unknown > 0, missing.as_slice(), html.rfind(" not loaded")) {
+        let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+        html.insert_str(at + " not loaded".len(), &format!(": {}{more}", esc(first)));
     }
+    html.push_str("</span></header>");
     let hub_https = meta.hub_https.filter(|s| s.starts_with("https://") && s.len() > "https://".len());
     // How the page got here is for whoever wonders about the browser's warning: folded, after the page.
     let mut foot = String::new();
@@ -408,6 +414,11 @@ fn plain_words(html: &str) -> String {
 /// Render an HTML fragment for `?part=<name>` (e.g. `/signing?part=receipts`).
 pub fn render_part_html(page: &Page, part: &str, data: &PageData, settings: &ConsoleSettings) -> String {
     let p = esc(part);
+    // No `data-part`: the script asks for each of those again, and this part is asked for when its fold is opened.
+    if page.key == "guards" {
+        let press = !crate::signed::withheld(data) && data.facts.get("write") != Some(&Value::Bool(false)) && !settings.write_routes.is_empty();
+        return format!("<section id=\"part-{p}\">{}</section>", crate::guards_page::rest_part(data, press));
+    }
     let mut html = format!("<section id=\"part-{p}\" class=\"part-body\" data-page=\"{}\" data-part=\"{p}\" data-state=\"{}\">",
         esc(page.key), esc(&data.state));
     if page.key == "signing" {
@@ -659,6 +670,7 @@ static HOME_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!(".
 
 static DOOR_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_look.css"), crate::press::CSS, include_str!("../assets/console_door.css")]));
 static CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console.css")]));
+static PUSH_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_push.css")]));
 static PALETTE_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_palette.css")]));
 static PALETTE_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console_palette.js")]));
 

@@ -161,10 +161,11 @@ impl WidthState {
 
         let held = self.seats.get(seat).cloned();
         let owing_since = if owing_fresh {
-            if held
-                .as_ref()
-                .is_some_and(|h| h.owing == owing && h.owing_until.is_some_and(|u| u > ev_at))
-            {
+            // Stop needs the latest held list, but only the oldest row owns the grace clock.
+            if held.as_ref().is_some_and(|h| {
+                h.owing_fresh(ev_at)
+                    && h.owing.as_ref().zip(owing.as_ref()).is_some_and(|(old, new)| old.id == new.id && old.ts == new.ts)
+            }) {
                 held.as_ref().and_then(|h| h.owing_since)
             } else {
                 Some(ev_at)
@@ -943,7 +944,7 @@ pub struct LaneFillRow {
     pub headless_helpers: bool,
     /// The lanes free for a helper, parked ones aside; a sample without it reads the cap less the running count.
     pub free: Option<i64>,
-    /// The most helpers started at one look (`lanefill.headless_per_look`); a sample without it reads 1.
+    /// The most helpers started at one look (4); a sample without it reads 1.
     pub headless_per_look: usize,
     /// The queued rows a helper past the first may take, best first: startable now, with a done criterion. None: unread.
     pub startable: Option<Vec<String>>,
@@ -951,6 +952,8 @@ pub struct LaneFillRow {
     pub revs: BTreeMap<String, String>,
     /// How many helpers in a row may end with nothing moved before refilling stops (`lanefill.headless_fail_stop`).
     pub headless_fail_stop: u64,
+    /// The computer this seat runs on when it is a guest (`seats.guest_sessions` or its gate file stands); None here.
+    pub far: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -995,6 +998,7 @@ impl LaneFillState {
                     revs: data.get("revs").and_then(Value::as_object).into_iter().flatten()
                         .filter_map(|(row, rev)| Some((row.clone(), rev.as_str()?.to_owned()))).collect(),
                     headless_fail_stop: data.get("headless_fail_stop").and_then(Value::as_u64).unwrap_or(3),
+                    far: data.get("far").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
                     cap: data.get("cap").and_then(Value::as_i64),
                     running,
                     alive,

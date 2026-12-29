@@ -760,4 +760,3 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(py_space)
 }
 
-fleetd_infra::heap_size!(PinnedEntry; id, etype, statement, gloss, source, status, load_class, stamp, gates, valid_until, extra);

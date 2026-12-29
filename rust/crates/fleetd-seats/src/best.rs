@@ -6,14 +6,9 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 pub const FIELD: &str = "best_ever";
-/// The bytes the whole block may take; `add` refuses past it, so what is carried is whole. 0 carries nothing.
-pub const SETTING: &str = "compaction.best_ever_bytes";
+/// The bytes the whole block may take; `add` refuses past it, so what is carried is whole.
 pub const DEFAULT_BYTES: usize = 900;
 pub const HEAD: &str = "BEST EVER, measured (your own list, fleet seat best; compare before you set a bar):";
-
-pub fn budget(setting: Option<&Value>) -> usize {
-    setting.and_then(Value::as_i64).map_or(DEFAULT_BYTES, |n| usize::try_from(n).unwrap_or(0))
-}
 
 pub fn entries(record: &Map<String, Value>) -> Vec<Value> {
     record.get(FIELD).and_then(Value::as_array).cloned().unwrap_or_default()
@@ -27,7 +22,7 @@ pub fn line(entry: &Value) -> String {
 
 /// Pack a titled list of whole lines into `budget` bytes; lines past a budget lowered since they were written are
 /// counted and named, never cut. Shared by [`block`] and `crate::settled::block`.
-pub(crate) fn pack_block(head: &str, lines: &[String], budget: usize, setting: &str, cmd: &str) -> String {
+pub(crate) fn pack_block(head: &str, lines: &[String], budget: usize, cmd: &str) -> String {
     if lines.is_empty() || budget == 0 {
         return String::new();
     }
@@ -44,14 +39,14 @@ pub(crate) fn pack_block(head: &str, lines: &[String], budget: usize, setting: &
         out.push_str(l);
         kept += 1;
     }
-    format!("{out}\n({} more past {setting}={budget}; all of them: {cmd})", lines.len() - kept)
+    format!("{out}\n({} more past {budget} bytes; all of them: {cmd})", lines.len() - kept)
 }
 
 /// The list as it is carried, "" when it is empty or `budget` is 0. Lines past a budget lowered since they were written are
 /// counted and named, never cut.
 pub fn block(entries: &[Value], budget: usize) -> String {
     let lines: Vec<String> = entries.iter().map(line).collect();
-    pack_block(HEAD, &lines, budget, SETTING, "fleet seat best")
+    pack_block(HEAD, &lines, budget, "fleet seat best")
 }
 
 /// The one line that stands for a list with no room in an answer; "" for no list. `block` may hold more than the list
@@ -61,7 +56,7 @@ pub fn pointer(block: &str) -> &'static str {
 }
 
 /// What the block starts a line with when it holds less than the list, on purpose and said so.
-pub const SHORT: [&str; 2] = ["BEST EVER: your measured list did not fit", "more past compaction.best_ever_bytes="];
+pub const SHORT: [&str; 2] = ["BEST EVER: your measured list did not fit", "; all of them: fleet seat best)"];
 
 /// `seat`'s record as a map, None when it has none; Err says why it does not read.
 pub fn record(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<Map<String, Value>>, String> {
@@ -79,13 +74,9 @@ pub fn list(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Vec<Valu
 }
 
 /// `seat`'s block off its record. A record that does not read says so: the seat must not take silence for an empty list.
-pub fn carried(global_dir: &Path, state_root: &Path, seat: &str, setting: Option<&Value>) -> String {
-    let budget = budget(setting);
-    if budget == 0 {
-        return String::new();
-    }
+pub fn carried(global_dir: &Path, state_root: &Path, seat: &str) -> String {
     match list(global_dir, state_root, seat) {
-        Ok(list) => block(&list, budget),
+        Ok(list) => block(&list, DEFAULT_BYTES),
         Err(_) => "BEST EVER: UNKNOWN, your seat record did not read; ask again: fleet seat best".to_owned(),
     }
 }

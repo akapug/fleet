@@ -14,11 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const OLD_KEYS: [(&str, &str); 5] = [
-    ("stack.tokens.owner", "layer:tokens"),
-    ("stack.comms.owner", "layer:comms"),
-    ("stack.memory.owner", "layer:memory"),
-    ("stack.esteem.owner", "layer:esteem"),
+const OLD_KEYS: [(&str, &str); 1] = [
     ("bones.afteronly.page_seat", "afteronly"),
 ];
 
@@ -135,8 +131,8 @@ mod tests {
     #[test]
     fn a_duty_asks_its_holder_and_the_lead_only_while_the_holder_is_away() {
         let own = |seat: &str| Some(Asked { seat: seat.into(), why: None });
-        let table = json!({"incidents.board_owners": ["gate:2=seat-g", "Layer:Hub=@seat-h", "layer:release=seat-r"],
-            "bones.afteronly.page_seat": "seat-a", "stack.tokens.owner": "seat-t"});
+        let table = json!({"incidents.board_owners": ["gate:2=seat-g", "Layer:Hub=@seat-h", "layer:release=seat-r", "layer:tokens=seat-t"],
+            "bones.afteronly.page_seat": "seat-a"});
         assert_eq!(asked(table.clone(), "layer:hub", "", "lead"), own("seat-h"));
         assert_eq!(asked(table.clone(), "layer:live", "", "lead"), own("seat-r"), "release is another name of live");
         assert_eq!(asked(table.clone(), "afteronly", "", "lead"), own("seat-a"), "an older key is read still");

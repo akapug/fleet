@@ -458,19 +458,6 @@ static RECEIPT_CACHE: std::sync::OnceLock<Mutex<Vec<CachedReceiptEntry>>> =
 
 fn receipt_cache() -> &'static Mutex<Vec<CachedReceiptEntry>> {
     RECEIPT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "front.readiness.receipts",
-                "fleetd-front/src/readiness.rs:RECEIPT_CACHE",
-                "stat-keyed readiness receipt judge cache",
-            )
-            .bound(RECEIPT_CACHE_CAP);
-            let Some(held) = RECEIPT_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }

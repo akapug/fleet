@@ -398,15 +398,15 @@ pub(crate) fn main_read(global: &Path, repo: &Path) -> Result<fleetd_actuators::
     Ok(fleetd_actuators::superfan::MainRead { lands, verdicts })
 }
 
-/// Whether this process is the live resident's front: the `fleetd` binary of an INSTALLED release (the staged channel does not confer host-write authority) running inside the front's own systemd unit.
-pub(crate) fn is_live_resident() -> bool {
+/// Whether this process is the live resident's front: the `fleetd` binary of an INSTALLED release (the staged channel does not confer host-write authority) running inside the front's own systemd unit, the one `front_unit` names (`release.follow.front_unit`, as the follower that restarts it reads it).
+pub(crate) fn is_live_resident(front_unit: &str) -> bool {
     let Some(exe) = running_exe() else { return false };
     let Ok(cgroup) = fleetd_infra::fs::read_regular(Path::new("/proc/self/cgroup")) else { return false };
-    is_live_resident_for(&exe, std::str::from_utf8(&cgroup).unwrap_or_default())
+    is_live_resident_for(front_unit, &exe, std::str::from_utf8(&cgroup).unwrap_or_default())
 }
 
-fn is_live_resident_for(exe: &Path, cgroup: &str) -> bool {
-    use fleetd_release::{door::DoorSettings, follow::FollowSettings};
+fn is_live_resident_for(front_unit: &str, exe: &Path, cgroup: &str) -> bool {
+    use fleetd_release::door::DoorSettings;
     exe.file_name().is_some_and(|n| n == "fleetd")
         && release_root_of(exe)
             .and_then(|root| root.parent())
@@ -415,7 +415,7 @@ fn is_live_resident_for(exe: &Path, cgroup: &str) -> bool {
         && cgroup.lines().any(|line| {
             line.strip_prefix("0::/")
                 .and_then(|path| path.rsplit('/').next())
-                == Some(FollowSettings::DEFAULT_FRONT_UNIT)
+                == Some(front_unit)
         })
 }
 
@@ -775,20 +775,22 @@ mod tests {
 
     #[test]
     fn is_live_resident_requires_installed_fleetd_inside_front_unit() {
-        let live_cg = format!(
-            "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/{}\n",
-            fleetd_release::follow::FollowSettings::DEFAULT_FRONT_UNIT
-        );
+        let unit = &fleetd_infra::settings_read::fleet_default_text("release.follow.front_unit");
+        let live_cg = format!("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/{unit}\n");
         let other_cg = "0::/user.slice/user-1000.slice/session-1.scope\n";
         let installed = Path::new("/e/releases/abc/bin/fleetd");
         let staged = Path::new("/e/releases-staging/abc/bin/fleetd");
         let build = Path::new("/w/rust/target/debug/fleetd");
         let other_bin = Path::new("/e/releases/abc/bin/fleetc");
-        assert!(is_live_resident_for(installed, &live_cg));
-        assert!(!is_live_resident_for(staged, &live_cg), "staged channel never gets host-write authority");
-        assert!(!is_live_resident_for(installed, other_cg), "outside front unit never gets host-write authority");
-        assert!(!is_live_resident_for(build, &live_cg));
-        assert!(!is_live_resident_for(other_bin, &live_cg));
+        assert!(is_live_resident_for(unit, installed, &live_cg));
+        // A channel move names another unit in release.follow.front_unit: that one is the resident from then on.
+        let moved = "0::/user.slice/fleet.slice/fleet-fleetd-dev.service\n";
+        assert!(is_live_resident_for("fleet-fleetd-dev.service", installed, moved), "the named unit is the resident");
+        assert!(!is_live_resident_for("fleet-fleetd-dev.service", installed, &live_cg), "a unit no longer named is not");
+        assert!(!is_live_resident_for(unit, staged, &live_cg), "staged channel never gets host-write authority");
+        assert!(!is_live_resident_for(unit, installed, other_cg), "outside front unit never gets host-write authority");
+        assert!(!is_live_resident_for(unit, build, &live_cg));
+        assert!(!is_live_resident_for(unit, other_bin, &live_cg));
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {

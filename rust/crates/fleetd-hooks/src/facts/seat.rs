@@ -17,7 +17,7 @@ use super::{read_json_opt, LiveFactContext, LiveReader};
 /// session-state readers, by fact name ([`super::live_reader`]).
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("seat.of", read_seat_of), ("seat.chat_name", read_seat_chat_name), ("seat.chat_session", read_seat_chat_session),
-    ("seat.record", read_seat_record), ("seat.names", read_seat_names), ("seat.sessions", read_seat_sessions),
+    ("seat.record", read_seat_record), ("seat.names", read_seat_names),
     ("seat.holder", read_seat_holder), ("seat.fresh_start_drain", read_seat_fresh_start_drain),
     ("spawn.roles", read_spawn_roles), ("prompt.provenance", read_prompt_provenance),
     ("sessionstart.answer", read_sessionstart_answer), ("compaction.carry", read_compaction_carry),
@@ -141,14 +141,6 @@ fn read_seat_holder(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
     Ok(found.map_or(Value::Null, Value::String))
 }
 
-fn single_path_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && !s.contains('/')
-        && !s.contains('\\')
-        && !s.contains('\0')
-}
 
 fn valid_chat_name(raw: &str) -> Option<String> {
     let t = raw.trim();
@@ -179,32 +171,15 @@ fn seat_named(named: Option<&str>, environ: &std::collections::BTreeMap<String, 
     ["FLEET_SEAT", "FLEET_CHAT_NAME", "MELD_CHAT_NAME"].iter()
         .find_map(|key| environ.get(*key).and_then(|v| valid_chat_name(v)))
         .or_else(|| session.and_then(|sid| session_record_seat(state_root, sid)))
-        .map(|frozen| current_name(global_dir, front_root, frozen))
+        .map(|frozen| fleetd_seats::record::current_name(global_dir, front_root, frozen))
 }
 
 /// The seat a session's own record (`<state root>/sessions/<sid>.json`) names, as its start wrote it.
 pub(crate) fn session_record_seat(state_root: &std::path::Path, session: &str) -> Option<String> {
     Some(session)
-        .filter(|sid| single_path_segment(sid))
+        .filter(|sid| crate::settle::lifecycle::safe_component(sid))
         .and_then(|sid| read_seat_record_cached(&state_root.join("sessions").join(format!("{sid}.json"))).ok().flatten())
         .and_then(|d| d.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
-}
-
-/// A seat name a running process froze at its start, read under the seat's current name. `fleet seat rename A B` moves the
-/// record, key, rows and chat, but the process keeps FLEET_CHAT_NAME=A, and its session record says A, until it restarts
-/// (which can cost its live helpers). The rename lineage says B ([`fleetd_seats::record::current_names`], the reader the
-/// census files renamed processes by and the session title follows). A stays A while a seat record of its own still holds
-/// it in the front's register (`<front_root>/seats`), or that record will not read: the census's rule (fleetd-seats
-/// `by_current_names`) and the session title's. The lineage costs one stat per call; the register is read only for a
-/// name the lineage renamed.
-pub(crate) fn current_name(global_dir: &std::path::Path, front_root: &std::path::Path, frozen: String) -> String {
-    let current = fleetd_seats::record::current_names(global_dir);
-    let Some(now) = current.get(&frozen.to_lowercase()).filter(|now| fleetd_infra::seat_name::valid_name(now)) else { return frozen };
-    let register = fleetd_seats::record::Register::new(front_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
-    match register.peek_map(&frozen) {
-        Ok(None) => now.clone(),
-        Ok(Some(_)) | Err(_) => frozen,
-    }
 }
 
 /// `seatwho.seat_for_session`: the roster's seat whose current session is `session`, else one that held it.
@@ -304,7 +279,7 @@ fn read_seat_of(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> { Ok(
 
 pub(crate) fn chat_name(environ: &std::collections::BTreeMap<String, String>, global_dir: &std::path::Path, front_root: &std::path::Path) -> Option<String> {
     environ.get("FLEET_CHAT_NAME").or_else(|| environ.get("MELD_CHAT_NAME")).and_then(|v| valid_chat_name(v))
-        .map(|frozen| current_name(global_dir, front_root, frozen))
+        .map(|frozen| fleetd_seats::record::current_name(global_dir, front_root, frozen))
 }
 
 fn read_seat_chat_name(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -340,43 +315,6 @@ fn seat_record_entry_bytes(path: &Path, val: &Value) -> usize {
     (bytes_of(path) as usize)
         .saturating_add(bytes_of(val) as usize)
         .saturating_add(128)
-}
-
-/// Bounded seat-record, live-settings, vendor-comms, and waiter-hint caches for the front's heap census.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, Reading};
-    let mut out = Vec::new();
-    if let Some(cache) = SEAT_RECORD_CACHE.get() {
-        out.push(Reading::new(
-            "hooks.seat.records",
-            "facts/seat.rs:SEAT_RECORD_CACHE",
-            "SEAT_RECORD_CACHE_MAX / SEAT_RECORD_CACHE_MAX_BYTES",
-        )
-            .bound(SEAT_RECORD_CACHE_MAX)
-            .bound_bytes(SEAT_RECORD_CACHE_MAX_BYTES as u64)
-            .read(cache, |r, held| {
-                r.entries(held.len()).bytes(held.total_bytes() as u64)
-            }));
-    }
-    if let Some(cache) = LIVE_SETTINGS_CACHE.get() {
-        out.push(Reading::new("hooks.seat.live_settings", "facts/seat.rs:LIVE_SETTINGS_CACHE", "LIVE_SETTINGS_CACHE_MAX")
-            .bound(LIVE_SETTINGS_CACHE_MAX)
-            .read(cache, |r, held| {
-                let bytes: usize = held
-                    .iter()
-                    .map(|(k, _, v)| bytes_of(k) as usize + bytes_of(&**v) as usize)
-                    .sum();
-                r.entries(held.len()).bytes(bytes as u64)
-            }));
-    }
-    out.extend(fleetd_seats::record::vendor_comms_census());
-    out.extend(fleetd_seats::census::waiter_hint_census());
-    out.extend(super::state_claim::host_dts_census());
-    out.extend(crate::settle::runtime_session::census());
-    out.extend(crate::settle::counters_census());
-    out.push(crate::settle::lifecycle::saecho_pending_census());
-    out.extend(crate::settle::prompt::census());
-    out
 }
 
 pub(crate) fn read_json_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
@@ -487,14 +425,6 @@ fn read_prompt_provenance(ctx: &LiveFactContext, _: &Value) -> Result<Value, Str
         }
     };
     Ok(Value::String(said.into()))
-}
-
-fn read_seat_sessions(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let mut out: Vec<String> = fs::read_dir(ctx.state_root.join("sessions")).ok().into_iter().flatten().flatten()
-        .filter_map(|e| { let p = e.path(); (p.extension().and_then(|s| s.to_str()) == Some("json")).then(|| p.file_stem()?.to_str().map(str::to_string)).flatten() })
-        .collect();
-    out.sort();
-    Ok(Value::Array(out.into_iter().map(Value::String).collect()))
 }
 
 /// `spawn.roles`: the role names of the selected culture's catalog, the ones a seat home's `agents/<role>.md` is rendered
@@ -778,7 +708,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     if let Some(fold) = fold {
         if let Some(staged) = ctx.staged.as_ref() {
             if let Ok(mut staged) = staged.lock() {
-                staged.extend(fold.consume.into_iter().chain(fold.score).chain(fold.incident).chain(fold.rules_file));
+                staged.extend(fold.consume.into_iter().chain(fold.score).chain(fold.rules_file));
             }
         }
         return Ok(json!({"text": fold.text, "digest": sha256_hex(fold.text.as_bytes())}));
@@ -815,7 +745,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     // With injection off the person's own words still come back, and nothing else of the fold does.
     let words = match (&caller_seat, carried) {
         (crate::powercompact::CallerSeat::Seat(seat), Some(sid)) if !inject_on && compact => {
-            let kept = crate::answer_limit::limit(&ctx.settings, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
+            let kept = crate::answer_limit::limit(None, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
             let cap = if inline_cap == 0 { kept } else { inline_cap.min(kept) };
             let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str).unwrap_or("");
             crate::powercompact::fallback::words_alone(ctx.front_state_root(), &ctx.global_dir, &ctx.settings, &ctx.environ, sid, transcript, seat.as_deref(), cap.saturating_sub(beside + folded.len() + 4))
@@ -1162,7 +1092,7 @@ fn session_state_path(ctx: &LiveFactContext, rule: &str) -> PathBuf {
 
 fn read_state_session(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let rule = args.as_str().filter(|s| !s.is_empty()).ok_or("state.session wants a rule id")?;
-    if !single_path_segment(rule) {
+    if !crate::settle::lifecycle::safe_component(rule) {
         return Err("state.session rule id must be a single path segment".to_owned());
     }
     let held = read_seat_record_cached(&session_state_path(ctx, rule)).ok().flatten();
@@ -1548,13 +1478,6 @@ mod keeper_step {
         let after = super::read_seat_record(&ctx, &serde_json::json!("bench-seat")).unwrap();
         assert_eq!(after["model"], "gpt-5.4");
 
-        // Census must report both entry and byte bounds.
-        let readings = super::census();
-        assert!(readings.iter().any(|r| {
-            r.owner == "hooks.seat.records"
-                && r.bound == Some(super::SEAT_RECORD_CACHE_MAX)
-                && r.bound_bytes == Some(super::SEAT_RECORD_CACHE_MAX_BYTES as u64)
-        }));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1614,15 +1537,6 @@ mod keeper_step {
             assert!(guard.get_entry(&paths[count - 1]).is_some(), "newest entry must remain cached");
         }
 
-        let rec = crate::census_row::of("hooks.seat.records", super::census);
-        assert_eq!(rec.bound, Some(super::SEAT_RECORD_CACHE_MAX));
-        assert_eq!(rec.bound_bytes, Some(super::SEAT_RECORD_CACHE_MAX_BYTES as u64));
-        let reported = rec.bytes.expect("census bytes");
-        assert!(
-            reported > 0 && reported <= super::SEAT_RECORD_CACHE_MAX_BYTES as u64,
-            "census bytes={reported} must stay within bound_bytes={}",
-            super::SEAT_RECORD_CACHE_MAX_BYTES
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

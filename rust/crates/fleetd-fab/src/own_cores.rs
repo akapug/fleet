@@ -101,9 +101,11 @@ _own_booked() { # a job that names a booking: _OF the fixed CPUs it runs on, or 
   if [ -n "$_OF" ]; then echo "fabd-node: this job runs on CPUs $_OF alone, the fixed cores of its booking $_OWN_BOOK"; fi
 }
 _own_theirs() { # _OT[cpu]=1 for each CPU of `all` another slice is bound to; one that may run on all of them keeps none
-  local f v c; local -A has; _OT=()
+  # One with no process in it holds none (cgroup.events, unread: populated). A server started after a pick is accepted.
+  local f v c k e p; local -A has; _OT=()
   for f in "${FAB_CGROUP_ROOT:-/sys/fs/cgroup}"/{,user.slice/user-*.slice/user@*.service/}*.slice/cpuset.cpus; do
     v=; [ ! -r "$f" ] || read -r v < "$f"; [ -n "$v" ] || continue
+    p=1; while read -r k e; do [ "$k" != populated ] || p=$e; done 2>/dev/null < "${f%/*}/cgroup.events"; [ "$p" != 0 ] || continue
     _own_expand "$v"; has=(); for c in "${_OE[@]}"; do has[$c]=1; done
     for c in "${all[@]}"; do [ -n "${has[$c]:-}" ] || { for c in "${_OE[@]}"; do _OT[$c]=1; done; break; }; done
   done

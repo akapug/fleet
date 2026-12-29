@@ -274,7 +274,6 @@ fn make_settings(entries: &[(&str, Value)]) -> Settings {
 fn zai_zones() -> Settings {
     make_settings(&[
         ("seats.vendor_reset_zone", json!(["zai=Asia/Shanghai"])),
-        ("usagestated.wall_ttl_h", json!(12)),
     ])
 }
 
@@ -1019,25 +1018,15 @@ fn a_node_is_asked_once_per_span_and_its_held_minutes_are_cut_to_the_window() {
 
 #[test]
 fn each_family_reads_its_provider() {
-    let vals = make_settings(&[
-        ("bones.key429.share", json!(0.01)),
-        ("bones.key429.share.morph", json!(0.01)),
-        ("bones.key429.share.codex", json!(0.05)),
-        ("bones.key429.share.openai", json!(0.05)),
-    ]);
-    let s = vals.effective_at(NOW);
     let got = |fams: &[&str]| {
         let row = Row { families: fams.iter().map(|x| (*x).to_owned()).collect(), ..Row::default() };
-        line(&row, &s, 0.01)
+        line(&row)
     };
     assert_eq!(got(&["codex"]), (0.05, Some("codex".into())));
     assert_eq!(got(&["openai-codex"]), (0.05, Some("openai".into())));
     assert_eq!(got(&["ada-morph-alpha-ds41f", "acme-morph-beta-k31"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["codex", "morph"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["zai"]), (0.01, None));
-    let custom = make_settings(&[("bones.key429.share", json!(0.02))]);
-    let row = Row { families: vec!["zai".into()], ..Row::default() };
-    assert_eq!(line(&row, &custom.effective_at(NOW), 0.01), (0.02, None));
 }
 
 // -- Alarm & OverloadAlarm --------------------------------------------------------------------------------------------
@@ -1063,7 +1052,6 @@ impl AlarmHarness {
         let mut cfg: Vec<(&str, Value)> = vec![
             ("bones.key429.enabled", json!(true)),
             ("bones.key429.window_min", json!(10)),
-            ("bones.key429.share", json!(0.01)),
             ("bones.key429.min_attempts", json!(100)),
             ("bones.key429.min_429", json!(10)),
             ("bones.key429.sustain_windows", json!(3)),
@@ -1118,7 +1106,7 @@ fn synth_row(n429: u64, attempts: u64, project: &str, families: &[&str], ident: 
 #[test]
 fn a_breach_asks_a_hold_then_a_sustained_one_a_pause_then_the_owner_then_clears() {
     let c = cred(KEY);
-    let mut h = AlarmHarness::new("lifecycle", &[("bones.key429.share.morph", json!(0.01))]);
+    let mut h = AlarmHarness::new("lifecycle", &[]);
     h.set_rows(vec![synth_row(15, 515, "fleet-main", &["acme-morph-beta-k31"], &c)]);
     for i in 0..31 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
@@ -1130,7 +1118,7 @@ fn a_breach_asks_a_hold_then_a_sustained_one_a_pause_then_the_owner_then_clears(
     assert!(pages[0].1.contains("15 upstream 429s to 515 attempts"));
     assert!(pages[0].1.contains("Hold new lanes on this key"));
     assert!(!pages[0].1.contains("Pause this key's seats now"));
-    assert!(pages[0].1.contains("bones.key429.share.morph"));
+    assert!(pages[0].1.contains("against the 1.0% line (morph)"));
     assert!(pages[1].1.contains("SUSTAINED"));
     assert!(pages[1].1.contains("Pause this key's seats now"));
     assert_eq!(pages[1].2, format!("key429-sustained/{c}/{}", NOW as i64));
@@ -1212,14 +1200,14 @@ fn a_breach_that_falls_back_before_its_windows_are_sustained_never_pages_a_pause
 #[test]
 fn codex_reads_its_own_looser_line() {
     let c = cred(KEY);
-    let mut h = AlarmHarness::new("codexline", &[("bones.key429.share.codex", json!(0.05)), ("bones.key429.share.morph", json!(0.01))]);
+    let mut h = AlarmHarness::new("codexline", &[]);
     h.set_rows(vec![synth_row(30, 1000, "fleet-main", &["codex"], &c)]);
     h.pass.fire(NOW).unwrap();
     assert!(h.sent.lock().unwrap().is_empty());
     h.set_rows(vec![synth_row(60, 1000, "fleet-main", &["codex"], &c)]);
     h.pass.fire(NOW + 60.0).unwrap();
     assert_eq!(h.sent.lock().unwrap().len(), 1);
-    assert!(h.sent.lock().unwrap()[0].1.contains("against the 5.0% line (bones.key429.share.codex)"));
+    assert!(h.sent.lock().unwrap()[0].1.contains("against the 5.0% line (codex)"));
 }
 
 #[test]
@@ -1440,15 +1428,15 @@ fn oracle_key429_texts_and_lifecycle() {
     };
     assert_eq!(
         page_text("lead-a", &row, 0.01, 10, 1800, 3),
-        "[ACT] @lead-a key 429 alarm: upstream key cred:k1 (claude) answered 15 upstream 429s to 200 attempts in the last 10 min = 7.5%, against the 1.0% line (bones.key429.share.morph). Of them: 10 rate limit, 2 per-model limit, 3 provider overload; 1 sent before an active Retry-After. Hold new lanes on this key: start no new work on its seats (s1, s2) and let running turns finish. Pausing them is advised only if the breach holds 3 consecutive windows (bones.key429.sustain_windows); fleet pages again if it does. `fleet capacity board` prints the key's line every minute. Fleet pushes the owner if named 429s hold it past 30 min."
+        "[ACT] @lead-a key 429 alarm: upstream key cred:k1 (claude) answered 15 upstream 429s to 200 attempts in the last 10 min = 7.5%, against the 1.0% line (morph). Of them: 10 rate limit, 2 per-model limit, 3 provider overload; 1 sent before an active Retry-After. Hold new lanes on this key: start no new work on its seats (s1, s2) and let running turns finish. Pausing them is advised only if the breach holds 3 consecutive windows (bones.key429.sustain_windows); fleet pages again if it does. `fleet capacity board` prints the key's line every minute. Fleet pushes the owner if named 429s hold it past 30 min."
     );
     assert_eq!(
         overload_text("lead-a", &row, 0.01, 10),
-        "[FYI] @lead-a key 429 provider overload: upstream key cred:k1 (claude) answered 15 upstream 429s to 200 attempts in the last 10 min (7.5%), over the 1.0% line (bones.key429.share.morph) only on the provider's overload: flash x3 over 5 min (22:13Z-22:18Z). Of them: 10 rate limit, 2 per-model limit, 3 provider overload; 1 sent before an active Retry-After. The provider was out of capacity, not refusing our rate: no hold asked, no owner push. `fleet capacity board` prints the key's line."
+        "[FYI] @lead-a key 429 provider overload: upstream key cred:k1 (claude) answered 15 upstream 429s to 200 attempts in the last 10 min (7.5%), over the 1.0% line (morph) only on the provider's overload: flash x3 over 5 min (22:13Z-22:18Z). Of them: 10 rate limit, 2 per-model limit, 3 provider overload; 1 sent before an active Retry-After. The provider was out of capacity, not refusing our rate: no hold asked, no owner push. `fleet capacity board` prints the key's line."
     );
     assert_eq!(
         sustained_text("lead-a", &row, 0.01, 10, 3, 1000.0, 2200.0),
-        "[ACT] @lead-a key 429 alarm SUSTAINED: upstream key cred:k1 (claude) has passed its 1.0% line (bones.key429.share.morph) in 3 consecutive 10-min windows, since 20 min ago: 15 upstream 429s to 200 attempts = 7.5% in the last one. A vendor can disable a key run into its limiter: Morph did on 11-23 after a week at 429s in half its minutes. Pause this key's seats now (s1, s2)."
+        "[ACT] @lead-a key 429 alarm SUSTAINED: upstream key cred:k1 (claude) has passed its 1.0% line (morph) in 3 consecutive 10-min windows, since 20 min ago: 15 upstream 429s to 200 attempts = 7.5% in the last one. A vendor can disable a key run into its limiter: Morph did on 11-23 after a week at 429s in half its minutes. Pause this key's seats now (s1, s2)."
     );
     assert_eq!(
         clear_text("lead-a", &row, 1000.0, 2200.0),

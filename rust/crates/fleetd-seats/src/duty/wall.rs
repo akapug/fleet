@@ -21,12 +21,6 @@ impl SeatRecordCache {
         self.entries.remove(path);
     }
 
-    pub(super) fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
-        let bytes: u64 = self.entries.iter()
-            .map(|(p, (_, file_len, _))| p.as_os_str().len() as u64 + *file_len + 128)
-            .sum();
-        reading.entries(self.entries.len()).bytes(bytes).estimate()
-    }
 }
 
 /// Tick-local memoized wrapper over [`DutyRecipeSettings`], avoiding repeated `settings.json` stat +
@@ -153,16 +147,11 @@ struct DoorPolicy {
 }
 
 impl DoorPolicy {
-    fn read(settings: &dyn crate::recipe::Settings) -> Self {
-        use crate::recipe::Lookup;
-        let number = |key, default| match settings.setting(key) {
-            Lookup::Value(Value::Number(n)) => n.as_f64().unwrap_or(default),
-            _ => default,
-        };
+    fn read(_settings: &dyn crate::recipe::Settings) -> Self {
         Self {
-            enabled: matches!(settings.setting(crate::walldoor::ENABLED_KEY), Lookup::Absent | Lookup::Value(Value::Bool(true))),
-            min_s: number(crate::walldoor::MIN_KEY, 1800.0),
-            grace_s: number("bones.seathealth.dated_wait_grace_s", crate::health::ApiSettings::default().dated_wait_grace_s),
+            enabled: true,
+            min_s: crate::walldoor::WALL_DOOR_MIN_DEFAULT_S,
+            grace_s: crate::health::ApiSettings::default().dated_wait_grace_s,
         }
     }
 }
@@ -254,7 +243,6 @@ fn wall_reason_word(because: &str) -> Option<&'static str> {
 /// rests them open-ended ([`SeatsDuty::wall_rest_for`]). When `tier-table.json` is present on disk, seats whose tier is
 /// unknown or not listed fail closed (their owner pause stands); an empty list is the rollback (every open-ended rest is
 /// an owner's pause again).
-pub(crate) const WALL_BACK_TIERS_KEY: &str = "seats.wall_back_tiers";
 const WALL_BACK_TIERS_DEFAULT: [&str; 2] = ["scheduled", "always-on"];
 /// Seconds an open-ended rest whose reason names a wall but no date rests before the wall door reads its seat again.
 const WALL_UNDATED_DEFAULT: f64 = 21_600.0;
@@ -270,13 +258,10 @@ impl SeatsDuty {
 
     fn wall_rest_date(&self, seat: &str, because: &str, now: f64, from_words: bool) -> Option<(f64, String)> {
         use crate::wake::{read, rest, Reader};
-        let tiers: Vec<String> = match read_setting(&self.global_dir, WALL_BACK_TIERS_KEY) {
-            Some(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned).collect(),
-            _ => WALL_BACK_TIERS_DEFAULT.iter().map(|w| (*w).to_owned()).collect(),
-        };
+        let tiers: &[&str] = &WALL_BACK_TIERS_DEFAULT;
         // A reason that says no reason ([`crate::wake::rest::UNSAID`]) takes the wall it is set over; one that names a
         // wall only matters to the reading of an OLD record without a kind (`from_words`).
-        if tiers.is_empty() || !now.is_finite() || (wall_reason_word(because).is_none() && because != rest::UNSAID) {
+        if !now.is_finite() || (wall_reason_word(because).is_none() && because != rest::UNSAID) {
             return None;
         }
         let tier_path = self.global_dir.join("token-board").join("tier-table.json");
@@ -514,11 +499,7 @@ impl SeatsDuty {
         if windows.next().is_some() || !at.is_finite() || at <= now { return None; }
         // Planner meters::bounds("money"): two missed probes. Older snapshots with
         // no measurement time can still date a watch park, never a REST.
-        let period = match settings.setting("moneyread.interval_s") {
-            Lookup::Value(n) => n.as_f64()?,
-            Lookup::Absent => 1800.0,
-            _ => return None,
-        };
+        let period = fleetd_infra::MONEYREAD_INTERVAL_S;
         if row["account"].as_str()?.trim().is_empty() || w["source"] != "measured" || w["used_percent"].as_f64()? != 100.0 {
             return None;
         }
@@ -620,7 +601,10 @@ impl SeatsDuty {
         let mounted = self.pane_door.get();
         if self.walls.is_poisoned() { return vec!["wall turns: the wall memory is poisoned".into()]; }
         let rsettings = CachedRecipeSettings::new(&self.global_dir);
-        let knobs = Knobs::read(&rsettings);
+        let mut knobs = Knobs::read(&rsettings);
+        if let Some(r) = self.timings.wall_continue_retry_s {
+            knobs.retry_s = r;
+        }
         let policy = DoorPolicy::read(&rsettings);
         let register = self.register();
         let names = match register.names() {
@@ -862,6 +846,7 @@ impl SeatsDuty {
             Some(crate::wallfront::FrontSpec {
                 seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(),
                 fleet_home: home.to_path_buf(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings, release_root: None,
+                max_wait_s: None, reprobe_s: None, follow_s: None, follow_settle_s: None, follow_spread_s: None,
             })
         };
         let (s1, s2, s3) = (spec_for.clone(), spec_for.clone(), spec_for);
@@ -954,27 +939,22 @@ impl SeatsDuty {
             _ => fallback,
         };
         let DoorPolicy { enabled, min_s, grace_s } = DoorPolicy::read(&rsettings);
-        let mut api = ApiSettings::default();
-        api.errored_min = num("bones.seathealth.errored_min", api.errored_min);
-        api.transient_resume_after_s = num("seat.transient_error_resume_after_s", api.transient_resume_after_s);
-        api.dated_wait_grace_s = grace_s;
+        let mut api = ApiSettings { dated_wait_grace_s: grace_s, ..ApiSettings::default() };
         if let Lookup::Value(Value::Array(words)) = rsettings.setting("seats.vendor_reset_zone") {
             api.vendor_reset_zone = words.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }
         let register = self.register();
-        let hands_on = matches!(rsettings.setting(crate::walldoor::HAND_KEY), Lookup::Absent | Lookup::Value(Value::Bool(true)));
         // Carry over any live legacy `wall_park` episodes (including stuck `phase="unknown"`) before tick/ran_past.
         let mut lines = self.carry_over_wall_parks(door, &register, now);
         // A wall rest its seat already ran past is closed first, so nothing below adopts or resumes it.
         lines.extend(self.walls_run_past(door, &register, now));
         // A hand's lapsed rest may be the first due entry. Bind the waker for the same set tick will see.
-        if hands_on {
-            lines.extend(self.standing_wall_rests(door, &register, now));
-            lines.extend(self.lapsed_walls(door, &register, &rsettings, grace_s, num(crate::walldoor::LOOK_KEY, 60.0), now));
-        }
-        // A full meter makes a wall rest (the door's own, or a hand's when seats.wall_rest_resume is on) due before its
-        // date, so this too runs before the waker is bound.
-        lines.extend(door.refilled_for(seams, hands_on, now));
+        lines.extend(self.standing_wall_rests(door, &register, now));
+        lines.extend(self.lapsed_walls(door, &register, &rsettings, grace_s, num(crate::walldoor::LOOK_KEY, 60.0), now));
+        // A full meter makes a wall rest due before its date, so this too runs before the waker is bound.
+        lines.extend(door.refilled_for(seams, true, now));
+        let empty = door.empty_credit(now);
+        lines.extend(door.topped_up(&empty, grace_s, now));
         let seat_home = |seat: &str| {
             register.get_map(seat).ok().flatten()
                 .and_then(|r| r.get("config_home").and_then(Value::as_str).map(|s| s.trim().to_owned()))
@@ -987,7 +967,7 @@ impl SeatsDuty {
         };
         let served = |seat: &str, since: f64| register.get_map(seat).ok().flatten().and_then(|record| crate::served::answered_since(&record, since));
         let sight = crate::walldoor::Sight { home: &seat_home, login: &login, served: &served };
-        let host = if seams.waker.is_none() && door.needs_waker(now, hands_on, Some(&sight)) {
+        let host = if seams.waker.is_none() && door.needs_waker(now, true, Some(&sight)) {
             crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
         } else {
             None
@@ -998,12 +978,12 @@ impl SeatsDuty {
         let seams = crate::walldoor::Seams {
             waker: waker.as_ref().map(|w| w as &dyn crate::walldoor::Waker).or(seams.waker),
             resume: seams.resume.or(Some(&own_resume)),
-            hands: if hands_on { seams.hands.or(Some(&hand_look)) } else { None },
+            hands: seams.hands.or(Some(&hand_look)),
             ..*seams
         };
         // A watched seat's wake waits out a whole-fleet hold here too, as in [`Self::wall_turns`].
         let held = door.has_due_watch(now) && crate::admission::fleet_held(&self.global_dir) != Some(false);
-        lines.extend(door.tick_where(&seams, now, Some(&sight), &|entry| !(held && crate::walldoor::watch_only(entry))));
+        lines.extend(door.tick_where_with_retry(&seams, now, Some(&sight), &|entry| !(held && crate::walldoor::watch_only(entry)), self.timings.wall_continue_retry_s.map(|r| r as f64)));
         if !enabled {
             return lines;
         }
@@ -1023,6 +1003,16 @@ impl SeatsDuty {
                 crate::wake::Reader::Unknown(why) => Some(format!("its rest record does not read ({why})")),
                 _ => None,
             };
+            if let Some(&Some((since, renews))) = empty.get(&seat) {
+                let entered = door.held().and_then(|held| held.get(&seat).and_then(|e| e.get("since")).and_then(Value::as_f64)) == Some(since);
+                if resting.is_none() && !entered && crate::walldoor::eligible(enabled, min_s, renews, now).is_some() {
+                    let until = renews + api.dated_wait_grace_s;
+                    let reading = format!("{}, renews {}", crate::walldoor::CREDIT_USED, crate::health::clock_day_hm(renews));
+                    let wall = crate::walldoor::Wall { until, reading: &reading, since, meter: &|| Ok(until), login: None };
+                    lines.push(format!("{seat}: {}", door.enter(&seams, &seat, &wall, now)));
+                }
+                continue;
+            }
             let Some(ending) = ended(&record) else { continue };
             // Answered since: that refusal's wall is not on this seat any more, whatever its page dates.
             if ending.get("at").and_then(Value::as_f64).is_some_and(|at| crate::served::answered_since(&record, at).is_some()) { continue; }

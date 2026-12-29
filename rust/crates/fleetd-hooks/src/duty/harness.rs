@@ -124,7 +124,7 @@ impl HooksDuty {
         };
         let cfg = self.host.config();
         let sb = |k: &str, d: bool| cfg.settings.get(k).and_then(Value::as_bool).unwrap_or(d);
-        if !sb("hooks.agy_wake_pinned", true) || !sb("inject.enabled", false) { return String::new(); }
+        if !sb("inject.enabled", false) { return String::new(); }
         let cap = cfg.settings.get("inject.max_bytes").and_then(Value::as_u64).unwrap_or(200) as usize;
         let home = cfg.environ.get("HOME").map(String::as_str);
         let seen_dir = crate::settle::inject_seen_dir(&cfg.global_dir, &cfg.settings, home);
@@ -260,12 +260,17 @@ impl HooksDuty {
         agent.filter(|_| !unplaced || !self.devin_spell_over(&seat, session))
     }
 
-    /// Whether this session's unplaced calls have gone on past `hooks.devin_unplaced_max_s` with none placed as the main
+    #[cfg(test)]
+    pub(crate) fn set_devin_unplaced_max_s(&self, max_s: u64) {
+        self.devin_unplaced_max_s.store(max_s, Ordering::Relaxed);
+    }
+
+    /// Whether this session's unplaced calls have gone on past the unplaced bound with none placed as the main
     /// agent's: they are the seat's again, as before its store was read, for a store or an id that changed shape must not
     /// leave the seat deaf. A named subagent's call ends no spell. Said once a spell, and counted in `hook.stats`.
     pub(super) fn devin_spell_over(&self, seat: &str, session: &str) -> bool {
         const SPELLS_KEPT: usize = 256;
-        let max_s = self.host.live_settings().get("hooks.devin_unplaced_max_s").and_then(Value::as_u64).unwrap_or(600);
+        let max_s = self.devin_unplaced_max_s.load(Ordering::Relaxed);
         let mut spells = self.devin_spells.lock().unwrap_or_else(|e| e.into_inner());
         if spells.len() >= SPELLS_KEPT && !spells.contains_key(session) {
             if let Some(oldest) = spells.iter().min_by_key(|(_, (began, _))| *began).map(|(s, _)| s.clone()) {
@@ -559,89 +564,6 @@ pub(super) fn format_eval_error(err: &EvaluationError) -> String {
 }
 
 impl Duty for HooksDuty {
-    /// Duty 6's resident memory: the after-seen ring (after_seen_cap), the staged settlements, the counters, the agy
-    /// adapter's memory, the pinned rows, the warm door-store cache, QuickJS runtimes/modules, and measured mood seats.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{bytes_of, over_budget, shallow_tree, Reading, Skip};
-        let mut out = self.host.census();
-        out.push(self.adapters.census());
-        out.push(
-            Reading::new("hooks.after_seen", "duty.rs:HooksDuty::after_seen", "hooks.after_seen_cap")
-                .bound(self.config.after_seen_cap)
-                .read(&self.after_seen, |r, seen| r.entries(seen.len()).bytes(seen.heap_bytes())),
-        );
-        out.push(
-            Reading::new("hooks.after_done", "duty.rs:HooksDuty::after_done", "hooks.after_seen_cap")
-                .bound(self.config.after_seen_cap)
-                .read(&self.after_done, |r, done| r.entries(done.len()).bytes(done.heap_bytes())),
-        );
-        out.push(Reading::new("hooks.staged", "duty.rs:HooksDuty::staged", "settled or evicted per answer").read(&self.staged, |r, staged| {
-            r.entries(staged.len()).bytes((staged.capacity() * std::mem::size_of::<StagedEntry>()) as u64)
-        }));
-        out.extend(crate::tailmeter::FrontTail::census(&self.tail));
-        out.push(Reading::new("hooks.afterfx.inflight", "duty.rs:HooksDuty::afterfx_inflight", "concurrent in-flight after-work keys").read(&self.afterfx_inflight, |r, m| {
-            let slots = m.len().saturating_mul(2 * std::mem::size_of::<usize>() + std::mem::size_of::<AfterfxApply>());
-            r.entries(m.len()).bytes(shallow_tree(m).saturating_add(slots) as u64)
-        }));
-        out.push(Reading::new("hooks.afterfx.staged", "duty.rs:HooksDuty::afterfx_staged", "unsettled staged after-work keys").read(&self.afterfx_staged, |r, m| {
-            r.of(m.len(), m)
-        }));
-        out.push(Reading::new("hooks.afterfx.open_attempts", "duty.rs:HooksDuty::afterfx_open_attempts", "open failing after-work keys").read(&self.afterfx_open_attempts, |r, opt| {
-            match opt {
-                Some(m) => r.of(m.len(), m),
-                None => r.entries(0).bytes(0),
-            }
-        }));
-        out.push(Reading::new("hooks.aftlog_flight", "duty.rs:HooksDuty::aftlog_flight", "in-flight aftlog sessions").read(&self.aftlog_flight, |r, s| {
-            r.of(s.len(), s)
-        }));
-        out.push(Reading::new("hooks.devin_spells", "duty.rs:HooksDuty::devin_spells", "active devin sessions").read(&self.devin_spells, |r, m| {
-            r.of(m.len(), m)
-        }));
-        out.push(Reading::new("hooks.friction_tick_report", "duty.rs:HooksDuty::friction_tick_report", "last friction tick lines").read(&self.friction_tick_report, |r, v| {
-            r.of(v.len(), v)
-        }));
-        out.push(Reading::new("hooks.stats", "duty.rs:HooksDuty::stats", "counter names").read(&self.stats, |r, s| {
-            let keys = s.adapter_here.len() + s.adapter_adapted.len() + s.adapter_context_dropped.len() + s.adapter_unknown_tool.len() + s.not_moved.len() + s.not_moved_rules.len() + s.events.len() + s.rungs.len();
-            let bytes = bytes_of(&s.adapter_here) + bytes_of(&s.adapter_adapted) + bytes_of(&s.adapter_context_dropped) + bytes_of(&s.adapter_unknown_tool) + bytes_of(&s.not_moved) + bytes_of(&s.not_moved_rules) + (shallow_tree(&s.events) + shallow_tree(&s.rungs)) as u64;
-            r.entries(keys).bytes(bytes)
-        }));
-        let qjs_rt = Reading::new("hooks.quickjs.runtimes", "quickjs.rs:LIVE", "QuickJsLimits::memory_bytes (16 MiB)");
-        let qjs_mod = Reading::new("hooks.quickjs.modules", "quickjs.rs:QuickJsEngine::modules", "rules/*.ts compiled modules");
-        if over_budget() {
-            out.push(qjs_rt.skipped(Skip::OverBudget));
-            out.push(qjs_mod.skipped(Skip::OverBudget));
-        } else {
-            let qjs = self.host.engine_heap_census();
-            if qjs.skipped {
-                out.push(qjs_rt.skipped(Skip::Busy));
-                out.push(qjs_mod.skipped(Skip::Busy));
-            } else {
-                let mut rt = qjs_rt.entries(qjs.runtimes).bytes(qjs.total_bytes);
-                if qjs.bound_bytes > 0 {
-                    rt = rt.bound_bytes(qjs.bound_bytes);
-                }
-                out.push(rt);
-                out.push(qjs_mod.entries(qjs.modules).bytes(qjs.module_bytes));
-            }
-        }
-        out.push(
-            Reading::new(
-                "hooks.afterfx.compact_index",
-                "duty.rs:HooksDuty::afterfx_last",
-                "COMPACT_INDEX_MAX_BYTES (16 MiB) write-through after-effects.jsonl compaction index",
-            )
-            .bound(crate::settle::afterfx::COMPACT_INDEX_MAX_ENTRIES)
-            .bound_bytes(crate::settle::afterfx::COMPACT_INDEX_MAX_BYTES as u64)
-            .read(&self.afterfx_last, |r, map| {
-                let entries: usize = map.values().map(|wm| wm.compact_index.entry_count()).sum();
-                let bytes: usize = map.values().map(|wm| wm.compact_index.approx_bytes()).sum();
-                r.entries(entries).bytes(bytes as u64)
-            }),
-        );
-        out.push(crate::facts::mood::seats_census_reading());
-        out
-    }
 
     fn number(&self) -> u8 {
         6
@@ -747,11 +669,11 @@ impl Duty for HooksDuty {
         // (hubcost::PRUNE_BATCH).
         let trap_root = &self.host.config().state_root;
         let settings = self.host.live_settings();
-        let _ = crate::hubcost::sweep_with_settings(trap_root, &settings);
+        let _ = crate::hubcost::sweep(trap_root);
         let _ = crate::hubcost::prune_scripts_with_settings(trap_root, &settings, now);
         if let Some(extra) = self.state_root.as_deref() {
             if extra != trap_root {
-                let _ = crate::hubcost::sweep_with_settings(extra, &settings);
+                let _ = crate::hubcost::sweep(extra);
                 let _ = crate::hubcost::prune_scripts_with_settings(extra, &settings, now);
             }
         }
@@ -772,12 +694,11 @@ pub(super) fn as_help(words: &[String], answer: fleetd_infra::duty::CliAnswer) -
 pub(super) fn process_started() -> Option<f64> { fleetd_infra::proc::process_started_epoch() }
 pub(crate) fn process_age_s() -> Option<f64> { fleetd_infra::proc::process_age_secs() }
 
-/// What a policy call carries to its settlement besides the answer: the Stop's reads record, the caller's declared seat
-/// and the chat store its facts read ([`Settlement`]).
+/// What a policy call carries to its settlement besides the answer: the caller's declared seat and the chat store its
+/// facts read ([`Settlement`]).
 #[derive(Default)]
 pub(crate) struct Carried {
     pub(super) hint: Option<crate::settle::prompt::HintReservation>,
-    pub(super) reads: Option<Arc<crate::settle::stopreads::ReadsRec>>,
     pub(super) chat_name: Option<String>,
     pub(super) chat_dir: Option<std::path::PathBuf>,
     /// A Stop's rule notes held for the seat's next answer that carries notes (crate::turnnote); empty elsewhere.

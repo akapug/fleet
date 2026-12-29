@@ -140,7 +140,7 @@ pub(super) fn plant(root: &Path) {
 pub(super) fn talk(s: &Served) {
     let mut settings = json!({"chat.owner_names": ["sam"], "console.window_ttl_s": 2_592_000, "console.owner_devices": ["sam@example.invalid/phone"], "console.worker_devices": ["build/worker"],
         "stack.fab.capacity_argv": [s.root.join("fab"), "capacity", "--json"], "repeat.enabled": true});
-    for (i, key) in ["land.meter.fix_due_h", "console.lands_shown", "subagent_cap.default", "inject.prompt_budget", "stack.look_s"].iter().enumerate() { settings[*key] = json!(10 + i); }
+    for (i, key) in ["land.meter.band_rows_kept", "console.chat_rooms_shown", "subagent_cap.default", "inject.prompt_budget", "stack.look_s"].iter().enumerate() { settings[*key] = json!(10 + i); }
     put(s.root.join("_global/settings.json"), &settings);
     put(s.root.join("chat/.roster.json"), &Value::Object((0..25).map(|i| (seat(i), json!({"last_seen": now() - 60.0 * i as f64}))).collect()));
     let row = |id: usize, from: &str, text: &str, back: f64| json!({"id": format!("b{id:011x}"), "from": from, "text": text, "ts": stamp(back)});

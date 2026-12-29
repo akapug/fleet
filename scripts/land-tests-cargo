@@ -116,7 +116,7 @@ def load_carried(path):
     for crate, expected in complete_crates.items():
         if crate_counts.get(crate) != expected:
             return empty
-    return tests, complete_programs, complete_crates
+    return {t: d for t, d in tests.items() if not only_tells(*t)}, complete_programs, complete_crates
 
 
 def extract_carried_flag(args):
@@ -194,15 +194,35 @@ def say(row):
         sys.stdout.flush()
 
 
+def answer_row(crate, target, name, reads, ms, passed, more):
+    """One answer row. `skipped` stands IN PLACE OF `passed`: a test that said by itself that it cannot tell here is no pass."""
+    row = {"test": [crate, target, name], "reads": reads, "core_ms": ms}
+    if (why := more.pop("skipped", None)) is not None:
+        row["skipped"] = why
+    else:
+        row["passed"] = passed
+    say({**row, **more})
+
+
 def quoted(text):
     """A program's words as they are shown: no line of them reads as a row, or as the whole-listing marker. With --all a red
     is shown while later programs still compile, so it can stand before the marker."""
     return text.replace('{"test"', '{ "test"').replace('{"listed"', '{ "listed"')
 
 
+# What scripts/land-tests has on its list TELLS, as [crate, target, name or "module::"]: such a test is in no listing and judges nothing.
+ONLY_TELLS = json.loads(os.environ.get("LAND_TESTS_ONLY_TELLS") or "[]")
+
+
+def only_tells(crate, target, name):
+    return any((crate, target) == (c, t) and (name == n or n.endswith("::") and name.startswith(n)) for c, t, n in ONLY_TELLS)
+
+
 def names(program, cwd, *more):
     out = subprocess.run([program, "--list", "--format", "terse", *more], cwd=cwd, stdout=subprocess.PIPE, text=True, check=True).stdout
-    return [line[: -len(": test")] for line in out.splitlines() if line.endswith(": test")]
+    found = [line[: -len(": test")] for line in out.splitlines() if line.endswith(": test")]
+    # Cargo calls a test program TARGET-HASH.
+    return [name for name in found if not only_tells(os.path.basename(cwd), os.path.basename(program).rpartition("-")[0], name)]
 
 
 def dangers(folder):
@@ -472,6 +492,8 @@ def programs(top, only, targets=None, packages=()):
 FAILED = re.compile(r"^    (\S.*)$", re.M)
 HEADER = re.compile(r"^---- .+ stdout ----$", re.M)
 ENDED = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", re.M)
+# A test that says by itself that this box cannot tell it writes this past libtest's capture, before its own `ok`.
+SKIPPED = re.compile(r"^land-skip: (\S+) (.+)$", re.M)
 STILL_S, ONE_S = 65, 120  # > libtest's 60 s running-warning timer so it names a hung test before STILL_S ends the run; a test asked alone gets ONE_S
 
 
@@ -522,7 +544,8 @@ def own_tmp():
 
 
 def ask_timed(program, folder, tests, still, test_threads=None, bins=(), told=False):
-    """({name: passed}, per_test_core_ms) of one run of a program, which is ended once no test of it has ended for still seconds.
+    """({name: passed}, per_test_core_ms, {name: why}) of one run of a program, which is ended once no test of it has ended for still seconds.
+    The third says which of them told by itself (`land-skip:`) that this box cannot tell it: those are no pass.
     Of a run that did not end cleanly or cannot be parsed only what had passed is answered, of one test alone nothing: (None, 0).
     So too if a test failed and one of bins, the binaries it starts, was not there all along: that says nothing of the test.
     With told the words of its red stand in the log already and are not written again."""
@@ -585,21 +608,23 @@ def ask_timed(program, folder, tests, still, test_threads=None, bins=(), told=Fa
 
     cpu_ms = ((used.ru_utime + used.ru_stime) * 1000.0) if used is not None else 0.0
     core_ms = max(1, int(round(max(cpu_ms, wall_ms) / max(1, len(tests)))))
+    # Only lines before libtest's failures section count, never captured stdout of a red test.
+    head = ("\n" + out).partition("\nfailures:\n")[0]
+    skips = {name: why for name, why in SKIPPED.findall(head) if name in wanted}
 
     def lost(why):
         if len(tests) == 1:
-            return None, 0
-        # Only lines before libtest's failures section count, never captured stdout of a red test; any test that also failed,
-        # was ignored, or is still running (e.g. a child printed its own "ok") is not counted as passed.
-        head = ("\n" + out).partition("\nfailures:\n")[0]
+            return None, 0, {}
+        # Any test that also failed, was ignored, is still running (e.g. a child printed its own "ok"), or said it cannot
+        # tell here is not counted as passed.
         seen = ENDED.findall(head)
         not_ok = {name for name, how in seen if how != "ok"} | set(re.findall(r"^test (\S+) has been running for", head, re.M))
-        passed = ({name for name, how in seen if how == "ok"} & wanted) - not_ok
+        passed = ({name for name, how in seen if how == "ok"} & wanted) - not_ok - set(skips)
         with TELL_LOCK:
             sys.stderr.write(f"land-tests-cargo: {os.path.basename(folder)} {os.path.basename(program)}: a run of {len(tests)} tests {why}, so the {len(tests) - len(passed)} that had not passed are asked alone; it ended with:\n")
             sys.stderr.write("".join("| " + line + "\n" for line in quoted(out[-2000:]).splitlines()))
             sys.stderr.flush()
-        return dict.fromkeys(passed, True), core_ms
+        return dict.fromkeys(passed, True), core_ms, skips
 
     crate = os.path.basename(folder)
     moved = [path for path, was, now in zip(bins, found, files_now(bins)) if was is None or was != now]
@@ -608,7 +633,7 @@ def ask_timed(program, folder, tests, still, test_threads=None, bins=(), told=Fa
         with TELL_LOCK:
             sys.stderr.write(f"land-tests-cargo: could not run {len(tests)} tests of {crate} {os.path.basename(program)}: {', '.join(moved)} was gone or replaced\n")
             sys.stderr.flush()
-        return None, 0
+        return None, 0, {}
     if len(tests) == 1 and (timed_out or ran.returncode not in (0, 101, -signal.SIGKILL, -signal.SIGTERM)):
         # Alone, and it hung or took its own program along: no neighbour did that. An end from outside (SIGKILL, SIGTERM) says nothing of it.
         if timed_out:
@@ -620,13 +645,16 @@ def ask_timed(program, folder, tests, still, test_threads=None, bins=(), told=Fa
         with TELL_LOCK:
             sys.stderr.write(f"| crate: {crate}\n---- {tests[0]} stdout ----\n{why}\n{words}\n")
             sys.stderr.flush()
-        return {tests[0]: False}, max(1, int(wall_ms))
+        return {tests[0]: False}, max(1, int(wall_ms)), skips
     if timed_out or ran.returncode not in (0, 101):
         return lost(f"had no test end for {still} s" if timed_out else f"ended with {ran.returncode}")
     if ran.returncode == 0:
         # A name that is ignored by now is listed, does not run, and the program ends well all the same.
         ok = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored", out, re.M)
-        return (dict.fromkeys(tests, True), core_ms) if ok and ok[-1] == (str(len(tests)), "0", "0") else lost("did not run them all")
+        if not ok or ok[-1] != (str(len(tests)), "0", "0"):
+            return lost("did not run them all")
+        # A name that is ignored by now is listed, does not run, and the program ends well all the same.
+        return {t: True for t in tests if t not in skips}, core_ms, skips
     body, _, tail = out.rpartition("\nfailures:\n")
     red = set(FAILED.findall(tail)) & set(tests)
     said = re.findall(r"^test result: FAILED\. (\d+) passed; (\d+) failed; (\d+) ignored", out, re.M)
@@ -644,7 +672,7 @@ def ask_timed(program, folder, tests, still, test_threads=None, bins=(), told=Fa
         with TELL_LOCK:
             sys.stderr.write(quoted("".join(err_lines)))
             sys.stderr.flush()
-    return {t: t not in red for t in tests}, core_ms
+    return {t: t not in red for t in tests if t not in skips}, core_ms, skips
 
 
 ALONE = 8  # so many tests of a program that did not end well are asked at once, each in a process of its own
@@ -656,32 +684,36 @@ def ask_each(program, folder, tests, bins, tell):
     with concurrent.futures.ThreadPoolExecutor(ALONE) as side:
         asks = {side.submit(ask_timed, program, folder, [t], ONE_S, test_threads=1, bins=bins): t for t in tests}
         for done in concurrent.futures.as_completed(asks):
-            name, (res, ms) = asks[done], done.result()
-            if res:
+            name, (res, ms, skips) = asks[done], done.result()
+            if (why := skips.get(name)) is not None:
+                tell(name, False, ms, skipped=why)
+            elif res:
                 tell(name, res[name], ms)
 
 
 AGAIN = 12  # with more reds than this the program is broken, and each of them asked once more would tell nothing new
 
 
-def tell_all(program, folder, tests, said, batch_ms, bins, tell):
+def tell_all(program, folder, tests, said, batch_ms, bins, tell, skips=None):
     """Tells the answers of one run of a program, True if it had them all; a test it did not answer is asked alone. One that is
     red beside others is asked once more at once, alone, with the program that is built already: of 302 reds that were looked at again in jobs of their own, 290 were green alone, and those
     jobs built for eleven times as long as they tested (12-25). Green alone is told as passed with "alone": true, and stderr
     names it: a fault of order or load can still be counted by its test."""
-    said = said or {}
+    said, skips = said or {}, skips or {}
     reds = [t for t in tests if said.get(t) is False]
     for name in tests:
-        if said.get(name):
+        if name in skips:
+            tell(name, False, batch_ms, skipped=skips[name])
+        elif said.get(name):
             tell(name, True, batch_ms)
-    ask_each(program, folder, [t for t in tests if t not in said], bins, tell)
+    ask_each(program, folder, [t for t in tests if t not in said and t not in skips], bins, tell)
     if len(tests) == 1 or len(reds) > AGAIN:
         for name in reds:
             tell(name, False, batch_ms)
-        return len(said) == len(tests)
+        return len(said) + len(set(skips) & set(tests)) == len(tests)
 
     def look(name):
-        res, ms = ask_timed(program, folder, [name], ONE_S, test_threads=1, bins=bins, told=True)
+        res, ms, _ = ask_timed(program, folder, [name], ONE_S, test_threads=1, bins=bins, told=True)
         if not (res and res[name]):
             tell(name, False, batch_ms)
             return
@@ -915,7 +947,7 @@ def run_some(top, rounds, names_file):
     jobs, threads = bulk_parallelism(len(asked), cores=cores)
 
     def tell_row(folder, crate, target, name, passed, ms, **more):
-        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms, **more})
+        answer_row(crate, target, name, digests.of(folder, target, name), ms, passed, more)
 
     def run_tests(task):
         (crate, target), (folder, program, bins), there, tests, then, t_threads, before = task
@@ -924,12 +956,13 @@ def run_some(top, rounds, names_file):
             there = set(names(program, folder)) - set(names(program, folder, "--ignored"))
             with measured_lock:
                 seen_tests.update((crate, target, n) for n in there)
-        tests = [t for t in tests if t in there]
+        # A word that ends with "::" asks for a whole module.
+        tests = [n for t in tests for n in ([t] if t in there else sorted(n for n in there if t.endswith("::") and n.startswith(t)))]
         t0 = time.monotonic()
         whole_runs = True
         for _ in range(rounds if tests else 0):
-            said, batch_ms = ask_timed(program, folder, tests, ONE_S if len(tests) == 1 else STILL_S, test_threads=t_threads, bins=bins)
-            whole_runs &= tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
+            said, batch_ms, skips = ask_timed(program, folder, tests, ONE_S if len(tests) == 1 else STILL_S, test_threads=t_threads, bins=bins)
+            whole_runs &= tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target), skips)
         # A program asked in two parts took what both took. before is None once a part has no time that can be counted.
         so_far = (before[0] + (time.monotonic() - t0) * 1000, before[1] + len(tests)) if before and whole_runs and rounds == 1 else None
         if then:
@@ -1071,7 +1104,7 @@ def list_and_run(top, half=None, carried_path=None):
     is_building.set()
 
     def tell_row(folder, crate, target, name, passed, ms, **more):
-        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms, **more})
+        answer_row(crate, target, name, digests.of(folder, target, name), ms, passed, more)
 
     def run_tests(task):
         crate, target, folder, program, bins, tests, est, is_whole = task
@@ -1079,9 +1112,9 @@ def list_and_run(top, half=None, carried_path=None):
         # is spared by build_jobs.
         t_threads = target_threads(build_threads if is_building.is_set() else base_threads, cores, len(tests), est, target=(crate, target))
         t0 = time.monotonic()
-        said, batch_ms = ask_timed(program, folder, tests, ONE_S if len(tests) == 1 else STILL_S, test_threads=t_threads, bins=bins)
+        said, batch_ms, skips = ask_timed(program, folder, tests, ONE_S if len(tests) == 1 else STILL_S, test_threads=t_threads, bins=bins)
         wall_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
-        all_said = tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
+        all_said = tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target), skips)
         t1 = time.monotonic()
         with measured_lock:
             if is_whole and all_said:
@@ -1251,12 +1284,12 @@ def list_and_run_source(top, carried_path=None):
     jobs, threads = bulk_parallelism(max(1, len(by_ct)))
 
     def tell_row(folder, crate, target, name, passed, ms, **more):
-        say({"test": [crate, target, name], "passed": passed, "reads": source_digest(folder, crate, target, name), "core_ms": ms, **more})
+        answer_row(crate, target, name, source_digest(folder, crate, target, name), ms, passed, more)
 
     def run_tests(task):
         crate, target, folder, program, bins, tests = task
-        said, batch_ms = ask_timed(program, folder, tests, ONE_S if len(tests) == 1 else STILL_S, test_threads=threads, bins=bins)
-        tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
+        said, batch_ms, skips = ask_timed(program, folder, tests, ONE_S if len(tests) == 1 else STILL_S, test_threads=threads, bins=bins)
+        tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target), skips)
 
     for ct in sorted(skipped_cts):
         crate, target = ct

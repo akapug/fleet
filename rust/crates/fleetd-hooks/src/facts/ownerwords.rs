@@ -147,7 +147,6 @@ struct Kept {
     place: Option<(Box<str>, u64)>,
 }
 
-fleetd_infra::heap_size!(Kept; entire, place);
 
 fn is_already_flat(s: &str) -> bool {
     let b = s.as_bytes();
@@ -234,11 +233,6 @@ impl SeenIds {
     }
 }
 
-impl fleetd_infra::heap::HeapSize for SeenIds {
-    fn heap_bytes(&self) -> usize {
-        self.0.len().saturating_mul(std::mem::size_of::<u32>())
-    }
-}
 
 /// Process-local content-word interner for one `Index`, keyed by 64-bit word hash (zero key string heap).
 #[derive(Default)]
@@ -270,7 +264,6 @@ impl WordVocab {
     }
 }
 
-fleetd_infra::heap_size!(WordVocab; ids);
 
 /// A row's seat, its session and the message.
 pub(crate) type HisRow = (Option<String>, Option<String>, Message);
@@ -285,6 +278,8 @@ pub(crate) struct Row {
     session: Option<Box<str>>,
     /// The seat he sent it to from his console (`fleetd_infra::ownerwords::sent_to`).
     to: Option<Box<str>>,
+    /// The seat he said it to by phone (`fleetd_infra::ownerwords::phoned_to`): heard there, typed by nobody.
+    phoned: Option<Box<str>>,
     /// Who typed it, as the record names them.
     speakers: Box<[String]>,
     /// The one kept text copy (attributed text when proven, else whole text); `flat()`, `body()`, `low()`, and
@@ -318,18 +313,28 @@ impl Row {
         self.own().map(|own| if self.console { String::new() } else { own })
     }
 
-    /// His words as he typed them, when a trusted source gives them to him or a program's list holds them.
+    /// A trusted source gives the words to him, or a program's list holds them.
+    fn typed_by_him(&self) -> bool {
+        self.proven || self.id.starts_with(fleetd_infra::ownerwords::LISTED_ID)
+    }
+
+    /// His words as he typed them, or as they were heard by phone.
     pub(crate) fn words(&self) -> Option<&str> {
-        (self.proven || self.id.starts_with(fleetd_infra::ownerwords::LISTED_ID)).then(|| self.typed())
+        (self.typed_by_him() || self.by_phone()).then(|| self.typed())
+    }
+
+    /// He said it by phone: context for whoever reads it, and nobody's typed word.
+    pub(crate) fn by_phone(&self) -> bool {
+        self.phoned.is_some()
     }
 
     fn typed(&self) -> &str {
         &self.text
     }
 
-    /// The seat the words were said at: the one he sent them to, else the one the row names.
+    /// The seat the words were said at: the one he sent them to or spoke to by phone, else the one the row names.
     pub(crate) fn said_at(&self) -> Option<&str> {
-        self.to.as_deref().or(self.seat.as_deref())
+        self.to.as_deref().or(self.phoned.as_deref()).or(self.seat.as_deref())
     }
 
     pub(crate) fn session(&self) -> &str {
@@ -372,6 +377,7 @@ impl Row {
         self.seat = None;
         self.session = None;
         self.to = None;
+        self.phoned = None;
     }
 }
 
@@ -706,8 +712,10 @@ impl Index {
             }
         }
         let to: Option<Box<str>> = fleetd_infra::ownerwords::sent_to(row).map(Into::into);
+        let phoned: Option<Box<str>> = fleetd_infra::ownerwords::phoned_to(row).map(Into::into);
         let private = fleetd_infra::ownerwords::private(row);
-        let heard = (to.is_some() || session.is_some() && !private) && !whole.trim().is_empty() && !machine(whole, settings);
+        let heard = (to.is_some() || phoned.is_some() || session.is_some() && !private) && !whole.trim().is_empty() && !machine(whole, settings);
+        let corrects = heard && phoned.is_none() && crate::powercompact::owners::is_correction(text);
         let speakers = fleetd_chat::askedbefore::speakers(row).into_boxed_slice();
         let place = row.get("place").and_then(|place| Some((place["file"].as_str()?.into(), place["offset"].as_u64()?)));
         let kept = Kept { entire: (text != whole).then(|| whole.into()), place };
@@ -722,12 +730,13 @@ impl Index {
             seat,
             session,
             to,
+            phoned,
             speakers,
             text: text.into(),
             seen,
             every_word,
             heard,
-            corrects: heard && crate::powercompact::owners::is_correction(text),
+            corrects,
             private,
             console: row.get("speaker_by").and_then(Value::as_str) == Some("console"),
             proven,
@@ -966,11 +975,14 @@ impl Index {
     }
 }
 
-fleetd_infra::heap_size!(Row; id, at, seat, session, to, speakers, text, seen, every_word, kept);
-fleetd_infra::heap_size!(Withdrawals; path, ids, why);
-fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, torn, vocab, df, why, before, active, gone);
 
-static INDEX_HELD: OnceLock<Mutex<HashMap<PathBuf, (Instant, Index)>>> = OnceLock::new();
+fn index_held() -> &'static Mutex<HashMap<PathBuf, (Instant, Index)>> {
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, (Instant, Index)>>> = OnceLock::new();
+    HELD.get_or_init(|| {
+        fleetd_infra::heap::sweep_static(index_held, |held| prune_idle_map(held, Instant::now()));
+        Mutex::default()
+    })
+}
 
 fn prune_idle_map<V>(held: &mut HashMap<PathBuf, (Instant, V)>, now: Instant) {
     held.retain(|_, (at, _)| now.saturating_duration_since(*at) < IDLE_TTL);
@@ -978,7 +990,7 @@ fn prune_idle_map<V>(held: &mut HashMap<PathBuf, (Instant, V)>, now: Instant) {
 
 pub(crate) fn with_index<R>(path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
     let now = Instant::now();
-    let mut held = INDEX_HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = index_held().lock().unwrap_or_else(|e| e.into_inner());
     prune_idle_map(&mut held, now);
     if !held.contains_key(&path) && held.len() >= HELD_MAX {
         held.clear();
@@ -1036,7 +1048,7 @@ pub(crate) fn word_counts(record: &std::path::Path, settings: &BTreeMap<String, 
     })
 }
 
-/// The rows of the record that stand and hold words of his own, oldest first, each with its seat and session, and the byte the
+/// The rows of the record that stand and hold words of his own typing, oldest first, each with its seat and session, and the byte the
 /// record was read to.
 pub(crate) fn his_rows(record: &std::path::Path, settings: &BTreeMap<String, Value>) -> Result<(Vec<HisRow>, u64), String> {
     let (mut rows, read_to) = with_index(record.to_path_buf(), |idx| {
@@ -1044,7 +1056,7 @@ pub(crate) fn his_rows(record: &std::path::Path, settings: &BTreeMap<String, Val
         if let Some((_, e)) = &idx.unread {
             return Err(format!("the owner's record does not read: {e}"));
         }
-        let rows = idx.recorded().filter(|r| !r.tagged && !r.at.is_empty()).map(|r| {
+        let rows = idx.recorded().filter(|r| r.typed_by_him() && !r.tagged && !r.at.is_empty()).map(|r| {
             let kept = r.kept.as_deref();
             let words = kept.and_then(|k| k.entire.as_deref()).unwrap_or(r.typed()).to_owned();
             let place = kept.and_then(|k| k.place.as_ref()).map(|(file, at)| (file.to_string(), *at));
@@ -1108,15 +1120,18 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
         // answer to it. Only a row no one holds is a miss, and a miss is `{hit: null, why: null}`, never the reading of a
         // row that could not be read.
         let (row, at) = idx.find_where(span, &his).or_else(|| idx.find(span))?;
-        let doubt = whose.doubt(&row.speakers, row.judged().as_deref());
+        let doubt = if row.by_phone() { Some("heard by phone, not typed".to_owned()) } else { whose.doubt(&row.speakers, row.judged().as_deref()) };
         let excerpt = if doubt.is_none() { row.shown(at, width) } else { String::new() };
         Some(json!({"id": row.id, "at": row.at, "excerpt": excerpt, "cite": cite(&row.id), "doubt": doubt,
-                    "his": doubt.is_none(), "unnamed": row.speakers.is_empty()}))
+                    "his": doubt.is_none(), "unnamed": row.speakers.is_empty(), "heard": row.by_phone().then(|| fleetd_infra::ownerwords::heard_by_phone(&row.id.chars().take(8).collect::<String>()))}))
     };
     Ok(with_index(record_path(ctx), |idx| {
         idx.refresh(&ctx.settings);
         let mut hit = if idx.rows.is_empty() { None } else { look(idx) };
-        if hit.is_none() || idx.why.is_some() {
+        // A peer or unnamed row in the record (`his: false`) is still a miss on his own words: read the active
+        // transcript before answering with another's row in case the owner just typed the words this turn.
+        let proven_his = hit.as_ref().and_then(|v| v.get("his")).and_then(Value::as_bool) == Some(true);
+        if !proven_his || idx.why.is_some() {
             idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
             hit = look(idx);
         }
@@ -1339,14 +1354,18 @@ impl DirectivesActs {
     }
 }
 
-fleetd_infra::heap_size!(RelayRec; source_id, recipient, by, at, row_id);
-fleetd_infra::heap_size!(DirectivesActs; path, sessions, slugs, closed, relays);
 
-static ACTS_HELD: OnceLock<Mutex<HashMap<PathBuf, (Instant, DirectivesActs)>>> = OnceLock::new();
+fn acts_held() -> &'static Mutex<HashMap<PathBuf, (Instant, DirectivesActs)>> {
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, (Instant, DirectivesActs)>>> = OnceLock::new();
+    HELD.get_or_init(|| {
+        fleetd_infra::heap::sweep_static(acts_held, |held| prune_idle_map(held, Instant::now()));
+        Mutex::default()
+    })
+}
 
 fn with_acts<R>(path: PathBuf, f: impl FnOnce(&mut DirectivesActs) -> R) -> R {
     let now = Instant::now();
-    let mut held = ACTS_HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = acts_held().lock().unwrap_or_else(|e| e.into_inner());
     prune_idle_map(&mut held, now);
     if !held.contains_key(&path) && held.len() >= HELD_MAX {
         held.clear();
@@ -1354,31 +1373,6 @@ fn with_acts<R>(path: PathBuf, f: impl FnOnce(&mut DirectivesActs) -> R) -> R {
     let entry = held.entry(path.clone()).or_insert_with(|| (now, DirectivesActs::new(path)));
     entry.0 = now;
     f(&mut entry.1)
-}
-
-/// Non-blocking heap census readings of `facts/ownerwords.rs` (`INDEX_HELD` and `ACTS_HELD`).
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let now = Instant::now();
-    let idx_base = Reading::new("hooks.ownerwords.index", "facts/ownerwords.rs:INDEX_HELD", "HELD_MAX (10m idle TTL)")
-        .bound(HELD_MAX);
-    let idx = match INDEX_HELD.get() {
-        Some(m) => idx_base.read_mut(m, |r, held| {
-            prune_idle_map(held, now);
-            r.of(held.len(), held)
-        }),
-        None => idx_base.entries(0).bytes(0),
-    };
-    let acts_base = Reading::new("hooks.ownerwords.acts", "facts/ownerwords.rs:ACTS_HELD", "HELD_MAX (10m idle TTL)")
-        .bound(HELD_MAX);
-    let acts = match ACTS_HELD.get() {
-        Some(m) => acts_base.read_mut(m, |r, held| {
-            prune_idle_map(held, now);
-            r.of(held.len(), held)
-        }),
-        None => acts_base.entries(0).bytes(0),
-    };
-    vec![idx, acts]
 }
 
 struct OpenDirective {
@@ -1940,6 +1934,22 @@ pub(crate) fn directives_scope_note(ctx: &LiveFactContext, seat: Option<&str>) -
     Value::Null
 }
 
+fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, torn, vocab, df, why, before, active, gone);
+
+fleetd_infra::heap_size!(Withdrawals; path, ids, why);
+
+fleetd_infra::heap_size!(Row; id, at, seat, session, to, speakers, text, seen, every_word, kept);
+
+fleetd_infra::heap_size!(WordVocab; ids);
+
+impl fleetd_infra::heap::HeapSize for SeenIds {
+    fn heap_bytes(&self) -> usize {
+        self.0.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+}
+
+fleetd_infra::heap_size!(Kept; entire, place);
+
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
@@ -2083,7 +2093,7 @@ mod hardening_tests {
             let row = json!({
                 "id": format!("row-{n:05}"),
                 "at": format!("2026-12-24T12:{:02}:{:02}Z", (n / 60) % 60, n % 60),
-                "seat": "fleet-demojc",
+                "seat": "fleet-demokc",
                 "session": "sess-main",
                 "speaker": "default",
                 "speaker_by": "console",

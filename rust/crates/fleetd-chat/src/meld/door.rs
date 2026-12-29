@@ -335,10 +335,10 @@ fn ended(store: &ChatStore, room: &Room, epoch: i64) -> bool {
     parties.any(|seat| over(&Side { store, seat: &seat }.state(&room, epoch, room.rows.len())))
 }
 
-pub fn standing_pair(rows: &[Row], carries: Option<&[Value]>) -> Vec<String> {
+pub fn standing_pair(rows: &[Row], carries: Option<&[Value]>, now: &BTreeMap<String, String>) -> Vec<String> {
     let parsed = pair::standing_rows(rows);
     let head = parsed.first().map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
-    standing::fold(&parsed, carries, head.as_deref()).pair
+    standing::fold(&parsed, carries, head.as_deref(), now).pair
 }
 
 struct Room {
@@ -1072,27 +1072,6 @@ fn load_cached_meld_room(store: &ChatStore, room_name: &str) -> Option<Arc<Cache
 /// Each (checkout, tip)'s diff lines, cleared whole past 64 tips.
 static TIP_LINES: OnceLock<std::sync::Mutex<BTreeMap<(String, String), TipLines>>> = OnceLock::new();
 
-/// The meld door's held tip diffs and active-epoch room cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = Vec::new();
-    if let Some(held) = TIP_LINES.get() {
-        out.push(fleetd_infra::heap::Reading::new("chat.meld.tip_lines", "meld/door.rs:TIP_LINES", "64 tips, cleared whole").bound(64).read(held, |r, held| r.of(held.len(), held)));
-    }
-    if let Some(held) = MELD_ROOM_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "chat.meld.room_cache",
-                "meld/door.rs:MELD_ROOM_CACHE",
-                "stat-keyed active-epoch meld room summaries for owed_melds/meeting_ended",
-            )
-            .bound(MELD_ROOM_CACHE_MAX)
-            .bound_bytes(MELD_ROOM_CACHE_MAX_BYTES as u64)
-            .read(held, |r, c| r.entries(c.entries.len()).bytes(c.charge() as u64)),
-        );
-    }
-    out
-}
-
 /// `_tip_lines`: (the change's hunk lines, the paths it names) or None when this checkout can't read `tip`, held per (checkout,
 /// tip) because a commit's diff never changes, so the say path starts no process for a tip it has read.
 fn tip_lines(root: &str, tip: &str) -> Option<TipLines> {
@@ -1156,8 +1135,10 @@ impl Door<'_> {
         }
     }
 
-    fn path(&self, room: &str, kind: &str) -> std::path::PathBuf {
-        self.store.chat_dir.join(format!("{}.{kind}.{}.json", slug(room), seat_key(&self.seat)))
+    fn path(&self, room: &str, kind: &str) -> std::path::PathBuf { self.path_of(room, kind, &self.seat) }
+
+    fn path_of(&self, room: &str, kind: &str, seat: &str) -> std::path::PathBuf {
+        self.store.chat_dir.join(format!("{}.{kind}.{}.json", slug(room), seat_key(seat)))
     }
 
     /// `_position`: how many of the room's rows this seat has read at this epoch. A say that read rows moves it only once
@@ -1233,13 +1214,13 @@ impl Door<'_> {
     }
 
     /// `_team_norms` for a coordinate meld: the meeting style and quote rule still stamp, but the stall/abandon bounds
-    /// are the kind's own (`meld.coordinate_*`) and the ` kind=coordinate` mark rides the NORMS stamp.
+    /// are the kind's own (30 m / 24 h) and the ` kind=coordinate` mark rides the NORMS stamp.
     fn coordinate_norms(&self) -> meeting::Norms {
         let s = self.poster.settings;
         meeting::Norms {
             style: Some(s.text(meeting::STYLE)),
-            stall_m: Some(s.int(coordinate::SETTING_STALL)),
-            abandon_h: Some(s.int(coordinate::SETTING_ABANDON)),
+            stall_m: Some(coordinate::STALL_M),
+            abandon_h: Some(coordinate::ABANDON_H),
             quote: Some(meeting::QUOTE_RULE),
             kind: Some(coordinate::KIND.to_string()),
             ..meeting::Norms::default()
@@ -2108,7 +2089,7 @@ impl Door<'_> {
         }, str::to_string);
         let shown: Vec<String> = invited.iter().map(|p| safe(p)).collect();
         let team = if coordinate { self.coordinate_norms() } else { self.team_norms() };
-        let window = blind.then(|| blind_window.unwrap_or_else(|| self.poster.settings.int(converge::SETTING_WINDOW)));
+        let window = blind.then(|| blind_window.unwrap_or(converge::DEFAULT_WINDOW_S));
         let mut norms = meeting::stamp(&team, tip, ask, converging, window);
         if let Some(tag) = topic_tag {
             norms += &format!(" topic={tag}");
@@ -2966,8 +2947,6 @@ impl Door<'_> {
         }
         out
     }
-
-
 }
 
 // --------------------------------------------------------------------------------------------- the melds a seat owes

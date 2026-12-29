@@ -41,29 +41,6 @@ fn flush_clean() -> &'static Mutex<Lru<PathBuf, CleanRoom>> {
     FLUSH_CLEAN.get_or_init(Default::default)
 }
 
-/// Process-wide heap census reading for `rotate_flush`'s settled clean-room skip cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = FLUSH_CLEAN.get() else {
-        return Vec::new();
-    };
-    vec![fleetd_infra::heap::Reading::new(
-        "chat.rotate_flush.clean_rooms",
-        "rotate_flush.rs:FLUSH_CLEAN",
-        "settled clean rooms skipped by log_flush",
-    )
-    .bound(FLUSH_CLEAN_MAX)
-    .read(cache, |r, held| {
-        let bytes: usize = held
-            .values()
-            .map(|entry| {
-                160 + entry.mark.tail.as_ref().map_or(0, String::capacity)
-                    + entry.mark.extra.len() * 64
-            })
-            .sum();
-        r.entries(held.len()).bytes(bytes as u64)
-    })]
-}
-
 /// Byte `(start, len)` span of a newline-terminated row in a room file.
 type RowSpan = (u64, u64);
 /// Device + inode pair identifying one underlying room file.
@@ -239,6 +216,9 @@ pub const JCONT: &str = "\t";
 pub const JGAP_NOTE: &str =
     "rotation gap — some rows were dropped before this flush; re-logging the surviving room";
 pub const FLUSH_MARKS_FILE: &str = ".chat-flush.json";
+/// In a room's flush mark: the delivery key of the last row above its newest restore marker. The marker itself is in no journal, so
+/// this is what tells the next restore where that marker stood.
+const RESTORED_TO: &str = "restored_to";
 
 pub fn jrec_digest(record_bytes: &[u8]) -> String {
     blake2b_hex(record_bytes, 8)
@@ -349,7 +329,7 @@ pub fn row_line(row: &ChatRow, room: &str) -> Result<String> {
 
     let mut body_lines: Vec<String> = head.split('\n').map(String::from).collect();
     if !row.has_signed_material() {
-        if let (Some(id), Some(last)) = (row.id.as_deref().filter(|id| is_event_id(id)), body_lines.last_mut()) {
+        if let (Some(id), Some(last)) = (row.id.as_deref().filter(|id| fleetd_infra::crypto::is_lower_hex(id, 12)), body_lines.last_mut()) {
             last.push_str(&format!(" {{event-id:{id}}}"));
         }
     } else {
@@ -380,8 +360,8 @@ fn marks_path(store: &ChatStore) -> PathBuf {
 }
 
 /// The stamp before which a room may no longer hold a row: `chat.room_window_s` back from `now`, once a flush has marked rows as journaled (only those are cut).
-pub(crate) fn dropped_before(store: &ChatStore, settings: &Settings, now: i64) -> Option<i64> {
-    let window = settings.int("chat.room_window_s");
+pub(crate) fn dropped_before(store: &ChatStore, _settings: &Settings, now: i64) -> Option<i64> {
+    let window = store.room_window_s as i64;
     (window > 0 && marks_path(store).exists()).then(|| now - window)
 }
 
@@ -561,7 +541,7 @@ pub(crate) fn rebase_flush_mark_after_cut(
         let fm = FlushMark {
             n: cut.new_mark_n,
             tail: Some(new_tail),
-            extra: BTreeMap::new(),
+            extra: marks.get(cut.resolved).map(|m| m.extra.clone()).unwrap_or_default(),
         };
         marks.insert(cut.resolved.to_string(), fm.clone());
         Some(fm)
@@ -652,7 +632,7 @@ fn flush_one_room(
         Some(FlushMark {
             n: rows.len(),
             tail: Some(last_fp),
-            extra: BTreeMap::new(),
+            extra: prev.map(|m| m.extra.clone()).unwrap_or_default(),
         }),
     ))
 }
@@ -819,7 +799,7 @@ pub fn log_flush(store: &ChatStore, date_override: Option<&str>, room: Option<&s
                         let new_mark = FlushMark {
                             n: cur_mark.n + added,
                             tail: Some(fp),
-                            extra: BTreeMap::new(),
+                            extra: cur_mark.extra.clone(),
                         };
                         updates.insert(room.clone(), new_mark.clone());
                         marks.insert(room, new_mark.clone());
@@ -1039,10 +1019,6 @@ pub(crate) fn parse_header_line(line: &str) -> Option<(String, String, String)> 
     Some((ts, room, body))
 }
 
-fn is_event_id(id: &str) -> bool {
-    id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 pub(crate) fn strip_journal_tail(text: &str) -> (&str, Option<String>) {
     let mut s = text;
     let mut event_id: Option<String> = None;
@@ -1051,11 +1027,7 @@ pub(crate) fn strip_journal_tail(text: &str) -> (&str, Option<String>) {
         if s.ends_with('}') {
             if let Some(idx) = s.rfind(" {event-id:") {
                 let inner = &s[idx + " {event-id:".len()..s.len() - 1];
-                if inner.len() == 12
-                    && inner
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
+                if fleetd_infra::crypto::is_lower_hex(inner, 12) {
                     if event_id.is_none() {
                         event_id = Some(inner.to_string());
                     }
@@ -1463,10 +1435,23 @@ fn restore_marker(room: &str, journal_dir: &Path, ts: &str, start_after: Option<
     Ok(serde_json::from_value(row)?)
 }
 
-/// The id of the last row of `rows` said before `kept`, when a row said since then follows it.
-fn last_before<'a>(rows: &[&'a ChatRow], kept: &str) -> Option<&'a str> {
-    let since = rows.iter().position(|r| is_rfc3339_ts(&r.ts) && r.ts.as_str() >= kept)?;
-    if since == 0 { Some("") } else { rows[..since].iter().rev().find_map(|r| r.id.as_deref()) }
+/// The same key `rotate::said_rows` reads back. Only legacy rows without an event-id need a digest.
+fn restored_key(row: &ChatRow) -> Result<String> {
+    if let Some(id) = row.id.as_ref().filter(|id| !id.is_empty()) {
+        return Ok(id.clone());
+    }
+    let value = serde_json::to_value(row)?;
+    let obj = value.as_object().ok_or_else(|| ChatError::FlushFault("restored row is not an object".into()))?;
+    Ok(crate::delivery::row_key(obj))
+}
+
+/// No post-keep row: start at the marker. Otherwise start after the immediate predecessor, or at zero.
+fn last_before(rows: &[&ChatRow], kept: &str) -> Result<Option<String>> {
+    match rows.iter().position(|r| is_rfc3339_ts(&r.ts) && r.ts.as_str() >= kept) {
+        None => Ok(None),
+        Some(0) => Ok(Some(String::new())),
+        Some(i) => restored_key(rows[i - 1]).map(Some),
+    }
 }
 
 /// `{room: through}` of the journal's retired-room index (`retired-rooms.json`, written by the retire pass before it takes a room and its cursors): a row of the room at or before `through` is in the archive and stays out.
@@ -1495,7 +1480,7 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
     // The window ends at the journal's newest row, never past now: a day's file (named by its local or UTC day) holds
     // rows journaled that day, so none newer than the next day's end. A long outage still restores its last week.
-    let window_s = store.settings().int("chat.room_window_s").max(0) as u64;
+    let window_s = store.room_window_s.max(0.0) as u64;
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let newest_end = files.iter().filter_map(|p| journal_file_day(p)).max().map(|day| ((day + 2) * 86_400).max(0) as u64);
     let anchor_s = newest_end.map_or(now_s, |end| end.min(now_s));
@@ -1709,6 +1694,8 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         let newest = by_room.values().flatten().filter_map(|r| crate::readop::parse_ts_epoch(&r.ts)).filter(|at| *at <= now_s as i64).max().unwrap_or(0);
         crate::store::format_unix_ts((newest - store.settings().int("chat.positions_keep_every_s")).max(0) as u64)
     });
+    // fail-open-allow: marks nobody can read keep no room from coming back; the positions go by their `ct`, the load below says it
+    let last_marks = load_flush_marks(store).unwrap_or_default();
     for (room, rows) in &mut by_room {
         // Rows of two names of one lane were journaled lane by lane: put them back in the order they were said.
         let older: Vec<&String> = lanes.iter().filter(|(was, now)| *now == room && *was != room).map(|(was, _)| was).collect();
@@ -1750,7 +1737,7 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
             continue;
         }
         let newest = fresh.iter().map(|r| r.ts.as_str()).max().unwrap_or("1970-01-01T00:00:00Z");
-        let marker = restore_marker(room, &jdir, newest, last_before(&fresh, &kept))?;
+        let marker = restore_marker(room, &jdir, newest, last_before(&fresh, &kept)?.as_deref())?;
         let mut out = Vec::new();
         for row in &fresh {
             out.extend_from_slice(&serde_json::to_vec(row)?);
@@ -1775,13 +1762,17 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         if names.is_empty() && room.starts_with(DM_PREFIX) {
             unplaced.push(room.clone());
         }
-        let plan = crate::rotate::reanchor_plan(names, &out, None, shift.as_ref(), &since)?;
+        let closed = last_marks.get(room).and_then(|m| m.extra.get(RESTORED_TO)).and_then(serde_json::Value::as_str);
+        let plan = crate::rotate::reanchor_plan(names, &out, None, shift.as_ref(), &since, closed)?;
         install_room(store, room, &path, &out, &plan, shift.as_ref())?;
         cursors.add(plan.counts);
         unreadable.extend(plan.unreadable);
         // The mark ends at the marker, taken under the same lock: the restored rows are the journal's own, and every live row
         // below it (a row posted before the restore ran was in no journal yet) is journaled by the next flush.
-        updates.insert(room.clone(), FlushMark { n: fresh.len() + 1, tail: Some(row_fingerprint(&marker)?), extra: BTreeMap::new() });
+        let last = fresh.iter().rev().find(|r| r.id.as_deref() != Some(marker_id.as_str()));
+        let key = last.map(|r| restored_key(r)).transpose()?;
+        let extra = key.map(|key| (RESTORED_TO.to_owned(), key.into())).into_iter().collect();
+        updates.insert(room.clone(), FlushMark { n: fresh.len() + 1, tail: Some(row_fingerprint(&marker)?), extra });
         rows_restored += fresh.len();
         live_rows_kept += live.len();
         rooms_restored += 1;
@@ -1892,7 +1883,7 @@ fn settle_cursors(store: &ChatStore, names: Vec<crate::cursor::CursorName>, room
     };
     let st = fs::metadata(path)?;
     let here = (st.dev(), st.ino());
-    let plan = crate::rotate::reanchor_plan(names, &body, Some(here), None, since)?;
+    let plan = crate::rotate::reanchor_plan(names, &body, Some(here), None, since, None)?;
     unreadable.extend(plan.unreadable.iter().cloned());
     if plan.is_empty() {
         return Ok(plan.counts);
@@ -2008,7 +1999,7 @@ fn window_retention_with(
     } else {
         row_spans[dropped_rows - 1].1
     };
-    let min_drop = store.settings().usize("chat.room_window_min_drop_bytes") as u64;
+    let min_drop = store.room_window_min_drop_bytes;
     if dropped_rows == 0 || cut_byte < min_drop {
         return Ok(RetentionReport {
             room: resolved,
@@ -2664,13 +2655,9 @@ mod flush_crash_tooth {
     }
 
     fn retention_store(tag: &str) -> (PathBuf, ChatStore) {
-        let (d, store) = store(tag);
+        let (d, mut store) = store(tag);
+        store.room_window_min_drop_bytes = 0;
         fs::create_dir_all(&store.global_dir).unwrap();
-        fs::write(
-            store.global_dir.join("settings.json"),
-            br#"{"chat.room_window_min_drop_bytes": 0}"#,
-        )
-        .unwrap();
         (d, store)
     }
 

@@ -67,7 +67,7 @@ fn row(l: &Land, at: u64) -> (u64, &str, &str) {
 }
 
 /// The changes of `landed` that were not taken out again, each counting from when it got there.
-fn still_on_main(landed: &[Land]) -> Vec<(u64, &str, &str)> {
+fn still_on_main(landed: &[std::sync::Arc<Land>]) -> Vec<(u64, &str, &str)> {
     landed.iter().filter(|l| l.out.is_none()).map(|l| row(l, l.at_ms)).collect()
 }
 
@@ -170,7 +170,7 @@ fn switched(cuts: &[&Value], place: &str) -> String {
             _ if on == files.len() => "on".to_owned(),
             _ => format!("on in {on} of {} projects", files.len()),
         };
-        let _ = write!(out, r#"<li>{words}: <b>{state}</b> <small class="lbl">{name}</small></li>"#);
+        let _ = write!(out, r#"<li title="{name}">{words}: <b>{state}</b></li>"#);
     }
     if out.is_empty() { out } else { format!(r#"<ul class="lines">{out}</ul>"#) }
 }

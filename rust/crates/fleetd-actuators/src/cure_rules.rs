@@ -259,7 +259,7 @@ fn found(all: &[Place<'_>], before: Read<'_>, at: Read<'_>) -> Vec<Against> {
             }
         }
     }
-    out.extend(longer(all));
+    out.extend(longer(all, at));
     out
 }
 
@@ -269,35 +269,48 @@ fn is_code(path: &str) -> bool {
     name.rsplit_once('.').is_none_or(|(_, end)| ["rs", "go", "sh", "py", "mjs", "js", "ts"].contains(&end))
 }
 
-/// The first text a patch adds to a list, where every word it had stays and nothing but texts comes.
-fn longer(all: &[Place<'_>]) -> Option<Against> {
+/// The first text a patch adds to a list, where every word it had stays and nothing but texts comes, each bare or
+/// in the wrapper its neighbours stand in: json!(..), Some(..). hid that a patch only took an answer out of a
+/// comparison.
+fn longer(all: &[Place<'_>], at: Read<'_>) -> Option<Against> {
+    // The texts, and what stands around them: what is not a text, from comma to comma, and whether a text is in it.
     let of = |lines: Vec<&str>| {
-        let (mut texts, mut code) = (Vec::new(), String::new());
+        let (mut texts, mut code) = (Vec::new(), vec![(String::new(), false)]);
         for line in lines.into_iter().filter(|l| !bare(l).is_empty()) {
             let mut inside = false;
             let mut text = String::new();
             let mut signs = line.chars();
             while let Some(c) = signs.next() {
+                let (around, holds) = code.last_mut()?;
                 match c {
                     '"' if inside => {
                         texts.push(std::mem::take(&mut text));
                         inside = false;
                     }
-                    '"' => inside = true,
+                    '"' => (inside, *holds) = (true, true),
                     '\\' if inside => text.extend(std::iter::once(c).chain(signs.next())),
                     _ if inside => text.push(c),
-                    _ if c.is_whitespace() || ",()[]:".contains(c) => {}
-                    _ => code.push(c),
+                    ',' => code.push((String::new(), false)),
+                    _ if c.is_whitespace() || "()[]:".contains(c) => {}
+                    _ => around.push(c),
                 }
             }
         }
-        (texts, code)
+        Some((texts, code))
     };
-    let ((had, code), (mut has, same)) = (of(all.iter().flat_map(|p| p.out.iter().copied()).collect()), of(all.iter().flat_map(|p| p.into.iter().copied()).collect()));
+    let ((had, was), (mut has, is)) = (of(all.iter().flat_map(|p| p.out.iter().copied()).collect())?, of(all.iter().flat_map(|p| p.into.iter().copied()).collect())?);
     for text in &had {
         has.remove(has.iter().position(|t| t == text)?);
     }
-    let first = has.first().filter(|_| code == same)?;
+    let whole = |code: &[(String, bool)]| code.iter().map(|(around, _)| around.as_str()).collect::<String>();
+    let (code, same) = (whole(&was), whole(&is));
+    let more = same.len().checked_sub(code.len())?;
+    let beside = |w: &str| all.iter().any(|p| {
+        let text = at(p.path).unwrap_or_default(); // fail-open-allow: a file that does not read shows no neighbour
+        of(text.lines().skip(p.line.saturating_sub(4)).take(p.out.len() + 6).collect()).is_some_and(|(_, near)| near.iter().any(|(around, holds)| *holds && around.ends_with(w)))
+    });
+    let wrapped = || is.iter().any(|(w, holds)| *holds && !w.is_empty() && !w.contains(';') && more % w.len() == 0 && same.replacen(w.as_str(), "", more / w.len()) == code && beside(w));
+    let first = has.first().filter(|_| code == same || wrapped())?;
     let place = all.iter().find(|p| p.into.iter().any(|l| l.contains(first.as_str())))?;
     Some(Against::Longer(place.path.to_owned(), format!("\"{first}\"")))
 }

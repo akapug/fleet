@@ -162,7 +162,7 @@ impl Room {
         };
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
         let reader = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
-        let max_age = s.number("vendorread.max_age_s").unwrap_or(2400.0);
+        let max_age = crate::vendorread::MAX_AGE_S;
         let (published, shared_agy, shared_register, slots) = match shared {
             Some(pre) => (pre.published_pools, Some(pre.agy_doc), Some(pre.raw_register), pre.memos),
             None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)),
@@ -174,11 +174,11 @@ impl Room {
             Err(why) => (Vec::new(), Some(why)),
         };
         let (rows, stated_why) = stated::load_at(&stated::path(root));
-        let most = s.number("usagestated.stand_in_max_age_s").unwrap_or(43_200.0);
+        let most = 43_200.0;
         // A family pool reports the best account and the newest sample across *all*
         // accounts. Neither identifies which seat is blocked. Resolve that before merging.
         let ttl = stated::ttl_s(s).min(most);
-        let wall_pct = s.number("usagestated.wall_pct").unwrap_or(100.0);
+        let wall_pct = 100.0;
         let mut stated_seat_walls: BTreeMap<String, Option<f64>> = BTreeMap::new();
         let members = stated::account_seats(&rows);
         for ((family, account, _), row) in stated::pool_rows(&rows) {
@@ -211,8 +211,7 @@ impl Room {
                     .map(|mut sp| {
                         if let Some(age) = sp["age_s"].as_f64().filter(|a| *a > most) {
                             sp["expired"] = json!(true);
-                            sp["why"] = json!(format!("its newest stated reading is {} old, past usagestated.stand_in_max_age_s \
-                                                       ({}s): a stated reading that old never stands in for a meter",
+                            sp["why"] = json!(format!("its newest stated reading is {} old, past {}s: a stated reading that old never stands in for a meter",
                                                       crate::pools::span(age), most as i64));
                         }
                         sp
@@ -220,11 +219,10 @@ impl Room {
                     .collect()
             }
         };
-        // A pane-host account no seat ever drew is not a pool (offboard.rs): reuse the round's register when shared,
-        // else read the register only when the setting is on.
+        // A pane-host account no seat ever drew is not a pool (offboard.rs): reuse the round's register when shared.
         let register = match shared_register {
             Some(pre) => pre,
-            None => s.flag("capacity.hide_unused_accounts").then(|| crate::capacity::read_register_with_front(root, s).ok()).flatten(),
+            None => crate::capacity::read_register_with_front(root, s).ok(),
         };
         let named: Vec<String> = vendor.0.iter().chain(stated.iter()).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect();
         let (pane_rooms, unused_accounts) = crate::offboard::drop_unused(pane.0, register.as_ref(), &named, s);
@@ -622,8 +620,8 @@ pub(crate) fn read_memos(dir: &Path, s: &Settings, mut visit: impl FnMut(&str, O
             names.push((name, entry.path()));
         }
     }
-    let most = s.number("capacity.slots_memo_max").unwrap_or_default() as usize;
-    if names.len() > most {
+    const SLOTS_MEMO_MAX: usize = 512;
+    if names.len() > SLOTS_MEMO_MAX {
         return Err(unread(format!("resident slots memos over budget: {} files", names.len())));
     }
     let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
@@ -876,30 +874,59 @@ pub fn seat_meters(root: &Path, now: f64) -> BTreeMap<String, (f64, f64)> {
     let mut out: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let (read, room, inputs) = read_modes_room(root, now, true);
     let observed = |name: &str| room.pools.as_deref().ok()?.iter().find(|p| p.name == name)?.age_s.map(|age| now - age);
-    let take = |out: &mut BTreeMap<String, (f64, f64)>, seat: &str, left: f64, at: f64| {
+    let modes = read.map(|(modes, _)| modes).unwrap_or_default();
+    // An unread meter (mode UNKNOWN) and an aged reading name nobody.
+    on_meters(&inputs, &room, &modes, |seat, m| {
+        let (Some(left), Some(at)) = (m.read_pct.filter(|_| m.mode != "UNKNOWN"), observed(m.pool)) else { return };
         let held = out.entry(seat.to_owned()).or_insert((left, at));
         if left < held.0 {
             *held = (left, at);
         }
-    };
-    let modes = read.map(|(modes, _)| modes).unwrap_or_default();
-    for view in modes.values().flat_map(|mode| mode.by_pool.values()) {
-        let (Some(left), Some(at)) = (view.read_pct.filter(|_| view.mode != "UNKNOWN"), observed(&view.pool)) else { continue };
-        for seat in &view.seats {
-            take(&mut out, seat, left, at);
+    });
+    out
+}
+
+pub fn picker_room(inputs: &Inputs, room: &Room, now: f64) -> Value {
+    let mut out = shared_read(inputs, room, now).get("seats_room").cloned().unwrap_or(Value::Null);
+    let modes = look_modes(inputs, room, now).unwrap_or_default();
+    let mut laneless = std::collections::BTreeSet::new();
+    on_meters(inputs, room, &modes, |seat, m| {
+        if m.lanes == Some(0) {
+            laneless.insert(seat.to_owned());
         }
-    }
-    let (Ok(s), Ok(pools)) = (inputs.settings.as_ref(), room.pools.as_ref()) else { return out };
-    let Some(roster) = spend_roster(&inputs, &room, s) else { return out };
-    let accounts = modes::pool_accounts(s);
-    for mode in modes.values().filter(|m| m.by_pool.is_empty() && m.pools.len() == 1) {
-        let (Some(left), Some(at)) = (mode.read_pct.filter(|_| mode.mode != "UNKNOWN"), observed(&mode.pool)) else { continue };
-        let Some(pool) = pools.iter().find(|p| p.name == mode.pool) else { continue };
-        for seat in roster.iter().filter(|x| !x.name.is_empty() && modes::draws(x, pool, &accounts) == Some(true)) {
-            take(&mut out, &seat.name, left, at);
+    });
+    for row in out.get_mut("seats").and_then(Value::as_array_mut).into_iter().flatten() {
+        if row["name"].as_str().is_some_and(|n| laneless.contains(n)) {
+            row["room"] = json!(0);
         }
     }
     out
+}
+
+/// One meter of the mode picture, as a seat on it reads it.
+struct Meter<'a> {
+    pool: &'a str,
+    mode: &'a str,
+    read_pct: Option<f64>,
+    lanes: Option<i64>,
+}
+
+/// Each (seat, meter it is proven to draw) of the mode picture: the board's `seats:` column.
+fn on_meters(inputs: &Inputs, room: &Room, modes: &ModeMap, mut each: impl FnMut(&str, Meter<'_>)) {
+    for view in modes.values().flat_map(|mode| mode.by_pool.values()) {
+        for seat in &view.seats {
+            each(seat, Meter { pool: &view.pool, mode: &view.mode, read_pct: view.read_pct, lanes: view.lanes });
+        }
+    }
+    let (Ok(s), Ok(pools)) = (inputs.settings.as_ref(), room.pools.as_ref()) else { return };
+    let Some(roster) = spend_roster(inputs, room, s) else { return };
+    let accounts = modes::pool_accounts(s);
+    for mode in modes.values().filter(|m| m.by_pool.is_empty() && m.pools.len() == 1) {
+        let Some(pool) = pools.iter().find(|p| p.name == mode.pool) else { continue };
+        for seat in roster.iter().filter(|x| !x.name.is_empty() && modes::draws(x, pool, &accounts) == Some(true)) {
+            each(&seat.name, Meter { pool: &mode.pool, mode: &mode.mode, read_pct: mode.read_pct, lanes: mode.lanes });
+        }
+    }
 }
 
 /// A planning estimate is not evidence for resting or lifting a seat.
@@ -1044,10 +1071,7 @@ pub(crate) fn antigravity_binding(rec: &Value, family: Option<&str>, s: &Setting
         || rec["agent_cmd"].as_str().and_then(crate::autoswitch::agy::binary_of).is_some();
     let group = explicit.or_else(|| {
         known
-            .then(|| {
-                let words = s.words("vendorread.antigravity_model_groups");
-                fleetd_infra::seatfamily::antigravity_model_group(rec.as_object()?, &words)
-            })
+            .then(|| fleetd_infra::seatfamily::antigravity_model_group(rec.as_object()?, &[]))
             .flatten()
     });
     (known, group)
@@ -1065,9 +1089,12 @@ fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Opt
     let down = rec.get("desired_down").is_some_and(|v| !v.is_null());
     let (agy, group) = antigravity_binding(rec, family, s);
     let account = agy.then(|| {
-        let cmd = rec["agent_cmd"].as_str().map(str::trim).filter(|c| !c.is_empty())?;
-        if let Some(live) = agy_ambient.filter(|a| !a.is_empty() && crate::autoswitch::agy::runs_ambient(cmd)) {
+        let cmd = rec["agent_cmd"].as_str().map(str::trim).unwrap_or_default();
+        if let Some(live) = agy_ambient.filter(|a| !a.is_empty() && (cmd.is_empty() || crate::autoswitch::agy::runs_ambient(cmd))) {
             return Some(live.to_owned());
+        }
+        if cmd.is_empty() {
+            return None;
         }
         let accts = crate::autoswitch::agy::accounts(&s.words("autoswitch.agy_accounts"));
         crate::autoswitch::agy::account_of(&accts, cmd).map(|a| a.name.clone())
@@ -1077,7 +1104,7 @@ fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Opt
 
 pub(crate) fn roster_asks(inputs: &Inputs, room: &Room, s: &Settings) -> BTreeSet<String> {
     let mut ask = BTreeSet::new();
-    if s.flag("capacity.bind_only_spent_pools") && room.pools.as_ref().is_ok_and(|p| modes::has_multi_pool(p, s)) {
+    if room.pools.as_ref().is_ok_and(|p| modes::has_multi_pool(p, s)) {
         if let Ok(reg) = &inputs.register {
             ask.extend(reg.keys().cloned());
         }
@@ -1831,7 +1858,6 @@ mod v1_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut doc = serde_json::Map::new();
-        doc.insert("capacity.slots_memo_max".into(), json!(10));
         doc.insert("planner.slots_memo_max_bytes".into(), json!(65536));
         let s = Settings::from_doc(doc);
         for v in [json!(1.0), json!(true)] {
@@ -1850,7 +1876,6 @@ mod v1_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut doc = serde_json::Map::new();
-        doc.insert("capacity.slots_memo_max".into(), json!(10));
         doc.insert("planner.slots_memo_max_bytes".into(), json!(65536));
         let s = Settings::from_doc(doc);
         for (seat, family) in [("s1", "UNKNOWN"), ("s2", "claude")] {
@@ -1872,7 +1897,7 @@ mod v1_tests {
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(
             dir.join("settings.json"),
-            json!({"stopguard.slots_memo_s": 300, "capacity.slots_memo_max": 200, "planner.slots_memo_max_bytes": 65536}).to_string(),
+            json!({"stopguard.slots_memo_s": 300, "planner.slots_memo_max_bytes": 65536}).to_string(),
         )
         .unwrap();
         let now = 1_700_000_500.0;
@@ -2026,8 +2051,7 @@ mod v1_tests {
                 "autoswitch.agy_accounts": [
                     "acct1=",
                     "acct2=HOME=/tmp/agy-acct2"
-                ],
-                "autoswitch.agy_usage_max_age_s": 1200
+                ]
             })
             .to_string(),
         )
@@ -2172,8 +2196,7 @@ mod v1_tests {
                 "autoswitch.agy_accounts": [
                     "acct1=HOME=/tmp/agy-acct1",
                     "acct2="
-                ],
-                "autoswitch.agy_usage_max_age_s": 1200
+                ]
             })
             .to_string(),
         )

@@ -21,6 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RECORDED_CACHE_CAP: usize = 32;
+const LANE_LOGS: &str = "logs/refs/heads/lane";
 
 type RecordedCacheEntry = (PathBuf, FileStamp, Vec<(String, String)>);
 
@@ -28,26 +29,6 @@ static RECORDED_CACHE: OnceLock<Mutex<Vec<RecordedCacheEntry>>> = OnceLock::new(
 
 fn recorded_cache() -> &'static Mutex<Vec<RecordedCacheEntry>> {
     RECORDED_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.work.old_recorded_cache",
-                "work/old.rs:RECORDED_CACHE",
-                "RECORDED_CACHE_CAP",
-            )
-            .bound(RECORDED_CACHE_CAP);
-            let Some(held) = RECORDED_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.iter().map(|(p, _, lanes)| {
-                    (p.as_os_str().len()
-                        + lanes.iter().map(|(l, s)| l.len() + s.len() + 48).sum::<usize>()
-                        + 64) as u64
-                }).sum();
-                r.entries(c.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -74,6 +55,7 @@ struct Held {
     old: Vec<Lane>,
     /// Pushed lanes of an ended lease that are not on the trunk, by name.
     stalled: Vec<(f64, String)>,
+    rooms: Vec<Lane>,
     not_old: BTreeMap<String, String>,
 }
 
@@ -88,12 +70,44 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
     for (res, grant) in grants.all_live() {
         let word = |key: &str| grant.get(key).and_then(Value::as_str).unwrap_or("");
         let (seat, Some(lane)) = (word("holder"), res.strip_prefix("worktree:").and_then(|r| r.split_once(':')).map(|(_, l)| l)) else { continue };
-        if seat.is_empty() || only.is_some_and(|o| o != seat) {
+        if seat.is_empty() {
             continue;
         }
-        seats.entry(seat.to_owned()).or_default().leases += 1;
-        if let (Some(root), Some(since)) = (word("repo").strip_suffix("/.git"), crate::clock::parse_stamp(word("ts"))) {
-            by_root.entry(root.into()).or_default().push((lane, seat, word("lease"), since));
+        // Every seat's lease names a repository to look in: a seat whose own leases all ended still has rooms there.
+        let (theirs, root) = (only.is_none_or(|o| o == seat), word("repo").strip_suffix("/.git"));
+        if theirs {
+            seats.entry(seat.to_owned()).or_default().leases += 1;
+        }
+        if let (Some(root), Some(since)) = (root, crate::clock::parse_stamp(word("ts"))) {
+            let lanes = by_root.entry(root.into()).or_default();
+            if theirs {
+                lanes.push((lane, seat, word("lease"), since));
+            }
+        }
+    }
+    // A sweep can remove the checkout's last grant. The lanes registry supplies roots only, never
+    // holders. Check the named checkout itself, not an enclosing repo; collapse linked rooms and aliases
+    // to the same root a claim records. A registry failure must not hide roots the ledger still names.
+    match crate::lanes::projects(tasks_root) {
+        Err(why) => unread.push(format!("project registry: {why}")),
+        Ok(projects) => {
+            for project in projects.values() {
+                if project.get("retired").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
+                    || project.get("kind").is_some_and(|v| !v.is_null() && v != "git")
+                {
+                    continue;
+                }
+                let Some(path) = project.get("path").and_then(Value::as_str).map(Path::new) else { continue };
+                if !path.is_absolute() || !path.join(".git").exists() { continue; }
+                let Some(root) = super::checkout_root(path) else { continue };
+                if by_root.contains_key(&root) { continue; }
+                // Only a stranded room warrants another config read: lease_locked needs the worktree
+                // records and safe returns the lane logs we use to prove age. Never filter grant roots.
+                let Some((_, common)) = crate::vcs::common_of(&root) else { continue };
+                if common.join("worktrees").is_dir() && common.join(LANE_LOGS).is_dir() {
+                    by_root.entry(root).or_default();
+                }
+            }
         }
     }
     let before = grants.now - settings.old_lane_h * 3600.0;
@@ -114,6 +128,9 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
                 continue;
             }
         };
+        if lanes.is_empty() && ended.is_empty() {
+            continue;
+        }
         let (landed, pushed, logs, tips) = match safe(settings, &root, lanes.iter().map(|l| l.0).chain(ended.iter().map(|e| e.0.as_str()))) {
             Ok(got) => got,
             Err(why) => {
@@ -140,18 +157,30 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
             }
         }
         let gone = superseded(tasks_root, settings, &root, &ended, &tips, grants.now);
+        let locked = if ended.is_empty() { BTreeSet::new() } else { lease_locked(&logs) };
         for (lane, seat) in ended {
+            if locked.contains(&lane) && (landed.contains(&lane) || pushed.contains(&lane)) {
+                let grew = std::fs::metadata(logs.join(&lane)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                if let Some(moved) = grew.map(|t| t.as_secs_f64()).filter(|at| *at <= before) {
+                    let row = Lane { name: lane.clone(), root: root.clone(), lease: String::new(), landed: landed.contains(&lane), moved };
+                    seats.entry(seat.clone()).or_default().rooms.push(row);
+                }
+            }
             if landed.contains(&lane) || !pushed.contains(&lane) || gone.contains(&lane) {
                 continue;
             }
             let grew = std::fs::metadata(logs.join(&lane)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             if let Some(moved) = grew.map(|t| t.as_secs_f64()).filter(|at| *at <= stalled_before) {
-                seats.entry(seat).or_default().stalled.push((moved, lane));
+                let held = seats.entry(seat).or_default();
+                // The clause names this lane, so the command answers for it too, and never "you hold no live lease on it".
+                held.not_old.insert(lane.clone(), format!("its lease ended already and it is not on the trunk: `fab work claim {lane}` takes it back to land it, or `fab work release lane/{lane} --superseded REASON --tip SHA --by SHA` if it never will"));
+                held.stalled.push((moved, lane));
             }
         }
     }
     for held in seats.values_mut() {
         held.old.sort_by(|a, b| b.moved.total_cmp(&a.moved));
+        held.rooms.sort_by(|a, b| b.moved.total_cmp(&a.moved));
         held.stalled.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
     Ok((seats, unread))
@@ -239,7 +268,32 @@ fn safe<'a>(settings: &Settings, root: &Path, lanes: impl Iterator<Item = &'a st
     let landed = list(&["--merged", &trunk], &mine)?.into_keys().collect();
     let (here, there) = (list(&[], &mine)?, list(&[], &theirs)?);
     let pushed = here.iter().filter(|(lane, sha)| there.get(*lane) == Some(*sha)).map(|(lane, _)| lane.clone()).collect();
-    Ok((landed, pushed, common.join("logs/refs/heads/lane"), here))
+    Ok((landed, pushed, common.join(LANE_LOGS), here))
+}
+
+/// The lanes whose room still carries a lease's lock, from git's own record of the rooms beside the branch logs at `logs`.
+fn lease_locked(logs: &Path) -> BTreeSet<String> {
+    let Some(rooms) = logs.ancestors().nth(4).and_then(|common| std::fs::read_dir(common.join("worktrees")).ok()) else { return BTreeSet::new() };
+    rooms.flatten().filter_map(|room| {
+        // fail-open-allow: a room git gives no lock or no branch for is not counted; the release reads both again
+        let word = |name: &str| std::fs::read_to_string(room.path().join(name)).ok();
+        word("locked").filter(|why| why.starts_with("lease:"))?;
+        Some(word("HEAD")?.trim().strip_prefix("ref: refs/heads/lane/")?.to_owned())
+    }).collect()
+}
+
+/// When each seat last claimed or released a lane, by this process, which serves both verbs. A clause read before that
+/// moment may name what the seat just gave back.
+static WORKED: Mutex<BTreeMap<(PathBuf, String), f64>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn note_worked(tasks_root: &Path, seat: &str) {
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64());
+    WORKED.lock().unwrap_or_else(|e| e.into_inner()).insert((tasks_root.to_path_buf(), seat.to_owned()), now);
+}
+
+/// Unix seconds of `seat`'s last claim or release here, 0 when it made none.
+pub fn worked_at(tasks_root: &Path, seat: &str) -> f64 {
+    WORKED.lock().unwrap_or_else(|e| e.into_inner()).get(&(tasks_root.to_path_buf(), seat.to_owned())).copied().unwrap_or(0.0)
 }
 
 /// The newest of `lanes` by name, the rest as a count.
@@ -283,13 +337,22 @@ pub fn clauses(tasks: &crate::Tasks) -> Result<BTreeMap<String, String>, String>
     let (seats, _) = held(tasks.root(), &Book::open(tasks.root(), &settings), &settings, None)?;
     let git = Git { timeout: settings.git_timeout };
     let idle_h = settings.stalled_idle_h;
-    Ok(seats.into_iter().filter(|(_, h)| !h.old.is_empty() || !h.stalled.is_empty()).map(|(seat, h)| {
+    Ok(seats.into_iter().filter(|(_, h)| !h.old.is_empty() || !h.stalled.is_empty() || !h.rooms.is_empty()).map(|(seat, h)| {
         let stalled = (!h.stalled.is_empty()).then(|| {
             let names: Vec<&str> = h.stalled.iter().take(NAMED).map(|l| l.1.as_str()).collect();
             let more = if h.stalled.len() > NAMED { format!(" and {} more", h.stalled.len() - NAMED) } else { String::new() };
             let (noun, are) = if h.stalled.len() == 1 { ("lane", "is") } else { ("lanes", "are") };
             format!("{} {noun} of yours whose lease ended {are} pushed, not on the trunk and untouched for {idle_h} h: {}{more}. `fab work claim LANE` takes one back to land it; one that will never land leaves this line by `fab work release lane/LANE --superseded REASON --tip SHA --by SHA`", h.stalled.len(), names.join(", "))
         });
+        // Counted, not promised: which of them hold uncommitted files costs a git status each, and the command says it.
+        let rooms = (!h.rooms.is_empty()).then(|| {
+            let (noun, stand) = if h.rooms.len() == 1 { ("room", "stands") } else { ("rooms", "stand") };
+            format!("{} {noun} of yours whose lease ended still {stand} on disk: {}. `fab work release --old` takes each that holds no uncommitted files; branches stay", h.rooms.len(), named(&h.rooms))
+        });
+        let stalled = match (rooms, stalled) {
+            (Some(r), Some(s)) => Some(format!("{r}. {s}")),
+            (r, s) => r.or(s),
+        };
         if h.old.is_empty() {
             return (seat, stalled.unwrap_or_default());
         }
@@ -337,7 +400,8 @@ pub(super) fn release(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, po
     let book = &Book::open(tasks.root(), settings);
     let (mut seats, unread) = held(tasks.root(), book, settings, Some(seat))?;
     let mut own = seats.remove(seat).unwrap_or_default();
-    let old = std::mem::take(&mut own.old);
+    let mut old = std::mem::take(&mut own.old);
+    old.append(&mut own.rooms);
     let not_old = std::mem::take(&mut own.not_old);
     let mut lines: Vec<String> = unread.into_iter().map(|why| format!("fab work: UNKNOWN, not looked at: {why}")).collect();
     lines.extend(pos.iter().filter(|p| !old.iter().any(|l| l.name == **p)).map(|p| {
@@ -349,16 +413,18 @@ pub(super) fn release(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, po
             left += 1;
             continue;
         }
-        let own: Opts = [("--lease", lane.lease.clone()), ("--repo", lane.root.display().to_string()), ("--seat", seat.to_owned())].into_iter().collect();
-        let give = || release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane.name), cwd, caller, panes);
+        let mut own: Opts = [("--lease", lane.lease.clone()), ("--repo", lane.root.display().to_string()), ("--seat", seat.to_owned())].into_iter().collect();
+        own.retain(|_, word| !word.is_empty());
+        let give = || release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane.name), cwd, caller, None, panes);
         // Another seat's read of the repository refuses for a second at a time; each ask waits for it anew.
         let mut got = give();
         while matches!(&got, Err(Stop::Refused(why, _) | Stop::Unknown(why)) if why.contains(BUSY)) && started.elapsed() <= RELEASE_FOR {
             got = give();
         }
         lines.push(match got {
-            Ok(_) => format!("fab work: lane/{} given back; its branch stays", lane.name),
-            Err(Stop::Refused(why, _)) => format!("fab work: lane/{} stays yours: {}", lane.name, why.lines().next().unwrap_or("").trim_start_matches("fab work: ")),
+            Ok(said) => std::iter::once(format!("fab work: lane/{} given back; its branch stays", lane.name))
+                .chain(said.into_iter().filter(|l| l.contains("job output(s)"))).collect::<Vec<_>>().join("\n"),
+            Err(Stop::Refused(why, _)) => format!("fab work: lane/{} stays yours: {}", lane.name, why.trim_start_matches("fab work: ")),
             Err(Stop::Unknown(why)) => format!("fab work: lane/{} stays yours: UNKNOWN: {why}", lane.name),
         });
     }

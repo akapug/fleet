@@ -70,14 +70,14 @@ var verbs = []Verb{
 	{
 		Name: "claim", Served: true,
 		Index: "claim <lane>", Line: "claim LANE",
-		Flags: []string{"[--ttl N]", "[--lease ID]", "[--task task/N [--whole|--part]]", "[--at SHA]"},
+		Flags: []string{"[--ttl N]", "[--lease ID]", "[--task task/N [--whole|--part]]", "[--at SHA]", "[--repo PATH]"},
 		Gloss: []string{"a lease and a private room <repo>-wt/<lane> on lane/<lane>; --at SHA cuts a NEW room on a commit that is not the trunk's tip"},
 	},
 	{
 		Name: "release", Served: true,
 		Index: "release [<lane>]", Line: "release [LANE]",
 		Flags:     []string{"--lease ID", "[--park]", "[--superseded REASON]", "[--generation N|none]"},
-		AlsoIndex: "release <lane> --stale", AlsoLine: "release LANE --stale",
+		AlsoIndex: "release <lane> --stale | release <branch> --superseded REASON --tip SHA --by SHA", AlsoLine: "release LANE --stale | release BRANCH --superseded REASON --tip SHA --by SHA",
 		Gloss: []string{"give the lease back; a landed room retires, every branch stays"},
 	},
 	{

@@ -549,10 +549,6 @@ fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
     assert!(duty.desk_waits_at(now + 400.0 + 1802.0).is_empty());
     assert_eq!(walks.load(Ordering::SeqCst), 4, "an edited desk-looks.json is read as it stands: the seat is due again");
 
-    // 6. The gone-seat cooldown stands in the heap census.
-    let owners: Vec<String> = fleetd_infra::heap::registered().into_iter().map(|r| r.owner).collect();
-    assert!(owners.iter().any(|o| o == "seats.desk.gone"), "seats.desk.gone must register in heap census: {owners:?}");
-
     duty.watches.stop();
     let _ = fs::remove_dir_all(&root);
 }

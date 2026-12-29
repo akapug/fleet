@@ -207,12 +207,6 @@ const INCIDENT_STATE_FILE: &str = "{global}/incident-status.json";
 
 fn load_settings(fleet: &Product) -> SettingsCfg {
     let get = |k: &str| fleet.lookup(k, None).map(|(v, _)| v);
-    let num_k = |k: &str| {
-        get(k)
-            .and_then(|v| py_to_num(&v))
-            .map_or_else(|| fleetd_infra::settings_read::fleet_default_f64(k), Num::as_f64)
-    };
-    let retain = num_k("friction.retain_days") as i64;
     SettingsCfg {
         enabled: get("tuning.enabled")
             .and_then(|v| sval::as_bool(&v))
@@ -222,7 +216,7 @@ fn load_settings(fleet: &Product) -> SettingsCfg {
         sensor_max_age_s: SENSOR_MAX_AGE_S,
         sensor_window_s: SENSOR_WINDOW_S,
         sensor_over: SENSOR_OVER,
-        retain_days: if retain > 0 { retain } else { fleetd_infra::settings_read::fleet_default_i64("friction.retain_days") },
+        retain_days: 29,
     }
 }
 
@@ -729,16 +723,6 @@ fn parse_ts(v: Option<&PyJson>) -> Option<f64> {
     fleetd_infra::time::strict_ts_epoch(v.as_str()?)
 }
 
-fn utc_day_str(epoch: i64) -> String {
-    UtcTimestamp::from_unix_parts(epoch, 0)
-        .map(UtcTimestamp::format_utc_date)
-        .unwrap_or_else(|| "1970-01-01".into())
-}
-
-fn day_epoch(epoch: i64) -> i64 {
-    epoch.div_euclid(86_400) * 86_400
-}
-
 fn read_incident_state_result(
     path: &Path,
     want: &BTreeSet<String>,
@@ -800,46 +784,6 @@ fn incident_row_fields(row: &PyJson) -> (Option<String>, String) {
     (status, detail)
 }
 
-fn friction_generations(global_dir: &Path, since: f64, now: f64, retain_days: i64) -> Vec<PathBuf> {
-    let base = global_dir.join(".state").join("friction.jsonl");
-    let base_str = base.to_string_lossy().into_owned();
-    let today = day_epoch(now.floor() as i64);
-    let oldest = today - retain_days * 86_400;
-    let wanted = day_epoch(since.floor() as i64);
-    let start = wanted.max(oldest);
-    let mut out = Vec::new();
-    let legacy = PathBuf::from(format!("{base_str}.1"));
-    if let Ok(meta) = std::fs::metadata(&legacy) {
-        if let Ok(mt) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| io::Error::other("time"))) {
-            if utc_day_str(mt.as_secs() as i64) >= utc_day_str(start) {
-                out.push(legacy);
-            }
-        }
-    }
-    let start_gen = PathBuf::from(format!("{base_str}.{}", utc_day_str(start)));
-    if !start_gen.exists() {
-        let mut back = start - 86_400;
-        while back >= oldest {
-            let cand = PathBuf::from(format!("{base_str}.{}", utc_day_str(back)));
-            if cand.exists() {
-                out.push(cand);
-                break;
-            }
-            back -= 86_400;
-        }
-    }
-    let mut at = start;
-    while at <= today {
-        let cand = PathBuf::from(format!("{base_str}.{}", utc_day_str(at)));
-        if cand.exists() {
-            out.push(cand);
-        }
-        at += 86_400;
-    }
-    out.push(base);
-    out
-}
-
 fn row_field_str(row: &PyJson, field: &str) -> String {
     let mut cur = row;
     for part in field.split('.') {
@@ -878,11 +822,15 @@ fn scan_friction(
     if sensors.is_empty() {
         return Ok(());
     }
-    let since = now - default_window_s;
     let max_win = sensors.iter().map(|s| s.window_s).fold(default_window_s, f64::max);
     let cutoff_min = now - max_win;
+    // Count UTC midnights crossed, not whole days elapsed. The shared walker clamps
+    // to retention and includes a generation spanning the first day; rows still use exact cutoffs.
+    let day = |at: f64| (at / 86_400.0).floor() as i64;
+    let days = day(now).saturating_sub(day(cutoff_min));
+    let base = global_dir.join(".state/friction.jsonl");
     let mut line_buf = Vec::new();
-    for path in friction_generations(global_dir, since, now, retain_days) {
+    for path in fleetd_infra::friction::read_generations(&base, days, now, retain_days) {
         let mut opts = OpenOptions::new();
         opts.read(true);
         let file = match open_no_follow(&path, &mut opts, true) {

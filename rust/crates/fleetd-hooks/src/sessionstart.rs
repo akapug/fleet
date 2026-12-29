@@ -344,7 +344,7 @@ pub fn answer(a: &Answering<'_>) -> Value {
         snapshot.plan(session, text("transcript_path"), a.caller.resume_spiral.as_deref(),
                       a.caller.resume_window.as_deref(), &a.caller.resume_actor)
     });
-    let boundary = json!({"session": session, "source": (!source.is_empty()).then_some(source), "pane": a.caller.pane, "epoch": epoch, "resume": resume});
+    let mut boundary = json!({"session": session, "source": (!source.is_empty()).then_some(source), "pane": a.caller.pane, "epoch": epoch, "resume": resume});
     let homing = |cwd: Option<&str>| -> (Option<String>, Option<&'static str>) {
         if let Some(room) = &a.caller.chat_room {
             return (Some(fleetd_infra::text::pk_slug(room, 60)), Some(if a.caller.chat_room_derived { "derived" } else { "explicit" }));
@@ -390,9 +390,11 @@ pub fn answer(a: &Answering<'_>) -> Value {
     }
     let fresh = keeps("rules") && !matches!(source, "resume" | "compact") && !page_said(a.global_dir, session, source);
     if let Some(page) = fresh.then(|| page_one(a.caller.program, a.global_dir, a.settings)).flatten() {
-        say_page(a.global_dir, session, source);
-        line.push_str("\n\n");
-        line.push_str(&page);
+        if let Some(id) = reserve_page(a.global_dir, session, source) {
+            boundary["page_reservation"] = json!(id);
+            line.push_str("\n\n");
+            line.push_str(&page);
+        }
     }
     let mut out = json!({"line": line, "boundary": boundary});
     if let Some(join) = join {
@@ -403,8 +405,9 @@ pub fn answer(a: &Answering<'_>) -> Value {
 
 /// How old a seat's slots memo may be and still say its width at a start: a seat back from days away is told its last one.
 const WIDTH_MEMO_S: f64 = 7.0 * 86_400.0;
+const ORCHESTRATOR_LINE: &str = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nTake each ready row to a helper with a brief \u{2014} first the expert whose area it is, then a worker with room; an own helper only for what lies between areas \u{2014} and keep your own calls for choosing, reading results and landing.";
 
-/// What a seat with helper places is, in two lines (`lead.orchestrator_line`): said with every start and every compaction that
+/// What a seat with helper places is, in two lines: said with every start and every compaction that
 /// starts a session, and beside agy's carry. A CLI whose start text does not cross one hears it at its next tool call
 /// (rules/lead_hand.ts). None for a width of 1 or 0, one nobody measured, or with `lead.hand_steer_enabled` off.
 pub(crate) fn orchestrator_line(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
@@ -414,7 +417,7 @@ pub(crate) fn orchestrator_line(global_dir: &Path, settings: &BTreeMap<String, V
     }
     let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
     let width = fleetd_tasks::custodyserve::slots_memo(global_dir, seat, now, WIDTH_MEMO_S).0?.get("effective")?.as_i64()?;
-    let said = setting("lead.orchestrator_line")?.as_str()?.replace("{width}", &width.to_string());
+    let said = ORCHESTRATOR_LINE.replace("{width}", &width.to_string());
     (width > 1 && !said.is_empty()).then_some(said)
 }
 
@@ -478,27 +481,64 @@ pub(crate) fn page_one(program: Option<&str>, global_dir: &Path, settings: &BTre
     if program.is_some_and(|p| fleetd_seats::guide::PAGE_ONE_IN_GUIDE.contains(&p)) {
         return None;
     }
-    let max = settings.get(fleetd_seats::guide::CONSTITUTION_CHARS_KEY).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())?;
-    fleetd_seats::guide::constitution_page_one(Path::new(&constitution_path(global_dir, settings)?), max)
+    fleetd_seats::guide::constitution_page_one(Path::new(&constitution_path(global_dir, settings)?), fleetd_seats::guide::CONSTITUTION_CHARS_DEFAULT)
 }
 
 /// How long a second hook call for the same start may trail the first: past the hook's own timeout (18 s) it is a new one.
 const SAME_START: Duration = Duration::from_secs(30);
 /// The start each session was last given page one for, by global dir and session, kept for [`SAME_START`]: two calls for one
 /// start print it once.
-static PAGE_SAID: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Instant)>> = std::sync::Mutex::new(BTreeMap::new());
+static PAGE_SAID: std::sync::Mutex<BTreeMap<(PathBuf, String), PageStamp>> = std::sync::Mutex::new(BTreeMap::new());
+
+struct PageStamp {
+    start: String,
+    at: Instant,
+    reservation: Option<String>,
+}
+
+impl PageStamp {
+    fn covers(&self, start: &str) -> bool {
+        self.start == start && self.at.elapsed() < SAME_START
+    }
+}
 
 /// Whether `session` was already given page one for this `start` (its source, or a compaction's epoch).
 pub(crate) fn page_said(global_dir: &Path, session: &str, start: &str) -> bool {
     let said = PAGE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    said.get(&(global_dir.to_path_buf(), session.to_owned())).is_some_and(|(was, at)| was == start && at.elapsed() < SAME_START)
+    said.get(&(global_dir.to_path_buf(), session.to_owned())).is_some_and(|stamp| stamp.covers(start))
 }
 
-/// Record that `session` is given page one for this `start`.
+/// A compaction's inline page is independent of any outstanding start answer.
 pub(crate) fn say_page(global_dir: &Path, session: &str, start: &str) {
     let mut said = PAGE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    said.retain(|_, (_, at)| at.elapsed() < SAME_START);
-    said.insert((global_dir.to_path_buf(), session.to_owned()), (start.to_owned(), Instant::now()));
+    said.retain(|_, stamp| stamp.at.elapsed() < SAME_START);
+    said.insert((global_dir.to_path_buf(), session.to_owned()), PageStamp {
+        start: start.to_owned(), at: Instant::now(), reservation: None,
+    });
+}
+
+/// Reserve before answering so overlapping starts do not both print the page.
+fn reserve_page(global_dir: &Path, session: &str, start: &str) -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut said = PAGE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (global_dir.to_path_buf(), session.to_owned());
+    if said.get(&key).is_some_and(|stamp| stamp.covers(start)) { return None; }
+    said.retain(|_, stamp| stamp.at.elapsed() < SAME_START);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
+    said.insert(key, PageStamp { start: start.to_owned(), at: Instant::now(), reservation: Some(id.clone()) });
+    Some(id)
+}
+
+/// A failed answer releases only its own reservation, never a newer clear or compaction.
+pub(crate) fn settle_page(global_dir: &Path, args: &Map<String, Value>, delivered: bool) {
+    let Some(id) = args.get("page_reservation").and_then(Value::as_str) else { return };
+    let Some(session) = args.get("session").and_then(Value::as_str) else { return };
+    let key = (global_dir.to_path_buf(), session.to_owned());
+    let mut said = PAGE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(stamp) = said.get_mut(&key) else { return };
+    if stamp.reservation.as_deref() != Some(id) { return; }
+    if delivered { stamp.reservation = None; } else { said.remove(&key); }
 }
 
 fn join_banner(
@@ -642,13 +682,15 @@ fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &st
     if fs::create_dir_all(&sd).is_err() { return; }
     let Ok(_held) = LockGuard::dir_until(&sd, Instant::now() + COUNTERS_LOCK_WAIT, COUNTERS_LOCK_STEP) else { return };
     let path = sd.join("counters.json");
-    let mut doc = match fleetd_infra::fs::read_regular(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) {
-        Ok(text) => match pyjson::loads(&text) {
+    let mut doc = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => match std::str::from_utf8(&bytes).ok().and_then(pyjson::loads) {
             Some(doc @ PyJson::Object(_)) => doc,
-            Some(_) => PyJson::Object(Vec::new()),
-            None => return,
+            _ => return,
         },
-        Err(_) => PyJson::Object(Vec::new()),
+        // Only absence starts a new ledger. A writable parent can replace even an
+        // unreadable file, losing unrelated counters and settlement replay marks.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PyJson::Object(Vec::new()),
+        Err(_) => return,
     };
     let now = fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::as_unix_f64).unwrap_or(0.0);
     doc.set("session-started-at", PyJson::Float(now));

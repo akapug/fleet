@@ -38,6 +38,25 @@ const WAKE_REMEDY: &str = "stack-wake";
 const READ_MAX: u64 = 1 << 16;
 const PASS_FLOOR: Duration = Duration::from_millis(50);
 const SAID_MAX: usize = 200;
+const CHILDREN_CPU_BARS: &[(&str, f64)] = &[("*", 600.0)];
+/// Resident systemd user unit patterns read on each hub look.
+const RESIDENT_UNITS: &[&str] = &["fleet-fleetd-*.service"];
+/// Front run-directory socket names whose kernel accept queue is sampled each look.
+pub const ACCEPT_SOCKETS: [&str; 2] = ["fleetd.sock", "fleetd-seat.sock"];
+/// Seconds of resident kernel age before memory growth is judged.
+const RESIDENT_GROWTH_WARMUP_S: f64 = 1800.0;
+/// GiB of MemoryHigh set on weighed pane slices.
+const PANE_MEMORY_HIGH_GB: u64 = 32;
+/// Seconds between two accept-queue reads before the queue trend is judged.
+const ACCEPT_TREND_S: f64 = 30.0;
+/// Seconds one stack pass may spend setting pane slices' weights.
+const PANE_PASS_S: f64 = 5.0;
+/// Memory pressure `full` percent threshold for stalled tool calls.
+const TOOL_STALL_PCT: f64 = 20.0;
+/// Seconds a tool call must stand at its memory line before its seat is told.
+const TOOL_STALL_S: f64 = 300.0;
+/// Consecutive slow hub looks before ANDON is pulled.
+const ANDON_READINGS: usize = 20;
 
 pub(super) fn safe_duration_secs(secs: f64) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
@@ -157,55 +176,43 @@ impl LookSettings {
             look_s: num("stack.look_s")?,
             slice_cpu_weight: get("servicetier.slice_cpu_weight")?.as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("servicetier.slice_cpu_weight")),
             resident_slice: RESIDENT_SLICE.to_owned(),
-            resident_units: words("stack.hub.resident_units")?.unwrap_or_default(),
+            resident_units: RESIDENT_UNITS.iter().map(|s| (*s).to_owned()).collect(),
             residents: ResidentSettings {
                 read_window_s: RESIDENT_READ_WINDOW_S,
                 read_mbps: num("stack.hub.resident_read_mbps")?,
                 cores: RESIDENT_CORES,
-                read_warmup_s: num("stack.hub.hook_start_grace_s")?,
+                read_warmup_s: hub::HOOK_START_GRACE_S,
                 write_mbps: 2.0,
-                growth_window_s: num("stack.hub.resident_growth_window_s")?,
+                growth_window_s: 3600.0,
                 growth_min_s: RESIDENT_GROWTH_MIN_S,
-                growth_floor_s: num("stack.hub.resident_growth_floor_s")?,
-                growth_mb_h: num("stack.hub.resident_growth_mb_h")?,
-                growth_warmup_s: crate::settings::timed_value(
-                    values,
-                    "stack.hub.resident_growth_warmup_s",
-                    secs(SystemTime::now()),
-                )?
-                .as_f64()
-                .expect("checked as a count"),
+                growth_floor_s: 300.0,
+                growth_mb_h: 200.0,
+                growth_warmup_s: RESIDENT_GROWTH_WARMUP_S,
                 call_cores_pct: CALL_CORES_PCT,
-                children_cpu_window_s: num("stack.hub.children_cpu_window_s")?,
-                children_cpu_bars: words("stack.hub.children_cpu_bars")?
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|w| w.split_once('='))
-                    .filter_map(|(pat, v)| v.trim().parse::<f64>().ok().map(|n| (pat.trim().to_owned(), n)))
-                    .collect(),
+                children_cpu_window_s: 1800.0,
+                children_cpu_bars: CHILDREN_CPU_BARS.iter().map(|&(pat, bar)| (pat.to_owned(), bar)).collect(),
             },
             pane_slices: words("box_weight.pane_slices")?.unwrap_or_default(),
             weight: DEFAULT_BOX_WEIGHT,
-            pane_high: Some(get("box_weight.pane_memory_high_gb")?.as_u64().unwrap_or_default() << 30)
-                .filter(|b| *b > 0),
-            pane_watch: fleetd_infra::settings_read::off_if_unread(get("box_weight.pane_watch")?.as_bool()),
-            pane_pass_s: num("box_weight.pane_pass_s")?,
+            pane_high: Some(PANE_MEMORY_HIGH_GB << 30),
+            pane_watch: true,
+            pane_pass_s: PANE_PASS_S,
             tool_scopes: words("box_weight.tool_scopes")?.unwrap_or_default(),
             tool_memory_high_mb: get("box_weight.tool_memory_high_mb")?.as_u64().unwrap_or_default(),
             tool_io_weight: get("box_weight.tool_io_weight")?.as_u64().unwrap_or_default(),
-            tool_watch: fleetd_infra::settings_read::off_if_unread(get("box_weight.tool_watch")?.as_bool()),
+            tool_watch: true,
             tool_pass_s: 5.0,
             tool_call: toolcall::CallSettings {
-                pct: num("box_weight.tool_stall_pct")?,
-                held_s: num("box_weight.tool_stall_s")?,
+                pct: TOOL_STALL_PCT,
+                held_s: TOOL_STALL_S,
                 look_s: num("stack.look_s")?,
             },
             bars: Bars::read(values)?,
             cost: CostSettings::read(values)?,
             births: BirthsSettings::read(values)?,
-            accept_sockets: words("stack.hub.accept_sockets")?.unwrap_or_default(),
+            accept_sockets: ACCEPT_SOCKETS.iter().map(|s| (*s).to_owned()).collect(),
             accept_queue_floor: 100.0,
-            accept_trend_s: num("stack.hub.accept_trend_s")?,
+            accept_trend_s: ACCEPT_TREND_S,
             accept_start_grace_s: ACCEPT_START_GRACE_S,
             attempt_age_max_s: num("front.attempt_age_max_s")?,
             deadline_window_s: DEADLINE_WINDOW_S,
@@ -216,8 +223,8 @@ impl LookSettings {
                 const STORE_PAGES_MAX_PCT: f64 = 80.0;
                 STORE_PAGES_MAX_PCT
             },
-            hook_recent_window_s: num("stack.hook_recent_window_s")?,
-            hook_recent_min_calls: get("stack.hook_recent_min_calls")?.as_u64().unwrap_or_default(),
+            hook_recent_window_s: super::hook_bar::HOOK_RECENT_WINDOW_S,
+            hook_recent_min_calls: 100,
             stall: super::stall::StallSettings::read(values)?,
             discard_guard_enabled: get("stack.hub.discard_guard_enabled")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.discard_guard_enabled")),
             discard: crate::work_passes::checks::DiscardConfig {
@@ -232,8 +239,8 @@ impl LookSettings {
                     const STACK_ANDON_ENABLED: bool = true;
                     STACK_ANDON_ENABLED
                 },
-                readings: get("stack.andon.readings")?.as_u64().unwrap_or_default() as usize,
-                lift_s: num("stack.andon.lift_s")?,
+                readings: ANDON_READINGS,
+                lift_s: 60.0,
                 look_s: num("stack.look_s")?,
                 rooms: words("stack.andon.rooms")?.unwrap_or_default(),
                 exempt_seats: words("stack.andon.exempt_seats")?.unwrap_or_default(),
@@ -383,7 +390,7 @@ fn stat_fields_of(proc: &Path, pid: u32) -> Option<(u64, Option<u64>, Option<u64
 }
 
 /// The script one process runs: argv[1] of `/proc/<pid>/cmdline` when the process is given a path, else its own program.
-fn script_of(proc: &Path, pid: u32) -> String {
+fn script_of(proc: &Path, pid: u32) -> Option<String> {
     let raw = text(&proc.join(pid.to_string()).join("cmdline")).unwrap_or_default();
     let argv: Vec<&str> = raw.split('\0').filter(|a| !a.is_empty()).collect();
     let base = |p: &str| {
@@ -395,7 +402,6 @@ fn script_of(proc: &Path, pid: u32) -> String {
         .filter(|p| p.starts_with('/'))
         .map(|p| base(p))
         .or_else(|| argv.first().map(|p| base(p)))
-        .unwrap_or_else(|| format!("pid-{pid}"))
 }
 
 pub(crate) fn sample_uptime(proc: &Path) -> Option<f64> {
@@ -421,6 +427,7 @@ pub fn sample_residents(
     manager: &Path,
     proc: &Path,
     look: &LookSettings,
+    smaps: bool,
 ) -> Option<BTreeMap<String, ResidentUnitSample>> {
     if !is_safe_rel_path(&look.resident_slice) {
         return None;
@@ -465,7 +472,7 @@ pub fn sample_residents(
         let mut read_bytes = Vec::with_capacity(ps.len());
         let mut write_bytes = Vec::with_capacity(ps.len());
         let mut rss = Vec::with_capacity(ps.len());
-        let mut smaps = Vec::with_capacity(ps.len());
+        let mut smaps_rows = Vec::with_capacity(ps.len());
         for (idx, &p) in ps.iter().enumerate() {
             let before = identity
                 .as_ref()
@@ -477,11 +484,11 @@ pub fn sample_residents(
             let (rc, wc) = io_counters(proc, p);
             let (rc, wc) = (rc.map(|v| v.saturating_sub(kids.0)), wc.map(|v| v.saturating_sub(kids.1)));
             let vmrss = kb(proc, p, "status", "VmRSS");
-            let smaps_rss = kb(proc, p, "smaps_rollup", "Rss");
+            let smaps_rss = if smaps { kb(proc, p, "smaps_rollup", "Rss") } else { None };
             read_bytes.push(rc);
             write_bytes.push(wc);
             rss.push(vmrss);
-            smaps.push(smaps_rss);
+            smaps_rows.push(smaps_rss);
             if let Some(start) = before {
                 let seen = stat_fields_of(proc, p);
                 if seen.map(|f| f.0) == Some(start) {
@@ -495,7 +502,9 @@ pub fn sample_residents(
                     }
                     // The process that takes this look is the front itself, never one of its own children.
                     if p != std::process::id() {
-                        proc_cpu.insert((p, start), (script_of(proc, p), seen.and_then(|f| f.1)));
+                        if let Some(script) = script_of(proc, p) {
+                            proc_cpu.insert((p, start), (script, seen.and_then(|f| f.1)));
+                        }
                     }
                 }
             }
@@ -507,7 +516,7 @@ pub fn sample_residents(
                 identity: identity.filter(|_| stable),
                 read_bytes: sum(&read_bytes, stable),
                 rss_kb: sum(&rss, stable),
-                smaps_rss_kb: sum(&smaps, stable),
+                smaps_rss_kb: sum(&smaps_rows, stable),
                 write_bytes: sum(&write_bytes, stable),
                 procs: Some(procs),
                 proc_io: Some(proc_io),
@@ -773,7 +782,7 @@ pub struct Hub {
     pub seat_asks: BTreeMap<String, SeatAsk>,
     last: Option<BTreeMap<String, ResidentUnitSample>>,
     onsets: BTreeMap<String, i64>,
-    /// One look's remedy writes share `box_weight.pane_pass_s`: (the look, what its writes have left).
+    /// One look's remedy writes share the 5 s pane pass budget: (the look, what its writes have left).
     pass: Option<(f64, Duration)>,
     /// Each off tool scope's onset: one episode keeps one `tool-weigh` obligation.
     tool_onsets: BTreeMap<String, i64>,
@@ -1019,7 +1028,7 @@ impl Hub {
             .map(|s| boxweight_line_state(&tool_judged(want_high, want_io, s.high.clone(), s.io.clone())))
     }
 
-    /// The tool scopes to open a `tool-weigh` obligation for: each off one with its onset, while `box_weight.tool_watch` is on.
+    /// The tool scopes to open a `tool-weigh` obligation for: each off one with its onset, while `tool_watch` is on.
     fn tool_offs(&mut self, now: i64, watch: bool) -> Vec<(ToolScopeReading, i64)> {
         let Some((want_high, want_io)) = self.settings.as_ref().map(LookSettings::tool_want) else {
             return Vec::new();
@@ -1072,7 +1081,7 @@ pub struct Sample {
 }
 
 pub fn sample(roots: &Roots, look: &LookSettings, hook: Option<&HookCalls>) -> Sample {
-    sample_in(roots, look, hook, None, None, None)
+    sample_in(roots, look, hook, None, None, None, true)
 }
 
 fn sample_in(
@@ -1082,10 +1091,11 @@ fn sample_in(
     release_root: Option<&Path>,
     global_dir: Option<&Path>,
     state_root: Option<&Path>,
+    smaps: bool,
 ) -> Sample {
     let manager = user_manager(roots);
     let residents = match (&manager, look.resident_units.is_empty()) {
-        (Some(m), false) => sample_residents(m, &roots.proc, look),
+        (Some(m), false) => sample_residents(m, &roots.proc, look, smaps),
         _ => None,
     };
     let panes = manager.as_deref().map(|m| sample_pane_slices(m, look)).unwrap_or_default();
@@ -1161,6 +1171,7 @@ pub fn live_dead_triggers() -> DeadTriggersRead {
     Arc::new(|ignore: &[String], timeout: Duration| crate::dead_trigger::read_live(ignore, timeout))
 }
 
+#[derive(Default)]
 pub struct FrontRead {
     pub root: PathBuf,
     pub deadline_folder: Option<PathBuf>,
@@ -1177,6 +1188,24 @@ pub struct FrontRead {
     pub door_notes: Option<hub::DoorNotesRead>,
     /// The hook host's facts that passed their byte cap since it started.
     pub guard_facts_over: Option<Arc<dyn Fn() -> Vec<hub::GuardFactOver> + Send + Sync>>,
+    /// Test-only override for resident unit patterns (`None` uses [`RESIDENT_UNITS`]).
+    pub resident_units: Option<Vec<String>>,
+    /// Test-only override for front accept-queue socket names (`None` uses [`ACCEPT_SOCKETS`]).
+    pub accept_sockets: Option<Vec<String>>,
+    /// Test-only override for accept-queue trend seconds (`None` uses [`ACCEPT_TREND_S`]).
+    pub accept_trend_s: Option<f64>,
+    /// Test-only override for ANDON consecutive slow readings (`None` uses [`ANDON_READINGS`]).
+    pub andon_readings: Option<usize>,
+    /// Test-only override for hub free-inode bar percent (`None` uses `INODES_FREE_MIN_PCT`).
+    pub inodes_free_min_pct: Option<f64>,
+    /// Test-only override for tool stall hold seconds (`None` uses [`TOOL_STALL_S`]).
+    pub tool_stall_s: Option<f64>,
+    /// Test-only override for seat births ask window seconds (`None` uses `BIRTHS_SEAT_WINDOW_S`).
+    pub births_seat_window_s: Option<f64>,
+    /// Test-only override for seat births stop seconds (`None` uses `BIRTHS_SEAT_STOP_S`).
+    pub births_seat_stop_s: Option<f64>,
+    /// Test-only override for seat births lead escalation seconds (`None` uses `BIRTHS_SEAT_LEAD_S`).
+    pub births_seat_lead_s: Option<f64>,
 }
 
 type SettingsStamp = fleetd_infra::filecache::FileStamp;
@@ -1272,7 +1301,7 @@ impl Look {
 
 impl Body for Look {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let look = match self.settings_cache.load(&self.state_root) {
+        let mut look = match self.settings_cache.load(&self.state_root) {
             Ok(l) => l,
             Err(why) => {
                 let held = hold(&self.hub)
@@ -1284,11 +1313,41 @@ impl Body for Look {
                 return Outcome::Failed(why);
             }
         };
+        if let Some(front) = &self.front {
+            if let Some(units) = &front.resident_units {
+                look.resident_units = units.clone();
+            }
+            if let Some(sockets) = &front.accept_sockets {
+                look.accept_sockets = sockets.clone();
+            }
+            if let Some(trend) = front.accept_trend_s {
+                look.accept_trend_s = trend;
+            }
+            if let Some(readings) = front.andon_readings {
+                look.andon.readings = readings;
+            }
+            if let Some(inodes) = front.inodes_free_min_pct {
+                look.bars.inodes_free_min_pct = inodes;
+            }
+            if let Some(stall_s) = front.tool_stall_s {
+                look.tool_call.held_s = stall_s;
+            }
+            if let Some(w) = front.births_seat_window_s {
+                look.births.seat_window_s = w;
+            }
+            if let Some(s) = front.births_seat_stop_s {
+                look.births.seat_stop_s = s;
+            }
+            if let Some(l) = front.births_seat_lead_s {
+                look.births.seat_lead_s = l;
+            }
+        }
         ctx.wake_in(safe_duration_secs(look.look_s));
         let at = secs(ctx.now);
         let release_root = self.front.as_ref().and_then(|f| f.release_root.as_deref());
         let global_dir = self.front.as_ref().and_then(|f| f.global_dir.as_deref());
-        let mut got = sample_in(&self.roots, &look, self.hook.as_ref(), release_root, global_dir, Some(&self.state_root));
+        let smaps = hold(&self.hub).residents.smaps_due(at, &look.residents);
+        let mut got = sample_in(&self.roots, &look, self.hook.as_ref(), release_root, global_dir, Some(&self.state_root), smaps);
         got.reading.disk_runways = global_dir.and_then(|g| super::runway::read(g, &look.bars.disk_paths, at));
         if let Some(read) = self.front.as_ref().and_then(|f| f.dead_triggers.as_ref()) {
             got.reading.dead_triggers = Some(read(&look.dead_trigger_ignore, crate::settings::UNITS_READ_TIMEOUT));
@@ -1361,7 +1420,7 @@ impl Body for Look {
         let tool_call = look.tool_call.clone();
         let stalled = toolcall::stalls(&got.tools, tool_want.0);
         let mut front_reads = None;
-        if let Some(front) = &self.front {
+        if let Some(front) = self.front.as_ref().filter(|f| !f.root.as_os_str().is_empty()) {
             let reader: &dyn Fn() -> io::Result<super::acceptq::ListenerTable> = match front.listeners.as_deref() {
                 Some(f) => f,
                 None => &super::acceptq::unix_listeners,
@@ -1631,7 +1690,7 @@ fn tool_obligation(
     }
 }
 
-/// An ask is answered when the seat then stays under the bar for `stack.hub.births_seat_lead_s`; runs that break and
+/// An ask is answered when the seat then stays under the bar for `s.seat_lead_s` (600 s); runs that break and
 /// start again inside that are the same unanswered ask. One still over the bar for the seat window that long after its
 /// ask opens `stack/seat-births/lead/<unit>/<asked>`, once: the wake tells the seat's project lead.
 pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obligation> {
@@ -1961,7 +2020,7 @@ pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
             }
         }
         if !look.pane_watch {
-            return retry("box_weight.pane_watch is off".into());
+            return retry("pane watch is off".into());
         }
         if !look.named(&name) {
             return Answer::Done(format!("box weight: {name} is no longer named by box_weight.pane_slices"));
@@ -1989,7 +2048,7 @@ pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
         let argv = set_property_argv(&name, &writes);
         let Some(ran) = write_in_pass(&hub, |h| &mut h.pass, safe_duration_secs(look.pane_pass_s), offs, &run, &argv) else {
             return retry(format!(
-                "this pass spent its box_weight.pane_pass_s {}s on other pane slices",
+                "this pass spent its pane pass budget {}s on other pane slices",
                 super::fmt_g(look.pane_pass_s)
             ));
         };
@@ -2042,7 +2101,7 @@ pub fn tool_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
             }
         }
         if !look.tool_watch {
-            return retry("box_weight.tool_watch is off".into());
+            return retry("tool watch is off".into());
         }
         if !look.is_tool_scope(&name) {
             return Answer::Done(format!(
@@ -2233,7 +2292,7 @@ mod hardening_w2_tests {
         let mut look = LookSettings::defaults();
         look.resident_slice = "../escape".into();
         look.resident_units = vec!["*.service".into()];
-        let got = sample_residents(&manager, &dir.join("proc"), &look);
+        let got = sample_residents(&manager, &dir.join("proc"), &look, true);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, None, "sample_residents must reject traversal in resident_slice");
     }

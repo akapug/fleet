@@ -5,7 +5,6 @@ use crate::citations::cites;
 use crate::gitread::git;
 use fleetd_infra::regex::Regex;
 
-const SETTING_ON: &str = "meld.round_pack";
 const SETTING_DISSENT: &str = "meld.round_pack_dissent";
 /// Maximum estimated tokens in a converge-meld round pack before dropping oldest cited spans.
 const ROUND_PACK_MAX_TOKENS: i64 = 40_000;
@@ -252,8 +251,6 @@ fn fmt_take(t: &Take) -> String {
 
 impl Door<'_> {
     fn pack_setting(&self, key: &str) -> Value { self.poster.settings.value(key) }
-    /// `enabled`: the round pack setting.
-    fn pack_enabled(&self) -> bool { crate::render::truthy(Some(&self.pack_setting(SETTING_ON))) }
 
     /// `_is_owner_row`: a row the owner wrote, or one a seat marked as his words.
     /// Only genuine owner origins (`web`, `tui`, `telegram`, `approved-window`) count — never
@@ -400,7 +397,7 @@ impl Door<'_> {
             v
         };
         let fallback = [base.as_str(), "HEAD"].into_iter().find(|r| readable(r)).map(str::to_string);
-        let place = if root.is_empty() { "no checkout (set meld.round_pack_repo or run the pack verb from one)".to_string() } else { root.clone() };
+        let place = if root.is_empty() { "no checkout (run the pack verb from one)".to_string() } else { root.clone() };
         let (mut head, mut stat) = (Vec::new(), String::new());
         match &tip {
             Some(tip) if readable(tip) => {
@@ -435,7 +432,7 @@ impl Door<'_> {
             if !dropped.is_empty() { tip_part += &format!("\n\ndropped for the budget, oldest citation first:\n{}", dropped.join("\n")); }
             let parts = BTreeMap::from([
                 ("problem", format!("## Problem: symptom, repro, bar (the seed, verbatim)\n{}", got.seed)),
-                ("owner", format!("## Owner words (verbatim)\n{}", if owners.is_empty() { "none in this room (rows the owner wrote, or rows matching meld.round_pack_owner_markers)".to_string() } else { owners.join("\n\n") })),
+                ("owner", format!("## Owner words (verbatim)\n{}", if owners.is_empty() { "none in this room (rows the owner wrote, or rows that begin with OWNER WORDS, PRIOR ASKS or Owner ... verbatim)".to_string() } else { owners.join("\n\n") })),
                 ("winner", format!("## Winning take ({why})\n{}", if w.is_empty() { "none named".into() } else { w.join("\n\n") })),
                 ("dissent", format!("## Every other take and every HOLD, whole (order: {dissent_rule})\n{}", if r.is_empty() { "none".into() } else { r.join("\n\n") })),
                 ("tip", tip_part),
@@ -528,7 +525,6 @@ impl Door<'_> {
     /// `line`: the room's one ROUND PACK line for this round, or None when the setting is off; a pack that cannot be built
     /// says so.
     pub(super) fn pack_line(&self, room: &str, epoch: Option<i64>, rows: &[Row], pending: &[Row], cwd: Option<&str>) -> Option<String> {
-        if !self.pack_enabled() { return None; }
         Some(match self.build_pack(room, Some(rows), epoch, None, pending, None, cwd) {
             Ok(got) => self.describe_pack(&got),
             Err(Unbuildable(why)) => t("round_pack_missing", &[kv("round", 0), kv("why", why)]),
@@ -537,7 +533,7 @@ impl Door<'_> {
 
     /// `with_tip_line`: `text` with this round's ROUND PACK line when the chunk posts a new round's tip.
     pub(super) fn with_tip_line(&self, room: &str, rows: &[Row], epoch: i64, text: &str, marker: &str, mention: &str) -> String {
-        if marker != "YIELD" || !self.pack_enabled() || posts_tip(text, Some(marker)).is_none() || meldblock::reported_outcome(text).is_some() {
+        if marker != "YIELD" || posts_tip(text, Some(marker)).is_none() || meldblock::reported_outcome(text).is_some() {
             return text.to_string();
         }
         let pending = [Map::from_iter([

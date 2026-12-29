@@ -111,12 +111,20 @@ pub struct Bindings {
     pub wall: Option<WallFn>,
     /// The ordinary resume of a seat whose hung CLI was ended; unbound, duty 2's own.
     pub resume: Option<ResumeFn>,
+    pub prompt_stall_s: Option<f64>,
+    pub pane_min: Option<f64>,
+    pub hang_confirm_s: Option<f64>,
+    pub hang_proof_s: Option<f64>,
+    pub hang_cpu_share: Option<f64>,
+    pub hang_min_age_s: Option<f64>,
+    pub errored_min: Option<f64>,
+    pub transient_resume_after_s: Option<f64>,
 }
 
 /// `fleet seat resume <seat>` as the kernel: what it said, or why not.
 pub type ResumeFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
-/// The hang remedy's act (`seats.hang_restart.enabled`, `seats.hang_proof_s`, `seats.hang_again_s`, `seats.hang_person_s`, `seats.hang_min_age_s`).
+/// The hang remedy's act (`seats.hang_restart.enabled`, 60 s proof, `seats.hang_again_s`, `seats.hang_person_s`, 600 s min age).
 #[derive(Clone)]
 struct HangRestart {
     enabled: bool,
@@ -179,7 +187,7 @@ struct Settings {
     /// `seats.turn_stall_s` and `seats.working_write_s`, the turn reader's own bars ([`Tick::seat_not_stuck`]).
     turn_stall_s: f64,
     working_write_s: f64,
-    /// `seats.transcript_tail_bytes`: how much of a transcript's end is read for a turn end ([`Tick::finished_a_turn`]).
+    /// `TRANSCRIPT_TAIL_BYTES_DEFAULT`: how much of a transcript's end is read for a turn end ([`Tick::finished_a_turn`]).
     transcript_tail_bytes: u64,
     rescuer: Value,
     integrator: String,
@@ -188,7 +196,7 @@ struct Settings {
     continue_wait_max_s: f64,
     wall_door: bool,
     wall_door_min_s: f64,
-    /// `seats.mass_crash_min` (0: no mass-crash row) and `seats.mass_crash_window_s` ([`CrashWatch`]).
+    /// `MASS_CRASH_MIN` and `MASS_CRASH_WINDOW_S` ([`CrashWatch`]).
     mass_crash_min: usize,
     mass_crash_window_s: f64,
     orca_runtime_file: String,
@@ -226,21 +234,28 @@ impl Settings {
         }
     }
 
-    fn read(bones: &Bones, duty: &SeatsDuty) -> Settings {
-        Settings::of(bones.settings(), duty)
+    fn read(bones: &Bones, duty: &SeatsDuty, bind: &Bindings) -> Settings {
+        Settings::of(bones.settings(), duty, bind)
     }
 
     /// The settings now, but for the api fold's window and checkpoint cadence: the fold is built with them at the mount
-    /// and holds no turn older than its window. `seats.pane_tail_lines` sizes the pane cache there too.
-    fn refresh(&mut self, s: &fleetd_bones::settings::Settings, duty: &SeatsDuty) {
-        *self = Settings { window_s: self.window_s, checkpoint_every_s: self.checkpoint_every_s, ..Settings::of(s, duty) };
+    /// and holds no turn older than its window. `PANE_TAIL_LINES_DEFAULT` sizes the pane cache there too.
+    fn refresh(&mut self, s: &fleetd_bones::settings::Settings, duty: &SeatsDuty, bind: &Bindings) {
+        *self = Settings { window_s: self.window_s, checkpoint_every_s: self.checkpoint_every_s, ..Settings::of(s, duty, bind) };
     }
 
     fn look_s(s: &fleetd_bones::settings::Settings) -> f64 {
         s.raw("bones.seathealth.look_s").and_then(Value::as_f64).unwrap_or(60.0)
     }
 
-    fn of(s: &fleetd_bones::settings::Settings, duty: &SeatsDuty) -> Settings {
+    fn of(s: &fleetd_bones::settings::Settings, duty: &SeatsDuty, bind: &Bindings) -> Settings {
+        const PANE_MIN: f64 = 10.0;
+        const PROMPT_STALL_S: f64 = 60.0;
+        const HANG_CONFIRM_S: f64 = 60.0;
+        const HANG_PROOF_S: f64 = 60.0;
+        const HANG_CPU_SHARE: f64 = 0.9;
+        const HANG_MIN_AGE_S: f64 = 600.0;
+        const MASS_CRASH_WINDOW_S: f64 = 300.0;
         let (duty_global, duty_state_root) = (duty.global(), duty.state_root());
         let file_map = crate::duty::read_settings_cached(duty_global);
         let hs = crate::duty::FileSettings { map: &file_map, state_root: duty_state_root };
@@ -250,15 +265,22 @@ impl Settings {
         let rescuer_key = crate::fold::RESCUER;
         let account_rows = crate::host::Settings::number(&hs, "autoswitch.dialog_last_rows").unwrap_or(6.0).max(1.0) as usize;
         let account = (account_rows, Pages::from_settings(&hs).0);
+        let mut api = ApiSettings::read(|key| s.raw(key).cloned());
+        if let Some(v) = bind.errored_min {
+            api.errored_min = v;
+        }
+        if let Some(v) = bind.transient_resume_after_s {
+            api.transient_resume_after_s = v;
+        }
         Settings {
             enabled: flag("bones.seathealth.enabled", true),
             look_s: Settings::look_s(s),
             window_s: crate::health_read::SEATHEALTH_API_WINDOW_S,
-            checkpoint_every_s: num("bones.seathealth.checkpoint_every_s", 300.0),
-            api: ApiSettings::read(|key| s.raw(key).cloned()),
+            checkpoint_every_s: 300.0,
+            api,
             pane: PaneSettings {
                 pane_every_s: num("bones.seathealth.pane_every_s", 60.0),
-                pane_min_s: num("bones.seathealth.pane_min", 10.0) * 60.0,
+                pane_min_s: bind.pane_min.unwrap_or(PANE_MIN) * 60.0,
                 // The one table the relaunch watcher answers from (crate::cliprompt): the sensor reads the same
                 // questions, after the same boxed-dialog stripping. An answered row on a RUNNING vendor seat is typed
                 // back once per dialog appearance through the one gated typer (seats.blocking_prompt_repeat_s bounds
@@ -266,15 +288,15 @@ impl Settings {
                 // is a fleet catalog key, read as duty 2 reads its settings (the file, else the shipped default):
                 // bones' own spec table does not carry it.
                 prompts: crate::cliprompt::table(&hs),
-                prompt_stall_s: num("seats.prompt_stall_s", 60.0),
+                prompt_stall_s: bind.prompt_stall_s.unwrap_or(PROMPT_STALL_S),
                 prompt_repeat_s: BLOCKING_PROMPT_REPEAT_S,
-                // The turn reader's own word for "shows nothing new", read as it reads it; a file that does not read presses nothing.
-                page_still_s: crate::host::Settings::number(&hs, crate::gather::keys::FRAME_STALE_S).unwrap_or(0.0),
+                // The turn reader's own word for "shows nothing new".
+                page_still_s: crate::gather::FRAME_STALE_DEFAULT_S,
                 // The status bars a CLI draws under its composer (fleetd_bones PaneChrome), read as the table above is: the
                 // file, else the shipped default; a file that does not read keeps the shipped bars.
                 chrome: crate::cliprompt::chrome(&hs),
                 idle: Vec::new(),
-                min_cols: num(crate::health::MIN_COLS_KEY, crate::health::MIN_COLS_DEFAULT as f64).max(0.0) as usize,
+                min_cols: crate::health::MIN_COLS_DEFAULT,
                 account: Some(account),
                 agy_signin: false,
             },
@@ -282,38 +304,37 @@ impl Settings {
             // empty prompt is between turns before any row under it is weighed.
             idle_words: crate::host::Settings::words(&hs, crate::cliprompt::IDLE_KEY)
                 .unwrap_or_default(),
-            pane_tail_lines: num("seats.pane_tail_lines", 40.0) as usize,
+            pane_tail_lines: crate::gather::PANE_TAIL_LINES_DEFAULT,
             fold_window_s: SEATHEALTH_FOLD_WINDOW_S,
-            fold_bound_tokens: num("compaction.fold_bound_tokens", crate::fold::BOUND_DEFAULT as f64) as i64,
+            fold_bound_tokens: crate::fold::BOUND_DEFAULT,
             freeze_dir: text("proxy.freeze_record_dir", "freeze"),
             hang: HangSettings {
                 enabled: flag("seats.hang_detect.enabled", true),
-                cpu_share: num("seats.hang_cpu_share", 0.9),
+                cpu_share: bind.hang_cpu_share.unwrap_or(HANG_CPU_SHARE),
                 min_sleeps_per_s: HANG_MIN_SLEEPS_PER_S,
-                confirm_s: num("seats.hang_confirm_s", 60.0),
+                confirm_s: bind.hang_confirm_s.unwrap_or(HANG_CONFIRM_S),
             },
             hang_restart: HangRestart {
                 enabled: flag("seats.hang_restart.enabled", true),
-                proof_s: num("seats.hang_proof_s", 60.0),
+                proof_s: bind.hang_proof_s.unwrap_or(HANG_PROOF_S),
                 again_s: HANG_AGAIN_S,
-                person_s: num("seats.hang_person_s", 120.0),
-                min_age_s: num("seats.hang_min_age_s", 600.0),
+                person_s: HANG_PERSON_S,
+                min_age_s: bind.hang_min_age_s.unwrap_or(HANG_MIN_AGE_S),
             },
             write_mbps_max: num("seats.write_mbps_max", 10.0),
             folder_days: PANE_FOLDER_ALARM_DAYS,
             turn_stall_s: crate::host::Settings::number(&hs, crate::gather::keys::TURN_STALL_S).unwrap_or(0.0),
             working_write_s: crate::working::WORKING_WRITE_DEFAULT_S,
-            transcript_tail_bytes: crate::host::Settings::number(&hs, "seats.transcript_tail_bytes")
-                .map_or(262_144, |bytes| bytes as u64),
+            transcript_tail_bytes: crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT,
             rescuer: s.raw(rescuer_key).cloned().unwrap_or(Value::Null),
             integrator: text("seats.integrator_seat", "").trim().to_owned(),
             continue_remedy: flag("bones.seathealth.continue_remedy", true),
             continues_per_hour: SEATHEALTH_CONTINUES_PER_HOUR,
-            continue_wait_max_s: num("bones.seathealth.continue_wait_max_s", 21600.0),
-            wall_door: flag(crate::walldoor::ENABLED_KEY, true),
-            wall_door_min_s: num(crate::walldoor::MIN_KEY, 1800.0),
+            continue_wait_max_s: 21_600.0,
+            wall_door: true,
+            wall_door_min_s: crate::walldoor::WALL_DOOR_MIN_DEFAULT_S,
             mass_crash_min: MASS_CRASH_MIN,
-            mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
+            mass_crash_window_s: MASS_CRASH_WINDOW_S,
             orca_runtime_file: text(crate::versionlag::RUNTIME_KEY, "").trim().to_owned(),
         }
     }
@@ -338,6 +359,7 @@ const BLOCKING_PROMPT_REPEAT_S: f64 = 900.0;
 const HANG_MIN_SLEEPS_PER_S: f64 = 1.0;
 /// Cooldown (seconds) before a seat restarted as hung may be automatically restarted again.
 const HANG_AGAIN_S: f64 = 3600.0;
+const HANG_PERSON_S: f64 = 120.0;
 /// Days a living seat's pane may stand in another project's folder before raising an alarm.
 const PANE_FOLDER_ALARM_DAYS: f64 = 1.0;
 /// Minimum seats reading Crashed within the crash window to raise a single mass-crash row.
@@ -388,11 +410,6 @@ struct KeptTail {
     text: String,
 }
 
-impl fleetd_infra::heap::HeapSize for KeptTail {
-    fn heap_bytes(&self) -> usize {
-        self.text.heap_bytes()
-    }
-}
 
 /// Instance-owned pane-list and pane-tail cache for `Tick` when no custom `Bindings::pane` is bound.
 /// Lists distinct stale hosts in parallel and fetches only changed live pane tails concurrently (never
@@ -421,16 +438,6 @@ impl HealthPaneCache {
 
     fn settings(&self) -> crate::duty::DutyHostSettings<'_> {
         crate::duty::DutyHostSettings { global: self.duty.global(), state_root: &self.state_root }
-    }
-
-    fn census(&self) -> fleetd_infra::heap::Reading {
-        let count = self.listed.len() + self.kept.len();
-        fleetd_infra::heap::Reading::new(
-            "seats.health.pane_cache",
-            "healthtick.rs:HealthPaneCache",
-            "per-host pane lists and last-output-keyed tails bounded by live panes",
-        )
-        .of(count, &self.kept)
     }
 
     /// Prefetch all needed `(host, handle, is_held)` pane looks for this pass:
@@ -1027,11 +1034,6 @@ struct RestedLook {
     live: Option<bool>,
 }
 
-impl fleetd_infra::heap::HeapSize for RestedLook {
-    fn heap_bytes(&self) -> usize {
-        0
-    }
-}
 
 /// The Tick: every registered seat's sensors, as `seat.health` events folded into the projection's state.
 struct Tick {
@@ -1041,8 +1043,6 @@ struct Tick {
     settings: Settings,
     /// Monotonic generation bumped only when `bones` or file settings change; gates `pane_settings_cache` and `PaneWatch::screen_cache`.
     settings_gen: u64,
-    /// Monotonic pass counter incremented once per `Tick::run`, gating per-pass directory refreshes in `HealthReadCache`.
-    pass_seq: u64,
     last_live_settings: Option<Arc<fleetd_bones::settings::Settings>>,
     last_file_settings: Option<Arc<Map<String, Value>>>,
     /// `rest::owner_names` resolved once per `settings_gen`, never once per rested seat.
@@ -1138,7 +1138,7 @@ impl Tick {
         if live_same && file_same {
             return;
         }
-        self.settings.refresh(&live, &self.duty);
+        self.settings.refresh(&live, &self.duty, &self.bind);
         self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
         self.last_live_settings = Some(live);
         self.last_file_settings = file;
@@ -1625,7 +1625,7 @@ impl Tick {
             if state == crate::state::CRASHED {
                 pass.crashed.insert(seat.to_owned(), why);
             }
-        } else if let Some((at, path)) = self.read_cache.handstop_cut_cached(seat, record, now, self.pass_seq, pass.now_wall) {
+        } else if let Some((at, path)) = self.read_cache.handstop_cut_cached(seat, record, now, pass.now_wall) {
             self.duty.carry_on_after_esc_from_cut(seat, record, at, &path, now);
         }
         let own_cli = (remote_node_map(record).is_none() && (self.settings.hang.enabled || (self.settings.write_mbps_max > 0.0 && !self.settings.write_mbps_max.is_nan())))
@@ -1706,7 +1706,7 @@ impl Tick {
                         }
                     }
                 }
-                Some(Err(_)) | None => pass.asked.unread.push(seat.to_owned()),
+                Some(Err(_)) | None => if live || !self.duty.pane_window_absent(record, now) { pass.asked.unread.push(seat.to_owned()); },
             }
         }
         let fold = self.fold(seat, record, now, pass);
@@ -1748,17 +1748,6 @@ impl Tick {
 }
 
 impl Body for Tick {
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        let mut out = vec![
-            hold(&self.fold).census(),
-            fleetd_infra::heap::Reading::new("seats.health.rested_look", "healthtick.rs:Tick::rested_look", "held seats").of(self.rested_look.len(), &self.rested_look),
-            self.read_cache.census(),
-        ];
-        if let Some(pc) = &self.pane_cache {
-            out.push(pc.census());
-        }
-        out
-    }
 
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         self.refresh_settings_if_changed(ctx.settings());
@@ -1767,11 +1756,10 @@ impl Body for Tick {
         } else {
             60.0
         };
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(look_s));
+        ctx.wake_on(fleetd_infra::time::safe_duration_secs(look_s));
         if !self.settings.enabled {
             return Outcome::Unchanged;
         }
-        self.pass_seq = self.pass_seq.wrapping_add(1).max(1);
         let now = wall_at(self.bind.wall.as_ref(), ctx.now);
         self.tell_owed(now);
         let register = self.duty.register();
@@ -1887,7 +1875,7 @@ impl Body for Tick {
             events.extend(self.read_seat(seat, record, hold_why.as_deref(), *archive_absent, now, &mut pass, &mut fact_pass));
         }
 
-        self.read_cache.prune(&active_seats, &active_counters, &active_folds, self.pass_seq);
+        self.read_cache.prune(&active_seats, &active_counters, &active_folds);
         self.rested_look.retain(|seat, _| active_seats.contains(seat));
         self.doubled.retain(|seat, _| active_seats.contains(seat));
         self.pane.asked.retain(|seat, _| active_seats.contains(seat));
@@ -2050,7 +2038,7 @@ impl Body for Page {
             };
             // Over a discharged one: a reading that went stale for a moment ends the obligation, not the episode, and a page held
             // back ([`Answer::Retry`]) must come again with it. One that was made is on record and is not made twice.
-            if let Err(e) = self.opener.obligate_over_discharged(ob) {
+            if let Err(e) = self.opener.obligate_over_discharged(ob, None) {
                 failed.push(e);
             }
         }
@@ -2203,12 +2191,12 @@ impl Pager {
         if let Some(until) = fresh.wait_until.filter(|u| u.is_finite()) {
             if self.settings.wall_door && until - now >= self.settings.wall_door_min_s && self.wall_door_owns(seat, &record, ended.as_ref(), now) {
                 return Continued::Answer(Answer::Done(format!(
-                    "not continued: {seat} is walled until {}, which the wall door's own pass rests, reroutes and resumes ({})",
-                    clock_hm(until), crate::walldoor::ENABLED_KEY
+                    "not continued: {seat} is walled until {}, which the wall door's own pass rests, reroutes and resumes",
+                    clock_hm(until)
                 )));
             }
             if until - now > self.settings.continue_wait_max_s {
-                return Continued::Not(format!(" Fleet did not type a continue: its wall resets at {}, past bones.seathealth.continue_wait_max_s.", clock_hm(until)));
+                return Continued::Not(format!(" Fleet did not type a continue: its wall resets at {}, past the 6h continue wait cap.", clock_hm(until)));
             }
             if until > now {
                 if until - now > self.settings.api.transient_resume_after_s {
@@ -2265,7 +2253,7 @@ impl Pager {
     }
 
     fn page(&mut self, b: &Breach) -> Answer {
-        self.settings.refresh(&self.live.now(), &self.duty);
+        self.settings.refresh(&self.live.now(), &self.duty, &self.bind);
         let a = b.args;
         let (seat, sensor) = (a["seat"].as_str().unwrap_or(""), a["sensor"].as_str().unwrap_or(""));
         let held = hold(&self.state).seats.get(seat).and_then(|m| m.get(sensor)).cloned();
@@ -2405,10 +2393,10 @@ impl Pager {
         }
         if self.settings.hang_restart.min_age_s > 0.0 {
             let Some(started) = crate::census::started_at(proc, born) else {
-                return Some(format!("its start time did not read, so seats.hang_min_age_s ({:.0}s) could not be checked", self.settings.hang_restart.min_age_s));
+                return Some(format!("its start time did not read, so the minimum process age ({:.0}s) could not be checked", self.settings.hang_restart.min_age_s));
             };
             if now - started < self.settings.hang_restart.min_age_s {
-                return Some(format!("it started {:.0}s ago, under seats.hang_min_age_s ({:.0}s)", (now - started).max(0.0), self.settings.hang_restart.min_age_s));
+                return Some(format!("it started {:.0}s ago, under the minimum process age ({:.0}s)", (now - started).max(0.0), self.settings.hang_restart.min_age_s));
             }
         }
         match seat_hold(self.duty.global(), seat, record, &self.settings.freeze_dir, now) {
@@ -2429,7 +2417,7 @@ impl Pager {
             .then(|| format!("a person's turn was typed in it in the last {}s, or its conversation did not read", self.settings.hang_restart.person_s))
     }
 
-    /// The remedy of the hang sensor (crate::hangrestart): a second proof over `seats.hang_proof_s`, the guards, then the end
+    /// The remedy of the hang sensor (crate::hangrestart): a second proof over 60 s, the guards, then the end
     /// of exactly that process and the ordinary resume, on a thread of its own so the clock is not held.
     // writes: fleet's own
     fn hung(&mut self, b: &Breach, seat: &str, since: i64) -> Answer {
@@ -2695,9 +2683,7 @@ impl Pager {
     }
 
     fn pass_state(&self) -> PathBuf {
-        let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
-        let name = crate::host::Settings::text(&hs, "autoswitch.state_file").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "autoswitch.json".into());
-        self.duty.global().join(".state").join(name)
+        self.duty.global().join(".state").join("autoswitch.json")
     }
 
     /// The owner's phone page for `seat`, whose lead and front are itself or nobody, when `autoswitch.push_alarm_classes` names
@@ -2754,7 +2740,7 @@ Choose it only if this conversation may be shared with that account; this sensor
 /// Mount the `seat-health` projection, its Tick, its page subscription and its remedy on `bones`, all duty 2's: the
 /// projection first, so a `fleet q seat-health` before the Tick's first pass answers from an empty fold.
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<(), String> {
-    let settings = Settings::read(bones, &duty);
+    let settings = Settings::read(bones, &duty, &bind);
     let state = Arc::new(Mutex::new(SeatHealthState::default()));
     let pane_cache = bind.pane.is_none().then(|| HealthPaneCache::new(Arc::clone(&duty), settings.pane_tail_lines));
     let crash = Arc::new(Mutex::new(CrashWatch::default()));
@@ -2816,7 +2802,6 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
             state,
             settings,
             settings_gen: 1,
-            pass_seq: 0,
             last_live_settings: None,
             last_file_settings: None,
             pane_settings_cache: BTreeMap::new(),
@@ -3179,7 +3164,7 @@ mod account_question_page_tests {
         std::fs::create_dir_all(root.join("seats")).unwrap();
         let bones = Bones::start(&root).unwrap();
         let duty = SeatsDuty::new(&root, &root, None);
-        let pane = Settings::read(&bones, &duty).pane;
+        let pane = Settings::read(&bones, &duty, &Bindings::default()).pane;
         let screen = crate::cliprompt::tests::CLAUDE_ACCOUNT;
         let mut watch = crate::health::PaneWatch::default();
         let mut look = || (Some(screen.to_owned()), None);
@@ -3189,16 +3174,16 @@ mod account_question_page_tests {
         assert!(first.reading.as_deref().is_some_and(|r| r.contains("This session belongs to another account")),
             "the shipped table names the account question: {first:?}");
         let past = crate::health::pane_reading(&mut watch, "seat-x", 1061.0, &pane, &mut look, &mut owed, None, None);
-        assert_eq!(past.firing, Some(true), "a pane on the account question past a minute fires (seats.prompt_stall_s): {past:?}");
+        assert_eq!(past.firing, Some(true), "a pane on the account question past a minute fires: {past:?}");
         assert_eq!(past.since, Some(1000.0), "the episode opened at the first look: {past:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
 
 /// THE WORKING PANE READ AS NO PROMPT. A narrow Devin pane draws no composer, no spinner and no grammar row the
-/// pane reader knows, and a seat waiting on its subagent writes nothing to it for more than
-/// `bones.seathealth.pane_min`, so "byte-identical and no prompt" read stuck. The seat's own hooks say whether a
-/// turn is running; a pane that only fails to show its prompt is never paged while they do.
+/// pane reader knows, and a seat waiting on its subagent writes nothing to it for more than 10 minutes, so
+/// "byte-identical and no prompt" read stuck. The seat's own hooks say whether a turn is running; a pane that only
+/// fails to show its prompt is never paged while they do.
 #[cfg(test)]
 mod working_pane_tests {
     use super::*;
@@ -3267,7 +3252,7 @@ mod working_pane_tests {
             std::fs::write(helpers.join(format!("agent-{id}.meta.json")), r#"{"agentType": "builder", "description": "a lane", "model": "m-1"}"#).unwrap();
             std::fs::write(helpers.join(format!("agent-{id}.jsonl")), format!("{}\n", json!({"type": "user", "timestamp": crate::record::epoch_ts(crate::record::now_epoch()).unwrap(), "message": {"content": "THE BRIEF"}}))).unwrap();
         }
-        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s": 1, "seats.hang_confirm_s": 1, "seats.hang_proof_s": 2, "seats.hang_cpu_share": 0.3, "seats.hang_min_age_s": 0}"#).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s": 1}"#).unwrap();
         let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
         let Value::Object(mut record) = json!({"seat": "toy-seat", "harness": "claude", "handle": "pane-a", "session": "made-up-session", "config_home": root.join("home")}) else { unreachable!() };
         crate::record::put_map(&reg, "toy-seat", &mut record).unwrap();
@@ -3294,6 +3279,10 @@ mod working_pane_tests {
             pane: Some(Arc::new(|_seat, _r, _fresh| (None, Some("no screen here".to_owned())))),
             census: Some(Arc::new(census)),
             blocked: Some(Arc::new(|_| None)),
+            hang_confirm_s: Some(1.0),
+            hang_proof_s: Some(2.0),
+            hang_cpu_share: Some(0.3),
+            hang_min_age_s: Some(0.0),
             leads: Some(Arc::new(|_, _| vec![("the-keeper".to_owned(), "its keeper".to_owned())])),
             tell: Some(Arc::new(move |_to: &str, text: &str, _key: &str| { let _ = hold(&tx).send(text.to_owned()); Ok(()) })),
             resume: Some(Arc::new(move |seat: &str| { let _ = hold(&rtx).send(seat.to_owned()); Ok(String::new()) })),
@@ -3381,7 +3370,7 @@ mod working_pane_tests {
         let mut pager = Pager {
             state: Arc::new(Mutex::new(SeatHealthState::default())),
             fold: Arc::new(Mutex::new(ApiFold::new(duty.global(), 1800.0, 300.0))),
-            settings: Settings::read(&bones, &duty),
+            settings: Settings::read(&bones, &duty, &Bindings::default()),
             live: bones.live(),
             duty: Arc::clone(&duty),
             bind: Bindings {
@@ -3418,7 +3407,7 @@ mod working_pane_tests {
         let breach = Breach { id: "br-1", owner: "toy-seat", args: &args, why: "hang" };
 
         let wait = Duration::from_secs(60);
-        // 1) Young process (started at 1000 + 950 = 1950, age 50s < default seats.hang_min_age_s 600s), its proof held, is
+        // 1) Young process (started at 1000 + 950 = 1950, age 50s < default minimum age 600s), its proof held, is
         //    refused and NOT ended.
         write_proc(pid, 95_000, 100, 10);
         assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
@@ -3427,7 +3416,7 @@ mod working_pane_tests {
         write_proc(pid, 95_000, 100 + (100.0 * (1.0 + pager.settings.hang_restart.proof_s)) as u64, 10);
         let _ = pager.hung(&breach, "toy-seat", 1_990_000_000);
         let (_, young_msg) = rx.recv_timeout(wait).expect("young refusal told");
-        assert!(young_msg.contains("NOT restarted:") && young_msg.contains("seats.hang_min_age_s"), "{young_msg}");
+        assert!(young_msg.contains("NOT restarted:") && young_msg.contains("minimum process age"), "{young_msg}");
         assert_eq!(hangrestart::last_restart(&root, "toy-seat").unwrap(), None);
 
         // 2) Old process (started at 1010, age 990s >= 600s): it moves once, then passes proof but wakes right before
@@ -3484,7 +3473,7 @@ mod working_pane_tests {
             let root = std::env::temp_dir().join(format!("g5-15180-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("seats")).unwrap();
-            std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s":1,"seats.hang_confirm_s":1,"seats.hang_proof_s":2,"seats.hang_cpu_share":0.3,"seats.hang_min_age_s":0}"#).unwrap();
+            std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s":1}"#).unwrap();
             let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
             let (mut procs, mut pids) = (Vec::new(), Vec::new());
             for (i, (seat, cmd)) in specs.iter().enumerate() {
@@ -3512,6 +3501,10 @@ mod working_pane_tests {
                 leads: Some(Arc::new(|_, _| vec![("keeper".into(), "keeper".into())])),
                 tell: Some(Arc::new(move |_, t, _| { let _ = hold(&tx).send(t.to_owned()); Ok(()) })),
                 resume: Some(Arc::new(move |s| { let _ = hold(&rtx).send(s.to_owned()); Ok(String::new()) })),
+                hang_confirm_s: Some(1.0),
+                hang_proof_s: Some(2.0),
+                hang_cpu_share: Some(0.3),
+                hang_min_age_s: Some(0.0),
                 ..Bindings::default()
             }).unwrap();
             (Env(Some(bones), procs, root), told, resumed)
@@ -3580,7 +3573,7 @@ mod working_pane_tests {
         // Once the evidence stands, the conversation is written, one time: the look after the evidence gives up.
         let (evidence, written) = (root.join("hang-evidence"), Mutex::new(false));
         let (evidence_w, transcript_w) = (evidence.clone(), transcript.clone());
-        let mut settings = Settings::read(&bones, &duty);
+        let mut settings = Settings::read(&bones, &duty, &Bindings::default());
         settings.hang_restart = HangRestart { enabled: true, proof_s: 1.0, again_s: 3600.0, person_s: 120.0, min_age_s: 0.0 };
         settings.hang.cpu_share = 0.1;
         let mut pager = Pager {
@@ -3663,7 +3656,7 @@ mod working_pane_tests {
         std::fs::create_dir_all(&seats).unwrap();
         std::fs::create_dir_all(home.join("projects/p")).unwrap();
         std::fs::write(home.join("projects/p/s-hung.jsonl"), "{}\n").unwrap();
-        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s":1,"seats.hang_confirm_s":1,"seats.hang_proof_s":2,"seats.hang_cpu_share":0.3,"seats.hang_min_age_s":0}"#).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s":1}"#).unwrap();
         let reg = crate::record::Register::new(seats.clone(), seats.clone()).with_global_dir(root.clone());
         let Value::Object(mut rec) = json!({"seat":"hung-cut","harness":"claude","handle":"pane-old","session":"s-hung","config_home":home}) else { unreachable!() };
         crate::record::put_map(&reg, "hung-cut", &mut rec).unwrap();
@@ -3687,6 +3680,10 @@ mod working_pane_tests {
                 *hold(&cap_w) = Some(Seen { path, doc, blocked: begun_elsewhere(&seats_w, s, Path::new("/proc")) });
                 Ok(String::new())
             })),
+            hang_confirm_s: Some(1.0),
+            hang_proof_s: Some(2.0),
+            hang_cpu_share: Some(0.3),
+            hang_min_age_s: Some(0.0),
             ..Bindings::default()
         }).unwrap();
         let _clean = Clean(Some(bones), vec![child], root.clone());
@@ -3733,7 +3730,7 @@ mod working_pane_tests {
     fn tick_over(root: &Path, tail: &'static str) -> (Bones, Tick) {
         let bones = Bones::start(root).unwrap();
         let duty = Arc::new(SeatsDuty::new(root, root, None));
-        let settings = Settings::read(&bones, &duty);
+        let settings = Settings::read(&bones, &duty, &Bindings::default());
         let Value::Object(row) = json!({"id": "task/open-00", "status": "open", "refs": ["claimed:devin-seat"]}) else { unreachable!() };
         let rows: Arc<BTreeMap<String, Arc<Map<String, Value>>>> = Arc::new([("task/open-00".to_owned(), Arc::new(row))].into_iter().collect());
         let bind = Bindings {
@@ -3746,7 +3743,7 @@ mod working_pane_tests {
     });
         let tick = Tick {
             owner_names: crate::wake::rest::owner_names(duty.global()),
-            duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, settings_gen: 1, pass_seq: 0,
+            duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, settings_gen: 1,
             last_live_settings: None, last_file_settings: None, pane_settings_cache: BTreeMap::new(), open_rows_cache: None, bind,
             pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), doubled: BTreeMap::new(), misplaced: None, rested_look: BTreeMap::new(),
             read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())), orca_since: None, orca_started_at: None,
@@ -3937,7 +3934,7 @@ mod working_pane_tests {
         const SPINNER: &str = "✻ Pondering… (4m 32s · ↓ 114.0k tokens)\n                    Gemini Neon · high\n";
         for (name, tail) in [("stream", STREAM), ("footer", FOOTER), ("spinner", SPINNER)] {
             let (firing, said) = stood(&format!("drawn-turn-{name}"), tail, &open, true, Some(false));
-            assert!(firing && said.contains("[seat state Ok(\"Working"), "{name}, Working with no sign off the screen is called at bones.seathealth.pane_min: {said}");
+            assert!(firing && said.contains("[seat state Ok(\"Working"), "{name}, Working with no sign off the screen is called at pane_min_s: {said}");
             let (firing, said) = stood_for(21.0, &format!("hung-tool-{name}"), tail, &open, true, Some(true));
             assert!(firing, "{name}, one tool past seats.turn_stall_s is called: {said}");
         }
@@ -4132,9 +4129,18 @@ no prompt here
             let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude-native", "handle": handle, "pane_host": "orca"}) else { unreachable!() };
             crate::record::put_map(&duty.register(), seat, &mut rec).unwrap();
         }
+        // Three whose window does not read: on a computer that answers it runs no tmux, on one not reached, and one here.
+        let ssh = root.join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\n[ \"$7\" = answers ] && { echo 'no server running on /tmp/tmux' >&2; exit 1; }\necho 'ssh: connect to host: Connection timed out' >&2\nexit 255\n").unwrap();
+        std::fs::set_permissions(&ssh, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"seats.node_census_ssh": ssh}).to_string()).unwrap();
+        for (seat, host, node) in [("away-gone", "tmux@answers", "answers"), ("away-unsure", "tmux@silent", "silent"), ("here-runs", "orca", "hub")] {
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude-native", "handle": seat, "pane_host": host, "node": node}) else { unreachable!() };
+            crate::record::put_map(&duty.register(), seat, &mut rec).unwrap();
+        }
         let bind = Bindings {
             wall: Some(Arc::new(move || *clk.lock().unwrap())),
-            pane: Some(Arc::new(move |_s, _r, _f| (Some(tr.lock().unwrap().clone()), None))),
+            pane: Some(Arc::new(move |seat, _r, _f| if seat.starts_with("seat-") { (Some(tr.lock().unwrap().clone()), None) } else { (None, Some("no answer".to_owned())) })),
             waiting: Some(Arc::new(move || {
                 wc.fetch_add(1, Ordering::SeqCst);
                 let mut m = BTreeMap::new();
@@ -4145,7 +4151,7 @@ no prompt here
             tasks: Some(Arc::new(|| Ok(Arc::new(BTreeMap::new())))),
             census: Some(Arc::new(|| {
                 let mut c = crate::census::Census::default();
-                for (pid, seat, handle) in [(1001, "seat-a", "h1"), (1002, "seat-b", "h2")] {
+                for (pid, seat, handle) in [(1001, "seat-a", "h1"), (1002, "seat-b", "h2"), (1003, "here-runs", "here-runs")] {
                     c.rows.push(crate::census::Row {
                         pid, ppid: 1, starttime: 1000, comm: "claude".into(), kind: crate::census::Kind::Anthropic,
                         cli: "claude", seat: Some(seat.to_owned()), home: None, attribution: "env", session: None,
@@ -4166,6 +4172,9 @@ no prompt here
         // Pass 1 (at_start): both seats at known idle composer -> `waiting` must NOT be queried.
         wait_runs(1);
         assert_eq!(wait_calls.load(Ordering::SeqCst), 0, "waiting() must be skipped when no seat has an unknown screen");
+        let mut unread = duty.pane_questions().expect("pane_questions read").unread;
+        unread.sort();
+        assert_eq!(unread, ["away-unsure", "here-runs"], "a window its computer says it has not is not named; one not reached, or of a running program, is");
 
         // Pass 2: both seats show an unknown page -> `waiting` must be queried ONCE for both seats.
         *clock.lock().unwrap() = 1070.0;

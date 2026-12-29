@@ -83,7 +83,7 @@ impl Toy {
         let toy = Self { case, seed, begun: Instant::now(), log: Rows::default(), main: Mutex::new(main), jobs: Mutex::default(), core_s: AtomicU64::new(0), proving: AtomicU64::new(0), gone: AtomicUsize::new(0), out_ms: AtomicU64::new(0), ends: AtomicBool::new(false) };
         let first = toy.land(None).place;
         toy.log.append(BEGAN, Event::Listed { place: first.clone(), reads: ["bad", "good"].map(|n| (test(n), None)).into(), guards: vec![], gone: vec![] }).expect("a row");
-        for check in [Check::Types(app()), Check::Test(test("bad")), Check::Test(test("good"))] {
+        for check in [Check::Types(app().into()), Check::Test(test("bad")), Check::Test(test("good"))] {
             toy.log.append(BEGAN, Event::Answered(toy.proof(check, &first, "b0", "first", BEGAN))).expect("a row");
         }
         toy
@@ -103,7 +103,7 @@ impl Toy {
             change: ChangeId(format!("c{n}")),
             author: "ann".into(),
             place: Place { commit: oid(at), tree: oid(at), parent: oid(parent) },
-            touched: Touched { paths: [path].into(), parts: app(), ..Touched::default() },
+            touched: Touched { paths: [path].into(), parts: app().into(), ..Touched::default() },
             chosen: vec![], asked_at_ms: 0, waited: vec![],
             undoes: undoes.map(|c| ChangeId(format!("c{c}"))),
             unread: false, none_owed: None,

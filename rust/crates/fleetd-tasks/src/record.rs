@@ -5,7 +5,7 @@ use crate::ledger::{Fault, Ledger, Stand};
 use crate::settings::Settings;
 use fleetd_infra::intent::PRIORITIES;
 use fleetd_infra::crypto::Sha256Running;
-use fleetd_infra::fs::open_no_follow;
+use fleetd_infra::fs::{open_no_follow, LockGuard};
 use fleetd_infra::owner_wait::{self, Written};
 use fleetd_infra::peer::effective_uid as euid;
 use fleetd_infra::taskid::own_id;
@@ -86,9 +86,6 @@ const HISTORY_FRONT_BYTES: usize = 64;
 /// the evicted id string's own heap is counted beside it.
 const HISTORY_EVICTED_BYTES: usize = std::mem::size_of::<String>() + 1;
 
-/// What bounds the fold's history index in its census reading: the two constants `bound_history` enforces.
-pub(crate) const HISTORY_CENSUS_BOUND: &str = "RECORD_HISTORY_MAX_ROWS/RECORD_HISTORY_MAX_BYTES";
-
 /// Fields kept hot in RAM for a closed (`done` / `abandoned`) native record row: everything bulk scans
 /// (`Record::records`, `Record::items`, `duetruth::offer`, `legacy::pick`, `union::current_with_native`,
 /// `verbs::list`, `never_ship::row_in`, `open_children`, `secondtime::all_matters`, `owner/findings`,
@@ -140,7 +137,9 @@ fn slim_closed_row(row: &Row) -> Row {
             .get("closed")
             .and_then(|c| c.get("look"))
             .filter(|l| l.get("state").and_then(Value::as_str) == Some(crate::close_proposal::ENDED_LOOK_OWED));
-        let keep_at = closed_at.filter(|cat| row_at != Some(*cat));
+        // A `closed` kept for its look must keep its `at` too: `duetruth::closed_at` falls back to the row's own only
+        // where there is no `closed` at all.
+        let keep_at = closed_at.filter(|cat| owed_look.is_some() || row_at != Some(*cat));
         if keep_at.is_some() || owed_look.is_some() {
             let mut closed_min = Row::new();
             if let Some(cat) = keep_at {
@@ -347,6 +346,9 @@ fn fold_code() -> &'static str {
         fleetd_infra::crypto::digest_of_each([
             include_str!("record.rs"), include_str!("handoff.rs"), include_str!("../../fleetd-infra/src/owner_wait.rs"),
             include_str!("../../fleetd-infra/src/json.rs"), &sample_fold(),
+            // What a kept `Stand` is judged by (fleetd_infra::ledger), so its change names another file too.
+            include_str!("../../fleetd-infra/src/ledger.rs"), include_str!("../../fleetd-infra/src/fs/chain.rs"),
+            include_str!("../../fleetd-infra/src/crypto.rs"),
         ])
     });
     &CODE
@@ -364,14 +366,80 @@ fn sample_fold() -> String {
 /// swept hand-off and its end, a placement, a report, a goal, both closes, rows no fold takes, and more history than fits.
 const SAMPLE: &str = include_str!("record_sample.jsonl");
 
-/// Where the record's fold is kept between two starts, beside the union's (`crate::union::checkpoint_path`).
+/// Where this program keeps the record's fold, beside the union's (`crate::union::checkpoint_path`). One file for
+/// each [`fold_code`]: the machine runs programs of several versions at once, and on one shared file each refused
+/// the others' fold, read the record whole and wrote over it in turn.
 pub(crate) fn checkpoint_path(root: &Path, ledger: &Path) -> PathBuf {
-    let digest = fleetd_infra::crypto::sha256_hex(ledger.to_string_lossy().as_bytes());
-    root.join(".state/folds").join(format!("task-record-{}.ckpt", &digest[..12]))
+    root.join(".state/folds").join(format!("{}-{}.ckpt", checkpoint_stem(ledger), &fold_code()[..12]))
 }
 
-/// A record's fold as [`Record::kept`] hands it out, to be written with no lock held.
+fn checkpoint_stem(ledger: &Path) -> String {
+    let digest = fleetd_infra::crypto::sha256_hex(ledger.to_string_lossy().as_bytes());
+    format!("task-record-{}", &digest[..12])
+}
+
+/// How long the fold of a program nothing has saved for stays: a version still running saves its own far sooner.
+const OTHER_FOLD_KEPT: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// How long a reader waits for the one that reads the record whole before it reads for itself (a whole read took 7 s).
+const WHOLE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drop only stale versioned folds of this ledger. Never unlink a lock: even a waiter may have its inode open.
+pub(crate) fn sweep_other_folds(own: &Path, stem: &str) {
+    let prefix = format!("{stem}-");
+    let Some(entries) = own.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(code) = path.file_name().and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".ckpt")) else { continue };
+        if path == own || code.len() != 12 || !code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let stale = || std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|age| age > OTHER_FOLD_KEPT);
+        if !stale() { continue; }
+        // Nonblocking exclusive on the existing turn only. A save may have replaced the file since the scan.
+        let Ok(_turn) = LockGuard::try_existing(&path.with_extension("lock")) else { continue };
+        if stale() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The turn to read a ledger whole for `checkpoint`, held across programs, and whether it was waited for: no guard where
+/// no lock is had, and the reader reads anyway. A reader that waited and then finds nothing kept lets the turn go: the one
+/// before it could not save (an unread line, a fault), and readers in a queue would each only hold up the next.
+pub(crate) fn whole_read_turn(checkpoint: &Path) -> (Option<LockGuard>, bool) {
+    if checkpoint.parent().is_none_or(|dir| fleetd_infra::fs::create_private_dirs(dir).is_err()) { return (None, false); }
+    let lock = checkpoint.with_extension("lock");
+    match LockGuard::try_exclusive(&lock) {
+        Ok(turn) => (Some(turn), false),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            at(checkpoint, "waits");
+            let deadline = std::time::Instant::now() + WHOLE_READ_WAIT;
+            (LockGuard::exclusive_until(&lock, deadline, std::time::Duration::from_millis(50)).ok(), true)
+        }
+        Err(_) => (None, false),
+    }
+}
+
+/// Where a test watches a reader of one checkpoint go by: it `waits` for the turn, it `reads` the record whole.
+#[cfg(test)]
+type Watch = (PathBuf, std::sync::Arc<dyn Fn(&str) + Send + Sync>);
+#[cfg(test)]
+static AT: std::sync::Mutex<Option<Watch>> = std::sync::Mutex::new(None);
+
+fn at(_checkpoint: &Path, _step: &str) {
+    #[cfg(test)]
+    {
+        let watch = AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((_, seen)) = watch.filter(|(path, _)| path == _checkpoint) { seen(_step) }
+    }
+}
+
+/// A record's fold as [`Record::kept`] hands it out, to be written outside the record mutex.
 pub(crate) struct Keep {
+    ledger: PathBuf,
     path: PathBuf,
     cursor: Cursor,
     payload: Vec<u8>,
@@ -379,8 +447,16 @@ pub(crate) struct Keep {
 }
 
 impl Keep {
+    /// An independent save never waits for a reader or sweep. On contention leave the offset due for retry.
     pub(crate) fn write(&self) -> Result<usize, String> {
-        checkpoint::save(&self.path, "fleetd-tasks", std::slice::from_ref(&self.cursor), &self.payload)
+        let turn = LockGuard::try_exclusive(&self.path.with_extension("lock")).map_err(|e| format!("checkpoint turn: {e}"))?;
+        self.write_in_turn(&turn)
+    }
+
+    fn write_in_turn(&self, _turn: &LockGuard) -> Result<usize, String> {
+        let written = checkpoint::save(&self.path, "fleetd-tasks", std::slice::from_ref(&self.cursor), &self.payload)?;
+        sweep_other_folds(&self.path, &checkpoint_stem(&self.ledger));
+        Ok(written)
     }
 }
 
@@ -406,9 +482,6 @@ pub struct Record {
     pub(crate) opened_s: f64,
     /// What the writes since the last drain lifted ([`crate::resident::after::lifted_by`]), for `Folds` to post.
     pub(crate) lifted: std::collections::BTreeSet<String>,
-    /// True once the folded tail past `checkpoint_offset` reaches `follow.fold_checkpoint_tail_bytes`.
-    #[allow(dead_code)]
-    checkpoint_due: bool,
 }
 
 impl Record {
@@ -428,8 +501,22 @@ impl Record {
             Ok(record) => return Ok(record),
             Err(why) => why,
         };
+        // One reader reads it whole and saves at once; the rest wait here and take what it saved.
+        let checkpoint = checkpoint_path(root, &path);
+        let (turn, waited) = whole_read_turn(&checkpoint);
+        if let Ok(record) = Self::standing(root, &path, &settings) { return Ok(record); }
+        let turn = turn.filter(|_| !waited);
+        at(&checkpoint, "reads");
         let ledger = Ledger::open(path.clone(), settings.ledger).map_err(|f| said(&path, f))?;
-        Self::over(root, &path, settings, ledger, Fold::default(), Err(why))
+        let mut record = Self::over(root, &path, settings, ledger, Fold::default(), Err(why))?;
+        let Some(turn) = turn else { return Ok(record) };
+        if let Some(keep) = record.kept(false) {
+            match keep.write_in_turn(&turn) {
+                Ok(_) => record.written(&keep),
+                Err(why) => eprintln!("fleetd: task record: its fold was not kept ({why})"),
+            }
+        }
+        Ok(record)
     }
 
     fn over(root: &Path, path: &Path, settings: Settings, ledger: Ledger, fold: Fold, stood: Result<f64, String>) -> Result<Record, String> {
@@ -438,7 +525,7 @@ impl Record {
             root: root.to_path_buf(), fence: Fence::of(path)?, proved_id: None, fold, generation: 0,
             checkpoint_offset: if kept { ledger.offset() } else { 0 },
             checkpoint_whole: ledger.whole().filter(|_| kept).map(|w| w.at),
-            checkpoint_due: false, stood, opened_s: 0.0, lifted: Default::default(), ledger, settings,
+            stood, opened_s: 0.0, lifted: Default::default(), ledger, settings,
         };
         record.refresh()?;
         Ok(record)
@@ -474,14 +561,16 @@ impl Record {
         };
         let at = (stand.offset(), stand.whole().at);
         let doc = Kept { code: fold_code().into(), limits: self.limits(), stand, fold: &self.fold };
-        Some(Keep { path: checkpoint_path(&self.root, path), cursor, payload: fleetd_infra::json::encode(&doc).ok()?, at })
+        Some(Keep { ledger: path.to_path_buf(), path: checkpoint_path(&self.root, path), cursor, payload: fleetd_infra::json::encode(&doc).ok()?, at })
     }
+
+    /// Whether a fold of this record is on disk, as far as this one knows.
+    pub(crate) fn saved(&self) -> bool { self.checkpoint_offset > 0 }
 
     /// `keep` is on disk.
     pub(crate) fn written(&mut self, keep: &Keep) {
         self.checkpoint_offset = keep.at.0;
         self.checkpoint_whole = Some(keep.at.1);
-        self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
     }
 
     /// The ledger to read whole again beside this reader, once its last whole read is `limit` old.
@@ -515,7 +604,6 @@ impl Record {
         self.ledger.set_bounds(settings.ledger);
         self.settings = settings;
         self.fold.bound_history(self.limits());
-        self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
     }
 
     /// The record's generation: equal across two reads only when nothing was folded between them.
@@ -585,7 +673,6 @@ impl Record {
         for ((row, offset), size) in tail.rows.into_iter().zip(tail.offsets).zip(tail.sizes) {
             self.fold.take(row, offset, size, limits);
         }
-        self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
         Ok(())
     }
 
@@ -715,7 +802,7 @@ impl Record {
         if held_ms >= 100 && held_ms > budget_ms {
             let _ = writeln!(
                 sink,
-                "fleetd: the task record writer lock was held {:.1}s in one stretch (budget fleetd.identity_scope_hold_budget_ms={budget_ms}ms); every writer waited on it",
+                "fleetd: the task record writer lock was held {:.1}s in one stretch (budget {budget_ms}ms); every writer waited on it",
                 stretch.as_secs_f64()
             );
         }
@@ -924,55 +1011,6 @@ fn said(path: &Path, fault: Fault) -> String {
         Fault::Open(e) => format!("follow-through ledger unwritable ({}): {e}", path.display()),
         Fault::Torn => "the task record ends in a torn row; recovery must complete it before an append".into(),
         Fault::Write(e) => format!("native task record refused the event: {e}"),
-    }
-}
-
-fleetd_infra::heap_opaque!(HistorySlot);
-fleetd_infra::heap_size!(Fold; records, cold, cold_next, history, placed, claimed_at, card_at, reports, rest_handoffs, history_evicted, history_fronts);
-
-impl Record {
-    /// The task record's fold split into two readings so the latest-row table and the bounded history
-    /// index are measured apart:
-    /// - `records_owner`: `records`, `cold`, `cold_next`, `placed`, `claimed_at`, `card_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
-    /// - `history_owner`: `history`, `history_fronts`, `history_evicted` under
-    ///   `RECORD_HISTORY_MAX_ROWS`/`RECORD_HISTORY_MAX_BYTES`.
-    pub fn census(
-        &self,
-        records_owner: &str,
-        records_source: &str,
-        history_owner: &str,
-        history_source: &str,
-    ) -> [fleetd_infra::heap::Reading; 2] {
-        use fleetd_infra::heap::{take_sampled, HeapSize, Reading};
-        take_sampled();
-        let records_bytes = self
-            .fold
-            .records
-            .heap_bytes()
-            .saturating_add(self.fold.cold.heap_bytes())
-            .saturating_add(self.fold.cold_next.heap_bytes())
-            .saturating_add(self.fold.placed.heap_bytes())
-            .saturating_add(self.fold.claimed_at.heap_bytes())
-            .saturating_add(self.fold.card_at.heap_bytes())
-            .saturating_add(self.fold.reports.heap_bytes())
-            .saturating_add(self.fold.rest_handoffs.heap_bytes()) as u64;
-        let records = Reading::new(records_owner, records_source, crate::union::CENSUS_BOUND)
-            .entries(self.fold.records.len())
-            .bytes(records_bytes);
-
-        let history_bytes = self
-            .fold
-            .history
-            .heap_bytes()
-            .saturating_add(self.fold.history_fronts.heap_bytes())
-            .saturating_add(self.fold.history_evicted.heap_bytes()) as u64;
-        let history = Reading::new(history_owner, history_source, HISTORY_CENSUS_BOUND)
-            .bound(self.settings.record_history_max_rows)
-            .bound_bytes(self.settings.record_history_max_bytes as u64)
-            .entries(self.fold.history_slots)
-            .bytes(history_bytes);
-
-        [records, history]
     }
 }
 
@@ -1202,53 +1240,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Heap census separates `tasks.record` (latest row per id, unbounded by history settings) from
-    /// `tasks.record.history` (the bounded history index), so large latest-row notes do not inflate the
-    /// history reading's bytes or entries.
-    #[test]
-    fn census_splits_record_latest_rows_from_bounded_history_index() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("fleetd-record-census-split-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let big_note = "z".repeat(24_000);
-        let mut lines = String::new();
-        for i in 0..4usize {
-            let row = serde_json::json!({
-                "id": "task/1", "kind": "task", "state": "open",
-                "at": 1_700_000_000.0 + i as f64,
-                "created": 1_700_000_000.0,
-                "ev": if i == 0 { "add" } else { "comment" },
-                "by": "tester",
-                "note": if i == 3 { big_note.as_str() } else { "small" },
-            });
-            lines.push_str(&serde_json::to_string(&row).unwrap());
-            lines.push('\n');
-        }
-        std::fs::write(dir.join("follow.jsonl"), lines).unwrap();
-        let tasks = crate::Tasks::open(&dir);
-        tasks.with_record(|_| Ok(())).unwrap();
-        let readings = fleetd_infra::duty::Duty::census(&tasks);
-        let rec = readings.iter().find(|r| r.owner == "tasks.record").expect("tasks.record reading");
-        let hist = readings.iter().find(|r| r.owner == "tasks.record.history").expect("tasks.record.history reading");
-
-        assert_eq!(rec.bound_kind, crate::union::CENSUS_BOUND, "{rec:?}");
-        assert_eq!((rec.bound, rec.bound_bytes), (None, None), "{rec:?}");
-        assert_eq!(rec.entries, 1, "{rec:?}");
-        assert!(rec.bytes.unwrap_or(0) >= 24_000, "tasks.record must measure the 24 KiB latest row: {rec:?}");
-
-        assert_eq!(hist.bound_kind, HISTORY_CENSUS_BOUND, "{hist:?}");
-        assert_eq!(hist.bound, Some(crate::settings::RECORD_HISTORY_MAX_ROWS), "{hist:?}");
-        assert_eq!(hist.bound_bytes, Some(crate::settings::RECORD_HISTORY_MAX_BYTES as u64), "{hist:?}");
-        assert_eq!(hist.entries, 4, "{hist:?}");
-        assert!(
-            hist.bytes.unwrap_or(u64::MAX) < 5_000,
-            "tasks.record.history must measure only the compact history index, apart from records: {hist:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// danger: lost-data: a start that goes on from a kept fold must hold every row a whole read holds, and never bytes
     /// that another program, another boot, an old proof or a changed file stands for.
     #[test]
@@ -1256,7 +1247,8 @@ mod tests {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!("fleetd-record-kept-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut st = Settings::from_values(serde_json::json!({"follow.fold_checkpoint_tail_bytes": 0}).as_object().unwrap()).unwrap();
+        let mut st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        st.follow_fold_checkpoint_tail_bytes = 0;
         let open = |st: &Settings| Record::open(&dir, st.clone());
         let fold = |r: &Record| serde_json::to_value(&r.fold).unwrap();
         let add = |r: &mut Record, line: &str| {
@@ -1274,7 +1266,29 @@ mod tests {
         let mut live = open(&st).unwrap();
         for line in early { add(&mut live, line); }
         let keep = live.kept(false).expect("worth keeping");
+        // A different program may still be saving yesterday's fold. Its lock must keep guarding the same name.
+        let stem = checkpoint_stem(live.path());
+        let other = keep.path.with_file_name(format!("{stem}-0123456789ab.ckpt"));
+        let lock = other.with_extension("lock");
+        let old = std::time::SystemTime::now() - OTHER_FOLD_KEPT - std::time::Duration::from_secs(10);
+        std::fs::File::create(&other).unwrap().set_modified(old).unwrap();
+        let turn = LockGuard::try_exclusive(&lock).unwrap();
+        sweep_other_folds(&keep.path, &checkpoint_stem(live.path()));
+        assert!(other.exists() && turn.names(&lock).unwrap(), "sweep broke another writer's turn");
+        assert!(LockGuard::try_exclusive(&lock).is_err());
+        std::fs::write(&other, b"new fold").unwrap();
+        drop(turn);
+        sweep_other_folds(&keep.path, &checkpoint_stem(live.path()));
+        assert_eq!(std::fs::read(&other).unwrap(), b"new fold");
+        std::fs::File::open(&other).unwrap().set_modified(old).unwrap();
+        let lookalike = keep.path.with_file_name(format!("{stem}-my-notes.ckpt"));
+        std::fs::File::create(&lookalike).unwrap().set_modified(old).unwrap();
+        drop(LockGuard::try_exclusive(&lookalike.with_extension("lock")).unwrap());
+        let own_turn = LockGuard::try_exclusive(&keep.path.with_extension("lock")).unwrap();
+        assert!(keep.write().is_err(), "a background save ignored a busy turn");
+        drop(own_turn);
         keep.write().unwrap();
+        assert!(!other.exists() && lock.exists() && lookalike.exists(), "only the stale generated checkpoint goes");
         live.written(&keep);
         assert!(live.kept(true).is_none(), "nothing moved since");
         for line in late { add(&mut live, line); }
@@ -1351,6 +1365,112 @@ mod tests {
     }
 
     #[test]
+    fn readers_of_a_new_version_read_the_record_whole_once() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("fleetd-record-once-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let mut writer = Record::open(&dir, st.clone()).unwrap();
+        for n in 0..64 {
+            let row = serde_json::json!({"id": "task/1", "kind": "task", "state": "open", "ev": "note", "at": 1_700_000_000 + n, "note": "x".repeat(32 << 10)});
+            let row: Row = row.as_object().unwrap().clone();
+            writer.locked(|r| {
+                let prev = r.get("task/1").cloned();
+                r.publish(row, prev.as_ref().map_or(Expect::Absent, Expect::Row))
+            }).unwrap();
+        }
+        let size = std::fs::metadata(writer.path()).unwrap().len();
+        // Another version's fold, where the one shared file stood.
+        let digest = fleetd_infra::crypto::sha256_hex(writer.path().to_string_lossy().as_bytes());
+        let shared = dir.join(".state/folds").join(format!("task-record-{}.ckpt", &digest[..12]));
+        let another_version = || checkpoint::save(&shared, "t", &[], br#"{"code":"x","limits":[0,0],"stand":null,"fold":null}"#).unwrap();
+        another_version();
+        drop(writer);
+
+        let rchar = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io").unwrap().lines()
+                .find_map(|l| l.strip_prefix("rchar: ")?.parse().ok()).unwrap()
+        };
+        let start = std::sync::Barrier::new(6);
+        let read: u64 = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..6).map(|_| scope.spawn(|| {
+                start.wait();
+                let before = rchar();
+                assert!(crate::Tasks::open(&dir).state_of("task/1").is_ok());
+                rchar() - before
+            })).collect();
+            readers.into_iter().map(|r| r.join().unwrap()).sum()
+        });
+        eprintln!("MEASURED record-once: 6 readers read {read} B of a {size} B record");
+        assert!(read > size / 2 && read < size * 3, "6 readers read {read} B of a {size} B record");
+
+        // The other version saves again: this one's fold stands.
+        another_version();
+        let before = rchar();
+        let again = Record::open(&dir, st.clone()).unwrap();
+        assert!(again.stood.is_ok(), "{:?}", again.stood);
+        assert!(rchar() - before < size / 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record with an unread line is never kept. Whoever waited for the one reading it gets nothing by going on waiting in
+    /// turn: the readers that queued read side by side, as they did before there was a turn.
+    #[test]
+    fn readers_of_a_record_that_cannot_be_kept_do_not_queue() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("fleetd-record-unkept-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        // A record no fence covers, so an unread line is counted and read past (a fenced one is UNKNOWN to every reader).
+        let path = dir.join(&st.ledger_file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let mut writer = Ledger::open(path.clone(), st.ledger).unwrap();
+            let _held = writer.lock().unwrap();
+            for n in 0..48 {
+                let row = if n == 24 {
+                    serde_json::json!({"note": "no id"})
+                } else {
+                    serde_json::json!({"id": "task/1", "kind": "task", "state": "open", "ev": "note", "at": 1_700_000_000 + n, "note": "x".repeat(32 << 10)})
+                };
+                writer.append(row.as_object().unwrap()).unwrap();
+            }
+        }
+        let ckpt = checkpoint_path(&dir, &path);
+
+        // (waiting, reading, one read alone), and the word that a count moved.
+        let seen = std::sync::Arc::new((std::sync::Mutex::new((0, 0, false)), std::sync::Condvar::new()));
+        let watch = std::sync::Arc::clone(&seen);
+        // Stuck readers end this test by these waits running out, never a green one.
+        let patience = std::time::Duration::from_secs(20);
+        *AT.lock().unwrap() = Some((ckpt.clone(), std::sync::Arc::new(move |step: &str| {
+            let (counts, moved) = &*watch;
+            let mut now = counts.lock().unwrap();
+            if step == "waits" { now.0 += 1; } else { now.1 += 1; }
+            moved.notify_all();
+            if step == "reads" {
+                let (mut now, out) = moved.wait_timeout_while(now, patience, |n| n.1 < 5 && !n.2).unwrap();
+                if out.timed_out() { now.2 = true; moved.notify_all(); }
+            }
+        })));
+        // The first reader, held here by the test: it saves nothing.
+        let first = whole_read_turn(&ckpt).0.unwrap();
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..5).map(|_| scope.spawn(|| Record::open(&dir, st.clone()).unwrap().stood.is_err())).collect();
+            let (counts, moved) = &*seen;
+            drop(moved.wait_timeout_while(counts.lock().unwrap(), patience, |n| n.0 < 5).unwrap());
+            drop(first);
+            assert!(readers.into_iter().all(|r| r.join().unwrap()), "each read it whole");
+        });
+        *AT.lock().unwrap() = None;
+        let (waiting, reading, alone) = *seen.0.lock().unwrap();
+        assert_eq!((waiting, reading), (5, 5));
+        assert!(!alone, "a reader read while the others stood in line behind it");
+        assert!(!ckpt.exists(), "a record with an unread line is not kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn follow_checkpoint_tail_bytes_and_read_lock_wait_ms_take_effect() {
         let dir = std::env::temp_dir().join(format!("fleetd-tasks-follow-cp-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1360,43 +1480,25 @@ mod tests {
             "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
         });
         std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"follow.fold_checkpoint_tail_bytes": 500, "follow.read_lock_wait_ms": 0}"#,
-        )
-        .unwrap();
-
         let tasks = crate::Tasks::open(&dir);
-        // 1. follow.fold_checkpoint_tail_bytes bounds when a checkpoint is due.
+        // 1. follow_fold_checkpoint_tail_bytes (1 MiB) bounds when a checkpoint is due.
         tasks
             .with_record(|rec| {
-                assert!(!rec.checkpoint_due, "small ledger under 500B tail should not mark checkpoint_due");
-                assert!(!rec.should_checkpoint(0), "small ledger under 500B tail should not checkpoint");
+                assert!(!rec.should_checkpoint(0), "small ledger under 1 MiB tail should not checkpoint");
                 let cur = rec.ledger.offset();
                 assert!(!rec.should_checkpoint(cur), "unmoved fold never checkpoints");
-                Ok(())
-            })
-            .unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"follow.fold_checkpoint_tail_bytes": 0, "follow.read_lock_wait_ms": 0}"#,
-        )
-        .unwrap();
-        tasks
-            .with_record(|rec| {
-                assert!(rec.checkpoint_due, "tail_bytes=0 marks checkpoint_due on reread");
+                rec.settings.follow_fold_checkpoint_tail_bytes = 0;
                 assert!(rec.should_checkpoint(0), "tail_bytes=0 checkpoints on any move");
-                let cur = rec.ledger.offset();
                 assert!(!rec.should_checkpoint(cur), "unmoved fold still never checkpoints");
                 Ok(())
             })
             .unwrap();
 
-        // 2. follow.read_lock_wait_ms=0 fails immediately as UNKNOWN while the fold lock is held.
+        // 2. Contended read lock fails as UNKNOWN while the fold lock is held.
         let held = tasks.folds.record.lock().unwrap();
         let err = tasks.with_record(|_| Ok(())).expect_err("contended lock must return UNKNOWN");
         drop(held);
-        assert!(err.contains("UNKNOWN") && err.contains("follow.read_lock_wait_ms"), "{err}");
+        assert!(err.contains("UNKNOWN") && err.contains("read lock wait"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1410,13 +1512,8 @@ mod tests {
             "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
         });
         std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
-        // The read owes 200 ms and the write owes 5000 ms. The hold is released by a signal, not by a clock, so the
+        // The read owes 1 s and the write owes 15 s. The hold is released by a signal, not by a clock, so the
         // test proves the WAIT each owes without waiting on wall time of its own.
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"follow.read_lock_wait_ms": 200}"#,
-        )
-        .unwrap();
 
         let tasks = std::sync::Arc::new(crate::Tasks::open(&dir));
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
@@ -1437,7 +1534,7 @@ mod tests {
         held_rx.recv().expect("the holder took the record's lock");
 
         let err = tasks.with_record(|_| Ok(())).expect_err("a read behind the hold answers UNKNOWN");
-        assert!(err.contains("UNKNOWN") && err.contains("follow.read_lock_wait_ms"), "{err}");
+        assert!(err.contains("UNKNOWN") && err.contains("read lock wait"), "{err}");
         assert!(err.contains("tester"), "the refusal must name the holder: {err}");
         assert!(err.contains("has held it since"), "the refusal must say since when: {err}");
 
@@ -1476,13 +1573,8 @@ mod tests {
             "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
         });
         std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
-        // Each read owes 200 ms, so two of them hold for about 400 ms: longer than a write bounded by the read's key,
-        // far shorter than one bounded by the write's.
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"follow.read_lock_wait_ms": 200}"#,
-        )
-        .unwrap();
+        // Each read owes 1 s, so two of them hold for about 2 s: longer than a write bounded by the read's bound,
+        // far shorter than one bounded by the write's (15 s).
 
         let tasks = std::sync::Arc::new(crate::Tasks::open(&dir));
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
@@ -1515,7 +1607,7 @@ mod tests {
                 .with_record(|_| Ok(()))
                 .expect_err("a read behind the hold answers UNKNOWN");
             assert!(read.contains("UNKNOWN") && read.contains("tester"), "the read names the holder: {read}");
-            assert!(read.contains("follow.read_lock_wait_ms"), "a read names the read's key: {read}");
+            assert!(read.contains("read lock wait"), "a read names the read's wait: {read}");
             assert!(read.contains("has held it since"), "the read says since when: {read}");
         }
         release_tx.send(()).expect("the holder is told to let go");

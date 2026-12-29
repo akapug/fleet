@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
-use fleetd_infra::pyjson::PyJson;
 use fleetd_infra::json::truthy_opt;
 use serde_json::Value;
 
@@ -16,15 +15,6 @@ use serde_json::Value;
 const SAID_MAX: usize = 4096;
 static SAID: LazyLock<Mutex<(HashSet<String>, VecDeque<String>)>> =
     LazyLock::new(|| Mutex::new((HashSet::new(), VecDeque::new())));
-
-pub(crate) fn census() -> fleetd_infra::heap::Reading {
-    fleetd_infra::heap::Reading::new("hooks.watchrenew.said", "watchrenew.rs:SAID", "SAID_MAX (4096)")
-        .bound(SAID_MAX)
-        .read(&SAID, |r, (set, q)| {
-            r.entries(set.len())
-                .bytes(fleetd_infra::heap::bytes_of(set).saturating_add(fleetd_infra::heap::bytes_of(q)))
-        })
-}
 
 /// `beacons.rearm_in_turn_s`'s shipped default (shipped_fleet.json): the catalog's own, used when no layer names it.
 const REARM_DEFAULT_S: f64 = 900.0;
@@ -76,18 +66,7 @@ fn first_tool_call(global_dir: &Path, session: &str) -> bool {
     }
     let path = crate::settle::session_dir(global_dir, session).join("counters.json");
     let Some(doc) = crate::settle::read_counters(&path) else { return false };
-    fleetd_infra::pyjson::truthy_opt(doc.get("turn-open")) && py_int(doc.get("turn-calls")) == 0
-}
-
-/// `record.py_int`'s read of a counters member.
-fn py_int(v: Option<&PyJson>) -> i64 {
-    match v {
-        Some(PyJson::Bool(b)) => i64::from(*b),
-        Some(PyJson::Int(d)) => d.trim().parse().unwrap_or(0),
-        Some(PyJson::Float(f)) => *f as i64,
-        Some(PyJson::Str(s)) => s.trim().parse().unwrap_or(0),
-        _ => 0,
-    }
+    fleetd_infra::pyjson::truthy_opt(doc.get("turn-open")) && crate::settle::py_int(doc.get("turn-calls")) == 0
 }
 
 /// Mark `watchers` said for `seat` under `global_dir`; the keys this call newly said, oldest evicted past [`SAID_MAX`].

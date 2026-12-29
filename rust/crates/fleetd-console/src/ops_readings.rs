@@ -21,7 +21,7 @@ const RELEASE_PROOF_MAX_AGE_KEY: &str = "goal.main.release_proof_max_age_h";
 const CONSOLE_PASS_KEY: &str = "bones.goal.console_pass_file";
 const CONSOLE_PASS_DEFAULT: &str = "staging/console-pass.json";
 const CONSOLE_WALK_WIDTHS_KEY: &str = "bones.goal.console_walk_widths";
-const CONSOLE_WALK_WIDTHS_DEFAULT: &[&str] = &["1440", "1024", "390"];
+const CONSOLE_WALK_WIDTHS_DEFAULT: &[&str] = fleetd_infra::CONSOLE_WALK_WIDTHS;
 /// Maximum releases behind live before a console walk counts as stale.
 const CONSOLE_WALK_MAX_RELEASES_BEHIND: u64 = 0;
 const REBOOT_ACCEPTANCE_REL_PATH: &str = ".state/reboot-acceptance/latest.json";
@@ -31,23 +31,23 @@ const REBOOT_ACCEPTANCE_TELL_AGE_S: f64 = 7.0 * 86400.0;
 const REBOOT_ACCEPTANCE_FUTURE_SKEW_S: f64 = 300.0;
 
 /// Shipped bar constants (no longer settings; still carry their bar_key labels on `/health` and `/landed`).
-const BAR_CONSTS: [(&str, f64); 7] = [
+const BAR_CONSTS: [(&str, f64); 11] = [
     ("goal.bar.app_psi_max_pct", 5.0),
     ("goal.bar.due_jobs_no_run_max", 0.0),
     ("goal.bar.unmounted_watches_max", 0.0),
     ("goal.main.red_minutes_24h_max", 30.0),
     ("goal.bar.main_cover_min_pct", 90.0),
     ("goal.main.lands_per_day_min", 1.0),
+    ("goal.main.release_proof_max_age_h", 26.0),
     ("goal.bar.vm_boot_max_age_h", 6.0),
+    ("goal.bar.release_ahead_max", 0.0),
+    ("stack.hub.resident_growth_mb_h", 200.0),
+    ("stack.land.p50_max_min", 5.0),
 ];
 
 /// Shipped bar settings still read from host overrides on `/health`, `/landed`, and `/health?tab=release`.
-pub(crate) const BAR_DEFAULTS: [(&str, f64); 5] = [
-    ("goal.bar.release_ahead_max", 0.0),
-    ("goal.main.release_proof_max_age_h", 26.0),
-    ("stack.hub.resident_growth_mb_h", 200.0),
+pub(crate) const BAR_DEFAULTS: [(&str, f64); 1] = [
     ("stack.hub.births_per_s_bar", 150.0),
-    ("stack.land.p50_max_min", 5.0),
 ];
 
 /// Host roots for operational readings. Production uses [`Sources::live`]; tests plant isolated roots.
@@ -799,12 +799,7 @@ pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, 
         .zip(minutes(&rec["p90_min"]))
         .zip(rec["completed_episodes"].as_u64())
         .filter(|&((p50, p90), n)| rec["status"] == "ok" && n > 0 && p90 >= p50);
-    let view = settings.as_ref().map(|m| fleetd_infra::settings_until::until_view(m, now));
-    let limit = |key: &str, default: f64| match view.as_ref()?.get(key) {
-        None => Some(default),
-        Some(v) => minutes(v).filter(|m| *m <= 10_080.0),
-    };
-    let rec_bars = limit("goal.main.recovery_p50_min_max", 30.0).zip(limit("goal.main.recovery_p90_min_max", 120.0));
+    let rec_bars = settings.as_ref().map(|_| (30.0, 120.0));
     let judged_min: u64 = 10;
     let zero_red = rec["status"] == "ok"
         && rec["completed_episodes"] == json!(0)
@@ -926,35 +921,6 @@ fn parse_width_word(v: &Value) -> Option<String> {
             (!t.is_empty()).then(|| t.to_owned())
         }
         _ => None,
-    }
-}
-
-fn parse_required_widths(v: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut push_uniq = |w: String| {
-        if !out.contains(&w) {
-            out.push(w);
-        }
-    };
-    match v {
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if let Some(w) = parse_width_word(item) {
-                    push_uniq(w);
-                }
-            }
-        }
-        Some(Value::String(s)) => {
-            for part in s.split_whitespace() {
-                push_uniq(part.to_owned());
-            }
-        }
-        _ => {}
-    }
-    if out.is_empty() {
-        CONSOLE_WALK_WIDTHS_DEFAULT.iter().map(|w| (*w).to_owned()).collect()
-    } else {
-        out
     }
 }
 
@@ -1082,7 +1048,7 @@ fn read_console_pass_reading(src: &Sources, repo: Option<&Path>, live_release: O
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let widths_required = parse_required_widths(settings_map.get(CONSOLE_WALK_WIDTHS_KEY));
+    let widths_required: Vec<String> = CONSOLE_WALK_WIDTHS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
     let bar = format!(
         "all required widths walked ({}), majors_open == 0, matching live release",
         widths_required.join(", ")
@@ -1522,6 +1488,13 @@ fn goal_with_unit(key: Option<&str>, n: f64) -> String {
     }
 }
 
+/// A path, a setting key or the system's own error number: words for whoever repairs it.
+fn technical(reason: &str) -> bool {
+    reason.contains("(os error") || reason.split_whitespace().map(|w| w.trim_matches(|c: char| "():,;".contains(c))).any(|w| {
+        (w.starts_with('/') && w.matches('/').count() > 1) || (w.matches('.').count() > 1 && w.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_'))
+    })
+}
+
 /// Render a list of operational readings as one phone-friendly HTML table:
 /// Reading, Status pill (`PASS`/`not right`/`UNKNOWN`/`OWNER'S CALL`), Value, Goal (with setting key). `withheld` is whether
 /// the page took texts off for a reader without a session (crate::signed).
@@ -1565,15 +1538,20 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
         let bar_text = match (r.get("bar_key"), bar(r)) {
             // A goal printed elsewhere on the page is read here too, and a key's name says nothing beside hidden words.
             (k, Some(b)) if b == SIGN_IN => r.get("bar_value").and_then(Value::as_f64).map_or_else(|| SIGN_IN.to_owned(), |n| goal_with_unit(k.and_then(Value::as_str), n)),
-            (Some(Value::String(k)), Some(b)) => format!("{b} ({k})"),
             (Some(Value::String(k)), None) => k.clone(),
             (_, b) => b.unwrap_or("none").to_owned(),
+        };
+        // A setting's name is in the title; a reason that names a file, a key or a system error stands behind its own fold.
+        let key = r.get("bar_key").and_then(Value::as_str).map_or_else(String::new, |k| format!(" title=\"{}\"", esc(k)));
+        let shown = match ["not read", "not set up"].into_iter().find(|lead| val.starts_with(lead) && technical(&val)) {
+            Some(lead) => format!("{lead}<details><summary>why</summary>{}</details>", esc(&clip(&val, 260))),
+            None => esc(&clip(&val, 260)),
         };
         let cells = vec![
             plain_label(label).map_or_else(|| format!("<td data-l=\"Reading\"><b>{}</b></td>", esc(label)), |plain| format!("<td data-l=\"Reading\" title=\"{}\"><b>{plain}{}</b></td>", esc(label), esc(&of_project(r)))),
             format!("<td data-l=\"State\"><span class=\"pill {tone}\">{word}</span></td>"),
-            format!("<td data-l=\"Value\">{}</td>", esc(&clip(&val, 260))),
-            format!("<td data-l=\"{GOAL}\">{}</td>", esc(&clip(&bar_text, 180))),
+            format!("<td data-l=\"Value\">{shown}</td>"),
+            format!("<td data-l=\"{GOAL}\"{key}>{}</td>", esc(&clip(&bar_text, 180))),
         ];
         let _ = write!(rows, "<tr>{}</tr>", value_col.row(bar_col.row(cells, 3), 2).concat());
     }
@@ -1896,12 +1874,15 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("settings.json"),
-            json!({"bones.goal.console_walk_widths": {"add": ["768"], "drop": ["390"]}}).to_string(),
+            json!({"bones.goal.console_walk_surface": {"add": ["src/extra.rs"], "drop": ["staging/console_walk.py"]}}).to_string(),
         ).unwrap();
         let settings = load_settings(&Sources::live(&root)).expect("load_settings");
-        let widths = parse_required_widths(settings.get(CONSOLE_WALK_WIDTHS_KEY));
-        assert!(widths.iter().any(|w| w == "1440") && widths.iter().any(|w| w == "768"), "added + default widths kept: {widths:?}");
-        assert!(!widths.iter().any(|w| w == "390"), "dropped width omitted: {widths:?}");
+        let surface: Vec<&str> = settings.get("bones.goal.console_walk_surface")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(surface.contains(&"fleetd/console*") && surface.contains(&"src/extra.rs"), "added + default surface kept: {surface:?}");
+        assert!(!surface.contains(&"staging/console_walk.py"), "dropped surface omitted: {surface:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

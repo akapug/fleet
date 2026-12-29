@@ -20,39 +20,23 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Divide a family budget among the seats spending it (capacity::ACTIVE_KEY, shipped on).
     ("subagent_cap.family_lanes_active_share", "true"),
     ("runnext.tick_s", "3600"),
-    ("runnext.tick_first_s", "600"),
-    ("runnext.count_budget_s", "10"),
-    ("runnext.starved_after_s", "3600"),
     // The rows the tick hands to a seat with room (crate::rowmove).
     ("runnext.move_seats", "[]"),
     ("runnext.lend_projects", "[]"),
     ("custody.any_project_seats", "[]"),
     ("runnext.move_settle_s", "900"),
     ("runnext.keep_free_h", "2"),
-    ("runnext.move_rows", "2"),
     ("chat.owner_names", "[]"),
-    ("console.owner_ask_label", r#""owner-ask""#),
-    ("owner_asks.ask_pattern", r#""(?i)\\b(?:owner (?:decides|to decide|will decide|must decide|has to decide)|open owner decisions?|pending (?:the )?owner|awaiting (?:the )?owner|needs? (?:an |the )?owner(?:'s)? (?:decision|ruling|call))\\b""#),
     ("runnext.move_never_words", r#"["login","credential","key","secret","money","release","public","delete","private"]"#),
-    // Work moves down the tier list: the always-on seats are paired before a frontier seat (planlead.rs `match_pairs`).
-    ("runnext.tier_fill", "true"),
     ("tasks.tier_briefs", r#"["none=claude,codex,gpt,opus,anthropic-api-opus,openai-api-astra","say=gemini-agy,antigravity,gemini","default=brief"]"#),
     ("bones.idleseat.advisory_modes", r#"["codex=SIP"]"#),
-    ("capacity.teammate_families", r#"["savant","qwen4","devin"]"#),
-    // How long a row the tick offered is not offered again (0 keeps no memory).
-    ("runnext.pair_repeat_s", "43200"),
-    // Whether an offered row whose cited paths the measured trunk no longer holds is flagged stale, and how it is read.
-    ("runnext.stale_target_check", "true"),
     ("runnext.stale_target_suffixes", r#"[".rs",".py",".go",".ts",".tsx",".js",".mjs",".sh",".toml",".json",".jsonl",".yaml",".yml",".md",".sql"]"#),
     ("runnext.stale_target_projects", "[]"),
     ("runnext.tick_seat", r#""""#),
     ("runnext.plan_project", r#""""#),
-    ("plan.hold_s", "15"),
     ("alive.feedback", "true"),
     ("subagent_cap.default", "1"),
-    ("subagent_cap.declared_uncapped_width", "12"),
     ("subagent_cap.live_max_age_s", "14400"),
-    ("subagent_cap.interrupt_marker", r#""[Request interrupted by user""#),
     ("subagent_cap.waiting_holds_lane", "false"),
     ("subagent_cap.waiting_ceiling_x", r#"["*=2"]"#),
     // From how much of its window a finished helper counts as nearly full when a message wakes it (resident.rs `nearly_full`).
@@ -74,11 +58,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("seats.native_harness", r#""claude-native""#),
     ("seats.fresh_start_drain_h", "4"),
     ("seats.proxy_dead_wall", "true"),
-    // Seconds of a seat's own proxy-usage rows the wall judges (clipped to the api fold's window), and how far ahead its
-    // stated wall resets — or the proxy's Retry-After when later.
-    ("seats.proxy_dead_window_s", "900"),
-    // The fewest requests inside the window, none through, that let the wall judge a seat; fewer is too little evidence.
-    ("seats.proxy_dead_min_requests", "20"),
     ("clock.zone", r#""America/Los_Angeles""#),
     ("clock.zoneinfo_dir", r#""/usr/share/zoneinfo""#),
     ("planner.seats_dir", r#""seats""#),
@@ -108,13 +87,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // in the ledger's last this many bytes, after which the rows past it have outlived it.
     ("planner.modes_tail_bytes", "65536"),
     ("stopguard.slots_memo_s", "300"),
-    ("stopguard.spawn_recount_s", "2"),
-    ("mood.measured_points", r#"["refusal=6", "repeat=10", "cap=50"]"#),
-    ("mood.measured_loop", r#"["at=4", "gap_s=120"]"#),
     ("subagent_cap.shell_snapshot_s", "2"),
-    ("subagent_cap.shell_memo_max", "4096"),
     ("planner.roster_max_bytes", "16777216"),
-    ("capacity.slots_memo_max", "512"),
     (
         "capacity.mode_table",
         r#"["burn:when=override:pace=until:says=spend the pool to empty by the override's end, reserve included","runahead:when=override:reserve=0:share=1.5:lead_model=fable:says=spend reset-backed surplus that would expire, above even pace, leads on the premium tier, until the override ends or its catch-up is recorded met (family=auto)","expiring:when=resets_expire_unspent>=10:reserve=0:share=1.5:says=spend held weekly resets that would lapse unspent at this pace: each member's week before its reset expires, the owner pressing each reset once its member's week reads full","coast:when=lands_near_zero<=5:reserve=0:lead_model=opus:says=even pace to the reset, leads back on the base tier","sip:when=dry_before_reset|at_reserve|floor<=10|overspend:share=0.8:says=rebuild room: run under break-even","middle:when=always:quiet:says=spend to the reserve by the reset"]"#,
@@ -124,21 +98,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.hard_reserve", r#"["zai=15"]"#),
     ("capacity.api_credit_budgets", r#"[]"#),
     ("capacity.api_credit_drain_days", "3"),
-    ("capacity.api_credit_fallback_modes", r#"["WALLED"]"#),
-    ("capacity.hard_reserve_margin_pct", "5"),
-    ("capacity.bind_only_spent_pools", "true"),
-    ("capacity.mode_per_pool", "true"),
     ("capacity.local_meter_path", r#""~/.fleet/_global/.state/local-engine-meter.json""#),
     ("capacity.local_min_lane_tps", "20"),
     ("capacity.local_meter_seats", "[]"),
-    ("capacity.unmetered_pool_rooms", "true"),
     ("capacity.pool_accounts", "[]"),
-    // The room a family's paced modes land its pool on at the reset: break-even less this margin, never a share under
-    // 1 or evenpace.reserve_pct, which stranded about a quarter of the codex pool.
-    ("capacity.mode.land_margin_pct", r#"["codex=5"]"#),
-    // How long a family keeps its last full-read mode while its pool reads only in part: every unread member was read
-    // before (a stale pane-host reading), the read accounts' room printed beside it (crate::modes judge, Pool::floor_read).
-    ("capacity.mode.floor_hold_s", "3600"),
     ("capacity.lane_step_max", "2"),
     ("capacity.loop_test.mode", r#""shadow""#),
     ("capacity.loop_test.by_meter", "[]"),
@@ -146,41 +109,26 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.door_b.lead_model_roof", "[]"),
     ("capacity.door_b.timed_bounds", "[]"),
     ("capacity.door_b.card_gates", "[]"),
-    ("capacity.mode.refill_waste_pct", "10"),
-    ("capacity.mode.refill_waste_within_h", "24"),
     ("capacity.promised_resets", r#"["none"]"#),
-    ("capacity.idle_lanes_min", "1"),
-    ("lane_plan.seat_floor_lanes", "1"),
     ("capacity.measured_ceiling_binds", "true"),
-    ("capacity.held_statuses", r#"["open", "in_progress"]"#),
-    ("capacity.under_width_obligation_s", "1800"),
-    ("capacity.owing_resurface_s", "300"),
     ("capacity.owing_retell_s", "0"),
     ("capacity.width_resources", r#"["*=credit"]"#),
     ("capacity.width_hardware_snapshot", r#""~/.local/state/box-booking/plan.json""#),
-    ("capacity.width_ready_statuses", r#"["open"]"#),
     // A row is held, so neither a ready row of the idle-credit nag nor owed by the lane deficit (width.rs `Holds`), when its
     // placement record (`placed.state`, the placement door's `fab task place --hold`) reads one of these states.
     ("capacity.width_hold_states", r#"["held"]"#),
     ("capacity.width_umbrella_links", r#"["parent", "continues"]"#),
     ("capacity.width_hold_standdown", "true"),
-    ("capacity.lead_queue_statuses", r#"["open"]"#),
     ("bones.idleseat.enabled", "true"),
     ("bones.idleseat.look_s", "60"),
-    ("burst.title_chars", "64"),
     // The owner's held weekly resets (capacity.banked_resets, or the provider's own count) count in the burn modes at
     // the holding member's share, as a promised reset does; off, they stay the reserve's note alone, as the board kept
     // them since f88bc43717. Read by modes.rs declared().
-    ("capacity.mode_counts_held_resets", "true"),
     ("lane_plan.burn_per_lane", r#"["none"]"#),
     ("planner.meters_catalog", r#""""#),
     ("planner.meters_catalog_max_bytes", "1048576"),
     ("planner.keyspend_record", r#"".state/keyspend.json""#),
     ("bones.key429.sample_s", "60"),
-    ("bones.key429.share", "0.01"),
-    ("bones.key429.share.morph", "0.01"),
-    ("bones.key429.share.codex", "0.05"),
-    ("bones.key429.share.openai", "0.05"),
     ("bones.key429.journal", "true"),
     ("bones.key429.nodes", "true"),
     ("bones.key429.page_seat", r#""""#),
@@ -193,33 +141,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("moneyread.enabled", "true"),
     // Whose usage readings fleet takes (`meter_off`): ours, orca, none.
     ("usage.meters", r#""ours""#),
-    ("moneyread.interval_s", "1800"),
-    ("vendorread.max_age_s", "2400"),
-    ("golimits.poll_s", "21600"),
     ("vendorread.state_walls", "true"),
     ("vendorread.enabled", "true"),
-    // How long the vendor pass's one worker (its probe, off duty 5's clock) may run before a look at it answers Failed
-    // naming it; no second worker starts either way. One poll: a probe still running when its next poll comes due is late.
-    ("vendorread.inflight_cap_s", "600"),
-    ("orcaread.max_age_s", "1200"),
     ("capacity.probe_interval_s", "300"),
     ("capacity.native_history", r#""~/.cache/fleet/native-usage-history.jsonl""#),
-    ("home.intent_log_file", r#""intent-log.txt""#),
     ("capacity.expiry_notice_state_file", r#"".state/cap-expiry-notice.json""#),
     ("capacity.expiry_notice_state_max_bytes", "1048576"),
-    ("usageread.interval_s", "600"),
     ("orcaread.enabled", "true"),
-    ("orcaread.record_name", r#""longtail-usage.json""#),
-    // The status lines' own readings, shown beside the pane host's (statusreading.rs).
-    ("statusline.dir", r#""{global}/.state/statusline""#),
     ("usageread.enabled", "true"),
-    ("usageread.max_per_tick", "2"),
     ("usageread.pace_windows", r#"["1h", "24h"]"#),
     ("usageread.keepalive_client", r#""claude""#),
     // Off: an account no seat runs on reads unused and never breaks the alarm; on: every held account pages.
     ("usageread.alarm_unused_accounts", "false"),
-    // Days past its last good reading after which a held account no seat runs on reads unused, never the red STALE.
-    ("accounts.unused_retired_days", "14"),
     ("stack.wake_min", "10.0"),
     ("stack.lead_seat", r#""""#),
     ("tasks.trunk_keeper.escalation_seat", r#""""#),
@@ -235,37 +168,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("planner.watch_buffer_bytes", "65536"),
     ("planner.settings_lock_wait_s", "5.0"),
     ("planner.settings_lock_poll_s", "0.02"),
-    ("usagestated.wall_pct", "100"),
-    ("usagestated.wall_ttl_h", "12"),
-    ("usagestated.stand_in_max_age_s", "43200"),
-    // The live meter that covers a stated family a person typed under another word: such rows never stand as a second
-    // pool beside the meter's own.
-    ("usagestated.meter_families", r#"["gemini=antigravity"]"#),
     // Meters the owner cancelled (`meter=why`): every capacity surface drops them and names them once (offboard.rs).
     ("capacity.offboarded_meters", r#"[]"#),
-    // A pane-host account no seat record ever drew is an account seen, not a fleet pool (offboard.rs drop_unused).
-    ("capacity.hide_unused_accounts", "true"),
     ("usagestated.lock_wait_s", "30.0"),
     ("usagestated.lock_poll_s", "0.005"),
     ("accounts.store", "true"),
-    ("accounts.store_root", r#""{global}/accounts/claude""#),
-    ("accounts.retire_suffix", r#"".retired-%Y-%m-%d""#),
     ("accounts.fleet_home_path", r#""{fleet}/fleet-claude-home""#),
-    ("accounts.fleet_home_history_file", r#""fleet-home-targets.json""#),
-    ("accounts.fleet_home_history_max", r#"8"#),
-    ("autoswitch.state_file", r#""autoswitch.json""#),
-    ("autoswitch.log_file", r#""autoswitch.log""#),
     ("autoswitch.answer_s", "20"),
-    ("autoswitch.chat_room", r#""alerts""#),
     ("autoswitch.login_end_leave_s", "21600"),
     ("autoswitch.push_alarm_classes", r#"["verify","headroom","account_question"]"#),
     ("autoswitch.push_title", r#""fleet autoswitch""#),
     ("autoswitch.off_home_gauge_max", r#"4"#),
     ("autoswitch.off_home_move", r#"true"#),
     ("autoswitch.rehomed_seats_hold", r#"true"#),
-    ("autoswitch.refusal_words", r#"["weekly limit"]"#),
     ("autoswitch.refusal_window_s", r#"600"#),
-    ("autoswitch.refusal_min", r#"2"#),
     ("autoswitch.kick_settle_s", r#"15"#),
     ("autoswitch.agy_enabled", r#"true"#),
     ("autoswitch.agy_seats", r#"["fleet-main-neon"]"#),
@@ -273,7 +189,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.agy_orca_accounts", r#"[]"#),
     ("autoswitch.agy_source", r#""auto""#),
     ("autoswitch.agy_same_account_reset_s", r#"60"#),
-    ("autoswitch.agy_proof_retry_s", r#"3600"#),
     // The choice between two logins with room (autoswitch/agy/pick.rs): burn_first or keep, and how long a move then stands.
     ("autoswitch.agy_pick", r#""burn_first""#),
     ("autoswitch.agy_weekly_floor", r#"0"#),
@@ -289,9 +204,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.agy_usage_record", r#""agy-usage.json""#),
     // How long the agy usage record keeps each account's samples (agymeter.rs `with_history`): the meter-read pools' pace.
     ("autoswitch.agy_usage_history_s", "86400"),
-    ("autoswitch.agy_usage_max_age_s", r#"1200"#),
     ("autoswitch.agy_usage_first_s", r#"60"#),
-    ("autoswitch.agy_usage_poll_s", r#"900"#),
     ("autoswitch.agy_binary", r#""agy""#),
     ("autoswitch.agy_settle_s", r#"900"#),
     ("autoswitch.agy_wall_quiet_s", r#"120"#),
@@ -331,49 +244,21 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Whose conversations may be copied though the switch holds the account out; and who hears of a question left standing.
     ("autoswitch.account_copy_shared", "[]"),
     ("console.voice_front_lead", r#""""#),
-    // How many rows of a refused account question's screen the state file keeps, as the next cure's fixture. 0 keeps none.
-    ("autoswitch.account_question_rows_max", "24"),
-    // How long after the fleet home moved each pass still looks for that question: Claude Code asks at a seat's next
-    // message, which can come hours after the switch was recorded. 0 looks only until the switch is recorded.
-    ("autoswitch.account_question_look_s", "604800"),
-    // How long after the fleet home moved a kick's pass goes on looking for that question, and how often (Kicker
-    // follow_questions): the question comes at a seat's next message, minutes before the timer's next pass. 0 turns it off.
-    ("autoswitch.account_question_follow_s", "300"),
-    ("autoswitch.account_question_follow_every_s", "20"),
-    // How many passes running may leave a switch unrecorded before the lead of a seat holding it is paged, once per
-    // streak (claude_switch unrecorded_streak). 0 never pages.
-    ("autoswitch.unrecorded_page_passes", "3"),
-    // Just before the wall (autoswitch/near_wall.rs, Kicker watch_wall): how often looks between two passes run (0 is off)
-    // and the minutes a percent taken when none was measured or the reading is past orcaread.max_age_s.
-    ("autoswitch.wall_look_every_s", "60"),
     ("autoswitch.owner_home", r#""~/.claude""#),
-    ("tokencost.cache_read_ratio", "0.1"),
-    ("tokencost.cache_write_5m_ratio", "1.25"),
-    ("tokencost.cache_write_1h_ratio", "2.0"),
     (
         "tokencost.model_prices",
         r#"["claude-opus-5-6:4/20", "claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-6:2/10", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-6.3-astra:8/40/0.4/10/20", "gpt-image-2:8/30"]"#,
     ),
-    ("seatconfig.code_mode_seats", "[]"),
     ("seatconfig.claude_homes", r#"["{fleet_home}/fleet-claude-home"]"#),
-    ("codemode.hours", "24.0"),
-    ("codemode.lookback_hours", "48.0"),
-    ("codemode.slack_s", "3600.0"),
     ("codemode.seek_grain_bytes", "1048576"),
     ("codemode.seek_probe_lines", "64"),
-    ("codemode.read_chunk_bytes", "8388608"),
-    ("codemode.cursor_idle_s", "86400.0"),
-    // The head a cursor keeps beside the file's identity: a file truncated and regrown in place reads cold.
-    ("codemode.head_bytes", "4096"),
     ("seat.helper_kind_models", r#"["build=claude-sonnet-5-6", "cure=claude-sonnet-5-6", "sweep=claude-sonnet-5-6", "read=claude-sonnet-5-6", "guard=claude-opus-5-6", "path=claude-opus-5-6", "login=claude-opus-5-6", "deletion=claude-opus-5-6", "design=claude-opus-5-6", "long-build=claude-opus-5-6", "last-read=claude-opus-5-6"]"#),
     ("seat.helper_kind_model_wins", "true"),
     ("agentcost.retain_h", "48"),
     ("agentcost.checkpoint_every_s", "600"),
     ("contextcost.cached_weight", r#"["*:0.1"]"#),
     ("keyspend.cutoff_rows", r#""skip""#),
-    ("seats.facts_publish_s", "300"),
     ("seats.facts_cold_fold_mb_s", "8"),
-    ("seats.transcript_tail_bytes", "262144"),
     ("proxyusage.axes_retain_s", "7200"),
     ("proxyusage.axes_slack_s", "1800"),
     ("timerhealth.cadence", r#"["none"]"#),
@@ -384,10 +269,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("proxywatch.canary_models", "[]"),
     // A codex proxy's quota cooldown on an account the vendor's reading says is allowed again (proxyquota.rs).
     ("proxywatch.quota_clear_enabled", "true"),
-    ("proxywatch.quota_clear_proxies", r#"["*"]"#),
     ("proxyusage.secret_file", r#""mgmt.token""#),
     ("codexpace.bonus_tokens_per_credit", "0"),
-    ("codexbudget.usage_url", r#""https://chatgpt.com/backend-api/wham/usage""#),
     ("codexpace.plan_change_at", r#""""#),
     ("codexpace.credit_expiry_from", r#""""#),
     ("proxy.freeze_record_dir", r#""freeze""#),
@@ -398,7 +281,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.pace.recent_window_s", "7200"),
     ("claudepace.baseline_capacity_weight", "1"),
     ("capacity_pool.account_classes", r#"["pro","team"]"#),
-    ("capacity_pool.wall_min_hours", "168"),
     ("proxy.freeze_on_wall", "true"),
     // The bound one read of a burn record is held to, and how long `fleet burn certify` waits for its store's lock.
     ("burn.record_max_bytes", "16777216"),
@@ -687,23 +569,6 @@ static LEDGER_ROWS_CACHE: std::sync::OnceLock<std::sync::Mutex<LedgerRowsCache>>
 
 fn ledger_rows_cache() -> &'static std::sync::Mutex<LedgerRowsCache> {
     LEDGER_ROWS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "planner.settings.ledger_rows_cache",
-                "settings.rs:LEDGER_ROWS_CACHE",
-                "incremental fingerprint-verified settings-changes.jsonl per-key cache",
-            )
-            .bound(LEDGER_ROWS_MAX_FILES * LEDGER_ROWS_MAX_KEYS_PER_FILE)
-            .bound_bytes(LEDGER_ROWS_MAX_BYTES as u64);
-            let Some(cache) = LEDGER_ROWS_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(cache, |r, c| {
-                let keys: usize = c.files.values().map(|f| f.tracked.len()).sum();
-                r.entries(keys).bytes(c.total_bytes as u64)
-            })])
-        });
         std::sync::Mutex::new(LedgerRowsCache::default())
     })
 }

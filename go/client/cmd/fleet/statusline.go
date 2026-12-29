@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,11 +20,13 @@ import (
 // (written whole, by rename), at most one line a minute in DIR/<seat>.jsonl, and prints the pane's one line. No process
 // is started and nothing of the transcript or the working folder is kept.
 //
-// A local model's window (a loopback ANTHROPIC_BASE_URL, no plan windows) shows instead what its own gate measured
-// (`/engine?for=speed`, answered from memory), the helpers of fleet's free-slots memo under --memos, and how full the
-// context is. A part that does not read, or is over a minute old, is left out: never a kept or estimated number.
-// A remote model's speed is not shown: Claude Code's JSON has no running total of written tokens (its
-// context_window.total_output_tokens is the last answer's).
+// A plan model's line is two: the model and its effort, the helpers working on its whole pool of what the pool may run
+// (`pool-helpers.json` under --memos), the week and where the pool forecast beside it (even-pace.json) lands that account,
+// the 5-hour window; then how full the context is, the cache hit, for a Claude model the session's cost at list prices,
+// and the agent's own open tasks and what of its work entered main today. Grey, with a number that needs somebody in yellow or red. A local model's window (a loopback
+// ANTHROPIC_BASE_URL, no plan windows) is one plain line that also has the speed its own gate measured
+// (`/engine?for=speed`, answered from memory); no other model has a speed, as Claude Code's JSON gives none. A part that
+// does not read, or is too old, is left out: never a kept or estimated number.
 
 const (
 	statusHistoryEvery = 60       // seconds between two history lines
@@ -32,7 +35,7 @@ const (
 	statusPaceFrom     = 1800.0   // the pace looks back this far
 	statusPaceLeast    = 300.0    // and needs this much
 	statusInputMax     = 1 << 20
-	statusFresh        = 60.0 // seconds past which a count is not shown
+	statusPoolFresh    = 300.0 // seconds past which the pools' helpers are not shown
 	statusGateWait     = 300 * time.Millisecond
 )
 
@@ -64,14 +67,13 @@ type statusReading struct {
 
 type statusInput struct {
 	SessionID string `json:"session_id"`
-	Cwd       string `json:"cwd"`
-	Workspace struct {
-		CurrentDir string `json:"current_dir"`
-	} `json:"workspace"`
-	Model struct {
+	Model     struct {
 		ID          string `json:"id"`
 		DisplayName string `json:"display_name"`
 	} `json:"model"`
+	Effort struct {
+		Level string `json:"level"`
+	} `json:"effort"`
 	RateLimits map[string]struct {
 		Used     *float64        `json:"used_percentage"`
 		ResetsAt json.RawMessage `json:"resets_at"`
@@ -167,15 +169,6 @@ func statusLine(dir, memos string, in []byte, env func(string) string, now float
 	if model == "" {
 		model = got.Model.DisplayName
 	}
-	folder := got.Workspace.CurrentDir
-	if folder == "" {
-		folder = got.Cwd
-	}
-	if home := env("HOME"); home != "" && (folder == home || strings.HasPrefix(folder, home+"/")) {
-		folder = "~" + folder[len(home):]
-	}
-	head := strings.TrimPrefix(model, "claude-") + " | " + folder
-
 	read := statusReading{V: 1, At: now, Seat: env("FLEET_CHAT_NAME"), Session: got.SessionID, Home: env("CLAUDE_CONFIG_DIR"),
 		Proxied: env("ANTHROPIC_BASE_URL") != "", Model: model, CostUSD: got.Cost.USD, APIMs: got.Cost.APIMs,
 		Context: got.ContextWindow.Used, CacheHit: got.PromptCache.Hit, Misses: got.PromptCache.Misses,
@@ -213,10 +206,156 @@ func statusLine(dir, memos string, in []byte, env func(string) string, now float
 			}
 		}
 	}
-	if base := statusLoopback(env("ANTHROPIC_BASE_URL")); base != "" && len(got.RateLimits) == 0 {
-		return statusLocal(model, base, memos, env("FLEET_CHAT_NAME"), got.ContextWindow.Used, now)
+	name := statusName(model)
+	seat := env("FLEET_CHAT_NAME")
+	kept := statusFleet(memos, seat, now)
+	helpers := kept.helpers(seat)
+	var used *float64
+	context := ""
+	if json.Unmarshal(got.ContextWindow.Used, &used) == nil && used != nil {
+		context = fmt.Sprintf("context %.0f%%", *used)
 	}
-	return head + statusUsage(read, history, now)
+	if base := statusLoopback(env("ANTHROPIC_BASE_URL")); base != "" && len(got.RateLimits) == 0 {
+		if speed := statusGate(base); speed.V == 1 || name != "Codex" {
+			return statusJoin(append(append([]string{name}, statusGateSpeed(speed)...), helpers, context))
+		}
+	}
+	if used != nil && *used > 85 {
+		context = statusWarn(statusYellow, context)
+	}
+	first := append([]string{strings.TrimSpace(name + " " + got.Effort.Level), helpers}, statusUsage(read, history, statusForecast(memos, name, now), now)...)
+	second := []string{context}
+	var hit *float64
+	if json.Unmarshal(got.PromptCache.Hit, &hit) == nil && hit != nil {
+		cache := fmt.Sprintf("cache %.0f%%", *hit*100)
+		if *hit < 0.8 {
+			cache = statusWarn(statusYellow, cache)
+		}
+		second = append(second, cache)
+	}
+	// Claude Code prices every model at Claude's list, which is wrong for any other.
+	var usd *float64
+	if strings.HasPrefix(model, "claude-") && json.Unmarshal(got.Cost.USD, &usd) == nil && usd != nil && *usd >= 0.5 {
+		second = append(second, fmt.Sprintf("$%.0f at API prices", *usd))
+	}
+	second = append(second, kept.work(seat)...)
+	lines := statusGrey + statusJoin(first) + statusPlain
+	if below := statusJoin(second); below != "" {
+		lines += "\n" + statusGrey + below + statusPlain
+	}
+	return lines
+}
+
+const (
+	statusGrey   = "\x1b[90m"
+	statusYellow = "\x1b[33m"
+	statusRed    = "\x1b[31m"
+	statusPlain  = "\x1b[0m"
+)
+
+// statusWarn colours one part of a grey line.
+func statusWarn(colour, part string) string { return colour + part + statusGrey }
+
+// statusJoin is the parts that say something.
+func statusJoin(parts []string) string {
+	said := parts[:0]
+	for _, part := range parts {
+		if part != "" {
+			said = append(said, part)
+		}
+	}
+	return strings.Join(said, " · ")
+}
+
+// statusKeptFleet is what the planner's clock keeps for the status lines (`pool-helpers.json`).
+type statusKeptFleet struct {
+	At    float64           `json:"at"`
+	Seats map[string]string `json:"seats"`
+	Pools map[string]struct {
+		Working int  `json:"working"`
+		Of      *int `json:"of"`
+	} `json:"pools"`
+	Work map[string]struct {
+		Open   *int `json:"open"`
+		Landed *int `json:"landed"`
+		Out    *int `json:"out"`
+	} `json:"work"`
+}
+
+// statusFleet reads it, and nothing once it is too old.
+func statusFleet(memos, seat string, now float64) (kept statusKeptFleet) {
+	if memos == "" || seat == "" {
+		return kept
+	}
+	b, err := os.ReadFile(filepath.Join(memos, "pool-helpers.json"))
+	if err != nil || json.Unmarshal(b, &kept) != nil || now-kept.At > statusPoolFresh {
+		return statusKeptFleet{}
+	}
+	return kept
+}
+
+// helpers is the helpers working on every seat of this seat's pool, of the lanes in force for that pool.
+func (kept statusKeptFleet) helpers(seat string) string {
+	name := kept.Seats[seat]
+	pool, ok := kept.Pools[name]
+	if !ok {
+		return ""
+	}
+	family, _, _ := strings.Cut(name, "@")
+	of := ""
+	if pool.Of != nil {
+		of = fmt.Sprintf(" of %d", *pool.Of)
+	}
+	return fmt.Sprintf("%s %d%s helpers", strings.TrimRight(family, "0123456789"), pool.Working, of)
+}
+
+// work is the seat's open tasks and what of its work entered main today; taken out above 5 in 100 of 20 or more is yellow.
+func (kept statusKeptFleet) work(seat string) (parts []string) {
+	own := kept.Work[seat]
+	if own.Open != nil {
+		parts = append(parts, fmt.Sprintf("%d open tasks", *own.Open))
+	}
+	if own.Landed == nil || own.Out == nil {
+		return parts
+	}
+	landed := fmt.Sprintf("%d landed today", *own.Landed)
+	if *own.Out > 0 {
+		landed += fmt.Sprintf(", %d taken out", *own.Out)
+	}
+	if *own.Landed >= 20 && *own.Out*20 > *own.Landed {
+		landed = statusWarn(statusYellow, landed)
+	}
+	return append(parts, landed)
+}
+
+// statusName is the model as the line names it: "Opus 5.6" for claude-opus-5-6, "Codex" for a gpt-*, else the id's
+// leading letters.
+func statusName(model string) string {
+	name, claude := strings.CutPrefix(model, "claude-")
+	if strings.HasPrefix(name, "gpt-") {
+		return "Codex"
+	}
+	version := ""
+	if claude {
+		name, _, _ = strings.Cut(name, "[")
+		words := strings.Split(name, "-")
+		name = words[0]
+		var digits []string
+		for _, word := range words[1:] {
+			if len(word) < 3 {
+				digits = append(digits, word)
+			}
+		}
+		if len(digits) > 0 {
+			version = " " + strings.Join(digits, ".")
+		}
+	} else if end := strings.IndexFunc(name, func(r rune) bool { return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') }); end > 0 {
+		name = name[:end]
+	}
+	if name != "" {
+		name = strings.ToUpper(name[:1]) + name[1:]
+	}
+	return name + version
 }
 
 // statusLoopback is the root of a model door on this host, or "": nothing else is asked for a speed.
@@ -257,18 +396,8 @@ func statusGate(base string) (got statusSpeed) {
 	return read
 }
 
-// statusLocal is a local model's line: what this window's chat writes a second, what the cards write for every seat,
-// the helpers running, and the context.
-func statusLocal(model, base, memos, seat string, context json.RawMessage, now float64) string {
-	name := model
-	if end := strings.IndexFunc(model, func(r rune) bool { return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') }); end > 0 {
-		name = model[:end]
-	}
-	if name != "" {
-		name = strings.ToUpper(name[:1]) + name[1:]
-	}
-	parts := []string{name}
-	speed := statusGate(base)
+// statusGateSpeed is what this window's chat writes a second and what the cards write for every seat.
+func statusGateSpeed(speed statusSpeed) (parts []string) {
 	for _, agent := range speed.Agents {
 		if agent.Kind == "main" && agent.Writing != nil {
 			parts = append(parts, fmt.Sprintf("%.0f tok/s here", *agent.Writing))
@@ -288,31 +417,93 @@ func statusLocal(model, base, memos, seat string, context json.RawMessage, now f
 		}
 		parts = append(parts, fmt.Sprintf("%.0f tok/s %s", all, of))
 	}
-	if memos != "" && seat != "" {
-		var memo struct {
-			At      float64 `json:"at"`
-			Working *int    `json:"working"`
-			Of      *int    `json:"effective"`
-		}
-		b, err := os.ReadFile(filepath.Join(memos, "stopguard-slots-"+statusKey(seat, "")+".json"))
-		if err == nil && json.Unmarshal(b, &memo) == nil && now-memo.At <= statusFresh && memo.Working != nil && memo.Of != nil {
-			parts = append(parts, fmt.Sprintf("%d of %d helpers", *memo.Working, *memo.Of))
-		}
-	}
-	var used *float64
-	if json.Unmarshal(context, &used) == nil && used != nil {
-		parts = append(parts, fmt.Sprintf("context %.0f%%", *used))
-	}
-	return strings.Join(parts, " · ")
+	return parts
 }
 
-// statusUsage is the line's second half: the 5-hour window, its pace, when it runs dry and renews, and the week.
-func statusUsage(read statusReading, history []statusReading, now float64) string {
-	five, week := read.FiveHour, read.SevenDay
-	var out strings.Builder
+type statusPool struct {
+	Accounts []struct {
+		Label   string `json:"label"`
+		Current bool   `json:"current"`
+		Meters  []struct {
+			Primary bool    `json:"primary"`
+			Used    float64 `json:"used_pct"`
+			ResetAt float64 `json:"reset_at"`
+		} `json:"meters"`
+	} `json:"account_details"`
+	Walk struct {
+		DryAt    float64 `json:"dry_at"`
+		DryLabel string  `json:"dry_label"`
+		Accounts []struct {
+			Label   string   `json:"label"`
+			ResetAt float64  `json:"reset_at"`
+			Strand  *float64 `json:"strand_pct"`
+		} `json:"accounts"`
+	} `json:"reset_walk"`
+}
+
+// statusForecast is the model family's pool in the planner's kept forecast, while the forecast says it is fresh.
+func statusForecast(memos, name string, now float64) (pool statusPool) {
+	family, _, _ := strings.Cut(name, " ")
+	family = map[string]string{"Opus": "anthropic", "Sonnet": "anthropic", "Haiku": "anthropic", "Fable": "anthropic", "Codex": "codex"}[family]
+	if memos == "" || family == "" {
+		return pool
+	}
+	var kept struct {
+		FreshUntil float64               `json:"fresh_until"`
+		Families   map[string]statusPool `json:"families"`
+	}
+	b, err := os.ReadFile(filepath.Join(memos, "even-pace.json"))
+	if err != nil || json.Unmarshal(b, &kept) != nil || kept.FreshUntil < now {
+		return pool
+	}
+	pool = kept.Families[family]
+	if family != "codex" {
+		pool.Accounts = nil // a Claude window says its own week; the pool's current account may be another's
+	}
+	return pool
+}
+
+// statusWeek is the week's window and where the forecast's walk lands its account: full before the reset, or the share
+// used by then. The account is the one that renews when this window does; a window that gives none (a Codex proxy's) has
+// the pool's current one.
+func statusWeek(week *statusWindow, pool statusPool, now float64) string {
+	if week == nil {
+		for _, account := range pool.Accounts {
+			for _, meter := range account.Meters {
+				if account.Current && meter.Primary {
+					week = &statusWindow{Used: meter.Used, ResetAt: meter.ResetAt}
+				}
+			}
+		}
+	}
+	if week == nil || (week.ResetAt != 0 && week.ResetAt <= now) {
+		return ""
+	}
+	out := fmt.Sprintf("week %.0f%%", week.Used)
+	day := func(at float64) string { return time.Unix(int64(at), 0).Format("Mon 3:04 PM") }
+	for _, account := range pool.Walk.Accounts {
+		if account.Strand == nil || math.Abs(account.ResetAt-week.ResetAt) > 120 {
+			continue
+		}
+		if dry := pool.Walk.DryAt; account.Label == pool.Walk.DryLabel && dry > now && dry < account.ResetAt {
+			return statusWarn(statusRed, out+", on pace to be full "+day(dry))
+		}
+		return out + fmt.Sprintf(", on pace for %.0f%% by %s", 100-*account.Strand, day(account.ResetAt))
+	}
+	return out
+}
+
+// statusUsage is the plan windows: the week and where it lands, then the 5-hour one, its pace, when it runs dry and
+// renews.
+func statusUsage(read statusReading, history []statusReading, pool statusPool, now float64) (parts []string) {
+	if week := statusWeek(read.SevenDay, pool, now); week != "" {
+		parts = append(parts, week)
+	}
+	five := read.FiveHour
 	clock := func(at float64) string { return time.Unix(int64(at), 0).Format("3:04 PM") }
 	if five != nil && (five.ResetAt == 0 || five.ResetAt > now) {
-		fmt.Fprintf(&out, " · 5h %.0f%%", five.Used)
+		var out strings.Builder
+		fmt.Fprintf(&out, "5h %.0f%%", five.Used)
 		for _, was := range history {
 			w := was.FiveHour
 			if w == nil || w.ResetAt-five.ResetAt > 120 || five.ResetAt-w.ResetAt > 120 || w.Used > five.Used ||
@@ -331,11 +522,9 @@ func statusUsage(read statusReading, history []statusReading, now float64) strin
 		if five.ResetAt > 0 {
 			fmt.Fprintf(&out, ", renews %s", clock(five.ResetAt))
 		}
+		parts = append(parts, out.String())
 	}
-	if week != nil && (week.ResetAt == 0 || week.ResetAt > now) {
-		fmt.Fprintf(&out, " · week %.0f%%", week.Used)
-	}
-	return out.String()
+	return parts
 }
 
 // statusTail is the history's last lines, oldest first; the first line of a cut read does not parse and is skipped.

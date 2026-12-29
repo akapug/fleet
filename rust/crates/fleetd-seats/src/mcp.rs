@@ -154,25 +154,8 @@ static MCP_DOC_CACHE: OnceLock<Mutex<McpDocCache>> = OnceLock::new();
 
 fn mcp_doc_cache() -> &'static Mutex<McpDocCache> {
     MCP_DOC_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![doc_cache_census()]));
         Mutex::new(McpDocCache::default())
     })
-}
-
-/// Heap-census reading for `mcp.rs:MCP_DOC_CACHE` (reported via `fleetd_infra::heap::registered`).
-pub fn doc_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "seats.mcp.doc_cache",
-        "mcp.rs:MCP_DOC_CACHE",
-        "stat-keyed confined MCP document cache",
-    )
-    .bound(MCP_DOC_CACHE_MAX_ENTRIES)
-    .bound_bytes(MCP_DOC_CACHE_MAX_BYTES as u64);
-    let Some(cache) = MCP_DOC_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
 }
 
 /// Verify via `lstat` (`symlink_metadata`) that `path` is absolute, normal (no `..`/`.`), has
@@ -835,15 +818,6 @@ mod cache_tests {
             .expect_err("ancestor replaced with symlink must fail closed, never serve cached doc");
         assert!(err_anc.contains("could not be read"), "{err_anc}");
         drop(settled4);
-
-        // Heap census registration check.
-        let registered = fleetd_infra::heap::registered();
-        let reading = registered
-            .iter()
-            .find(|r| r.owner == "seats.mcp.doc_cache")
-            .expect("seats.mcp.doc_cache must be registered in fleetd_infra::heap");
-        assert_eq!(reading.bound, Some(MCP_DOC_CACHE_MAX_ENTRIES));
-        assert_eq!(reading.bound_bytes, Some(MCP_DOC_CACHE_MAX_BYTES as u64));
 
         let _ = fs::remove_dir_all(&root);
     }

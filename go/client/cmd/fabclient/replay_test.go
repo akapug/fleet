@@ -2,7 +2,6 @@ package main
 
 import (
 	"net"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -91,71 +90,27 @@ func TestLaneCJobIDIsTheKeyUnlessKeyIsNamed(t *testing.T) {
 	}
 }
 
-func TestLaneCObservationAndStateFieldsRideToAClosedFabd(t *testing.T) {
+func TestLaneCStateFieldRidesToAClosedFabd(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	s := startLaneC(t, closedFabd, tree, nil)
-	head := headOf(t, repo)
-	code, stderr, req := s.run(t, repo, "--control=main", "--cache-results", "--rerun-since", "HEAD", "--state", "receipts",
-		"--", "python3", "-m", "unittest", "tests.test_a")
+	code, stderr, req := s.run(t, repo, "--state", "receipts", "--", "python3", "-m", "unittest", "tests.test_a")
 	if code != 0 || req == nil {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
-	want := map[string]any{"control": "main", "cache_results": true, "rerun_since": head, "state": "receipts"}
-	for k, v := range want {
-		if req[k] != v {
-			t.Fatalf("%s = %v, want %v (request %v)", k, req[k], v, req)
-		}
-	}
-	if !strings.Contains(strings.Join(s.checks, " "), head) {
-		t.Fatalf("--rerun-since commit was not shipped: source.check asked %v", s.checks)
+	if req["state"] != "receipts" {
+		t.Fatalf("state = %v, want receipts (request %v)", req["state"], req)
 	}
 }
 
-func TestLaneCFieldsNeverReachAFabdThatWouldDropThem(t *testing.T) {
+func TestLaneCStateFieldNeverReachesAFabdThatWouldDropIt(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	s := startLaneC(t, nil, tree, nil)
-	for _, words := range [][]string{
-		{"--control", "main", "--", "true"},
-		{"--cache-results", "--", "true"},
-		{"--rerun-since", "HEAD", "--", "true"},
-		{"--state", "receipts", "--", "true"},
-	} {
-		code, stderr, req := s.run(t, repo, words...)
-		if code != fabd.ExitRefused || req != nil || !strings.Contains(stderr, "UNSERVED") ||
-			!strings.Contains(stderr, words[0]) || !strings.Contains(stderr, fabd.SubmitFieldsClosed) {
-			t.Fatalf("%v: exit %d, submitted %v, stderr %q", words, code, req != nil, stderr)
-		}
-	}
-}
-
-func TestLaneCEmptyControlNeverSubmits(t *testing.T) {
-	t.Setenv("FAB_HOME", t.TempDir())
-	repo, tree := initGitBranchRepo(t, "main")
-	for _, features := range [][]string{nil, closedFabd} {
-		s := startLaneC(t, features, tree, nil)
-		code, stderr, req := s.run(t, repo, "--control=", "--", "true")
-		if code != 1 || req != nil || !strings.Contains(stderr, "control must be main") {
-			t.Fatalf("empty --control with %v: exit %d submitted %v stderr %q", features, code, req != nil, stderr)
-		}
-	}
-}
-
-func TestLaneCObservationsNeedACleanCheckoutUnlessControl(t *testing.T) {
-	t.Setenv("FAB_HOME", t.TempDir())
-	repo, tree := initGitBranchRepo(t, "main")
-	s := startLaneC(t, closedFabd, tree, nil)
-	if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	code, stderr, req := s.run(t, repo, "--cache-results", "--", "true")
-	if code != 1 || req != nil || !strings.Contains(stderr,
-		"fab: native observations/push qualification require a clean committed checkout (or --control main)") {
-		t.Fatalf("dirty --cache-results: exit %d submitted %v stderr %q", code, req != nil, stderr)
-	}
-	if code, stderr, req = s.run(t, repo, "--cache-results", "--control", "main", "--", "true"); code != 0 || req == nil {
-		t.Fatalf("dirty --cache-results --control main: exit %d stderr %q", code, stderr)
+	code, stderr, req := s.run(t, repo, "--state", "receipts", "--", "true")
+	if code != fabd.ExitRefused || req != nil || !strings.Contains(stderr, "UNSERVED") ||
+		!strings.Contains(stderr, "--state") || !strings.Contains(stderr, fabd.SubmitFieldsClosed) {
+		t.Fatalf("--state: exit %d, submitted %v, stderr %q", code, req != nil, stderr)
 	}
 }
 

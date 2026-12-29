@@ -419,10 +419,6 @@
         "prompt": "implement it"
       },
       "facts": {
-        "setting:classbrief.agent_types": [
-          "builder",
-          "fixer"
-        ],
         "setting:spawn.wip_mode": "refuse",
         "setting:spawn.wip_seat_max": 0,
         "setting:spawn.wip_project_max": 0,
@@ -947,10 +943,6 @@
           "promote",
           "rollback"
         ],
-        "setting:legacy_fence.follow_verbs": [
-          "run",
-          "--break-glass"
-        ],
         "setting:legacy_fence.tree_markers": [
           "scripts/deploy.py",
           "fabd/releasefollow.py"
@@ -1005,15 +997,7 @@
           "premise",
           "feedback",
           "user"
-        ],
-        "setting:memory.default_ttl_h": 72,
-        "setting:memory.max_ttl_h": 720,
-        "setting:memory.require_check": true,
-        "setting:memory.gc.duplicate_similarity": 0.5,
-        "setting:memory.index_names": [
-          "*_index.md"
-        ],
-        "setting:memory.stamp_siblings_max": 4096
+        ]
       },
       "exit_tries": [
         {

@@ -57,7 +57,7 @@ const STATE_MAX_BYTES: i64 = 1_048_576;
 
 impl UpstreamWatchSettings {
     pub fn from_settings(s: &Settings) -> Self {
-        let room = s.text("chat.alerts_room");
+        let room = "alerts".to_owned();
         Self {
             enabled: s.bool("upstream_watch.enabled"),
             watch_releases: fleetd_infra::parts::watch_releases(Some(&s.text(fleetd_infra::parts::RELEASE))),

@@ -48,7 +48,7 @@ table.boxes td{display:block;width:auto;border:0;padding:1px 0;min-width:0;max-w
 .boxes .in>td{padding:0}
 }
 @media (max-width:760px){table.boxes tbody tr{grid-template-columns:repeat(2,minmax(0,1fr))}.boxes .box{grid-column:1/-1}}
-@media (max-width:760px){.ctl a{display:inline-flex;align-items:center;min-height:32px;padding:0 4px}}
+@media (max-width:760px){.ctl a{padding:0 4px}}
 /* The tracks: short charts that share one axis, each with its words beside it; a phone puts them above. */
 .track{display:grid;grid-template-columns:15rem minmax(0,1fr);gap:0 14px;margin:0 0 8px}
 .track .says{display:flex;flex-direction:column;font-size:var(--t-xs);color:var(--mut);line-height:1.45}

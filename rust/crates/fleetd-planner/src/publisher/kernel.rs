@@ -30,6 +30,9 @@ pub fn label_hours(kind: &Value) -> Option<f64> {
 }
 
 /// One quota window; a proved banked refill is supply, not measured burn.
+/// The words for a member whose record carries no reason: its reader's fault, never a finding.
+pub(crate) const NO_REASON: &str = "no reason recorded by its reader";
+
 pub fn window(kind: &Value, used: Option<f64>, reset: Option<f64>, rate: Option<f64>, why: Option<String>) -> Value {
     json!({"kind": kind, "used_pct": used, "reset_at": reset, "pct_per_h": rate, "why": why, "banked": null})
 }
@@ -608,7 +611,7 @@ fn undrawn(members: &[Value], rows: &[Row], takeable: &[Row], sizes: &BTreeMap<S
         } else {
             let why = if m["unusable_why"].is_string() { m["unusable_why"].clone() }
                 else if m["usable"].is_null() { json!("takeability UNKNOWN") }
-                else if used.unwrap_or(0.0) >= 100.0 { json!("walled until its reset") } else { json!("cannot take a seat") };
+                else if used.unwrap_or(0.0) >= 100.0 { json!("walled until its reset") } else { json!(NO_REASON) };
             (Value::Null, why)
         };
         json!({"label": m["label"], "why": why, "pool_pct": share})
@@ -633,11 +636,13 @@ fn scheduled_refill(m: &Value, w: &Value, now: f64) -> bool {
 /// promise, never measured quota; once the credit is spent the next reading drops the count by itself.
 /// By holder (member key -> credits): the modes size each credit by its holder's share of the pool's
 /// largest week (modes.rs earned_resets), so a small team account's credit is never a whole week.
+const AUTORESET_MIN_DAYS_LEFT: f64 = 3.0;
+
 fn earned_weekly_resets(cfg: &Cfg, family: &str, members: &[Value], hours: f64, now: f64) -> BTreeMap<String, i64> {
     if family != "codex" || !cfg.settings.flag("codex.autoreset.enabled") {
         return BTreeMap::new();
     }
-    let floor_s = cfg.settings.number("codex.autoreset.min_days_left").unwrap_or(3.0) * 86400.0;
+    let floor_s = AUTORESET_MIN_DAYS_LEFT * 86400.0;
     members.iter()
         .filter(|m| m["selected"] == true
             && n(&m["credits"]["reset credits"]).unwrap_or(0.0) > 0.0
@@ -923,7 +928,7 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
     let used: Vec<Row> = rows.iter().filter(|(_, w)| n(&w["used_pct"]).is_some()).cloned().collect();
     out["stranded"] = json!(used.iter().filter(|(m, w)| m["usable"] == false && n(&w["used_pct"]).unwrap_or(0.0) < 100.0)
         .map(|(m, w)| json!({"label": m["label"], "room_pct": round(room(w), 1),
-                             "why": m["unusable_why"].as_str().filter(|s| !s.is_empty()).unwrap_or("cannot take a seat")})).collect::<Vec<_>>());
+                             "why": m["unusable_why"].as_str().filter(|s| !s.is_empty()).unwrap_or(NO_REASON)})).collect::<Vec<_>>());
     out["usability_unread"] = json!(members.iter().filter(|m| m["usable"].is_null()).map(|m| m["label"].clone()).collect::<Vec<_>>());
     let zero_keys: BTreeSet<String> = assumed.iter().filter(|x| x["kind"] == ZERO).map(|x| text(&x["key"])).collect();
     let fresh = members.iter().all(|m| assumed_keys.contains(&key(m)) || m.get("evidence_until").is_none()
@@ -981,7 +986,7 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
     let stranded: Vec<Value> = used.iter().filter(|(m, _)| !supplying.iter().any(|s| key(&s.0) == key(m))).map(|(m, w)| json!({
         "label": m["label"], "reset_at": n(&w["reset_at"]),
         "why": m["unusable_why"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(||
-            if n(&w["used_pct"]).unwrap_or(0.0) >= 100.0 { "walled; no authorized dated refill".into() } else { "cannot take a seat".into() })})).collect();
+            if n(&w["used_pct"]).unwrap_or(0.0) >= 100.0 { "walled; no authorized dated refill".into() } else { NO_REASON.into() })})).collect();
     let gaps: Vec<String> = members.iter().filter(|m| !zero_keys.contains(&key(m))
         && (m["usable"].is_null() || !used.iter().any(|u| key(&u.0) == key(m)))).map(|m| text(&m["label"])).collect();
     let cur = takeable.iter().find(|(m, _)| m["current"] == true).map(|(m, _)| key(m));
@@ -1214,6 +1219,11 @@ pub fn evidence_until(cfg: &Cfg, points: &[(f64, f64, Option<f64>)], now: f64, m
 pub fn bound_account(rec: &Value, label: &str, key: &str, wins: Vec<Value>, pool: &str, usable: Option<bool>, actionable: bool,
                      reason: Option<String>, credits: Value, families: Vec<Value>, weight: Option<f64>, selected: Option<bool>,
                      evidence_until: Option<f64>) -> Value {
+    // Every reader's member that cannot take a seat says why, here if its reader did not.
+    let reason = reason.or_else(|| (usable == Some(false)).then(|| {
+        let week = wins.first().map_or(Value::Null, |w| w["kind"].clone());
+        super::adapters::spent_why(&wins, "kind", "used_pct", &week).unwrap_or_else(|| "its reader says it cannot serve".into())
+    }));
     let policy = obj(&rec["effective_plan"]);
     let active = policy["state"] == "active";
     let capacity_weight = if weight.is_some() && policy["state"] == "baseline" { json!(weight) } else { policy["capacity_weight"].clone() };
@@ -1330,6 +1340,22 @@ mod hardening_tests {
         assert_eq!(basis["measured"], json!(["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]));
         assert_eq!(basis["estimated"], json!([]));
         assert_eq!(basis["carried_age_s"], json!({"aaaaaaaaaaaaaaaa": 7200.0}));
+        let week = |used: f64, reset: f64| json!([{"label": "5h", "used_percent": used, "reset_at": reset}]);
+        let key = crate::publisher::pool_member_key(&json!({"file": "d.json"})).0.unwrap();
+        let mut out = row(&key, "pro", 100.0);
+        out["file"] = json!("d.json");
+        out["state"] = json!("exhausted");
+        out["windows"] = week(100.0, now + 60.0);
+        out["email"] = json!("d@example.com");
+        let data = facts.codex.as_mut().unwrap();
+        data.reading = json!({"accounts": [out.clone()]});
+        data.rows = vec![out];
+        let (members, _) = adapters::codex(&cfg, &mut facts, now);
+        assert_eq!(members[0]["usable"], false);
+        assert!(members[0]["unusable_why"].as_str().is_some_and(|w| w.starts_with("5h window used up until")), "{}", members[0]["unusable_why"]);
+        facts.codex.as_mut().unwrap().orca.insert(format!("codex:{key}"), json!({"identity_key": crate::publisher::measured_key("d@example.com"),
+            "windows": [{"label": "5h", "used_pct": 0.0, "reset_at": now + 18_000.0}]}));
+        assert_eq!(adapters::codex(&cfg, &mut facts, now).0[0]["usable"], true);
     }
 
     /// demo-expert privacy finding on the promised-reset weighting: member_logins keys are the login's

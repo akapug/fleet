@@ -1750,6 +1750,9 @@ impl Enter for BatchedEnter<'_> {
     fn brought(&self, tip: &Oid) -> Result<Option<Landed>, Fault> {
         self.seen.brought(tip)
     }
+    fn under_tip(&self, older: &Oid, tip: &Oid) -> Result<Option<Option<bool>>, Fault> {
+        self.seen.under_tip(older, tip)
+    }
     fn lacks(&self, branch: &str, tip: &Oid) -> Result<Vec<Lack>, Fault> {
         self.seen.lacks(branch, tip)
     }

@@ -1,5 +1,6 @@
 
 use crate::address::scan_while;
+pub use fleetd_infra::chat_lead::lead_end;
 use crate::meld::block::{is_py_space, py_trim};
 use crate::names::names_match;
 use serde_json::{json, Map, Value};
@@ -40,25 +41,6 @@ pub(crate) fn starts_lit(cs: &[char], i: usize, lit: &str) -> bool {
 
 /// One element: (tag, attrs in the order written, body).
 pub type Element = (String, Vec<(String, String)>, Option<String>);
-
-/// classify._LEAD_TOKENS: `(?:(?:@[A-Za-z0-9._-]+|\[[A-Za-z][A-Za-z0-9\s;:.,/-]*\])[\s,:]*)*` -> where the lead ends.
-pub fn lead_end(cs: &[char]) -> usize {
-    let mut i = 0;
-    loop {
-        let j = if cs.get(i) == Some(&'@') {
-            let e = scan_while(cs, i + 1, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-            if e == i + 1 { return i; }
-            e
-        } else if cs.get(i) == Some(&'[') && cs.get(i + 1).is_some_and(char::is_ascii_alphabetic) {
-            let e = scan_while(cs, i + 2, |c| c.is_ascii_alphanumeric() || is_py_space(c) || matches!(c, ';' | ':' | '.' | ',' | '/' | '-'));
-            if cs.get(e) != Some(&']') { return i; }
-            e + 1
-        } else {
-            return i;
-        };
-        i = scan_while(cs, j, |c| is_py_space(c) || matches!(c, ',' | ':'));
-    }
-}
 
 /// `opened`: the tag a text opens with past its lead, or None.
 pub fn opened(text: &str) -> Option<&'static str> {

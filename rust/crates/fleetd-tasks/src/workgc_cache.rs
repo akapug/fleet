@@ -37,7 +37,7 @@ const CACHE_DISK_VERSION: u32 = 2;
 const CACHE_FILE_NAME: &str = "workgc-cache.json";
 const CACHE_DISK_READ_MAX: u64 = 16 << 20;
 const CONFIG_MEMO_MAX: usize = 512;
-/// Bounded recheck TTL (70 minutes, just past the default 60-minute `gcloop.pass_every_s` cadence)
+/// Bounded recheck TTL (70 minutes, just past the hourly pass)
 /// for cached clean-worktree status on the non-destructive scan path. Edits nested inside
 /// subdirectories do not bump the worktree root directory mtime, so cached clean entries expire
 /// after this window; destructive collection always verifies live via `verdict_for_live`.

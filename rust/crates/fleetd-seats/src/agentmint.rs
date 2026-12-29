@@ -47,6 +47,17 @@ pub struct Knobs {
 const AGENTMINT_REPLY_MAX_BYTES: usize = 65_536;
 /// Maximum size in bytes of a seat MCP key file.
 const MCP_KEY_BYTES: u64 = 8192;
+/// Method globs a minted seat key is scoped to.
+const AGENTMINT_SCOPE: &[&str] = &[
+    "messages.*",
+    "channels.list",
+    "reactions.*",
+    "typing.*",
+    "dms.*",
+    "agents.pulse",
+    "agents.heartbeat",
+    "profiles.patch_agent",
+];
 
 impl Knobs {
     pub fn read(setting: Setting<'_>) -> Result<Knobs, String> {
@@ -57,15 +68,14 @@ impl Knobs {
             let items = value.as_array().ok_or_else(|| format!("{key} is not a list of words"))?;
             items.iter().map(|w| w.as_str().map(str::to_owned).ok_or_else(|| format!("{key} is not a list of words"))).collect()
         };
-        let number = |key: &str| setting(key)?.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| format!("{key} is not a positive number"));
         Ok(Knobs {
             mint_on_add: flag("agentmint.mint_on_add")?,
             face_mirror: flag("agentmint.face_mirror")?,
-            face_retry_s: number(crate::facemirror::RETRY_KEY)?,
+            face_retry_s: crate::facemirror::FACE_RETRY_S,
             rpc_url: text("agentmint.rpc_url")?,
             owner: text("agentmint.owner")?,
             owner_key_file: text("agentmint.owner_key_file")?,
-            scope: words("agentmint.scope")?,
+            scope: AGENTMINT_SCOPE.iter().map(|s| (*s).to_owned()).collect(),
             cli_preference: words("agentmint.cli_preference")?,
             key_file: text("agentmint.key_file")?,
             timeout_s: 15.0,
@@ -392,7 +402,11 @@ pub fn mirror_face(global: &Path, seat: &str, record: &Map<String, Value>, face:
     };
     let agent = match agent_of(seat, record) { Ok(agent) => agent, Err(why) => return Some(Err(Unsent::ForNow(why))) };
     Some(rpc(knobs, &token, "profiles.patch_agent", json!({"agent_id": agent, "kaomoji": face}))
-        .map(|_| format!("agentmint: {agent} wears {face}"))
+        .map(|_| {
+            // A renamed seat keeps its agent id, so the line says whose it is when the two names differ.
+            let whose = if agent.strip_prefix("agent:") == seat_slug(seat).ok().as_deref() { String::new() } else { format!(" ({seat}'s agent there)") };
+            format!("agentmint: {agent}{whose} wears {face}")
+        })
         .map_err(|why| {
             let not = format!("agentmint: {seat}'s face is not mirrored to {agent}");
             if why.ends_with(": kaomoji_immutable") {

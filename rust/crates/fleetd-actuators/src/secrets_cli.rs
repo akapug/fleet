@@ -30,7 +30,7 @@ const LOG_LINES_KEY: &str = "tool_secrets.log_lines";
 /// The files `put|rotate --from-file` may read: path globs, `~/` the fleet user's home, `*` never crossing a `/`.
 const FROM_FILE_ALLOW_KEY: &str = "tool_secrets.from_file_allow";
 /// The largest file `--from-file` reads, in bytes; a larger one is refused unread past the cap.
-const FROM_FILE_MAX_KEY: &str = "tool_secrets.from_file_max_bytes";
+const FROM_FILE_MAX_BYTES: usize = 65_536;
 /// The fingerprint a `--from-file` store prints: this many hex characters of the value's sha256.
 const FINGERPRINT_HEX: usize = 12;
 /// toolsecrets.py `Vault.lock` waits `pk.DEFAULT_LOCK_WAIT_S` for the vault directory's flock.
@@ -254,48 +254,42 @@ fn positive_int(v: &Value) -> Option<usize> {
     v.as_u64().filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok())
 }
 
-/// A positive finite number of seconds and its Python `%s` text; None otherwise.
-fn seconds(v: &Value) -> Option<(f64, String)> {
-    let f = v.as_f64().filter(|f| f.is_finite() && *f > 0.0)?;
-    Some((f, fleetd_infra::pyjson::dumps_value(v, None, false)))
-}
+/// Largest team-tool secret value stored or read, in bytes.
+const SECRET_MAX_BYTES: usize = 16_384;
+/// Default seconds an age encrypt, decrypt or keygen subprocess may take before it is refused.
+const AGE_TIMEOUT_S: f64 = 30.0;
 
 #[derive(Clone)]
 struct Conf {
     /// `setting(VAULT) or <root>/tool-secrets`: None when it is set and not a string.
     vault: Option<String>,
-    max_bytes: Value,
     backend: Value,
     age_exe: Value,
     recipients: Value,
     identity_path: Value,
-    age_timeout: Value,
+    age_timeout_s: f64,
     log: PathBuf,
     log_lines: Value,
     from_file_allow: Value,
-    from_file_max: Value,
 }
 
 impl Conf {
     fn read(ctx: &Duty14Context) -> Conf {
-        Self::read_at(&ctx.global, &ctx.state_root)
+        Self::read_at(&ctx.global, &ctx.state_root, ctx.age_timeout_s)
     }
 
-    fn read_at(global: &Path, state_root: &Path) -> Conf {
+    fn read_at(global: &Path, state_root: &Path, age_timeout_s: Option<f64>) -> Conf {
         // Each name is written whole: the settings-readers check reads a key only where source spells it or builds it
         // inside a getter's call, and a name joined here from a list read as no reader at all.
-        const KEYS: [&str; 11] = [
+        const KEYS: [&str; 8] = [
             "tool_secrets.vault",
-            "tool_secrets.max_bytes",
             "tool_secrets.backend",
             "tool_secrets.age_path",
             "tool_secrets.age_recipients",
             "tool_secrets.age_identity_path",
-            "tool_secrets.age_timeout_s",
             "tool_secrets.log",
             "tool_secrets.log_lines",
             "tool_secrets.from_file_allow",
-            "tool_secrets.from_file_max_bytes",
         ];
         let got = fleet_settings(global, &KEYS);
         let get = |key: &str| {
@@ -315,16 +309,14 @@ impl Conf {
         let identity_path = get("age_identity_path");
         Conf {
             vault,
-            max_bytes: get("max_bytes"),
             backend: get("backend"),
             age_exe: get("age_path"),
             recipients: if truthy(&recipients) { recipients } else { Value::Array(Vec::new()) },
             identity_path: if truthy(&identity_path) { identity_path } else { Value::Null },
-            age_timeout: get("age_timeout_s"),
+            age_timeout_s: age_timeout_s.unwrap_or(AGE_TIMEOUT_S),
             log,
             log_lines: get("log_lines"),
             from_file_allow: get("from_file_allow"),
-            from_file_max: get("from_file_max_bytes"),
         }
     }
 
@@ -459,7 +451,11 @@ impl Vault<'_> {
             Value::String(p) if p.starts_with('/') => Some(p.clone()),
             _ => return Err(POLICY),
         };
-        let (timeout, _) = seconds(&self.conf.age_timeout).ok_or(POLICY)?;
+        let timeout = if self.conf.age_timeout_s.is_finite() && self.conf.age_timeout_s > 0.0 {
+            self.conf.age_timeout_s
+        } else {
+            return Err(POLICY);
+        };
         let Value::Array(items) = &self.conf.recipients else {
             return Err(POLICY);
         };
@@ -501,7 +497,7 @@ impl Vault<'_> {
     }
 
     fn cap(&self) -> Result<usize, Refuse> {
-        positive_int(&self.conf.max_bytes).ok_or(POLICY)
+        Ok(SECRET_MAX_BYTES)
     }
 
     /// `_mint`: age-keygen into a dotfile temp beside the identity, 0600, then renamed into place and the dir synced.
@@ -607,7 +603,7 @@ impl Vault<'_> {
         out
     }
 
-    /// `check_value`: the value's bytes, non-empty, NUL-free and within `tool_secrets.max_bytes`.
+    /// `check_value`: the value's bytes, non-empty, NUL-free and within [`SECRET_MAX_BYTES`].
     fn check_value(&self, value: &str) -> Result<Vec<u8>, Refuse> {
         let raw = value.as_bytes().to_vec();
         if raw.is_empty() || raw.len() > self.cap()? || raw.contains(&0) {
@@ -736,7 +732,11 @@ impl Vault<'_> {
 }
 
 pub(crate) fn read_secret(global: &Path, state_root: &Path, reference: &str) -> Result<String, &'static str> {
-    let conf = Conf::read_at(global, state_root);
+    read_secret_with_timeout(global, state_root, reference, None)
+}
+
+pub(crate) fn read_secret_with_timeout(global: &Path, state_root: &Path, reference: &str, age_timeout_s: Option<f64>) -> Result<String, &'static str> {
+    let conf = Conf::read_at(global, state_root, age_timeout_s);
     Vault { conf: &conf }.read(reference).map_err(|Refuse(why)| why)
 }
 
@@ -899,8 +899,7 @@ fn read_source(conf: &Conf, path: &str, pick: &Pick) -> Result<FromFile, String>
     if !admitted {
         return Err(format!("the source is outside {FROM_FILE_ALLOW_KEY}"));
     }
-    let cap = positive_int(&conf.from_file_max).ok_or_else(|| format!("{FROM_FILE_MAX_KEY} is not a positive int"))?;
-    let raw = read_owned(&canon, cap)?;
+    let raw = read_owned(&canon, FROM_FILE_MAX_BYTES)?;
     let text = String::from_utf8(raw).map_err(|_| "the source is not UTF-8 text")?;
     let value = match pick {
         Pick::Json(dotted) => json_value(&text, dotted),
@@ -928,7 +927,7 @@ fn read_owned(path: &Path, cap: usize) -> Result<Vec<u8>, &'static str> {
     if st.nlink() != 1 {
         return Err("the source does not have exactly one link");
     }
-    const TOO_LARGE: &str = "the source is larger than tool_secrets.from_file_max_bytes";
+    const TOO_LARGE: &str = "the source is larger than the 65536-byte from-file limit";
     if st.len() > cap as u64 {
         return Err(TOO_LARGE);
     }
@@ -993,10 +992,9 @@ fn env_value(text: &str, name: &str) -> Result<String, &'static str> {
 
 // ------------------------------------------------------------------ render-proxy
 
-/// `proxy.render_port_first` / `proxy.render_port_span`: the ports a render with no `--port` (and no port in the folder's
-/// own config.yaml) chooses from.
-const PORT_FIRST_KEY: &str = "proxy.render_port_first";
-const PORT_SPAN_KEY: &str = "proxy.render_port_span";
+/// The ports a render with no `--port` (and no port in the folder's own config.yaml) chooses from.
+const RENDER_PORT_FIRST: i64 = 8500;
+const RENDER_PORT_SPAN: i64 = 200;
 /// How long a render waits for another render's hold on the seats folder (its port choice and its write).
 const RENDER_LOCK_WAIT: Duration = Duration::from_secs(30);
 
@@ -1168,13 +1166,10 @@ fn render_proxy(call: &Call, ask: &RenderAsk) -> CliAnswer {
         Some(p) if Some(p) != own && port_answers(p) => return refuse(format!("something already listens on 127.0.0.1:{p}")),
         Some(p) => p,
         None => {
-            let got = fleet_settings(&call.ctx.global, &[PORT_FIRST_KEY, PORT_SPAN_KEY]);
-            let first = got[0].as_ref().and_then(Value::as_i64).unwrap_or(8500);
-            let span = got[1].as_ref().and_then(Value::as_i64).unwrap_or(200).max(1);
-            let last = first.saturating_add(span - 1).min(65535);
-            match (first.max(1024)..=last).find(|p| !taken.contains(p) && !port_answers(*p)) {
+            let last = RENDER_PORT_FIRST.saturating_add(RENDER_PORT_SPAN - 1).min(65535);
+            match (RENDER_PORT_FIRST.max(1024)..=last).find(|p| !taken.contains(p) && !port_answers(*p)) {
                 Some(p) => p,
-                None => return refuse(format!("no free port in {PORT_FIRST_KEY} {first} .. +{PORT_SPAN_KEY} {span}")),
+                None => return refuse(format!("no free port in {RENDER_PORT_FIRST} .. +{RENDER_PORT_SPAN}")),
             }
         }
     };

@@ -714,6 +714,9 @@ impl HistoryFold {
     }
 }
 
+/// Default minimum seconds between attempts to adapt one account's held Orca observation.
+pub const DEFAULT_INTERVAL_S: f64 = 600.0;
+
 pub struct Pass {
     root: PathBuf,
     user_home: Option<PathBuf>,
@@ -730,6 +733,10 @@ pub struct Pass {
     notice: Option<crate::NoticePost>,
     /// This process has seen that notice stand in its room.
     noticed: bool,
+    /// Optional per-tick account cap override (default 2).
+    pub max_per_tick: Option<usize>,
+    /// Optional per-account adapt interval override in seconds (default [`DEFAULT_INTERVAL_S`]).
+    pub interval_s: Option<f64>,
     run: Run,
     tell: Tell,
 }
@@ -738,7 +745,7 @@ impl Pass {
     pub fn new(root: &Path, user_home: Option<&Path>, kept: KeptCopies, run: Run, tell: Tell) -> Pass {
         Pass { root: root.to_path_buf(), user_home: user_home.map(Path::to_path_buf), kept, actives: BTreeMap::new(),
                keepalives: BTreeMap::new(), history_fold: HistoryFold::default(), seat_rows: None, push: None, notice: None, noticed: false,
-               run, tell }
+               max_per_tick: None, interval_s: None, run, tell }
     }
 
     /// Bind duty 2's census rows: the stale-read alarm then reads an account no seat runs on as unused.
@@ -778,7 +785,7 @@ impl Pass {
         }
         let kept = (self.kept)(&home);
         let found = accounts(s, &home, &kept);
-        let interval = s.number("usageread.interval_s").unwrap_or(600.0);
+        let interval = self.interval_s.unwrap_or(DEFAULT_INTERVAL_S);
         let mut due: Vec<(f64, String)> = found.keys().filter_map(|email| {
             let old = held.get(email).cloned().unwrap_or_else(|| json!({}));
             let attempt = num(old.get("attempt_at"));
@@ -791,7 +798,9 @@ impl Pass {
         let readings = orcaread::account_readings(orcaread::load(&self.root, s).as_ref(), s, now);
         let history = history_path(s, &home);
         let mut rows = Vec::new();
-        for (_, email) in due.into_iter().take(s.number("usageread.max_per_tick").unwrap_or(2.0).max(0.0) as usize) {
+        const DEFAULT_MAX_PER_TICK: usize = 2;
+        let max_per_tick = self.max_per_tick.unwrap_or(DEFAULT_MAX_PER_TICK);
+        for (_, email) in due.into_iter().take(max_per_tick) {
             let old = held.get(&email).cloned().unwrap_or_else(|| json!({}));
             let (row, entry) = self.read(s, &readings, &history, &email, &found[&email], &kept, &old, now);
             held.insert(email, entry);
@@ -834,7 +843,7 @@ impl Pass {
                         entry["wall_why"] = json!("pane host supplied a retry instant; it is a retry bound, not a claimed quota reset");
                     } else {
                         let wait = 900.0_f64;
-                        entry["until"] = json!(now + 3600.0_f64.min(s.number("usageread.interval_s").unwrap_or(600.0).max(wait)));
+                        entry["until"] = json!(now + 3600.0_f64.min(self.interval_s.unwrap_or(DEFAULT_INTERVAL_S).max(wait)));
                         entry["wall_why"] = json!("the usage reader reported rate limiting with no readable Retry-After, so its reset instant is UNKNOWN");
                     }
                 }
@@ -968,16 +977,16 @@ impl Pass {
         entry["keepalive_ran"] = json!(ran);
     }
 
-    /// Before the first keepalive on this machine: one row in `chat.alerts_room` that says what is sent and how to stop it. The
+    /// Before the first keepalive on this machine: one row in `alerts` that says what is sent and how to stop it. The
     /// room takes its key once, so a restart adds none. A row that cannot be written holds the request back until the next try.
-    fn say_first(&mut self, s: &Settings, client: &str, min_s: f64) -> Result<(), String> {
+    fn say_first(&mut self, _s: &Settings, client: &str, min_s: f64) -> Result<(), String> {
         let Some(post) = self.notice.as_ref().filter(|_| !self.noticed && which(client).is_some()) else { return Ok(()) };
-        let room = Some(s.text("chat.alerts_room")).filter(|r| !r.is_empty()).unwrap_or_else(|| "alerts".to_owned());
+        let room = "alerts";
         let text = format!("[FYI] The sign-in of a Claude account no agent uses is about to run out, so fleet now sends one short \
             request to Haiku from that account, and again whenever it is about to run out, at most every {} minutes. That renews \
             the sign-in and uses a little of the account's quota. This is said once. To stop it: \
             fleet settings set usageread.keepalive_client '' --because 'no keepalive'", (min_s / 60.0).ceil() as i64);
-        post(&room, &text, "usageread/keepalive-first").map_err(|why| format!("not sent: the notice before the first keepalive was not written ({why})"))?;
+        post(room, &text, "usageread/keepalive-first").map_err(|why| format!("not sent: the notice before the first keepalive was not written ({why})"))?;
         self.noticed = true;
         Ok(())
     }
@@ -1336,11 +1345,12 @@ pub fn pool_accounts(s: &Settings, rec: Option<&Value>) -> BTreeSet<String> {
 /// The judged rows for one record, each beside its account: [`judged`] under [`in_use`]'s seat-plus-pool set and the
 /// retirement binding. The health sweep ([`reads_item`]) and `fleet creds` both read exactly this, so neither holds a
 /// second rule.
+const UNUSED_RETIRED_S: f64 = 14.0 * 86_400.0;
+
 pub(crate) fn judged_in_use(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, Option<bool>>,
                             seated: Option<&BTreeSet<String>>, now: f64) -> Vec<(String, Value)> {
     let bound = 2700.0_f64;
-    let retired_s = s.number("accounts.unused_retired_days").unwrap_or(14.0).max(0.0) * 86_400.0;
-    let retire = if s.flag("usageread.alarm_unused_accounts") { None } else { seated.map(|seats| (seats, retired_s)) };
+    let retire = if s.flag("usageread.alarm_unused_accounts") { None } else { seated.map(|seats| (seats, UNUSED_RETIRED_S)) };
     let seats = in_use(s, rec, seated);
     let rows = stale_accounts(rec, now, bound, actives, seats.as_ref(), retire);
     held_entries(rec).into_iter().map(|(email, _)| email.clone()).zip(rows).collect()
@@ -1371,7 +1381,7 @@ fn needs_seated(s: &Settings, rec: &Value, actives: &BTreeMap<String, Option<boo
     }
     let bound = 2700.0_f64;
     // A pool account past the retirement age needs the census too: with no seat proved on it, it reads unused.
-    let retired_s = s.number("accounts.unused_retired_days").unwrap_or(14.0).max(0.0) * 86_400.0;
+    let retired_s = UNUSED_RETIRED_S;
     let pool = pool_accounts(s, Some(rec));
     for (email, entry) in rec["accounts"].as_object().into_iter().flatten() {
         if !entry.is_object() || !truthy(entry.get("copies")) {

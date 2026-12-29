@@ -10,10 +10,10 @@
         std::fs::create_dir(&root).unwrap();
         let state = root.join(".state");
         let path = state.join("friction-autopilot.json");
-        let map = BTreeMap::from([("frictionpilot.pass_every_s".to_owned(), json!(123))]);
+        let map = settings_map();
         let status = || serve(&root, &map, &["autopilot".into(), "--status".into()], 2_000.0).unwrap();
         let none = CliAnswer::out(0, vec![
-            "friction autopilot: no resident pass has run yet and the state file carries none (every 123s)".into()
+            "friction autopilot: no resident pass has run yet and the state file carries none (every 900s)".into()
         ]);
         assert_eq!(status(), none);
         assert!(!state.exists(), "a status read must not initialize state");
@@ -207,21 +207,15 @@
         f.set_len(64 << 20).unwrap();
         f.seek(SeekFrom::End(0)).unwrap();
         let refusal = json!({"id": "r1", "ts": "2026-12-05T18:00:00Z", "guard": "g", "seat": "s", "reason": "PreToolUse:Bash:r"});
-        let brk = json!({"id": "b1", "kind": "break", "ref": "ep1", "ts": "2026-12-05T18:00:00Z"});
         writeln!(f, "\n{refusal}").unwrap();
-        writeln!(f, "{brk}").unwrap();
         drop(f);
         let now = 1_796_504_400.0;
         let census = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now).unwrap();
-        let breaks = serve(&root, &settings_map(), &["breaks".into(), "--weeks".into(), "1".into(), "--json".into()], now).unwrap();
         let cost = serve(&root, &settings_map(), &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(census.rc, 0, "{census:?}");
         let cdoc: Value = serde_json::from_str(&census.lines[0]).unwrap();
         assert_eq!(cdoc["total"], json!(1), "{cdoc}");
-        assert_eq!(breaks.rc, 0, "{breaks:?}");
-        let bdoc: Value = serde_json::from_str(&breaks.lines[0]).unwrap();
-        assert_eq!(bdoc["unreadable"], Value::Null, "{bdoc}");
         assert_eq!(cost.rc, 0, "{cost:?}");
         let kdoc: Value = serde_json::from_str(&cost.lines[0]).unwrap();
         assert_eq!(kdoc["sources"]["refusals"]["status"], json!("observed"), "{kdoc}");
@@ -293,7 +287,7 @@
     }
 
     #[test]
-    fn friction_census_breaks_and_cost_steady_state_rchar_bounded_and_invalidates() {
+    fn friction_census_and_cost_steady_state_rchar_bounded_and_invalidates() {
         use std::io::Write as _;
         use std::os::unix::fs::symlink;
         use std::time::Duration;
@@ -334,18 +328,6 @@
                 "reason": "PreToolUse:Bash:rung1",
                 "why": "rotated refusal",
             }));
-            write_row(&mut f, &json!({
-                "id": "brk-1",
-                "kind": "break",
-                "ref": "ep-1",
-                "ts": "2026-12-04T13:00:00Z",
-            }));
-            write_row(&mut f, &json!({
-                "id": "not-1",
-                "kind": "notice",
-                "ref": "ep-1",
-                "ts": "2026-12-04T13:30:00Z",
-            }));
         }
         {
             let mut f = std::fs::File::create(&active).unwrap();
@@ -370,33 +352,23 @@
                 "reason": "PreToolUse:Bash:rung2",
                 "why": "active refusal",
             }));
-            write_row(&mut f, &json!({
-                "id": "fix-1",
-                "kind": "fix",
-                "ref": "ep-1",
-                "ts": "2026-12-05T14:00:00Z",
-            }));
         }
 
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
         let now = 1_796_504_400.0;
         let map = settings_map();
         let census_args = vec!["--days".into(), "7".into(), "--json".into()];
-        let breaks_args = vec!["breaks".into(), "--weeks".into(), "2".into(), "--json".into()];
         let cost_args = vec!["cost".into(), "--days".into(), "7".into(), "--json".into()];
 
         let cold_census = serve(&root, &map, &census_args, now).unwrap();
-        let cold_breaks = serve(&root, &map, &breaks_args, now).unwrap();
         let cold_cost = serve(&root, &map, &cost_args, now).unwrap();
         assert_eq!(cold_census.rc, 0);
-        assert_eq!(cold_breaks.rc, 0);
         assert_eq!(cold_cost.rc, 0);
 
         // Repeat calls on unchanged files must read bounded steady-state bytes (well below 1 MiB across 15 calls).
         let mark = fleetd_infra::proc::thread_read_mark();
         for _ in 0..5 {
             assert_eq!(serve(&root, &map, &census_args, now).unwrap(), cold_census);
-            assert_eq!(serve(&root, &map, &breaks_args, now).unwrap(), cold_breaks);
             assert_eq!(serve(&root, &map, &cost_args, now).unwrap(), cold_cost);
         }
         if let Some(warm_rchar) = fleetd_infra::proc::thread_read_delta(mark) {
@@ -406,7 +378,7 @@
             );
         }
 
-        // Appending new rows immediately invalidates cache for all three verbs.
+        // Appending new rows immediately invalidates the cache for both verbs.
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&active).unwrap();
             write_row(&mut f, &json!({
@@ -416,12 +388,6 @@
                 "seat": "beta",
                 "reason": "PreToolUse:Bash:rung2",
                 "why": "fresh refusal",
-            }));
-            write_row(&mut f, &json!({
-                "id": "brk-2",
-                "kind": "break",
-                "ref": "ep-2",
-                "ts": "2026-12-05T18:05:00Z",
             }));
         }
         let upd_census: Value =
@@ -434,30 +400,19 @@
             json!(2),
             "appended refusal must invalidate cost cache"
         );
-        let upd_breaks: Value =
-            serde_json::from_str(&serve(&root, &map, &breaks_args, now).unwrap().lines[0]).unwrap();
-        let total_breaks: i64 = upd_breaks["by_week"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|w| w["breaks"].as_i64())
-            .sum();
-        assert_eq!(total_breaks, 2, "appended break must invalidate breaks cache");
-
         // Fail closed: replacing a cached generation with a symlink must answer UNREADABLE (rc 1), never stale cache.
         let decoy = root.join(".state/decoy.jsonl");
         std::fs::write(&decoy, "{}\n").unwrap();
         std::fs::remove_file(&rotated).unwrap();
         symlink(&decoy, &rotated).unwrap();
         assert_eq!(serve(&root, &map, &census_args, now).unwrap().rc, 1);
-        assert_eq!(serve(&root, &map, &breaks_args, now).unwrap().rc, 1);
         assert_eq!(serve(&root, &map, &cost_args, now).unwrap().rc, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]
-    fn setup_large_friction_fixture(tag: &str, with_break: bool) -> (std::path::PathBuf, std::path::PathBuf, u64) {
+    fn setup_large_friction_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, u64) {
         let root = std::env::temp_dir().join(format!("g5-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join(".state");
@@ -479,9 +434,6 @@
                 writeln!(f, "{row}").unwrap();
             }
             writeln!(f, "{}", json!({"id":"ref-0","ts":"2026-12-05T17:00:00Z","guard":"push-guard","seat":"alpha","reason":"PreToolUse:Bash:rung2","why":"init"})).unwrap();
-            if with_break {
-                writeln!(f, "{}", json!({"id":"brk-0","kind":"break","ref":"ep-0","ts":"2026-12-05T17:01:00Z"})).unwrap();
-            }
         }
         let len = std::fs::metadata(&active).unwrap().len();
         assert!(len > 2_500_000, "fixture must exceed 2.5 MiB (got {len})");
@@ -489,13 +441,10 @@
     }
 
     #[cfg(target_os = "linux")]
-    fn append_refusal_row(path: &Path, id: &str, ts: &str, why: &str, brk: Option<(&str, &str)>) {
+    fn append_refusal_row(path: &Path, id: &str, ts: &str, why: &str) {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         writeln!(f, "{}", json!({"id": id, "ts": ts, "guard": "push-guard", "seat": "alpha", "reason": "PreToolUse:Bash:rung2", "why": why})).unwrap();
-        if let Some((bid, bts)) = brk {
-            writeln!(f, "{}", json!({"id": bid, "kind": "break", "ref": format!("ep-{bid}"), "ts": bts})).unwrap();
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -510,7 +459,7 @@
     #[cfg(target_os = "linux")]
     #[test]
     fn active_growing_friction_ledger_scans_incrementally_across_appends() {
-        let (root, active, file_len) = setup_large_friction_fixture("friction-inc-active", true);
+        let (root, active, file_len) = setup_large_friction_fixture("friction-inc-active");
 
         let now = 1_796_504_400.0;
         let map = settings_map();
@@ -523,20 +472,14 @@
 
         // Cold population (unsettled active file).
         assert_eq!(run(&["--days", "7", "--json"])["total"], json!(1));
-        let _ = run(&["breaks", "--weeks", "2", "--json"]);
         let _ = run(&["cost", "--days", "7", "--json"]);
 
-        // Two rounds of appends + reads across all 3 verbs (6 calls total) without settling.
+        // Two rounds of appends + reads across both verbs (4 calls total) without settling.
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for round in 1..=2 {
             let r_ts = format!("2026-12-05T18:0{round}:00Z");
-            let b_id = format!("brk-{round}");
-            let b_ts = format!("2026-12-05T18:1{round}:00Z");
-            append_refusal_row(&active, &format!("ref-{round}"), &r_ts, &format!("app-{round}"), Some((&b_id, &b_ts)));
+            append_refusal_row(&active, &format!("ref-{round}"), &r_ts, &format!("app-{round}"));
             assert_eq!(run(&["--days", "7", "--json"])["total"], json!(1 + round), "round {round} census");
-            let b = run(&["breaks", "--weeks", "2", "--json"]);
-            let breaks: i64 = b["by_week"].as_array().unwrap().iter().filter_map(|w| w["breaks"].as_i64()).sum();
-            assert_eq!(breaks, 1 + round, "round {round} breaks");
             assert_eq!(
                 run(&["cost", "--days", "7", "--json"])["rankings"]["refusals"][0]["observed_events"],
                 json!(1 + round),
@@ -546,7 +489,7 @@
         let inc_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(
             inc_rchar < 256 * 1024,
-            "6 incremental friction calls over growing {file_len}-byte active ledger read {inc_rchar} B (must be < 256 KiB)"
+            "4 incremental friction calls over growing {file_len}-byte active ledger read {inc_rchar} B (must be < 256 KiB)"
         );
 
         reset_refusal_file(&active, "ref-reset");
@@ -558,7 +501,7 @@
     #[cfg(target_os = "linux")]
     #[test]
     fn autopilot_scans_growing_friction_ledger_incrementally() {
-        let (root, active, len) = setup_large_friction_fixture("friction-ap-inc", false);
+        let (root, active, len) = setup_large_friction_fixture("friction-ap-inc");
         let state = root.join(".state");
         let now = 1_796_504_400.0;
         let map = settings_map();
@@ -573,7 +516,7 @@
 
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for step in 1..=3 {
-            append_refusal_row(&active, &format!("ap-{step}"), &format!("2026-12-05T18:0{step}:00Z"), &format!("step-{step}"), None);
+            append_refusal_row(&active, &format!("ap-{step}"), &format!("2026-12-05T18:0{step}:00Z"), &format!("step-{step}"));
             let rep = ask();
             assert_eq!(rep["causes"][0]["hits"], json!(1 + step), "step {step}: {rep}");
         }
@@ -599,18 +542,16 @@
     #[cfg(target_os = "linux")]
     #[test]
     fn friction_caches_persist_checkpoints_across_cold_restart() {
-        let (root, active, len) = setup_large_friction_fixture("friction-ckpt-restart", false);
+        let (root, active, len) = setup_large_friction_fixture("friction-ckpt-restart");
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
         let (now, map) = (1_796_504_400.0, settings_map());
         let verbs: Vec<Vec<String>> = [
             &["--days", "7", "--json"][..],
-            &["breaks", "--weeks", "2", "--json"][..],
             &["cost", "--days", "7", "--json"][..],
             &["autopilot", "--dry-run", "--json"][..],
         ].iter().map(|v| v.iter().map(|s| (*s).to_owned()).collect()).collect();
         let clear_all = || {
             census_cache().lock().unwrap().clear();
-            breaks_cache().lock().unwrap().clear();
             cost_cache().lock().unwrap().clear();
             autopilot::clear_cache();
         };
@@ -624,16 +565,16 @@
             assert_eq!(&serve(&root, &map, a, now).unwrap(), want);
         }
         let restart_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(restart_read < 256 * 1024, "restart across 4 friction verbs over {len} B read {restart_read} B");
+        assert!(restart_read < 256 * 1024, "restart across 3 friction verbs over {len} B read {restart_read} B");
 
-        append_refusal_row(&active, "ckpt-inc-1", "2026-12-05T18:10:00Z", "inc-1", None);
+        append_refusal_row(&active, "ckpt-inc-1", "2026-12-05T18:10:00Z", "inc-1");
         clear_all();
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let after: Vec<Value> = verbs.iter().map(|a| serde_json::from_str(&serve(&root, &map, a, now).unwrap().lines[0]).unwrap()).collect();
         let inc_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert_eq!(after[0]["total"], json!(2));
-        assert_eq!(after[2]["rankings"]["refusals"][0]["observed_events"], json!(2));
-        assert_eq!(after[3]["causes"][0]["hits"], json!(2));
+        assert_eq!(after[1]["rankings"]["refusals"][0]["observed_events"], json!(2));
+        assert_eq!(after[2]["causes"][0]["hits"], json!(2));
         assert!(inc_read < 256 * 1024, "post-restart append resume over {len} B read {inc_read} B");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -678,7 +619,7 @@
             "id": "r1",
             "ts": "2026-12-05T18:03:00Z",
             "guard": "argv-guard",
-            "seat": "fleet-demojc",
+            "seat": "fleet-demokc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:hub-cost",
             "facts": {"tool_use_id": "toolu_real_1", "shape": "git:arg"},
@@ -687,7 +628,7 @@
             "id": "r2",
             "ts": "2026-12-05T18:04:00Z",
             "guard": "push-guard",
-            "seat": "fleet-demojc",
+            "seat": "fleet-demokc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:push",
             "facts": {"tool_use_id": "toolu_real_2"},

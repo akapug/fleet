@@ -24,7 +24,7 @@ pub(super) const WIRE: [&str; 2] = ["--node-session", "--node-cwd"];
 
 /// Timeout (seconds) for one node resident census request (matches `host::tmux::TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S`).
 const NODE_CENSUS_TIMEOUT_S: f64 = 2.0;
-const TIMEOUT_KEYS: [&str; 3] = ["seats.relaunch_drain_s", "seats.relaunch_now_exit_s", "seats.start_confirm_s"];
+const DRAIN_TIMEOUT_KEY: &str = "seats.relaunch_drain_s";
 
 pub(super) fn session_id(word: &str) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
@@ -150,12 +150,16 @@ impl Forward {
         let mut words: Vec<String> = [cli.as_str(), "seat", "relaunch", &self.seat, "--node-local", "--node", &self.node, "--node-session", &self.session, "--node-cwd", &self.cwd]
             .iter().map(|w| (*w).to_owned()).collect();
         words.extend(self.extra.iter().cloned());
-        let mut timeout: f64 = NODE_CENSUS_TIMEOUT_S + TIMEOUT_KEYS.iter().map(|key| hs.number(key).unwrap_or_else(|_| super::settings::shipped_num(key))).sum::<f64>();
+        let mut timeout: f64 = NODE_CENSUS_TIMEOUT_S
+            + hs.number(DRAIN_TIMEOUT_KEY).unwrap_or_else(|_| super::settings::shipped_num(DRAIN_TIMEOUT_KEY))
+            + crate::relaunchstop::NOW_EXIT_DEFAULT_S
+            + super::start::START_CONFIRM_DEFAULT_S;
         if !self.extra.iter().any(|f| matches!(f.as_str(), "--now" | "--no-drain" | "--force")) {
             let knobs = crate::helperdoor::Knobs::read(&hs);
             timeout += knobs.wait_s + knobs.cut_s;
         }
-        let limit = hs.count("seats.node_census_bytes_max").map(|n| n.max(0) as usize).unwrap_or_else(|_| super::settings::shipped_num("seats.node_census_bytes_max") as usize);
+        const NODE_CENSUS_BYTES_MAX: usize = 4_194_304;
+        let limit = NODE_CENSUS_BYTES_MAX;
         let argv = alias_argv(&ssh, &self.node, &words, false).map_err(|e| NodeErr::Failed(match e { AliasRefused::Unavailable(_) => "FileNotFoundError", AliasRefused::Invalid(_) => "ValueError" }))?;
         let (code, out) = alias_command(&argv, timeout, limit).map_err(|e| NodeErr::Failed(match e { AliasRun::TimedOut => "ConnectionError", AliasRun::Os(_) => "OSError", AliasRun::Oversize => "ValueError" }))?;
         if code != Some(0) {
@@ -242,7 +246,8 @@ fn drained(duty: &SeatsDuty, seat: &str) -> bool {
     use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let cap = fleetd_infra::time::safe_duration_secs(hs.number("seats.relaunch_drain_s").unwrap_or_else(|_| super::settings::shipped_num("seats.relaunch_drain_s")).clamp(0.0, 86_400.0));
-    let poll = fleetd_infra::time::safe_duration_secs(hs.number("seats.node_drain_poll_s").unwrap_or_else(|_| super::settings::shipped_num("seats.node_drain_poll_s")).clamp(0.05, 10.0));
+    const NODE_DRAIN_POLL_S: f64 = 0.5;
+    let poll = fleetd_infra::time::safe_duration_secs(NODE_DRAIN_POLL_S);
     let until = std::time::Instant::now() + cap;
     loop {
         let census = duty.walk_census();
@@ -264,19 +269,14 @@ fn drained(duty: &SeatsDuty, seat: &str) -> bool {
 }
 
 fn wait_helpers(duty: &SeatsDuty, seat: &str, session: &str, by: &str) -> Result<Option<Option<crate::helperdoor::Door>>, String> {
-    use crate::host::Settings;
     let Ok(Some(record)) = duty.register().get_map(seat) else { return Ok(None); };
     let Some(at) = super::relaunch::door_of(duty, &record, Some(session)) else { return Ok(None); };
     if at.reading_summary().idle() { return Ok(None); }
     let was = crate::helperdoor::read(&at.records_dir, seat);
     let ask = crate::helperdoor::Ask { by, work: None, at_once: false, drain: true };
     at.open(seat, ask).map_err(|why| format!("{seat}: its restart door did not open ({why})"))?;
-    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    let poll = fleetd_infra::time::safe_duration_secs(
-        hs.number("seats.node_drain_poll_s")
-            .unwrap_or_else(|_| super::settings::shipped_num("seats.node_drain_poll_s"))
-            .clamp(0.05, 10.0),
-    );
+    const NODE_DRAIN_POLL_S: f64 = 0.5;
+    let poll = fleetd_infra::time::safe_duration_secs(NODE_DRAIN_POLL_S);
     loop {
         let Some(at) = super::relaunch::door_of(duty, &record, Some(session)) else {
             super::relaunch::door_kept(duty, seat, was);

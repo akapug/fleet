@@ -72,9 +72,10 @@ impl ProductionRuleHost {
         Some(notice.block)
     }
 
-    /// The passive ending's own room (`inject.ending_budget`), beside `inject.posture_budget`'s notice.
+    /// The passive ending's own room (2400 B by default), beside `inject.posture_budget`'s notice.
     pub(super) fn ending_budget(&self) -> usize {
-        self.config.setting_usize("inject.ending_budget", 2400)
+        const DEFAULT_ENDING_BUDGET: usize = 2400;
+        self.config.ending_budget.unwrap_or(DEFAULT_ENDING_BUDGET)
     }
 
     /// The call's settle packs ([`SETTLE_PACKS`]) run through the bound host with the call's own facts (the caller's environment names the seat, the payload its main-chain transcript).
@@ -570,27 +571,6 @@ pub(super) fn unsaid_for_seat(kept: &BTreeSet<String>, answers: &mut [RuleAnswer
     }
 }
 
-pub(super) fn stop_outcome_reads(rec: &crate::settle::stopreads::ReadsRec, answers: &[RuleAnswer]) {
-    let Some(answer) = answers.iter().find(|a| a.id == "stop-clean") else { return };
-    match &answer.verdict {
-        RuleVerdict::Abstain | RuleVerdict::Note { .. } => rec.raw("phase", Value::Null),
-        RuleVerdict::Refuse { reason, .. } => {
-            for kind in ["inbox", "beacon"] {
-                if rec.held(kind) {
-                    rec.flag(
-                        &format!("taught.{kind}"),
-                        reason.contains(&format!("fleet store get hook:{kind}")),
-                    );
-                }
-            }
-            if answer.effects.iter().any(|e| e.op == "stopreply_latch") {
-                rec.flag("reply", true);
-            }
-        }
-        _ => {}
-    }
-}
-
 pub(super) fn descriptors_from_host(
     hosted: &HostedHost,
     manifest: &PinnedManifest,
@@ -691,11 +671,7 @@ impl ProductionRuleHost {
         answers: &mut [RuleAnswer],
     ) {
         let now = call.asked_at().unwrap_or_else(fleetd_infra::time::now_epoch);
-        let window_s = live
-            .get("angles.window_s")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(3600.0);
+        let window_s = 3600.0;
         let tool = call.payload().get("tool_name").and_then(Value::as_str).unwrap_or("");
         let is_shell = matches!(tool, "Bash" | "Monitor");
         let failed_now = event == Event::PostToolUseFailure
@@ -710,7 +686,16 @@ impl ProductionRuleHost {
             }
             let target = match &answer.verdict {
                 RuleVerdict::Note { text } => angle_wait_note_target(text).map(str::to_owned),
-                _ => continue,
+                _ => {
+                    if matches!(event, Event::PostToolUse | Event::PostToolUseFailure) {
+                        for jid in angle_wait_tracked_jobs(&answer.effects) {
+                            if angle_wait_response_ended(call.payload(), &jid) {
+                                angle_wait_drop_job(&mut answer.effects, &jid);
+                            }
+                        }
+                    }
+                    continue;
+                }
             };
             if let Some(jid) = target.as_deref().filter(|t| is_fab_job_id(t)) {
                 if matches!(event, Event::PostToolUse | Event::PostToolUseFailure)
@@ -797,6 +782,23 @@ fn angle_wait_drop_job(effects: &mut [crate::Effect], job_id: &str) {
             said.retain(|v| v.as_str() != Some(job_id));
         }
     }
+}
+
+/// The job ids angle-wait state holds: its `jobs` keys and `current`.
+fn angle_wait_tracked_jobs(effects: &[crate::Effect]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in effects.iter().filter(|e| e.op == "set_state") {
+        let Some(val) = e.args.get("value").and_then(Value::as_object) else { continue };
+        if let Some(jobs) = val.get("jobs").and_then(Value::as_object) {
+            out.extend(jobs.keys().filter(|k| is_fab_job_id(k)).cloned());
+        }
+        if let Some(cur) = val.get("current").and_then(Value::as_str).filter(|c| is_fab_job_id(c)) {
+            out.push(cur.to_owned());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn angle_wait_unsay_job(effects: &mut [crate::Effect], job_id: &str) {
@@ -916,7 +918,8 @@ fn angle_wait_fabd_state(
 }
 
 fn angle_wait_bg_ended(payload: &crate::payload::Payload, target: &str, since: f64) -> bool {
-    use fleetd_seats::helperdoor::{budget_deadline, lookup_parent_stop, StopLookup, StopSettings, StopSince};
+    use fleetd_seats::followers::{lookup_parent_stop, StopLookup, StopSince};
+    use fleetd_seats::helperdoor::{budget_deadline, StopSettings};
     let Some(id) = target.strip_prefix("tasks/").and_then(|t| t.strip_suffix(".output")) else { return false };
     let text = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
     let Some(transcript) = text("agent_id").map_or_else(|| text("transcript_path").map(PathBuf::from), |a| crate::history::transcript(payload, a)) else { return false };

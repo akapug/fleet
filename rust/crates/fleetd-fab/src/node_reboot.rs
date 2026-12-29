@@ -918,6 +918,7 @@ impl NodeReboot {
             Some(s) => format!("ended {}", format!("{s:?}").to_uppercase()),
             None => "is gone from the store".to_owned(),
         };
+        let why = refused.filter(|_| state == Some(JobState::Succeeded)).map_or(why, |r| format!("does not end its hold: {}", r.message));
         self.stand_still(host, &format!("it is back, but the job that proves it ({}) {why}", row.proof))
     }
 

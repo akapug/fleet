@@ -307,9 +307,10 @@ fn fleetd_finding(text: &str, path: &Path, estate: &Path) -> Option<String> {
 /// Baked names whose path is OPTIONAL by the hook's own contract — every use sits behind `[ -x "$name" ]`, so a
 /// missing one is no dead path (the user's own hook slot and the friction recorder's `fleet`), or, for the
 /// reference-transaction v6 hook's `landlock_claims`, a missing file reads as "nobody holds the lock" and the hook's
-/// other checks (shared checkout, occupied branches) go on. `native_fleetd` is
-/// required and is judged by `door_finding` where the file sits in a venue.
-const OPTIONAL_PATHS: [&str; 3] = ["user_hook", "native_fleet", "landlock_claims"];
+/// other checks (shared checkout, occupied branches) go on, or, for `land_mains`, a pattern match prefix that may not
+/// exist yet on a host before the landing engine creates it. `native_fleetd` is required and is judged by
+/// `door_finding` where the file sits in a venue.
+const OPTIONAL_PATHS: [&str; 4] = ["user_hook", "native_fleet", "landlock_claims", "land_mains"];
 
 /// The absolute paths a hook text names that do not exist. `NAME=/abs` assignments are collected first (the shell's
 /// last-wins) so `$NAME/rest` uses resolve; `~` is the home. A token still holding `$` after expansion, a `$(`, a

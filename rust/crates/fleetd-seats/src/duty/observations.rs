@@ -455,12 +455,13 @@ pub(crate) struct FactPass<'a> {
     pane_list_max_age_s: Option<f64>,
     fresh_panes: bool,
     roster_quiet_s: Option<f64>,
-    rearm_bound_s: Option<f64>,
     beacons: Option<crate::gather::BeaconIndex>,
     /// The relaunch intents under the records folder, listed once a pass.
     intents: Option<Vec<String>>,
     rearm_gaps: std::collections::HashMap<String, Result<Option<(f64, f64)>, String>>,
     owner_names: Option<Vec<String>>,
+    /// Several facts of one seat ask where its transcript is: the project folders are looked at once a pass.
+    _listed: fleetd_infra::transcript::ListOnce,
 }
 
 impl<'a> FactPass<'a> {
@@ -475,11 +476,11 @@ impl<'a> FactPass<'a> {
             pane_list_max_age_s: None,
             fresh_panes: false,
             roster_quiet_s: None,
-            rearm_bound_s: None,
             beacons: None,
             intents: None,
             rearm_gaps: std::collections::HashMap::new(),
             owner_names: None,
+            _listed: fleetd_infra::transcript::list_once(),
         }
     }
 
@@ -531,21 +532,8 @@ impl<'a> FactPass<'a> {
         v
     }
 
-    fn rearm_bound_s(&mut self) -> f64 {
-        if let Some(v) = self.rearm_bound_s {
-            return v;
-        }
-        let v = self
-            .settings_map()
-            .ok()
-            .and_then(|map| map.get("seats.rearm_listening_s").and_then(Value::as_f64))
-            .unwrap_or(super::lifecycle::REARM_LISTENING_DEFAULT_S);
-        self.rearm_bound_s = Some(v);
-        v
-    }
-
     fn rearm_gap(&mut self, seat: &str, now: f64) -> Result<Option<(f64, f64)>, String> {
-        let bound = self.rearm_bound_s();
+        let bound = super::lifecycle::REARM_LISTENING_DEFAULT_S;
         if bound <= 0.0 {
             return Ok(None);
         }
@@ -616,7 +604,7 @@ fn restart_fact(seat: &str, record: &Map<String, Value>, pass: &mut FactPass<'_>
     // A start that is made: it explains a program nobody answered from yet, or one the process census had no time to find.
     let made = crate::wake::relaunch::restarted_of(record).filter(|_| intent.is_none() && !queued).filter(|(_, _, started)| {
         let number = |key: &str, or: f64| read_setting(pass.global_dir, key).and_then(|v| v.as_f64()).unwrap_or(or);
-        let settling = now - started <= number("seats.start_confirm_s", 20.0) + number("seats.census_ttl_s", crate::census_cache::CENSUS_CACHE_TTL.as_secs_f64());
+        let settling = now - started <= super::start::START_CONFIRM_DEFAULT_S + number("seats.census_ttl_s", crate::census_cache::CENSUS_CACHE_TTL.as_secs_f64());
         settling || (unresolved && crate::served::answered_since(record, *started).is_none())
     });
     if intent.is_none() && !queued && made.is_none() { return false; }
@@ -1206,6 +1194,14 @@ impl SeatsDuty {
         }
     }
 
+    /// Whether the host of `record`'s pane ANSWERED with a list that holds no window by its handle. No answer, or a
+    /// record that binds no pane, is no.
+    pub(crate) fn pane_window_absent(&self, record: &Map<String, Value>, now: f64) -> bool {
+        let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) else { return false };
+        let panes = DutyPanes::new(self.sources(), now, None);
+        crate::gather::Panes::panes(&panes, record.get("pane_host").and_then(Value::as_str)).is_ok_and(|list| list.iter().all(|p| p.handle != handle))
+    }
+
     /// `seats.pane_list_max_age_s`: how long one host pane list answers which panes wrote (crate::panetail). A value
     /// that is not a finite number at or above 0 reads the shipped 5.
     pub fn pane_list_max_age_s(&self) -> f64 {
@@ -1656,6 +1652,14 @@ impl SeatsDuty {
         Ok(None)
     }
 
+    /// [`Self::resolve_record`] for a read: a former name reads the seat it is now, so a claim it holds is a live seat's
+    /// and a question about it is answered. Never for a start: that name has no program of its own.
+    pub(super) fn resolve_now(&self, register: &Register, seat: &str) -> Result<Option<BoundRecord>, crate::Error> {
+        if let Some(found) = self.resolve_record(register, seat)? { return Ok(Some(found)); }
+        let Some(Ok(now)) = self.current_name_of()(seat) else { return Ok(None) };
+        Ok(self.cached_seat_record(register, &now)?.map(|rec| (now, (*rec).clone())))
+    }
+
     pub(super) fn resolve_record_with_lineage(
         &self,
         register: &Register,
@@ -1976,7 +1980,7 @@ impl SeatsDuty {
 
     fn holder_liveness_over(&self, holder: &str, session: Option<&str>, census: crate::census::Census) -> Option<&'static str> {
         let mut pass = FactPass::new(&self.global_dir, &self.state_root);
-        crate::census::holder_liveness(&census, holder, session, &mut |holder| match self.resolve_record(&self.register(), holder) {
+        crate::census::holder_liveness(&census, holder, session, &mut |holder| match self.resolve_now(&self.register(), holder) {
             Ok(None) => Ok(None),
             Ok(Some((bound, rec))) => Ok(Some(holder_liveness_facts_with_proc(holder, &bound, &rec, &census, self.sources(), &mut pass))),
             Err(err) => Err(err.to_string()),
@@ -1987,12 +1991,10 @@ impl SeatsDuty {
     pub(crate) fn session_turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<&'static str>, String) {
         let settings = read_settings_cached(&self.global_dir).ok();
         let setting = |key: &str| settings.as_ref().and_then(|map| map.get(key).cloned());
-        let idle_owing_s = setting("seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.idle_owing_s"));
         let hook_recent_s = setting("seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.hook_recent_s"));
-        let tail_bytes = setting("seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or_else(|| super::settings::shipped_num("seats.transcript_tail_bytes") as u64);
         let working_write_s = crate::working::WORKING_WRITE_DEFAULT_S;
         let turn_stall_s = setting("seats.turn_stall_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.turn_stall_s"));
-        crate::gather::session_hook_turn(&self.global_dir, session, now, record, idle_owing_s, hook_recent_s, turn_stall_s, tail_bytes, working_write_s)
+        crate::gather::session_hook_turn(&self.global_dir, session, now, record, hook_recent_s, turn_stall_s, working_write_s)
     }
 
     /// Every registered seat's process fields read again from `census` ([`crate::wake::rebind::refresh_process`]), on the seat waker's live-set pass, and THE PANE FOLLOWS THE PROCESS too: a seat whose recorded pane the host no longer lists alive (orphaned and disconnected, or gone) is rebound ([`crate::wake::rebind::rebind_seat`], `fleet seat rebind --apply`'s own path) to the one live pane its process runs in.

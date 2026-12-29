@@ -57,8 +57,8 @@ pub(crate) fn asked_since(global: &Path, seat: &str, pids: &[i64]) -> Option<f64
 }
 /// The per-family allow list: only a family it names is judged and asked.
 pub const FAMILIES_KEY: &str = "seats.stale_binary_families";
-/// How often the pass looks.
-pub const LOOK_KEY: &str = "bones.seat_harness.look_s";
+/// How often the pass looks (900 s built-in).
+const LOOK_S: f64 = 900.0;
 const RETRY_S: f64 = 3600.0;
 /// How many asks one seat gets to move off one running release onto one installed release before the bound stops
 /// asking and pages once instead.
@@ -724,14 +724,13 @@ impl Readers for Live {
 struct Look<R: Readers> {
     harness: Watch<R>,
     dots: crate::seatdots::Watch,
-    /// When the harness half last looked: it keeps its own, slower [`LOOK_KEY`] on the dots' clock.
+    /// When the harness half last looked: it keeps its own, slower [`LOOK_S`] on the dots' clock.
     harness_at: Option<f64>,
 }
 
 impl<R: Readers> Pass for Look<R> {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
-        let setting = &self.harness.seams.setting;
-        let (every, step) = (crate::bodies::num(setting, LOOK_KEY, 900.0), crate::seatdots::LOOK_S);
+        let (every, step) = (LOOK_S, crate::seatdots::LOOK_S);
         let mut out = Vec::new();
         if self.harness_at.is_none_or(|at| now - at >= every - step / 2.0) {
             self.harness_at = Some(now);
@@ -747,10 +746,10 @@ impl<R: Readers> Pass for Look<R> {
     }
 }
 
-/// The clock mount of a watch: at start, then every `seats.dot_look_s` (the harness half every
-/// `bones.seat_harness.look_s`), each pass on its own worker ([`crate::bodies::Worker`], as the Orca roll's):
-/// reading every dot walks every seat, as a draw of the Agents page does, and a pass that asks its seats waits on
-/// each one's pane. Its events are its records' own readings, so the fold is a no-op.
+/// The clock mount of a watch: at start, then every `seats.dot_look_s` (the harness half every 900 s), each pass on
+/// its own worker ([`crate::bodies::Worker`], as the Orca roll's): reading every dot walks every seat, as a draw of
+/// the Agents page does, and a pass that asks its seats waits on each one's pane. Its events are its records' own
+/// readings, so the fold is a no-op.
 pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
     let setting = watch.seams.setting.clone();
     let dots = crate::seatdots::Watch::new(Arc::clone(&watch.duty), watch.seams.clone());

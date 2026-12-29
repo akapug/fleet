@@ -59,7 +59,7 @@ impl World {
         // The only hook this CLI writes: a session start, and no turn.
         fs::write(hooks.join("counters.json"), json!({"session-started-at": 1_797_469_612.2, "session-start-source": "compact"}).to_string()).unwrap();
         fs::write(global.join("settings.json"), json!({
-            "bones.seathealth.wall_door": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless", "seats.pane_tail_lines": 40,
+            "bones.seathealth.wall_door": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
             "seats.vendor_reset_zone": ["opencode=UTC"], "seats.pane_list_max_age_s": 0,
         }).to_string()).unwrap();
         let log = state.join("panes/pane_1.log");

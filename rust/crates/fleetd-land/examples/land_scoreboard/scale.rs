@@ -160,8 +160,8 @@ fn seed_scale_repo(repo: &Path, seed_val: u64) -> ScaleRepo {
 fn seed_entries(ws: &ScaleRepo, base_w: &[String], at: u64) -> Vec<Entry> {
     let (mut rows, mut seq) = (Vec::with_capacity(ws.tests.len() + 8), 0u64);
     let mut push = |ev: Event| { seq += 1; rows.push(Entry::new(seq, at, ev)); };
-    push(landed_ev("seed".into(), &ws.seed, Touched { parts: ws.all_parts.clone(), ..Touched::default() }, vec![], at));
-    push(Event::Answered(proof(Check::Types(ws.all_parts.clone()), &ws.seed, None, at, 1000)));
+    push(landed_ev("seed".into(), &ws.seed, Touched { parts: ws.all_parts.clone().into(), ..Touched::default() }, vec![], at));
+    push(Event::Answered(proof(Check::Types(ws.all_parts.clone().into()), &ws.seed, None, at, 1000)));
     push(Event::Listed { place: ws.seed.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(base_w[t.crate_idx].clone().into()))).collect(), guards: ws.tests.iter().filter(|t| t.danger).map(|t| (t.id.clone(), true)).collect(), gone: vec![] });
     for t in &ws.tests { push(Event::Answered(proof(Check::Test(t.id.clone()), &ws.seed, Some(base_w[t.crate_idx].clone()), at, t.core_ms))); }
     rows
@@ -348,7 +348,7 @@ fn case_clocks(ws: &ScaleRepo, base_w: &[String]) -> Value {
             let at = 2000 + c as u64 * 360;
             let mut push = |t: u64, event: Event| { seq += 1; rows.push(Entry::new(seq, t, event)); };
             push(at, landed_ev(format!("cut_{c:03}"), &place, Touched::default(), (0..10).map(|k| ws.tests[(c * 31 + k) % ws.tests.len()].id.clone()).collect(), at));
-            push(at + 10, Event::Answered(proof(Check::Types(ws.all_parts.clone()), &place, None, at, 1000)));
+            push(at + 10, Event::Answered(proof(Check::Types(ws.all_parts.clone().into()), &place, None, at, 1000)));
             if c % (cut / listed).max(1) == 0 {
                 let d = sha256_hex(format!("cut_{cut}_{c}").as_bytes());
                 push(at + 20, Event::Listed { place: place.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(d.clone().into()))).collect(), guards: vec![], gone: vec![] });

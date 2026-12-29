@@ -381,56 +381,6 @@ pub const CLOCK_ZONEINFO_DIR: SettingSpec = SettingSpec {
     scope: SpecScope::Host,
 };
 
-pub const CODEMODE_CURSOR_IDLE_S: SettingSpec = SettingSpec {
-    key: "codemode.cursor_idle_s",
-    product: Product::Fleet,
-    kind: SpecKind::number(86_400.0, 60.0, 31_536_000.0),
-    cadence: ReadCadence::Live,
-    doc: "Seconds an unread transcript cursor is retained by the code-mode query cache.",
-    was: &[],
-    scope: SpecScope::Host,
-};
-
-pub const CODEMODE_HEAD_BYTES: SettingSpec = SettingSpec {
-    key: "codemode.head_bytes",
-    product: Product::Fleet,
-    kind: SpecKind::int(4096, 64, 1_048_576),
-    cadence: ReadCadence::Live,
-    doc: "Leading bytes hashed beside file identity so truncated and regrown transcripts rescan cold.",
-    was: &[],
-    scope: SpecScope::Host,
-};
-
-pub const CODEMODE_HOURS: SettingSpec = SettingSpec {
-    key: "codemode.hours",
-    product: Product::Fleet,
-    kind: SpecKind::number(24.0, 0.1, 8760.0),
-    cadence: ReadCadence::Live,
-    doc: "Default window in hours reported by the code-mode query.",
-    was: &[],
-    scope: SpecScope::Host,
-};
-
-pub const CODEMODE_LOOKBACK_HOURS: SettingSpec = SettingSpec {
-    key: "codemode.lookback_hours",
-    product: Product::Fleet,
-    kind: SpecKind::number(48.0, 0.1, 8760.0),
-    cadence: ReadCadence::Live,
-    doc: "Default lookback horizon in hours scanned for code-mode split attribution.",
-    was: &[],
-    scope: SpecScope::Host,
-};
-
-pub const CODEMODE_READ_CHUNK_BYTES: SettingSpec = SettingSpec {
-    key: "codemode.read_chunk_bytes",
-    product: Product::Fleet,
-    kind: SpecKind::int(8_388_608, 4096, 134_217_728),
-    cadence: ReadCadence::Live,
-    doc: "Maximum bytes read per chunk when scanning transcripts for code-mode telemetry.",
-    was: &[],
-    scope: SpecScope::Host,
-};
-
 pub const CODEMODE_SEEK_GRAIN_BYTES: SettingSpec = SettingSpec {
     key: "codemode.seek_grain_bytes",
     product: Product::Fleet,
@@ -447,16 +397,6 @@ pub const CODEMODE_SEEK_PROBE_LINES: SettingSpec = SettingSpec {
     kind: SpecKind::int(64, 1, 4096),
     cadence: ReadCadence::Live,
     doc: "Maximum lines scanned at each probe point while bisecting a transcript by timestamp.",
-    was: &[],
-    scope: SpecScope::Host,
-};
-
-pub const CODEMODE_SLACK_S: SettingSpec = SettingSpec {
-    key: "codemode.slack_s",
-    product: Product::Fleet,
-    kind: SpecKind::number(3600.0, 0.0, 86_400.0),
-    cadence: ReadCadence::Live,
-    doc: "Leading slack in seconds read before the code-mode window to anchor prior mode state.",
     was: &[],
     scope: SpecScope::Host,
 };
@@ -776,14 +716,8 @@ pub const ALL: &[&SettingSpec] = &[
     &CAPACITY_WIDTH_HOLD_STATES,
     &CAPACITY_WIDTH_UMBRELLA_LINKS,
     &CLOCK_ZONEINFO_DIR,
-    &CODEMODE_CURSOR_IDLE_S,
-    &CODEMODE_HEAD_BYTES,
-    &CODEMODE_HOURS,
-    &CODEMODE_LOOKBACK_HOURS,
-    &CODEMODE_READ_CHUNK_BYTES,
     &CODEMODE_SEEK_GRAIN_BYTES,
     &CODEMODE_SEEK_PROBE_LINES,
-    &CODEMODE_SLACK_S,
     &KEYSPEND_CUTOFF_ROWS,
     &OFFPEAK_CLOCK_URLS,
     &PLANNER_ACCOUNTS_FILE,

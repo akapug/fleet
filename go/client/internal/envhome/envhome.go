@@ -108,8 +108,6 @@ func (r Resolver) Env(name string, def string) (string, bool) {
 	return def, false
 }
 
-func Env(name string, def string) (string, bool) { return Process.Env(name, def) }
-
 func (r Resolver) EnvNames(name string) []string {
 	return []string{PrefixFleet + name, LegacyEnvPrefix + name}
 }
@@ -120,9 +118,6 @@ func EnvNames(name string) []string { return Process.EnvNames(name) }
 func (r Resolver) UserHome() (string, error) {
 	return userHome(r.env())
 }
-
-// UserHome is user_home() on the process environment.
-func UserHome() (string, error) { return Process.UserHome() }
 
 func userHome(env map[string]string) (string, error) {
 	// user_home() IS os.path.expanduser("~") verbatim — delegate so the
@@ -139,13 +134,7 @@ func (r Resolver) AccountHome() (string, error) {
 	return r.DefaultHome()
 }
 
-// AccountHome is account_home() on the process environment.
-func AccountHome() (string, error) { return Process.AccountHome() }
-
 func (r Resolver) InstallRoot(base string) string { return join(base, FleetRoot) }
-
-// InstallRoot is install_root on any resolver (it reads no env).
-func InstallRoot(base string) string { return Process.InstallRoot(base) }
 
 func (r Resolver) DefaultHome() (string, error) {
 	home, err := r.UserHome()
@@ -154,9 +143,6 @@ func (r Resolver) DefaultHome() (string, error) {
 	}
 	return r.InstallRoot(home), nil
 }
-
-// DefaultHome is default_home() on the process environment.
-func DefaultHome() (string, error) { return Process.DefaultHome() }
 
 func (r Resolver) FleetRootLookup() (string, error) {
 	if v, ok := r.Env("HOME", ""); ok && v != "" {
@@ -235,9 +221,6 @@ func (r Resolver) StateDir() (string, error) {
 	return join(g, ".state"), nil
 }
 
-// StateDir is state_dir() on the process environment.
-func StateDir() (string, error) { return Process.StateDir() }
-
 func (r Resolver) FabGlobalDir() (string, error) {
 	root, err := r.FabHome()
 	if err != nil {
@@ -245,9 +228,6 @@ func (r Resolver) FabGlobalDir() (string, error) {
 	}
 	return join(root, Global), nil
 }
-
-// FabGlobalDir is fab_global_dir() on the process environment.
-func FabGlobalDir() (string, error) { return Process.FabGlobalDir() }
 
 func (r Resolver) FabStateDir() (string, error) {
 	g, err := r.FabGlobalDir()
@@ -287,9 +267,6 @@ func (r Resolver) ProjectDir(name string) (string, error) {
 	return join(root, name), nil
 }
 
-// ProjectDir is project_dir() on the process environment.
-func ProjectDir(name string) (string, error) { return Process.ProjectDir(name) }
-
 func (r Resolver) FabProjectDir(name string) (string, error) {
 	if err := validatePathSegment(name); err != nil {
 		return "", err
@@ -300,9 +277,6 @@ func (r Resolver) FabProjectDir(name string) (string, error) {
 	}
 	return join(root, name), nil
 }
-
-// FabProjectDir is fab_project_dir() on the process environment.
-func FabProjectDir(name string) (string, error) { return Process.FabProjectDir(name) }
 
 func (r Resolver) ProjectEntry(project string, owner string, parts ...string) (string, error) {
 	if err := validatePathSegment(project); err != nil {
@@ -329,11 +303,6 @@ func (r Resolver) ProjectEntry(project string, owner string, parts ...string) (s
 	return join(append([]string{root, project}, parts...)...), nil
 }
 
-// ProjectEntry is project_entry() on the process environment.
-func ProjectEntry(project, owner string, parts ...string) (string, error) {
-	return Process.ProjectEntry(project, owner, parts...)
-}
-
 // UnknownOwnerError is project_entry's KeyError equivalent.
 type UnknownOwnerError struct{ Owner string }
 
@@ -355,22 +324,12 @@ func (r Resolver) RuntimePath(domain string, root *string) (string, error) {
 	return join(base, Global, domain), nil
 }
 
-// RuntimePath is runtime_path() on the process environment.
-func RuntimePath(domain string, root *string) (string, error) {
-	return Process.RuntimePath(domain, root)
-}
-
 func (r Resolver) RuntimeEntry(domain string, parts ...string) (string, error) {
 	p, err := r.RuntimePath(domain, nil)
 	if err != nil {
 		return "", err
 	}
 	return join(append([]string{p}, parts...)...), nil
-}
-
-// RuntimeEntry is runtime_entry() on the process environment.
-func RuntimeEntry(domain string, parts ...string) (string, error) {
-	return Process.RuntimeEntry(domain, parts...)
 }
 
 func (r Resolver) RegistryPath() (string, error) {
@@ -405,6 +364,3 @@ func (r Resolver) CacheDir() (string, error) {
 	}
 	return join(home, ".cache", "fleet"), nil
 }
-
-// CacheDir is cache_dir()'s path resolution on the process environment.
-func CacheDir() (string, error) { return Process.CacheDir() }

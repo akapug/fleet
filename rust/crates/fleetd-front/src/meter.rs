@@ -148,6 +148,8 @@ pub struct Meter {
     unanswered: AtomicU64,
     /// The latest unanswered calls, each named (`Unanswered`), bounded by the sample ring.
     unanswered_at: Mutex<VecDeque<Unanswered>>,
+    /// The calls whose caller left before their answer: no fault of the front's, so shown apart and never judged.
+    left_at: Mutex<VecDeque<Unanswered>>,
     /// Dials that closed before sending a byte (wire::FrameError::Silent): no request, so no call.
     silent_dials: AtomicU64,
     /// A frame the wire refused (bad length prefix, not one object, pipelined): a refused connection, not a call.
@@ -180,6 +182,7 @@ impl Default for Meter {
             hook_samples_ms: Mutex::new(VecDeque::with_capacity(SAMPLE_RING)),
             unanswered: AtomicU64::new(0),
             unanswered_at: Mutex::new(VecDeque::with_capacity(SAMPLE_RING)),
+            left_at: Mutex::new(VecDeque::new()),
             silent_dials: AtomicU64::new(0),
             refused_frames: AtomicU64::new(0),
             refused_at: Mutex::new(VecDeque::with_capacity(SAMPLE_RING)),
@@ -273,7 +276,11 @@ impl Meter {
         if let Some(settled) = settled { row.settle.note(settled); }
         drop(rows);
         if matches!(op, "hook" | "hook.policy") { push_ring(&self.hook_samples_ms, (Instant::now(), took.as_secs_f64() * 1000.0)); }
-        if refusal == Some("hook_unavailable") { self.record_unanswered(op, &hook_unavailable_why(refusal_detail)); }
+        if refusal == Some("hook_unavailable") {
+            let why = hook_unavailable_why(refusal_detail);
+            eprintln!("fleetd: unanswered: {op}: {why}");
+            self.record_unanswered(op, &why);
+        }
     }
 
     /// Who a refused call of `op` came from (None: no caller was authenticated). Past `REFUSED_CALLERS_KEPT` names an op's
@@ -299,9 +306,17 @@ impl Meter {
         if let Some(settled) = settled { row.settle.note(settled); }
         drop(rows);
         if !crate::routes::is_wait(op) {
-            // What the client records as NO ANSWER (hooks-unanswered.jsonl): it read nothing, so it is an unanswered call.
-            self.record_unanswered(op, &format!("the caller left before its answer, {:.0} ms after its request", took.as_secs_f64() * 1000.0));
+            // A command cut by its own timeout, say: the answer was made and nobody was there to read it. A client that
+            // waited and got none writes its own NO ANSWER row (hooks-unanswered.jsonl).
+            let why = format!("the caller left before its answer, {:.0} ms after its request", took.as_secs_f64() * 1000.0);
+            eprintln!("fleetd: caller left: {op}: {why}");
+            self.record_left(op, why);
         }
+    }
+
+    /// A caller that left before its answer, or after the greeting without asking: named apart, never unanswered.
+    pub fn record_left(&self, what: &str, why: String) {
+        push_ring(&self.left_at, Unanswered { at: Instant::now(), unix_ms: unix_ms(), what: what.to_owned(), why });
     }
 
     /// One dial that closed before sending a byte: counted apart, never as an unanswered call.
@@ -367,26 +382,6 @@ impl Meter {
         }
     }
 
-    /// Live callers named across every op's `refused_by`, for the heap census.
-    pub(crate) fn refused_callers(&self) -> usize {
-        self.rows.lock().unwrap_or_else(|e| e.into_inner()).values().map(|r| r.refused_by.len()).sum()
-    }
-
-    /// Live `(rows, row_refusals, hook_samples_ms, unanswered_at, refused_at)` counts for the heap census.
-    pub(crate) fn census_counts(&self) -> (usize, usize, usize, usize, usize) {
-        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        let (row_count, refusal_count) = (rows.len(), rows.values().map(|r| r.refusals.len()).sum());
-        drop(rows);
-        let len = |m: &Mutex<VecDeque<(Instant, f64)>>| m.lock().unwrap_or_else(|e| e.into_inner()).len();
-        (
-            row_count,
-            refusal_count,
-            len(&self.hook_samples_ms),
-            self.unanswered_at.lock().unwrap_or_else(|e| e.into_inner()).len(),
-            self.refused_at.lock().unwrap_or_else(|e| e.into_inner()).len(),
-        )
-    }
-
     fn snapshot_window_at(&self, now: Instant, window_s: f64) -> FrontGaugesSnapshot {
         let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         let (mut total_calls, mut total_answered, mut total_abandoned, mut hook_calls) = (0u64, 0u64, 0u64, 0u64);
@@ -410,6 +405,7 @@ impl Meter {
         };
         let unanswered = read_ring(&self.unanswered_at);
         let refused = read_ring(&self.refused_at);
+        let left = read_ring(&self.left_at);
         // The running total is the process's own counter; a windowed read judges its rows. A refused frame lives in
         // `refused_at` and never increments `unanswered`, so it can neither degrade health nor evict real alarms.
         let unanswered_calls = if cutoff.is_some() { unanswered.len() as u64 } else { self.unanswered.load(Ordering::Relaxed) };
@@ -421,6 +417,7 @@ impl Meter {
             hook_newest_age_s,
             unanswered,
             refused,
+            left,
             silent_dials: self.silent_dials.load(Ordering::Relaxed),
             refused_frames: self.refused_frames.load(Ordering::Relaxed),
         }
@@ -582,13 +579,13 @@ mod tests {
         assert!(snap.unanswered.is_empty(), "{:?}", snap.unanswered);
         assert_eq!(m.snapshot().unanswered_calls, 0);
 
-        // Non-wait abandoned calls and refused hooks still count unanswered.
+        // A caller that left any other call is named apart; a refused hook still counts unanswered.
         m.record_abandoned("work.list", Duration::from_millis(2500), None);
         m.record("hook", Some("hook_unavailable"), Some("the caller is under another fleet home"), Duration::from_millis(12), None, None);
         let snap = m.snapshot_window(600.0);
-        assert_eq!(snap.unanswered_calls, 2);
-        let whats: Vec<&str> = snap.unanswered.iter().map(|u| u.what.as_str()).collect();
-        assert_eq!(whats, vec!["work.list", "hook"]);
+        assert_eq!(snap.unanswered_calls, 1);
+        let whats = |calls: &[UnansweredCall]| calls.iter().map(|u| u.what.clone()).collect::<Vec<_>>();
+        assert_eq!((whats(&snap.unanswered), whats(&snap.left)), (vec!["hook".to_owned()], vec!["work.list".to_owned()]));
     }
 
     #[test]

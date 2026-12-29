@@ -21,9 +21,7 @@ use super::owner_provenance::Ledgers;
 use super::{record::Env, truthy, Settlement, LOCK_STEP, LOCK_WAIT};
 
 const K_RECORD_PROMPTS: &str = "quote_check.record_prompts";
-const K_TAIL_BYTES: &str = "punt.prompt_tail_bytes";
 const DEFAULT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How long a fresh prompt waits for the harness to flush its own record (or absorb a mid-turn `queued_command`
 /// attachment, observed up to ~40 s while a tool call runs) to the transcript.
@@ -57,19 +55,8 @@ fn record_prompts_enabled(settings: &BTreeMap<String, Value>) -> bool {
         .unwrap_or(false)
 }
 
-fn tail_limit(settings: &BTreeMap<String, Value>) -> u64 {
-    let raw = settings
-        .get(K_TAIL_BYTES)
-        .or_else(|| crate::facts::catalog_default(K_TAIL_BYTES))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
-        });
-    match raw {
-        Some(n) if n > 0 => (n as u64).min(MAX_TAIL_BYTES),
-        Some(_) => 0,
-        None => DEFAULT_TAIL_BYTES,
-    }
+fn tail_limit(_settings: &BTreeMap<String, Value>) -> u64 {
+    DEFAULT_TAIL_BYTES
 }
 
 /// Extract the required prompt fields after fast non-owner pre-filters.
@@ -712,16 +699,13 @@ mod hardening_w4_tests {
 
     #[test]
     fn tail_limit_is_capped_and_find_prompt_rejects_non_regular_device() {
-        let mut huge = BTreeMap::new();
-        huge.insert(K_TAIL_BYTES.into(), json!(i64::MAX));
-        let capped = tail_limit(&huge);
-        assert!(
-            capped <= 64 * 1024 * 1024,
-            "tail_limit must cap extreme punt.prompt_tail_bytes, got {capped}"
-        );
+        let capped = tail_limit(&BTreeMap::new());
+        assert_eq!(capped, DEFAULT_TAIL_BYTES);
 
-        let mut dev_settings = BTreeMap::new();
-        dev_settings.insert(K_TAIL_BYTES.into(), json!(512 * 1024));
+        let dev_settings = BTreeMap::new();
+        // One call before the count: the first one reads the shipped settings catalogs off the tree (1.4 MiB in a
+        // debug build, `fleetd_infra::tree_text!`), which is not a read of /dev/zero.
+        let _ = find_prompt_in_tail(&dev_settings, "/dev/zero", "sess-1", "prompt-1");
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let got = find_prompt_in_tail(&dev_settings, "/dev/zero", "sess-1", "prompt-1");
         let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
@@ -753,7 +737,6 @@ mod hardening_w4_tests {
         }
         // Disable transcript_tail cache (punt.tail_hold_bytes = 0) to mirror LRU eviction across 30+ seats.
         let mut settings = BTreeMap::new();
-        settings.insert(K_TAIL_BYTES.into(), json!(8 * 1024 * 1024));
         settings.insert(crate::transcript_tail::K_TAIL_HOLD_BYTES.into(), json!(0));
 
         let tp_s = tp.to_string_lossy().into_owned();

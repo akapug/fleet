@@ -54,28 +54,6 @@ static CARRY_CACHE: OnceLock<Mutex<CarryCache>> = OnceLock::new();
 
 fn carry_cache() -> &'static Mutex<CarryCache> {
     CARRY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let bound = CARRY_OPTIN_CACHE_MAX + CARRY_SCORES_CACHE_MAX;
-            let r = Reading::new(
-                "console.seat_carry.cache",
-                "seat_carry.rs:CARRY_CACHE",
-                "stat- and append-keyed parsed powercompact opt-in and scores summary cache",
-            )
-            .bound(bound);
-            let Some(held) = CARRY_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .scores
-                    .values()
-                    .map(|s| ((s.by_seat.len() + s.by_session.len()) * 160 + s.tail_probe.len() + 128) as u64)
-                    .sum::<u64>()
-                    + (c.optin.len() as u64) * 512;
-                r.entries(c.optin.len() + c.scores.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(CarryCache::default())
     })
 }
@@ -177,7 +155,7 @@ fn read_optin_cached(global_dir: &Path, optin_path: &Path, max_bytes: usize) -> 
     parsed
 }
 
-fn read_scores_cached(path: &Path) -> Option<(HashMap<String, CarryScore>, HashMap<String, CarryScore>)> {
+fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryScore>, HashMap<String, CarryScore>)> {
     let pre = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
             let (st, settled) = fleetd_infra::filecache::meta_stamp(&m);
@@ -287,14 +265,15 @@ fn read_scores_cached(path: &Path) -> Option<(HashMap<String, CarryScore>, HashM
         }
     }
 
-    let start = len.saturating_sub(CARRY_SCORES_TAIL_BYTES as u64);
-    if start > 0 {
+    // No score before `since` is shown: more of the tail is read only where its end does not reach back that far.
+    let (mut start, mut raw) = (0, Vec::new());
+    for tail in [8, 4, 1].map(|part| CARRY_SCORES_TAIL_BYTES as u64 / part) {
+        start = len.saturating_sub(tail);
         file.seek(SeekFrom::Start(start)).ok()?;
-    }
-    let mut raw = Vec::new();
-    (&file).take(CARRY_SCORES_TAIL_BYTES as u64 + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() > CARRY_SCORES_TAIL_BYTES {
-        raw.truncate(CARRY_SCORES_TAIL_BYTES);
+        raw.clear();
+        (&file).take(tail).read_to_end(&mut raw).ok()?;
+        let first = raw.split(|&b| b == b'\n').nth(1).and_then(|row| serde_json::from_slice::<Value>(row).ok());
+        if start == 0 || first.is_some_and(|row| row["scored_at"].as_f64().is_some_and(|at| at < since)) { break; }
     }
     if raw.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
         fleetd_infra::fs::fadvise_dontneed_range(&file, start, raw.len() as u64);
@@ -385,7 +364,7 @@ impl CarrySnapshot {
             pc_dir.join("scores.jsonl"),
         ];
         for path in candidates {
-            let Some((raw_seat, raw_sess)) = read_scores_cached(&path) else { continue };
+            let Some((raw_seat, raw_sess)) = read_scores_cached(&path, since) else { continue };
             for (seat, score) in raw_seat {
                 if score.scored_at >= since {
                     scores_by_seat.insert(seat, score);
@@ -528,13 +507,9 @@ pub(crate) fn eval_carry(
             Err(why) => return badge("red", format!("memory file unreadable: {why}")),
         }
         let manifest_path = snap.pc_dir.join(format!("{sid}.manifest.json"));
-        match read_json_doc(&manifest_path, max_bytes) {
-            Ok(Some(_)) => {
-                if carry_file_age.is_none() {
-                    carry_file_age = file_age_s(&manifest_path, snap.now);
-                }
-            }
-            Ok(None) => {}
+        match regular_file_present(&manifest_path) {
+            Ok(true) => carry_file_age = carry_file_age.or_else(|| file_age_s(&manifest_path, snap.now)),
+            Ok(false) => {}
             Err(why) => return badge("red", format!("memory carry manifest unreadable: {why}")),
         }
         let consumed_path = snap.pc_dir.join(format!("{sid}.consumed.json"));
@@ -781,10 +756,6 @@ mod carry_default_teeth {
         assert!(
             !crate::backing::file_cache_contains(&scores_path),
             "CarrySnapshot::load must not pin multi-MiB raw scores.jsonl in FILE_CACHE"
-        );
-        assert!(
-            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.seat_carry.cache"),
-            "console.seat_carry.cache must be registered in fleetd_infra::heap::registered()"
         );
 
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();

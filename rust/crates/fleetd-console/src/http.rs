@@ -141,6 +141,9 @@ const LOOK_HOME_CSS: &str = include_str!("../assets/console_look_home.css");
 static HOME_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, LOOK_HOME_CSS, include_str!("../assets/console_homegrid.css")]));
 static ON_YOU_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_on_you.css")]));
 static SEATS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_look.css"), include_str!("../assets/console_seats.css")]));
+/// The rules only one view of /seats draws, after the shared sheet: the Team tab's and one agent's page's.
+static TEAM_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_team.css")]));
+static AGENT_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_agent.css")]));
 const LOOK_CSS: &str = concat!(include_str!("../assets/console_look.css"), include_str!("../assets/console_charts.css"));
 static PRESS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[crate::press::CSS]));
 static NODES_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_nodes.css")]));
@@ -165,18 +168,18 @@ const VOICE_TTS_PATH: &str = "/api/owner/voice/tts";
 const CHAT_IMAGE_PATH: &str = "/api/owner/chat/image";
 /// How long the sound of a voice request may stand still on its way up: as long as the page itself waits (LINE_WAIT_MS).
 const VOICE_LINE_WAIT: Duration = Duration::from_secs(20);
-/// The absolute ceiling on one voice/stt request body — above every catalogued
-/// `console.voice_stt_max_audio_bytes` value (its own max is 16 MiB), so the catalog knob can
-/// never ask the front to hold more than this. It is also the cap when no chat page is bound
-/// to read the knob; bound, the knob's own (lower) value is the effective cap.
-const VOICE_STT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// The ceiling on one voice/stt request body (4 MiB).
+const VOICE_STT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// On Home and On you, the pages whose first line says who is signed in.
 const SIGN_OUT_JS: &str = include_str!("../assets/console_sign_out.js");
 static SHELL_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js")]));
-/// The Agents page: a press on a row's act or its Send loads console_seats.js, so the page's own script stays in budget.
+/// The script every console page asks for by address, so it weighs the page nothing: the press is busy at once and its
+/// script comes when the page is there (console_hold.js), then the line that sends this device messages.
+static PUSH_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console_hold.js"), include_str!("../assets/console_push.js")]));
+/// The Agents page: a press on a row's act or its Send has console_seats.js, so the page's own script stays in budget.
 static SEATS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), SEATS_PRESS, BOX_PRESS]));
 /// In braces: a click handler that returns false stops the click, so a bare `matches(..)&&` made every link and fold dead.
-const SEATS_PRESS: &str = r#"onclick=({target:b})=>{b.matches("[data-act]")&&import("/console_seats.js").then(m=>m.open(b))};document.querySelector("form[data-seat]")&&import("/console_box.js");"#;
+const SEATS_PRESS: &str = r#"onclick=({target:b})=>{b.matches("[data-act]")&&hold(b,"/console_seats.js")};document.querySelector("form[data-seat]")&&import("/console_box.js");"#;
 /// Quoting the words he marked and adding a picture, in the box on Chat and on an agent's page: console_box.js, asked for
 /// when he first marks a word or steps into the box, as an agent's page is drawn (SEATS_PRESS: his first tap on a sentence
 /// quotes it), and by the press on Picture itself (crate::look_seats::PICTURE).
@@ -184,8 +187,13 @@ const BOX_PRESS: &str = r#"document.onselectionchange=()=>import("/console_box.j
 /// Every table sorts and folds the same way; what does it is one file any page with a table asks for, lazily, so the
 /// widget's own bytes stay out of the page's inline script.
 const TABLE_LOAD: &str = "import(\"/console_table.js\")\n";
-static CHAT_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_renew.js"), include_str!("../assets/console_chat.js"), BOX_PRESS]));
-static DECIDE_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), SIGN_OUT_JS, include_str!("../assets/console_decide.js")]));
+// chat::once_of ignores expired keys. Ship the renewal with each sender, not the page shell: an older tab
+// may fetch the current module on its next press. Both inline and imported decisions use the same script.
+const SEND_KEY: &str = r#"function sendKey(k){const n=Date.now();return n-k?.slice?.(0,13)<=3600000?k:n+""+Math.random()}"#;
+static SEATS_MODULE: LazyLock<String> = LazyLock::new(|| shipped_js(&[SEND_KEY, include_str!("../assets/console_seats.js")]));
+static DECIDE_MODULE: LazyLock<String> = LazyLock::new(|| shipped_js(&[SEND_KEY, include_str!("../assets/console_decide.js")]));
+static CHAT_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_renew.js"), SEND_KEY, include_str!("../assets/console_chat.js"), BOX_PRESS]));
+static DECIDE_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), SIGN_OUT_JS, &DECIDE_MODULE]));
 static HOME_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_renew.js"), SIGN_OUT_JS, include_str!("../assets/console_homegrid.js")]));
 /// What loads a page's parts, and an agent's opened row, is one file such a page asks for.
 const PARTS_LOAD: &str = "import(\"/console_parts.js\")\n";
@@ -219,7 +227,7 @@ impl Console {
         let store = BackingStore::new(state_root.clone(), ReadLimits::from_settings(&settings)).with_settings(settings.clone());
         let cache = Arc::new(PageCache::from_settings(&settings));
         let held = Arc::downgrade(&cache);
-        fleetd_infra::heap::register(move || held.upgrade().map(|cache| cache.census()));
+        fleetd_infra::heap::every_pass(move || held.upgrade().map(|cache| cache.sweep_idle()));
         let fills = Arc::new(FillPool::new(settings.fill_workers, settings.max_memo_entries));
         let metrics = Arc::new(PageMetrics::new(settings.timings_window));
         Ok(Self {
@@ -942,8 +950,8 @@ impl Console {
         let asset: Option<(&[u8], &str, &str)> = match target.path.as_str() {
             "/console_homegrid.js" => Some((HOMEGRID_JS, "text/javascript; charset=utf-8", "")),
             "/console_windows.js" => Some((include_bytes!("../assets/console_windows.js"), "text/javascript; charset=utf-8", "")),
-            "/console_decide.js" => Some((include_bytes!("../assets/console_decide.js"), "text/javascript; charset=utf-8", "")),
-            "/console_seats.js" => Some((include_bytes!("../assets/console_seats.js"), "text/javascript; charset=utf-8", "")),
+            "/console_decide.js" => Some((DECIDE_MODULE.as_bytes(), "text/javascript; charset=utf-8", "")),
+            "/console_seats.js" => Some((SEATS_MODULE.as_bytes(), "text/javascript; charset=utf-8", "")),
             "/console_box.js" => Some((include_bytes!("../assets/console_box.js"), "text/javascript; charset=utf-8", "")),
             "/console_find.js" => Some((include_bytes!("../assets/console_find.js"), "text/javascript; charset=utf-8", "")),
             "/console_press.js" => Some((include_bytes!("../assets/console_press.js"), "text/javascript; charset=utf-8", "")),
@@ -954,7 +962,7 @@ impl Console {
             "/console_voice_silero.js" => Some((include_bytes!("../assets/console_voice_silero.js"), "text/javascript; charset=utf-8", "")),
             // The speech net's weights: the page asks for them by their version (?v=), so a phone keeps them.
             "/console_voice_silero.bin" => Some((include_bytes!("../assets/console_voice_silero.bin"), "application/octet-stream", "Cache-Control: private, max-age=31536000, immutable\r\n")),
-            "/console_push.js" => Some((include_bytes!("../assets/console_push.js"), "text/javascript; charset=utf-8", "")),
+            "/console_push.js" => Some((PUSH_SCRIPT.as_bytes(), "text/javascript; charset=utf-8", "")),
             "/sw.js" => Some((include_bytes!("../assets/console_sw.js"), "text/javascript; charset=utf-8", "Cache-Control: no-cache\r\n")),
             "/manifest.webmanifest" => Some((include_bytes!("../assets/manifest.webmanifest"), "application/manifest+json", "")),
             "/icon-192.png" => Some((include_bytes!("../assets/icon-192.png"), "image/png", "")),
@@ -994,6 +1002,18 @@ impl Console {
         if let Some(resp) = crate::node_history::serve(&target.path, &target.query, &self.settings, request.method == "HEAD") {
             return Dispatch::Response(resp);
         }
+        // A picture of a chat, for whoever may read the chats' words.
+        if let Some(name) = target.path.strip_prefix(crate::chat_image::PATH) {
+            if !signed_in || call.is_some() { return Dispatch::Response(crate::signed::refusal()); }
+            return Dispatch::Response(match self.chat.as_ref().map_or(Ok(None), |chat| chat.picture(name)) {
+                Ok(Some((body, kind))) => HttpResponse {
+                    status: 200, content_type: kind.into(), body, head_only: request.method == "HEAD",
+                    extra_headers: "X-Content-Type-Options: nosniff\r\n".into(),
+                },
+                Ok(None) => HttpResponse::plain(404, "this picture is no longer kept"),
+                Err(e) => HttpResponse::plain(503, &format!("the picture did not read: {e}")),
+            });
+        }
         let first = target.path.trim_start_matches('/').split('/').next().unwrap_or("");
         let key = if first.is_empty() { "home" } else { first };
         if let Some(loc) = (!is_json).then(|| moved_to(key, &target.query)).flatten() {
@@ -1006,7 +1026,14 @@ impl Console {
             });
         }
         let Some(page) = crate::registry::served_page(key) else {
-            return Dispatch::Response(HttpResponse::plain(404, "no such page"));
+            let main = r#"<h1>There is no page here</h1><p><a href="/">Home</a> · <a href="/map">Find</a></p>"#;
+            return Dispatch::Response(HttpResponse {
+                status: 404,
+                content_type: "text/html; charset=utf-8".into(),
+                body: crate::render::door_shell("No page", "", main).into_bytes(),
+                extra_headers: String::new(),
+                head_only: request.method == "HEAD",
+            });
         };
         let arg = target
             .path
@@ -1225,6 +1252,7 @@ impl Console {
         }
         // After every way above, a read-only one too: the read of a lane names every other one, also where nothing was said yet.
         if call.is_some() { window::call_page(&mut data.facts); }
+        if is_json && signed_in && page.key == "chat" { self.count_presence(&mut data.facts); }
         lap("hiding");
         let status = if data.facts.contains_key("status") { data.facts.remove("status") } else { None };
         let status = status.and_then(|s| s.as_u64()).map_or(200, |s| s as u16);
@@ -1340,10 +1368,20 @@ impl Console {
             let press = owner_ok && !read_only && token.is_some() && if device.is_some() { self.default_inline_policy() } else { !self.settings.write_routes.is_empty() };
             let zone = crate::render::display_zone(&self.settings);
             let missing = if owner_ok { self.missing_buttons(listener, door.is_some()) } else { None };
-            // One agent's page reads his private lane with it, only for him.
+            // One agent's page reads his private lane with it, only for him. The Team tab reads what he last asked of each agent,
+            // and the lane as Chat draws it of the one he writes to (`to`).
+            let wrote = std::cell::OnceCell::new();
             let lane = |seat: &str| self.chat.as_deref().map_or_else(|| serde_json::json!({"why": "The chat page is not mounted here."}), |chat| {
                 let last = Map::from_iter([("last".to_owned(), Value::from("5"))]);
-                chat.read(&fleetd_chat::store::dm_room(seat), &last, &self.settings).1["room"].take()
+                let word = |k: &str| target.query.get(k).and_then(Value::as_str).unwrap_or_default();
+                if word("tab") != "team" || !word("seat").is_empty() { return chat.read(&fleetd_chat::store::dm_room(seat), &last, &self.settings).1["room"].take(); }
+                let mut order = chat.order_to(seat, wrote.get_or_init(|| {
+                    let wrote = chat.wrote_last(&self.store.agents().unwrap_or_default());
+                    let answers = self.store.answers(&wrote, self.settings.chat_quiet_days);
+                    (wrote, answers)
+                }), &self.settings);
+                if word("to") == seat { order["talk"] = chat.talk(seat, self.store.lane_said(seat), &last, &self.settings).into(); }
+                order
             });
             // An agent the list left without words (its state did not read) still has them read for its own page.
             let mut own = None;
@@ -1355,7 +1393,7 @@ impl Console {
             // Signed out nothing is read: a reason can tell of an account.
             let places = if signed_in { self.board_cache.beside(self.live.op.as_ref(), self.settings.effective_ttl_s("seats", gauge)).map(|board| crate::live::free_places(&board)) } else { Ok(Map::new()) };
             let reads = crate::pages_people_trace::SeatsReads { places: &places, tasks: &|| crate::home_work::task_rows(self.tasks.as_ref()), open_rows: &|| self.tasks.as_ref().map(|f| f()), lane: &lane, starting: &|seat| self.decisions.as_ref().is_some_and(|d| d.starting(seat)),
-                chart: &|project| self.held_chart(project, data.facts.get("records"), self.settings.effective_ttl_s("seats", gauge)), owner: self.decisions.as_ref().map_or("", |d| d.owner_name()), ask_label: self.settings.owner_ask_label.trim(),
+                chart: &|project| self.waited_chart(project, data.facts.get("records"), self.settings.effective_ttl_s("seats", gauge)), owner: self.decisions.as_ref().map_or("", |d| d.owner_name()), ask_label: self.settings.owner_ask_label.trim(),
                 waits: &|| self.decisions.as_ref().ok_or_else(String::new)?.waiting_titles(&self.settings).map(|all| all.into_iter().map(|(_, title, seat)| (title, seat)).collect()),
                 global: Some(&self.store.global_dir()) };
             let can_picture = can_dm && self.settings.write_routes.contains(CHAT_IMAGE_PATH);
@@ -1416,7 +1454,7 @@ impl Console {
                 body.insert_str(at, &crate::spend::draw(d, &data, &crate::render::display_zone(&self.settings)));
             }
             // The form this address asks for, before the rest of its page.
-            if owner_ok && may {
+            if owner_ok && may && !(page.key == "projects" && crate::pages_ops_supply::no_project(&data, &target.query).is_some()) {
                 let read = |path: &str, param: &str| self.authority.device_read(path, param);
                 if let Some(panel) = crate::owner_forms::panel(page.key, query, device.is_none(), &read) {
                     let sheet = body.find("<section class=\"sheet\"").and_then(|at| body[at..].find('>').map(|end| at + end + 1));
@@ -1492,9 +1530,11 @@ impl Console {
         } else {
             None
         };
-        // The forms' look goes with a page that holds one, or a button that makes one at a press (the Agents page).
-        let presses = main.as_deref().is_some_and(|m| m.contains(" data-press=\"") || (page.key == "seats" && m.contains(" data-act=\"")));
-        let style = if presses { format!("{style}{}", PRESS_STYLE.as_str()) } else { style.to_owned() };
+        // The forms' look goes with a page that holds one, and with his Agents page: a row's buttons make one, and the row comes later.
+        let presses = main.as_deref().is_some_and(|m| m.contains(" data-press=\"") || (page.key == "seats" && (rendered_token.is_some() || m.contains(" data-act=\""))));
+        let view = [(r#"class="tm""#, &TEAM_STYLE), (r#"class="pane""#, &AGENT_STYLE)].into_iter()
+            .find(|(mark, _)| page.key == "seats" && main.as_deref().is_some_and(|m| m.contains(mark))).map_or("", |(_, sheet)| sheet.as_str());
+        let style = format!("{style}{view}{}", if presses { PRESS_STYLE.as_str() } else { "" });
         // The theme, chosen by anybody who reads, is kept in the browser for a year.
         let asked = target.query.get("theme").and_then(Value::as_str).filter(|_| !cross_nav).and_then(crate::render::theme_key);
         if let Some(key) = asked {
@@ -1539,7 +1579,10 @@ impl Console {
             window_ttl: (render_opts.reading_only_notice && self.windows_enabled()).then(|| self.window_ttl()),
             approved_window: window.as_ref().map(|a| (a.device.as_str(), a.until)),
         };
-        let html = shown(render_html_with_meta(page, &data, &self.settings, render_opts, meta));
+        let mut html = shown(render_html_with_meta(page, &data, &self.settings, render_opts, meta));
+        if owner_ok && device.is_some() {
+            self.add_call_line(&mut html);
+        }
         if signed_in && !gauge && status == 200 { self.count_open(page.key, request); }
         let weight = page_weight(&html);
         self.metrics.record_overweight(page.key, over_budget(&self.settings.budgets, page.key, &weight));
@@ -1551,6 +1594,20 @@ impl Console {
             status, content_type: "text/html; charset=utf-8".into(),
             body: html.into_bytes(), extra_headers, head_only: request.method == "HEAD",
         })
+    }
+
+    /// While a phone call is up: the line at the top of a page of his signed-in device, with what ends the call. With none
+    /// up the page gets nothing. console_call.js keeps its time and takes it away when the call is over.
+    fn add_call_line(&self, html: &mut String) {
+        let (Some(since), Some(main)) = (self.calls.told().up_since, html.find("<main ")) else { return };
+        let Some(at) = html[main..].find('>').map(|end| main + end + 1) else { return };
+        let ran = window::now().unwrap_or(since).saturating_sub(since);
+        html.insert_str(at, &format!(
+            "<style>.oncall{{grid-column:1/-1;max-width:none;flex:none;display:flex;justify-content:flex-start;align-items:center;gap:12px;margin:0 0 8px;padding:6px 0;border-bottom:1px solid var(--bad);color:var(--bad);font-weight:700;font-variant-numeric:tabular-nums}}main[data-page=chat]>.oncall{{padding-inline:12px}}.oncall button{{padding:6px 14px;font:inherit;color:var(--bad);background:none;border:1px solid;border-radius:8px}}</style>\
+             <p class=\"oncall\" data-since=\"{since}\" data-key=\"{}\">On the line <b>{}:{:02}</b> <button type=\"button\">End call</button></p>\
+             <img src=\"data:,\" alt=\"\" hidden onerror=\"import('/console_call.js').then(m=>m.line())\">",
+            crate::render::esc(&self.write_token), ran / 60, ran % 60,
+        ));
     }
 
     fn page_opens_path(&self) -> PathBuf { self.store.global_path(".state/console-page-opens.json") }
@@ -1642,7 +1699,15 @@ impl Console {
         Ok(own)
     }
 
-    /// Each project's places anew under its claim (or as just read) and who waits on whom among them, which no draw waits for.
+    /// [`Self::held_chart`] with who waits on whom, which the first look at a project waits for, up to a second.
+    fn waited_chart(&self, project: &str, agents: Option<&Value>, ttl_s: f64) -> Result<Value, String> {
+        let (chart, key) = (self.held_chart(project, agents, ttl_s)?, format!("team:{project}"));
+        if !chart["waited"].is_null() || self.cache.wait_inflight(&key, Duration::from_secs(1)).is_err() { return Ok(chart); }
+        // Of any age, so that no second read is claimed here.
+        Ok(match self.cache.lookup_cold(&key, f64::MAX, false, false) { ColdLookup::Fresh(held, _) => Value::Object(held.into_inner().facts), _ => chart })
+    }
+
+    /// Each project's places anew under its claim (or as just read) and who waits on whom among them.
     fn renew_charts(&self, asked: Vec<(String, u64, Option<Value>)>) {
         let (cache, op, global) = (Arc::clone(&self.cache), self.live.op.clone(), self.store.global_dir());
         let chat_dir = waits_chat_dir(&global, self.chat.as_deref());
@@ -1816,7 +1881,7 @@ impl Console {
         let mut agents = self.store.agents()?;
         let records = held.and_then(|h| h.facts.get("records")).and_then(Value::as_array);
         let gone: std::collections::BTreeSet<&str> = records.into_iter().flatten()
-            .filter(|r| matches!(r["state"].as_str(), Some("Archived" | "Gone" | "Retired"))).filter_map(|r| r["seat"].as_str()).collect();
+            .filter(|r| matches!(r["state"].as_str(), Some("Archived" | "Gone" | "Retired" | fleetd_seats::state::NOT_STARTED))).filter_map(|r| r["seat"].as_str()).collect();
         agents.retain(|a| !gone.contains(a.seat.as_str()));
         (!agents.is_empty()).then_some(agents)
     }
@@ -1883,9 +1948,8 @@ impl Console {
         serde_json::from_slice(&body).map_err(|_| HttpResponse::json(400, serde_json::json!({"error":"the body is JSON"})))
     }
 
-    /// The audio body for [`VOICE_STT_PATH`]: Content-Length bytes up to the effective cap —
-    /// the catalogued `console.voice_stt_max_audio_bytes`, never above [`VOICE_STT_MAX_BODY_BYTES`]
-    /// — enforced on the declared length before a byte is buffered, so an oversize segment is
+    /// The audio body for [`VOICE_STT_PATH`]: Content-Length bytes up to the effective cap (4 MiB),
+    /// enforced on the declared length before a byte is buffered, so an oversize segment is
     /// refused (413) without the front holding it, the same refusal `voice_stt` would answer
     /// after the read. A partial segment is never forwarded upstream ([`voice_body`]).
     fn answer_voice_stt<S: Read>(&self, request: &HttpRequest, stream: &mut S) -> HttpResponse {
@@ -1896,7 +1960,7 @@ impl Console {
             .unwrap_or(VOICE_STT_MAX_BODY_BYTES)
             .min(VOICE_STT_MAX_BODY_BYTES);
         let started = Instant::now();
-        let audio = match voice_body(request, stream, cap, "console.voice_stt_max_audio_bytes (16 MiB at most)") {
+        let audio = match voice_body(request, stream, cap, "4194304 bytes (4 MiB)") {
             Ok(audio) => audio,
             Err(refused) => return refused,
         };
@@ -1920,9 +1984,17 @@ impl Console {
         let size = request.header("content-length").and_then(|x| x.parse::<usize>().ok()).filter(|size| (1..=cap).contains(size));
         let mut bytes = vec![0u8; size.unwrap_or(0)];
         if size.is_none() || stream.read_exact(&mut bytes).is_err() {
-            return HttpResponse::json(413, serde_json::json!({"error": format!("an image is at most console.chat_image_max_bytes ({cap} bytes)")}));
+            // A count of bytes reads as nothing to a person on a phone, so the limit goes in the words he uses for size.
+            let most = if cap >= 1 << 20 {
+                let mb = cap as f64 / (1u64 << 20) as f64;
+                if mb.fract() == 0.0 { format!("{mb:.0} MB") } else { format!("{mb:.1} MB") }
+            } else {
+                let kb = cap as f64 / 1024.0;
+                if kb.fract() == 0.0 { format!("{kb:.0} KB") } else { format!("{kb:.1} KB") }
+            };
+            return HttpResponse::json(413, serde_json::json!({"error": format!("a picture is at most {most}. Send a smaller one, or a screenshot of it.")}));
         }
-        let (status, body) = chat.image(&bytes);
+        let (status, body) = chat.image(&bytes, self.settings.chat_images_max_total_bytes);
         HttpResponse::json(status, body)
     }
 
@@ -2013,7 +2085,7 @@ impl Console {
             let of = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
             return self.with_write_receipt(path, HttpResponse::json(status, body), &format!("{} \u{b7} {} \u{b7} {}", d.binding, of("seat"), of("choice")));
         } else if matches!(path, VOICE_WARM_PATH | VOICE_CALL_PATH | VOICE_TTS_PATH) {
-            self.answer_voice(path, fields)
+            self.answer_voice(path, fields, None)
         } else {
             self.dispatch_write(path, payload, from)
         }
@@ -2023,14 +2095,14 @@ impl Console {
     }
 
     /// The voice addresses that take JSON.
-    fn answer_voice(&self, path: &str, fields: &Map<String, Value>) -> HttpResponse {
+    fn answer_voice(&self, path: &str, fields: &Map<String, Value>, window: Option<&str>) -> HttpResponse {
         if path == VOICE_WARM_PATH {
             if let Some(chat) = &self.chat {
                 chat.voice_warm();
             }
             HttpResponse { status: 204, content_type: "text/plain; charset=utf-8".into(), body: Vec::new(), extra_headers: String::new(), head_only: false }
         } else if path == VOICE_CALL_PATH {
-            match self.chat.as_ref().map(|chat| chat.voice_call(fields)) {
+            match self.chat.as_ref().map(|chat| chat.voice_call(fields, window)) {
                 Some((status, body)) => HttpResponse::json(status, body),
                 None => HttpResponse::json(503, serde_json::json!({"error": "the chat page is not mounted"})),
             }
@@ -2276,6 +2348,13 @@ impl Console {
     pub(crate) fn sweep_voice_recordings(&self) {
         if let Some(chat) = &self.chat {
             chat.sweep_voice_recordings();
+        }
+    }
+
+    /// [`ChatPage::voice_stops`], where a chat page is mounted.
+    pub(crate) fn voice_stops(&self) {
+        if let Some(chat) = &self.chat {
+            chat.voice_stops();
         }
     }
 
@@ -3117,13 +3196,6 @@ static KEPT_RULES_SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<(std::path::Pat
 
 fn kept_rules_seen_store() -> &'static std::sync::Mutex<Vec<(std::path::PathBuf, fleetd_infra::filecache::FileStamp)>> {
     KEPT_RULES_SEEN.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("console.http.kept_rules_seen", "http.rs:KEPT_RULES_SEEN", "kept seats rules-read file stamps")
-                .bound(KEPT_RULES_SEEN_MAX);
-            let Some(held) = KEPT_RULES_SEEN.get() else { return Some(vec![r.entries(0)]) };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         std::sync::Mutex::new(Vec::new())
     })
 }

@@ -3,7 +3,8 @@
 //! Every file read uses `fleetd_infra::fs::open_no_follow` with an explicit byte bound and
 //! propagates errors rather than failing open. Secrets and credentials are never echoed.
 
-use crate::backing::{read_cached_bounded_bytes, ReadError};
+use crate::backing::{read_cached_bounded_bytes, read_json_document, ReadError};
+use crate::settings::ConsoleSettings;
 use crate::decisions::DecisionStore;
 use fleetd_chat::rows::read_checked;
 use fleetd_chat::store::ChatStore;
@@ -34,10 +35,8 @@ pub(crate) const MEMBER_ID_LEN: usize = 16;
 const REVIEW_STMT_CAP: usize = 600;
 const CONFIG_BACKUPS_SHOWN: usize = 10;
 
-const REBOOT_NO_CENSUS: &str = "the seat census the card lists is not bound in this fleetd; the plan record reads, its seats do not";
-const REBOOT_PRESETS: [(&str, &str, &str); 4] = [
+const REBOOT_PRESETS: [(&str, &str, &str); 3] = [
     ("as-is", "All active, as is", "every seat up now comes back as it is; seats down now stay down"),
-    ("standing", "Standing roster", "the standing roster's seats come back as they are; the rest stay down"),
     ("leads", "Leads only", "each project's lead comes back as it is; the rest stay down"),
     ("down", "Everything down", "every seat stays down"),
 ];
@@ -128,10 +127,15 @@ pub(crate) fn now_epoch() -> i64 {
     UtcTimestamp::now().map_or(0, |t| t.unix_parts().0)
 }
 
+/// A moment on his own clock, "Dec 27, 5:30 PM", never a UTC stamp and never an hour zone he did not name.
 pub(crate) fn format_utc_min(epoch: i64) -> String {
     UtcTimestamp::from_unix_parts(epoch, 0)
-        .map(UtcTimestamp::format_utc_seconds)
-        .map_or_else(|| "at an unrecorded time".into(), |s| s.replace('T', " ").replace('Z', " UTC"))
+        .map_or_else(|| "at an unrecorded time".into(), |_| crate::look::moment(epoch as f64))
+}
+
+/// A saved plan by the name he gave it: "Everything down", not its stored id. A preset he wrote by hand keeps its word.
+pub(crate) fn reboot_plan_label(preset: &str) -> &str {
+    REBOOT_PRESETS.iter().find(|p| p.0 == preset).map_or(preset, |p| p.1)
 }
 
 pub(crate) fn valid_word_token(s: &str) -> bool {
@@ -236,21 +240,9 @@ fn read_burn_families(store: &DecisionStore) -> Result<Value, (u16, String)> {
     Ok(json!({ "families": names.into_iter().collect::<Vec<_>>() }))
 }
 
-/// The width a seat's own -1 word ("uncapped") stands for at the spawn door: `subagent_cap.declared_uncapped_width` from the
-/// settings map already read, else the shipped catalog default (12). The same law fleetd-planner's `Inputs::word_width`
-/// reads for the door and `capacity set`; this door cannot depend on that crate, so it reads the key itself.
-fn uncapped_width(settings: &Map<String, Value>) -> Option<i64> {
-    const KEY: &str = "subagent_cap.declared_uncapped_width";
-    // A setting that is present but no count is UNREAD (the door's own `as_u64` read), never the shipped default as if set
-    // and never the malformed number itself: only an absent key falls to the catalog.
-    if let Some(v) = settings.get(KEY) {
-        return v.as_u64().and_then(|n| i64::try_from(n).ok());
-    }
-    // Else the shipped catalog's default (12): the same key fleetd-planner's Settings reads when no override saved it.
-    fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
-        .default_of(KEY)
-        .and_then(|v| val::to_serde(v).as_u64())
-        .and_then(|n| i64::try_from(n).ok())
+/// The width a seat's own -1 word ("uncapped") stands for at the spawn door (`fleetd_infra::DECLARED_UNCAPPED_WIDTH`, 12).
+fn uncapped_width() -> Option<i64> {
+    Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH)
 }
 
 fn parse_word_cap(words: &[String], name: &str, now_s: i64, uncapped: Option<i64>) -> Option<(Option<i64>, String)> {
@@ -281,7 +273,7 @@ pub(crate) fn read_capacity(store: &DecisionStore, name: &str) -> Result<Value, 
     let words: Vec<String> = settings.get("subagent_cap.by_family").and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let default_cap = settings.get("subagent_cap.default").and_then(Value::as_i64).unwrap_or(1);
-    let uncapped = uncapped_width(&settings);
+    let uncapped = uncapped_width();
     let own: Vec<&String> = words.iter().filter(|w| w.split_once('=').is_some_and(|(h, _)| h == name)).collect();
     let now_s = now_epoch();
     let read = |path: std::path::PathBuf| read_json_opt(&path, store.max_bytes()).map(|doc| doc.map(|(doc, _)| doc)).map_err(|e| (503, e));
@@ -484,7 +476,7 @@ pub(crate) fn read_config_backups(store: &DecisionStore, display_path: &str, can
         dirs.push(legacy);
     }
     let mut seen = HashSet::new();
-    let mut found: Vec<(String, Value)> = Vec::new();
+    let mut found: Vec<(String, Option<i64>, Value)> = Vec::new();
     for base in dirs {
         let Ok(entries) = fs::read_dir(&base) else { continue };
         let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok())
@@ -501,17 +493,33 @@ pub(crate) fn read_config_backups(store: &DecisionStore, display_path: &str, can
                     && fs::canonicalize(orig).ok().as_deref() == Some(canon_path));
             if !same { continue; }
             let stamp = name.split("__").next().unwrap_or("").split('-').next().unwrap_or("");
-            let at = if stamp.len() >= 13 {
-                format!("{}-{}-{} {}:{} UTC", &stamp[0..4], &stamp[4..6], &stamp[6..8], &stamp[9..11], &stamp[11..13])
-            } else { stamp.to_owned() };
+            let when = (stamp.len() >= 13 && stamp.is_ascii()).then(|| {
+                let second = stamp.get(13..15).unwrap_or("00");
+                UtcTimestamp::parse_rfc3339(&format!("{}-{}-{}T{}:{}:{second}Z", &stamp[0..4], &stamp[4..6], &stamp[6..8], &stamp[9..11], &stamp[11..13]))
+            }).flatten().map(|at| at.unix_parts().0);
             let backup = base.join(name.trim_end_matches(".orig"));
             if !seen.insert(backup.clone()) { continue; }
-            found.push((name, json!({"backup": backup.display().to_string(), "at": at})));
+            let row = json!({"backup": backup.display().to_string(), "at": stamp});
+            found.push((name, when, row));
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    let shown = CONFIG_BACKUPS_SHOWN;
-    found.into_iter().take(shown).map(|(_, v)| v).collect()
+    found.truncate(CONFIG_BACKUPS_SHOWN);
+    // Said on his clock, as the rest of the console says a time; seconds only where two would read the same.
+    let mut settings = ConsoleSettings::default();
+    if let Ok((Value::Object(map), _)) = read_json_document(&store.global_dir().join("settings.json"), 4 << 20) { settings.apply_overrides(&map); }
+    let zone = crate::render::display_zone(&settings);
+    let today = zone.date_at(UtcTimestamp::now().map_or(0, |t| t.unix_parts().0));
+    let said = |t: i64| format!("{} {}", zone.day_clock(t, today), zone.abbr_at(t));
+    let minutes: Vec<Option<String>> = found.iter().map(|(_, when, _)| when.map(said)).collect();
+    found.into_iter().enumerate().map(|(i, (_, when, mut row))| {
+        if let (Some(t), Some(text)) = (when, minutes[i].as_deref()) {
+            let twice = minutes.iter().filter(|m| m.as_deref() == Some(text)).count() > 1;
+            let clock = if twice { format!(":{:02} ", t.rem_euclid(60)) } else { " ".to_owned() };
+            row["at"] = Value::from(text.replacen(" AM ", &format!("{clock}AM "), 1).replacen(" PM ", &format!("{clock}PM "), 1));
+        }
+        row
+    }).collect()
 }
 
 fn read_config(store: &DecisionStore, raw_path: &str) -> Result<Value, (u16, String)> {
@@ -819,27 +827,63 @@ pub(crate) fn validate_reboot_plan(plan: &Value) -> Result<&Map<String, Value>, 
 
 fn reboot_record_line(plan: Option<&Map<String, Value>>) -> String {
     let Some(plan) = plan else {
-        return "No plan is saved for the next reboot: the wake brings back every seat that was up at the drain, as it was.".into();
+        return "No plan is saved. After a restart every agent that was up comes back as it was.".into();
     };
     let preset = plan.get("preset").and_then(Value::as_str).unwrap_or("unknown");
-    let plabel = REBOOT_PRESETS.iter().find(|p| p.0 == preset).map_or(preset, |p| p.1);
+    let plabel = reboot_plan_label(preset);
     let edited = if plan.get("edited").and_then(Value::as_bool) == Some(true) { " (edited)" } else { "" };
-    let saved = plan.get("saved_at").and_then(Value::as_i64).map_or_else(|| "at an unrecorded time".into(), format_utc_min);
+    let at = |key: &str| plan.get(key).and_then(Value::as_f64).map(|s| s as i64);
+    let saved = at("saved_at").map_or_else(|| "at an unrecorded time".into(), format_utc_min);
     let by = plan.get("by").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("an unrecorded writer");
     let when = format!("{plabel}{edited}, saved {saved} by {by}");
-    if let Some(used_at) = plan.get("used_at").and_then(Value::as_i64) {
-        return format!("No plan is saved for the next reboot: the last plan ({when}) was used by the wake at {}.", format_utc_min(used_at));
+    if let Some(used_at) = at("used_at") {
+        return format!("No plan is saved. The last plan ({when}) already ran at {}.", format_utc_min(used_at));
     }
     let seats = plan.get("seats").and_then(Value::as_object);
     let mut parts = Vec::new();
-    for (choice, words) in [("resume", "come back as they are"), ("idle", "come back idle"), ("down", "stay down")] {
+    // The count leads, so the verbs read with it: "3 agents come back and go on", "1 agent comes back and goes on".
+    for (choice, one, many) in [("resume", "comes back and goes on", "come back and go on"), ("idle", "comes back and waits", "come back and wait"), ("down", "stays down", "stay down")] {
         let mut names: Vec<&str> = seats.into_iter().flatten().filter(|(_, v)| v.as_str() == Some(choice)).map(|(k, _)| k.as_str()).collect();
         names.sort_unstable();
-        if !names.is_empty() { parts.push(format!("{} {words} ({})", names.len(), names.join(", "))); }
+        if !names.is_empty() { parts.push(format!("{} {} ({})", names.len(), if names.len() == 1 { one } else { many }, names.join(", "))); }
     }
-    let joined = if parts.is_empty() { "no seats listed".into() } else { parts.join("; ") };
+    let joined = if parts.is_empty() { "no agents listed".into() } else { parts.join("; ") };
     let others = if plan.get("others").and_then(Value::as_str) == Some("down") { "stay down" } else { "come back as they are" };
-    format!("Next reboot, plan {when}: {joined}. Seats not listed {others}. Only a seat that is up when the fleet is drained can come back.")
+    format!("Next restart: {when}. {joined}. Agents not listed {others}. Only an agent that is up before the restart can come back.")
+}
+
+/// The agents the next-restart card has to choose for: every record of the state root's `seats` folder, each by its own name, its project as the record names it and its state as the Agents page says it, and none that `set_aside_word` calls archived or retired.
+pub(crate) fn reboot_agents(store: &DecisionStore) -> Vec<Value> {
+    let Ok(entries) = fs::read_dir(store.state_root().join("seats")) else { return Vec::new() };
+    let mut rows: Vec<Value> = entries.flatten().filter_map(|e| {
+        let seat = fleetd_infra::seat_name::record_of(e.file_name().to_str()?)?.to_owned();
+        if crate::owner_writes_b2::set_aside_word(store.global_dir(), store.state_root(), &seat).is_some() { return None; }
+        let record = read_json_opt(&e.path(), store.max_bytes()).ok().flatten().map(|(doc, _)| doc).unwrap_or(Value::Null);
+        Some(json!({
+            "seat": seat,
+            "project": record.get("project").and_then(Value::as_str).unwrap_or(""),
+            "state": crate::pages_people_trace::state_of(&record),
+        }))
+    }).collect();
+    rows.sort_by(|a, b| a["seat"].as_str().unwrap_or("").cmp(b["seat"].as_str().unwrap_or("")));
+    rows
+}
+
+/// What each preset fills the card with: `as-is` brings every agent back as it is, `down` leaves every one down, and
+/// `leads` brings back the agents the projects name as their lead and leaves the rest down.
+fn reboot_fills(store: &DecisionStore, rows: &[Value]) -> Map<String, Value> {
+    let projects: BTreeSet<&str> = rows.iter().filter_map(|r| r["project"].as_str()).filter(|p| !p.is_empty()).collect();
+    let leads = crate::projects::leads(store.global_dir(), &projects);
+    let seats = rows.iter().filter_map(|r| r["seat"].as_str()).map(str::to_owned).collect::<Vec<String>>();
+    let all = |choice: &str| Value::Object(seats.iter().map(|s| (s.clone(), json!(choice))).collect());
+    let mut fills = Map::new();
+    fills.insert("as-is".into(), all("resume"));
+    fills.insert("down".into(), all("down"));
+    fills.insert("leads".into(), Value::Object(seats.into_iter().map(|s| {
+        let lead = leads.iter().any(|l| l.eq_ignore_ascii_case(&s));
+        (s, json!(if lead { "resume" } else { "down" }))
+    }).collect()));
+    fills
 }
 
 fn read_reboot_plan(store: &DecisionStore) -> Result<Value, (u16, String)> {
@@ -856,9 +900,11 @@ fn read_reboot_plan(store: &DecisionStore) -> Result<Value, (u16, String)> {
     let is_used = valid_plan.is_some_and(|p| p.get("used_at").is_some_and(|v| !v.is_null()));
     let (live, last_used) = if !is_used { (parsed.clone(), None) } else { (None, parsed.clone()) };
     let presets: Vec<Value> = REBOOT_PRESETS.iter().map(|(id, label, doc)| json!({"id": id, "label": label, "doc": doc})).collect();
+    let agents = reboot_agents(store);
+    let fills = reboot_fills(store, &agents);
     Ok(json!({
         "state": "ok", "next": reboot_record_line(valid_plan), "plan": live, "saved": live.is_some(),
-        "last_used": last_used, "seats": [], "presets": presets, "fills": {}, "default_preset": "as-is", "notes": [REBOOT_NO_CENSUS],
+        "last_used": last_used, "seats": agents, "presets": presets, "fills": fills, "default_preset": "as-is", "notes": [],
     }))
 }
 

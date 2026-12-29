@@ -545,6 +545,7 @@ pub struct Rooms {
     pub collected: u64,
     /// The rooms the latest pass walked over the repositories it named.
     pub walked: u64,
+    pub errored: u64,
     pub refused: Vec<(String, u64)>,
     pub failing: Option<String>,
     pub source: String,
@@ -553,10 +554,11 @@ pub struct Rooms {
 impl Rooms {
     /// When the latest pass worked, or None when none on record has. A pass that ran and collected rooms worked, and so
     /// did one that had nothing to collect: the refusals it named are told beside it, not as a failed pass. A pass that
-    /// cannot run at all (no clock of its own, or one that collected nothing although rooms stood to take) did not work,
-    /// and its last fully-ok pass stands for it.
+    /// cannot run at all (no clock of its own, one whose counts hold only errors although rooms stood to take, or one
+    /// that collected nothing although rooms stood to take) did not work, and its last fully-ok pass stands for it.
     pub fn worked_at(&self) -> Option<f64> {
         match self.ran_at {
+            Some(_) if self.errored > 0 && self.walked == 0 && self.collected == 0 => self.ok_at,
             Some(ran) if self.collected > 0 || self.walked == 0 => Some(ran),
             _ => self.ok_at,
         }
@@ -578,10 +580,10 @@ pub fn gc_rooms(global: PathBuf) -> Read<Rooms> {
             .filter_map(|r| Some((r.get("path")?.as_str()?.to_owned(), at - r.get("idle_s")?.as_f64()?)))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let ok = step.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let counts = step.get("counts").and_then(Value::as_object).map_or((0, 0), |rows| {
-            rows.values().fold((0, 0), |(collected, walked), row| {
+        let counts = step.get("counts").and_then(Value::as_object).map_or((0, 0, 0), |rows| {
+            rows.values().fold((0, 0, 0), |(collected, walked, errored), row| {
                 let pick = |k: &str| row.get(k).and_then(Value::as_u64).unwrap_or(0);
-                (collected + pick("collected"), walked + pick("rooms"))
+                (collected + pick("collected"), walked + pick("rooms"), errored + u64::from(row.get("error").is_some()))
             })
         });
         let mut refused: Vec<(String, u64)> = Vec::new();
@@ -596,7 +598,7 @@ pub fn gc_rooms(global: PathBuf) -> Read<Rooms> {
         Ok(Rooms {
             standing: n("rooms")?, bytes: n("bytes")?, unmeasured: n("unmeasured")?, unread: n("unread")?, oldest,
             ok_at: step.get("last_ok").and_then(Value::as_f64),
-            ran_at, collected: counts.0, walked: counts.1, refused,
+            ran_at, collected: counts.0, walked: counts.1, errored: counts.2, refused,
             failing: (!ok).then(|| step.get("error").and_then(Value::as_str).unwrap_or("no reason recorded").chars().take(160).collect()),
             source: format!("{} steps.work-gc", path.display()),
         })
@@ -664,7 +666,7 @@ impl LayerSettings {
             held_excludes_stated_bookings: true,
             idle_claimed_max_pct: 90.0,
             land_oldest_wait_max_min: num("stack.land.oldest_wait_max_min")?,
-            land_p50_max_min: num("stack.land.p50_max_min")?,
+            land_p50_max_min: 5.0,
             abandoned_after_h: WORK_ABANDONED_AFTER_H,
             abandoned_max: WORK_ABANDONED_MAX,
             landed_rooms_max: WORK_LANDED_ROOMS_MAX,
@@ -799,21 +801,23 @@ fn nodes(reply: &Value) -> Vec<&Value> {
 
 fn host(n: &Value) -> &str { n.get("host").and_then(Value::as_str).unwrap_or("?") }
 
-/// A stated booking on node `n`, as its info line: a book hold of the whole node (fabd's `whole`, or, from a fabd that
-/// does not say, its cores at least the node's total), not yielded, with a named holder and an end after `now`. An
-/// expired booking, one with no end or no holder, a yielded or partial one, and any other hold is no stated booking.
+/// Who keeps a hold, by name where fabd says one beside the id.
+fn keeper(h: &Value) -> &str {
+    ["holder_name", "holder"].into_iter().find_map(|k| h.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty())).unwrap_or("holder unknown")
+}
+
+/// A stated booking on node `n`, as its info line: a book hold of every core fab may give there (a `--whole` one, or one
+/// that named them all), not yielded, with a named holder and an end after `now`. An expired booking, one with no end
+/// or no holder, a yielded or smaller one, and any other hold is no stated booking.
 fn stated_booking(n: &Value, holds: &[Value], now: f64) -> Option<String> {
-    let total = n.get("total_cores").and_then(Value::as_f64).filter(|t| *t > 0.0);
+    let may = n.get("claim_cores").or_else(|| n.get("budget_cores")).and_then(Value::as_f64).filter(|t| *t > 0.0)?;
     holds.iter().find_map(|h| {
-        let holder = h.get("holder").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        h.get("holder").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
         let end = h.get("expires_at").and_then(Value::as_f64).filter(|e| *e > now)?;
-        let whole = match h.get("whole").and_then(Value::as_bool) {
-            Some(w) => w,
-            None => matches!((h.get("cores").and_then(Value::as_f64), total), (Some(c), Some(t)) if c >= t),
-        };
+        let whole = h.get("cores").and_then(Value::as_f64).is_some_and(|c| c >= may);
         let yielded = h.get("yielded").is_some_and(|y| y.as_bool().unwrap_or(!y.is_null()));
         (h.get("source").and_then(Value::as_str) == Some("book") && whole && !yielded)
-            .then(|| format!("{} booked whole for {holder} until {} (info)", host(n), clock_words(end, now)))
+            .then(|| format!("{} booked whole for {} until {} (info)", host(n), keeper(h), clock_words(end, now)))
     })
 }
 
@@ -827,8 +831,8 @@ fn clock_words(at: f64, now: f64) -> String {
     if at - now < DAY_S { format!("{clock}Z") } else { format!("{date} {clock}Z") }
 }
 
-/// Validated mature-job CPU reading on one node: `(mature_claimed, mature_used, young_jobs, young_claimed)`.
-/// Fails closed (`None`) on any population mismatch or non-`young` telemetry fault (`busy_samples < mature_jobs`).
+/// Validated mature-job CPU reading on one node: `(mature_claimed, mature_used, young_jobs, young_claimed)`. The claim
+/// left after both halves is of jobs with no reading. Fails closed (`None`) on any population mismatch.
 fn node_mature_meter(m: &Value, jobs: u64, c: f64) -> Option<(f64, f64, u64, f64)> {
     if m["jobs"].as_u64() != Some(jobs) || m["claimed"]["cores"].as_f64() != Some(c) {
         return None;
@@ -844,13 +848,15 @@ fn node_mature_meter(m: &Value, jobs: u64, c: f64) -> Option<(f64, f64, u64, f64
         return Some((c, used, 0, 0.0));
     }
     let mature_jobs = m.get("mature_jobs")?.as_u64()?;
-    let young_jobs = m.get("young_jobs")?.as_u64().filter(|&y| y > 0)?;
-    if mature_jobs.checked_add(young_jobs) != Some(jobs) || busy_samples != mature_jobs {
+    let young_jobs = m.get("young_jobs")?.as_u64()?;
+    let unread_jobs = jobs.checked_sub(mature_jobs.checked_add(young_jobs)?)?;
+    if busy_samples != mature_jobs {
         return None;
     }
     let mature_claimed = m.get("mature_claimed_cores")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
     let young_claimed = m.get("young_claimed_cores")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
-    if (mature_claimed + young_claimed - c).abs() > 1e-6 {
+    let unread_claimed = c - mature_claimed - young_claimed;
+    if unread_claimed < -1e-6 || (unread_jobs == 0) != (unread_claimed <= 1e-6) {
         return None;
     }
     let mature_used = if mature_jobs == 0 {
@@ -977,7 +983,7 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                 for h in hs {
                     let c = h.get("cores").and_then(Value::as_f64).unwrap_or(0.0);
                     held += c;
-                    holds.push(format!("{} {} ({}, {})", host(n), fmt_g(c), h.get("holder").and_then(Value::as_str).unwrap_or("holder unknown"),
+                    holds.push(format!("{} {} ({}, {})", host(n), fmt_g(c), keeper(h),
                         h.get("source").and_then(Value::as_str).unwrap_or("source unknown")));
                 }
             }
@@ -1006,10 +1012,12 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
     }
     let (mut claimed, mut idle, mut unread_busy, mut young_jobs_total, mut young_cores_total) =
         (0.0f64, 0.0f64, Vec::new(), 0u64, 0.0f64);
+    let mut all_claimed = 0.0f64;
     for n in &up {
         let run = &n["running"];
         let c = run["claimed_cores"].as_f64().unwrap_or(0.0);
         if c <= 0.0 { continue; }
+        all_claimed += c;
         let busy = n["host"].as_str().and_then(|h| {
             let jobs = run["jobs"].as_u64().filter(|&j| j > 0)?;
             let m = meters.get(h)?.as_ref()?;
@@ -1021,6 +1029,10 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                 idle += (m_claimed - m_used).max(0.0);
                 young_jobs_total += y_jobs;
                 young_cores_total += y_claimed;
+                let unread_claimed = c - m_claimed - y_claimed;
+                if unread_claimed > 1e-6 {
+                    unread_busy.push(format!("{} ({} of {} cores)", host(n), fmt_g(unread_claimed), fmt_g(c)));
+                }
             }
             None => unread_busy.push(host(n).to_string()),
         }
@@ -1033,12 +1045,21 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
     } else {
         String::new()
     };
+    // A share of the smaller part of the claims says nothing of the rest: it breaks nothing.
+    let minority = claimed * 2.0 < all_claimed;
+    let minority_part = if minority && claimed > 0.0 {
+        format!("; read {} of {} claimed cores, the smaller part, so not judged broken", fmt_g(claimed), fmt_g(all_claimed))
+    } else {
+        String::new()
+    };
     let idle_reading = if claimed == 0.0 && !unread_busy.is_empty() {
         format!("idle share unknown{blind_part}{young_part}")
     } else {
-        format!("{} of {} claimed cores idle ({idle_pct:.0}%) on the nodes whose busy reads{blind_part}{young_part}", fmt_g(idle.round()), fmt_g(claimed))
+        format!("{} of {} claimed cores idle ({idle_pct:.0}%) on the nodes whose busy reads{blind_part}{young_part}{minority_part}", fmt_g(idle.round()), fmt_g(claimed))
     };
-    let over_idle_bar = claimed > 0.0 && idle_pct >= s.idle_claimed_max_pct;
+    let at_idle_bar = claimed > 0.0 && idle_pct >= s.idle_claimed_max_pct;
+    let over_idle_bar = at_idle_bar && !minority;
+    let blind = !unread_busy.is_empty() || (at_idle_bar && minority);
     let idle_item = if !queued.is_empty() {
         let hidden_tail = match &coverage {
             QueueCoverage::Legacy | QueueCoverage::Complete(_) => String::new(),
@@ -1047,7 +1068,7 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
         };
         if over_idle_bar {
             StackItem::new("idle claimed cores", LayerState::Broken, format!("{idle_reading} while {} job(s) queue{hidden_tail}", queued.len()), idle_bar)
-        } else if !unread_busy.is_empty() {
+        } else if blind {
             unread("idle claimed cores", format!("{idle_reading} while {} job(s) queue{hidden_tail}", queued.len()), idle_bar)
         } else {
             StackItem::new("idle claimed cores", LayerState::Ok, format!("{idle_reading} while {} job(s) queue{hidden_tail}", queued.len()), idle_bar)
@@ -1066,7 +1087,7 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                     let tail = format!("while {} fab-queued ({} hidden of {} site-queued)", cls.fab_count, sq.hidden, sq.count);
                     if over_idle_bar {
                         StackItem::new("idle claimed cores", LayerState::Broken, format!("{idle_reading} {tail}"), idle_bar)
-                    } else if !unread_busy.is_empty() {
+                    } else if blind {
                         unread("idle claimed cores", format!("{idle_reading} {tail}"), idle_bar)
                     } else {
                         StackItem::new("idle claimed cores", LayerState::Ok, format!("{idle_reading} {tail}"), idle_bar)
@@ -1079,7 +1100,7 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                     idle_bar,
                 ),
                 None => {
-                    if !short_line && (over_idle_bar || !unread_busy.is_empty()) {
+                    if !short_line && (over_idle_bar || blind) {
                         unread(
                             "idle claimed cores",
                             format!("{idle_reading}; 0 visible fab-queued, {} hidden of {} site-queued (unclassifiable, not charged to fab)", sq.hidden, sq.count),
@@ -1095,7 +1116,7 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                 }
             },
             QueueCoverage::Invalid(why) => {
-                if over_idle_bar || !unread_busy.is_empty() {
+                if over_idle_bar || blind {
                     unread("idle claimed cores", format!("{idle_reading}; 0 visible fab-queued, site queue unreadable: {why}"), idle_bar)
                 } else {
                     StackItem::new("idle claimed cores", LayerState::Ok, format!("{idle_reading}; 0 visible fab-queued, site queue unreadable: {why}"), idle_bar)
@@ -1554,6 +1575,8 @@ impl Body for Look {
             (slow_due(&held.comms, at, s.look_s), slow_due(&held.session_sizes, at, s.look_s))
         };
         // Each source is read with no lock held: the hub is taken only to fold what they returned.
+        // Several of them ask where every seat's transcript is: the project folders are listed once for all of them.
+        let _listed = fleetd_infra::transcript::list_once();
         let mut costs = Vec::new();
         let fab = self.sources.fab.as_ref().filter(|_| !s.fab_off).map(|f| timed(&mut costs, "fab", || f(&s, at)));
         let fab_bind = if s.fab_shell_probe { self.sources.fab_bind.as_ref().map(|f| timed(&mut costs, "fab_bind", || f(&s, at))) } else { None };
@@ -1820,14 +1843,6 @@ struct GitLanesStamp {
     loose_tree_hash: String,
 }
 
-impl fleetd_infra::heap::HeapSize for GitLanesStamp {
-    fn heap_bytes(&self) -> usize {
-        self.common_dir
-            .heap_bytes()
-            .saturating_add(self.origin_main_oid.heap_bytes())
-            .saturating_add(self.loose_tree_hash.heap_bytes())
-    }
-}
 
 struct CachedGitLanes {
     tick: u64,
@@ -1835,11 +1850,6 @@ struct CachedGitLanes {
     rows: Vec<(String, i64)>,
 }
 
-impl fleetd_infra::heap::HeapSize for CachedGitLanes {
-    fn heap_bytes(&self) -> usize {
-        self.stamp.heap_bytes().saturating_add(self.rows.heap_bytes())
-    }
-}
 
 #[derive(Default)]
 struct GitLanesCache {
@@ -2009,18 +2019,6 @@ fn lanes_from_rows(rows: &[(String, i64)], now: f64, abandoned_after_h: f64, sou
 /// OID, `packed-refs` stat, and loose lane-ref tree) so unchanged looks spawn zero `git` subprocesses.
 pub fn git_lanes(repo: PathBuf) -> Read<Lanes> {
     let cache = Arc::new(Mutex::new(GitLanesCache::default()));
-    let weak = Arc::downgrade(&cache);
-    fleetd_infra::heap::register(move || {
-        weak.upgrade().map(|c| {
-            let r = fleetd_infra::heap::Reading::new(
-                "bones.stack_pass.git_lanes",
-                "stack_pass/layers.rs:git_lanes",
-                "bounded git for-each-ref lanes cache",
-            )
-            .bound(GIT_LANES_CACHE_CAP);
-            vec![r.read(&c, |r, st| r.of(st.entries.len(), &st.entries))]
-        })
-    });
     Arc::new(move |s: &LayerSettings, now: f64| {
         if repo.as_os_str().is_empty() { return Err(NO_CHECKOUT_NAMED.into()); }
         if s.lane_refs.is_empty() {
@@ -2233,14 +2231,6 @@ mod tests {
             after_first,
             "recomputing abandoned_after_h at a later timestamp must spawn 0 git subprocesses"
         );
-
-        let registered = fleetd_infra::heap::registered();
-        // The registry is process-wide: sibling tests hold readers under the same owner, some still empty. Read every
-        // one of them; the first in the list need not be this test's.
-        let readings: Vec<_> = registered.iter().filter(|r| r.owner == "bones.stack_pass.git_lanes").collect();
-        assert!(!readings.is_empty(), "bones.stack_pass.git_lanes must be registered in fleetd_infra::heap");
-        assert!(readings.iter().all(|r| r.bound.is_some()), "cache reading must report a finite bound");
-        assert!(readings.iter().any(|r| r.entries >= 1), "cache reading must report live entries");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

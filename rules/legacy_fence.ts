@@ -9,7 +9,6 @@ export const descriptor: RungDescriptor = {
   facts: [
     "setting:legacy_fence.enabled",
     "setting:legacy_fence.door_verbs",
-    "setting:legacy_fence.follow_verbs",
     "setting:legacy_fence.tree_markers",
     "setting:legacy_fence.units",
     "setting:legacy_fence.instead",
@@ -382,7 +381,7 @@ function judgeDoor(facts: Facts, host: Host): Verdict {
   if (host.fact("setting", "legacy_fence.enabled") === false) return ABSTAIN;
   const cfg = {
     door: words(host, "legacy_fence.door_verbs"),
-    follow: words(host, "legacy_fence.follow_verbs"),
+    follow: ["run", "--break-glass"],
     markers: words(host, "legacy_fence.tree_markers"),
     units,
   };

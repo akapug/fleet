@@ -528,7 +528,6 @@ pub struct Closure {
     _guards: Vec<LockGuard>,
 }
 
-
 impl Drop for Closure {
     fn drop(&mut self) { HELD.with(|h| h.borrow_mut().clear()); }
 }
@@ -709,11 +708,6 @@ pub fn set_tokens(row: &mut Map<String, Value>, field: &str, tokens: BTreeSet<St
 /// The wall clock in nanoseconds, the unit a cursor's `ct` holds.
 pub fn now_ns() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
-}
-
-/// The room journals' states, for the front's heap census.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![journal_held().census_reading("chat.cursor.txn_memo", "cursor.rs:journal_held", "CACHE_CAP files", |_| 0)]
 }
 
 #[cfg(test)]

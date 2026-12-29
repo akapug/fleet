@@ -1,16 +1,7 @@
 
 .sheet .bad{color:var(--bad)}
-.pane i{font-style:normal;color:var(--mut);font-weight:400}.pane .fp.warn{color:var(--warn)}
-.none{color:var(--mut);font-style:italic}
-.ph{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px}
-.pane h2{margin:0}.pane .ag-act{margin:0}
-.pg{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px 32px}
-.words{white-space:pre-wrap;overflow-wrap:anywhere;max-width:80ch;max-height:46vh;overflow:auto;padding:8px 12px;border-left:3px solid var(--accent);background:var(--bg)}
-@media (min-width:2000px){.pg{grid-template-columns:minmax(0,82ch) minmax(0,1fr)}.words{max-height:66vh}.sheet .lane{max-height:15em}}
-.pane form{margin-top:12px;max-width:80ch}.pane textarea{display:block;width:100%;min-height:5rem;max-height:40dvh;field-sizing:content;margin-bottom:6px;padding:8px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line2);border-radius:6px}
-.pane .button{background:none;font:inherit;cursor:pointer}
-.sheet .lane{margin:4px 0;font-size:var(--t-sm);white-space:pre-wrap;overflow-wrap:anywhere;max-height:7.5em;overflow:hidden}
-.setup p{overflow-wrap:anywhere}
+:is(.pane,.tm-talk) form{margin-top:12px;max-width:80ch}:is(.pane,.tm-talk) textarea{display:block;width:100%;min-height:5rem;max-height:40dvh;field-sizing:content;margin-bottom:6px;padding:8px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line2);border-radius:6px}
+.at .warn{color:var(--warn)}.at :is(small,.sub){font-size:inherit;color:var(--mut)}
 .sheet .chips{margin-top:3px;gap:3px}
 .ag-bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:2px 0}
 .ag-bar .chips{margin:6px 0}
@@ -21,10 +12,10 @@
 .ag-find button{cursor:pointer;background:var(--card);font:inherit;font-size:var(--t-xs);padding:2px 8px}
 /* One row an agent, all of one height. */
 .ag-list{margin-top:4px;font-size:var(--t-xs)}
-.agh,.ag-list summary{display:grid;align-items:center;gap:0 14px;padding:3px 6px;border-bottom:1px solid var(--line);line-height:1.35;grid-template-columns:3.6rem minmax(12rem,20rem) 9rem 4.6rem minmax(7rem,11rem) 5.4rem minmax(12rem,1fr)}
+.agh,.ag-list>*>summary{list-style:none;display:grid;align-items:center;gap:0 14px;padding:3px 6px;border-bottom:1px solid var(--line);line-height:1.35;grid-template-columns:3.6rem minmax(12rem,20rem) 9rem 4.6rem minmax(7rem,11rem) 5.4rem minmax(12rem,1fr)}
 .agh{color:var(--mut);border-color:var(--line2)}.sheet .agh a{color:inherit;text-decoration:none}.sheet .agh a:hover{color:var(--accent);text-decoration:underline}
 .agh a::after{content:" \2195";opacity:.35}.agh [aria-sort]{color:var(--fg);font-weight:600}.agh [aria-sort] a::after{opacity:1}
-.ag-list>details{margin:0}.ag-list summary{list-style:none;font-weight:400;cursor:pointer}.ag-list summary::-webkit-details-marker{display:none}
+.ag-list>details{margin:0}.ag-list summary{font-weight:400;cursor:pointer}.ag-list>*>summary::-webkit-details-marker{display:none}
 .ag-list summary:hover{background:var(--hover)}
 .ag-list summary>span,.agh>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ag-list .n{font-size:var(--t-sm)}.ag-list i{font-style:normal;color:var(--mut)}
@@ -32,34 +23,19 @@
 .ag-list :is(.warn,.hp.warn){color:var(--warn)}.ag-list .bad{color:var(--bad);font-weight:600}
 .ag-list>details>div{padding:7px 10px 10px;background:var(--card);border-bottom:1px solid var(--line2);font-size:var(--t-xs);line-height:1.5}
 .ag-list>details>div p{margin:3px 0;max-width:none;overflow-wrap:anywhere}.ag-list .n a{color:inherit!important;text-decoration:none!important}
-.pane .at{margin:6px 0 14px;font-size:var(--t-sm)}.pane .at p{margin:3px 0;max-width:none;overflow-wrap:anywhere}.at .warn{color:var(--warn)}.at :is(small,.sub){font-size:inherit;color:var(--mut)}.pane .at .ag-act>a:first-child{display:none}
-.sp{font-family:var(--mono);font-size:11px;letter-spacing:-.04em;color:var(--accent)}.ag-proc ul{margin:2px 0 0;padding-left:18px}
 .ag-act{margin-top:5px;display:flex;flex-wrap:wrap;gap:6px}.ag-act :is(a,button){background:none;font:inherit;cursor:pointer;display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 7px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
 .ag-find .by,.ag-list .w1{display:none}.ag-list>details>div small{font-size:inherit}.ag-list summary .n{white-space:normal;overflow-wrap:anywhere}
 /* From here down a fault wraps rather than is cut, and one stands for all: "+2" counts the others. */
 @media (max-width:1100px){.agh,.ag-list summary{gap:0 10px;grid-template-columns:3.4rem minmax(10rem,1.4fr) 5.6rem 4.4rem minmax(5rem,.7fr) 4.6rem minmax(9rem,1.3fr)}.ag-list .w2{display:none}.ag-list .w1{display:inline}.ag-list summary .wr{white-space:normal}}
 /* A tablet: the project stands in the opened row and in the list over the table. */
-@media (max-width:960px){.agh,.ag-list summary{grid-template-columns:3.4rem minmax(10rem,1.2fr) 5.2rem 4.4rem 4.6rem minmax(9rem,1fr)}.ag-list :is(.pj,.project){display:none}.ag-find .by{display:block}.ag-bar .chips .pill{gap:.35em}
- .pg{grid-template-columns:minmax(0,1fr)}.words{max-height:38vh}.pane .ag-act>*{padding:4px 12px}}
+@media (max-width:960px){.agh,.ag-list summary{grid-template-columns:3.4rem minmax(10rem,1.2fr) 5.2rem 4.4rem 4.6rem minmax(9rem,1fr)}.ag-list :is(.pj,.project){display:none}.ag-find .by{display:block}.ag-bar .chips .pill{gap:.35em}}
 /* A phone: the presses in one line and what finds and sorts under them; two lines an agent, its name and state first, then
    what is not all right and its last turn. */
 @media (max-width:760px){
- .agh{display:none}.ag-bar{gap:6px}.sheet .ag-bar .chips{flex:1 1 100%;flex-wrap:nowrap;gap:5px;margin:0}.ag-bar .chips .pill{flex:1 1 auto;justify-content:center;padding:3px 6px}
+ .agh{display:none}.ag-bar{gap:3px;margin:0}.sheet .ag-bar .chips{flex:1 1 100%;flex-wrap:nowrap;gap:5px;margin:0}.ag-bar .chips .pill{flex:1 1 auto;justify-content:center;padding:3px 6px}
  .ag-find{flex:1 1 100%;margin:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}.ag-find input[name=q]{grid-area:2/1/auto/3;width:auto}.ag-find button{grid-column:3}.ag-find select.by{grid-column:2/-1}
  .ag-list summary{grid-template-columns:3.4rem minmax(0,1fr) auto;gap:1px 8px;padding:7px 2px;min-height:44px}
  .ag-list .hp{display:none}.ag-list .n{font-size:var(--t-base)}
- .ag-list .s{grid-area:1/3}.ag-list .lt{grid-area:2/1}.ag-list .wr{grid-area:2/2/auto/-1}
+ .ag-list .s{grid-area:1/3}.ag-list .lt{grid-area:2/1}.ag-list .lt:not(:empty)::before{content:"turn "}.ag-list .wr{grid-area:2/2/auto/-1}
  .ag-list .ag-act>*{padding:6px 12px}
 }
-/* The Team tab: a chain drawn by indents, one line down each level. A card is one press, to its agent's page. */
-.sheet .tm{max-width:72rem;margin-top:10px}.sheet .tm p{margin:2px 0;font-size:var(--t-sm);overflow-wrap:anywhere}.sheet .tm .tm-you{font-size:var(--t-base)}
-.tm ul{list-style:none;margin:0 0 0 5px;padding:0 0 0 11px;border-left:1px solid var(--line2)}.tm li{max-width:none;margin:0}
-.tm i{font-style:normal;color:var(--mut);font-weight:400}.tm .on{color:var(--ok)}.tm .warn{color:var(--warn)}
-.tm-c{position:relative;margin:6px 0;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
-.tm-c .n{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 10px}.sheet .tm-c .n{font-size:var(--t-base)}.tm :is(.n,.tm-r) b a{text-decoration:none}
-.tm-c .n a::after{content:"";position:absolute;inset:0}.tm-c :is(details,p:not(.n) a){position:relative}.tm-c:hover{border-color:var(--accent)}
-.sheet .tm-c .pl{color:var(--mut)}.sheet .tm-c details{margin:0}.tm-c summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
-.tm-h{padding-top:8px;font-size:var(--t-sm);font-weight:600}.sheet .tm-r{margin:4px 0}.tm-r summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
-.tm-w{margin:8px 0;padding:7px 10px;border-left:3px solid var(--accent)}.tm-w ol{margin:0;padding-left:1.3em;font-size:var(--t-sm)}.tm-w li{max-width:none;margin:2px 0;overflow-wrap:anywhere}
-@media (max-width:760px){.sheet :is(.tm summary,.tm-r summary){min-height:32px;line-height:32px}.tm>ul{margin-left:0;padding-left:8px}.tm ul ul{border:0;margin:0;padding:0}.tm ul ul:not(.tm-g){padding-left:6px}}
-@media (min-width:900px){.tm-g{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px;align-items:start}.tm-g>:is(.tm-h,.tm-f){grid-column:1/-1}}

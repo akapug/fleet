@@ -96,7 +96,7 @@ pub(crate) fn owed(
     }
     let (_, authored) = fleetd_store::registry_bindings::registry_paths(front_state, global_dir);
     let dial = read_dial(&authored)["value"].as_i64().unwrap_or(DIAL_DEFAULT);
-    let retain = settings.get("friction.retain_days").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(29);
+    let retain = crate::settle::friction::DEFAULT_RETAIN_DAYS;
     let max = FRICTION_TAIL_MAX_BYTES;
     let counts = refusals_by_guard(global_dir, seat, prefix, now - DAY_S, now, retain, max).ok()?;
     let mut said = told(global_dir, seat);

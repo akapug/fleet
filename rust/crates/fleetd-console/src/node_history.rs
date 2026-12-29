@@ -249,7 +249,11 @@ fn read_doc(path: &Path, cap: u64) -> Result<Arc<History>, String> {
 /// takes the one held, unless that one is old enough to be called stale.
 pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<History>, String> {
     let path = data_path(settings);
-    let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+        // The words say it is not kept, and still name the file whose absence that is, so the why says its path.
+        std::io::ErrorKind::NotFound => format!("no history of the machines has been kept here yet ({})", path.display()),
+        _ => format!("{}: {e}", path.display()),
+    })?;
     let (at, len) = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((p, t, n, doc)) = held.as_ref() {

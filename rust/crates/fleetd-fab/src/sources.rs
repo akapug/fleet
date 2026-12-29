@@ -230,7 +230,7 @@ fn validate_input_manifest(raw: &[u8], max_bytes: u64) -> Result<BTreeMap<String
         return Err(FabError::new(
             ErrorCode::TooLarge,
             format!(
-                "manifest total bytes {total} exceeds the cap of one input, {max_bytes}. Send smaller --input folders in jobs of their own, or name data the node holds already"
+                "manifest total bytes {total} exceeds the cap of one input, {max_bytes}. Send smaller --input folders in jobs of their own; a job reads no data file its node holds unless fab sends it"
             ),
         ));
     }
@@ -1731,14 +1731,8 @@ pub fn check_archive_cap(bytes: u64, cap_bytes: u64) -> Result<(), FabError> {
     Ok(())
 }
 
-fleetd_infra::heap_size!(BlobMeta; digest, project);
-fleetd_infra::heap_size!(LruIndex; blobs);
 
 impl SourceStore {
-    /// The source blob index, one entry per cached blob, bounded by the cache's byte budget.
-    pub fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("fab.sources.index", "sources.rs:SourceStore::index", "fab store_max_bytes (of blob bytes)").read(&self.index, |r, index| r.of(index.blobs.len(), index))
-    }
 }
 
 #[cfg(test)]

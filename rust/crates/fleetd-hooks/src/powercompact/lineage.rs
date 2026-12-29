@@ -25,6 +25,8 @@ pub const DAYS_SETTING: &str = "compaction.carry_days";
 const DAYS_DEFAULT: i64 = 14;
 /// How a carry opens that lacks the seat's earlier sessions.
 pub(super) const SHORT_MARK: &str = "CARRY SHORT:";
+/// The `family` of a word that no program's transcript holds: it was heard by phone, and he typed it nowhere.
+pub(super) const BY_PHONE: &str = "phone";
 /// The setting's own maximum, and the oldest row of a session's own words.
 const DAYS_MAX: i64 = 31;
 const DAY_S: f64 = 86_400.0;
@@ -57,9 +59,10 @@ pub(super) fn carry_days(settings: &BTreeMap<String, Value>, global_dir: &Path, 
         .clamp(0, DAYS_MAX)
 }
 
-/// A row of the record as a carry's word.
+/// A row of the record as a carry's word; one he said by phone is of the family [`BY_PHONE`].
 fn word(row: &Row) -> Option<OwnerWord> {
-    Some(OwnerWord { id: row.id.to_string(), ts: row.at.to_string(), is_correction: row.corrects, text: row.words()?.to_owned(), family: "claude".into(), reply: Reply::Unmarked })
+    let family = if row.by_phone() { BY_PHONE } else { "claude" };
+    Some(OwnerWord { id: row.id.to_string(), ts: row.at.to_string(), is_correction: row.corrects, text: row.words()?.to_owned(), family: family.into(), reply: Reply::Unmarked })
 }
 
 /// Owner words recorded in `owner-words.jsonl` for `session` itself (newest first, non-withdrawn), for harnesses
@@ -83,7 +86,7 @@ pub fn session_words(global_dir: &Path, settings: &BTreeMap<String, Value>, sess
 
 /// `own` (this session's words, newest first) with what the owner said to `seat` in its other sessions over the last
 /// `compaction.carry_days` days. This session's own words are never dropped for their age.
-pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>, session: &str, own: Vec<OwnerWord>, now: f64) -> Lineage {
+pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>, session: &str, own: Vec<OwnerWord>, now: f64, mark_replies: bool) -> Lineage {
     let days = carry_days(settings, global_dir, seat);
     // What the last publish of this session found: whose session it is where a call names no seat, and whether the record
     // held earlier words then.
@@ -137,18 +140,16 @@ pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, se
         words.append(&mut earlier);
         words.sort_by_cached_key(|w| std::cmp::Reverse(stamp_epoch(&w.ts).map_or(0, |t| (t * 1000.0) as i64)));
     }
-    answered_earlier(global_dir, settings, &mut words, &said_in);
+    if mark_replies {
+        answered_earlier(global_dir, &mut words, &said_in);
+    }
     Lineage { words, earlier: count, oldest, older, short: None }
 }
 
 /// The reply states of the newest words an earlier session heard, from that session's own record ([`said_in`]: id to
 /// session). One that record cannot give says so.
-fn answered_earlier(global_dir: &Path, settings: &BTreeMap<String, Value>, words: &mut [OwnerWord], said_in: &BTreeMap<String, String>) {
-    let marked = settings
-        .get(super::replies::MARKS_SETTING)
-        .or_else(|| crate::facts::catalog_default(super::replies::MARKS_SETTING))
-        .and_then(Value::as_i64)
-        .map_or(64, |n| n.max(0) as usize);
+fn answered_earlier(global_dir: &Path, words: &mut [OwnerWord], said_in: &BTreeMap<String, String>) {
+    let marked = super::replies::REPLY_MARKS_DEFAULT;
     let reader = OwnerReader::new(global_dir);
     let mut read: BTreeMap<&str, BTreeMap<String, Reply>> = BTreeMap::new();
     for word in words.iter_mut().take(marked) {

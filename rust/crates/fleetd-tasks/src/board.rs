@@ -1242,7 +1242,7 @@ fn custodians(ctx: &mut Ctx, repo: &mut Repo, custody: &mut Custody, lane: &str,
     if let Some(prefix) = lock.strip_prefix("lease:") {
         if !holders.is_empty() && !leases.iter().any(|l| l == prefix) && (!leases.is_empty() || !legacy_locked_it(ctx, repo, custody, lane, &before)) {
             let named = if leases.is_empty() {
-                "none: an older runtime wrote it, and its granting move is not stamped within work.legacy_lock_skew_s of the lock file".to_owned()
+                "none: an older runtime wrote it, and its granting move is not stamped within 2s of the lock file".to_owned()
             } else {
                 leases.iter().map(|l| format!("lease:{l}")).collect::<Vec<_>>().join(", ")
             };
@@ -1726,6 +1726,10 @@ pub(crate) fn occupants(paths: &[&str]) -> Census {
     occupants_in(paths, Path::new(PROC), usize::MAX, true)
 }
 
+pub(crate) fn occupants_by(caller: Option<u32>, paths: &[&str]) -> Census {
+    occupants_from(caller, paths, Path::new(PROC), usize::MAX, true)
+}
+
 /// Every process of the box, and every file each one holds open: the pass a release and the cleaner act on.
 #[cfg(test)]
 fn whole_box(paths: &[&str], proc_root: &Path) -> Census {
@@ -1738,6 +1742,11 @@ fn whole_box(paths: &[&str], proc_root: &Path) -> Census {
 /// unchanged below the bound: a box of this estate's size reads every process exactly as before, and only a box far
 /// past it trades the census for the budget.
 fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> Census {
+    occupants_from(None, paths, proc_root, limit, files)
+}
+
+/// The same pass, read as one CALLER's: `caller` is the pid the kernel attested for the connection that asked (the front's SO_PEERCRED read), so [`own_tree`] climbs from the caller and not from this program.
+fn occupants_from(caller: Option<u32>, paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> Census {
     let roots: Vec<(String, String)> = paths
         .iter()
         .map(|p| (p.to_string(), std::fs::canonicalize(p).map(|r| r.display().to_string()).unwrap_or_else(|_| p.to_string())))
@@ -1746,7 +1755,7 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> 
     let Ok(names) = std::fs::read_dir(proc_root) else {
         return Census::unknown(paths);
     };
-    let me = std::process::id().to_string();
+    let me = caller.map_or_else(|| std::process::id().to_string(), |pid| pid.to_string());
     let own = own_tree(&me, proc_root);
     let (mut read, mut attempted) = (0, 0);
     for entry in names.flatten() {
@@ -2119,23 +2128,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("board-census-own-{}", std::process::id()));
         let room = dir.join("room");
         std::fs::create_dir_all(&room).unwrap();
-        let me = std::process::id().to_string();
         // pid state ppid ...: the census reads field 4, the kernel's own word for who started a pid.
-        // The caller's own chain stops at 501 (OWN_CHAIN_HOPS); 650 is another agent's process hanging under pid 1, the
-        // root the whole box shares, and 700 hangs under a chain of its own. Both must still hold the room.
-        let pids: Vec<(String, &str)> = vec![(me.clone(), "500"), ("500".into(), "501"), ("900".into(), &me), ("700".into(), "600"), ("600".into(), "999999"), ("650".into(), "1")];
+        let pids: Vec<(String, &str)> = vec![("400".into(), "500"), ("500".into(), "501"), ("501".into(), "999999"), ("900".into(), "400"), ("700".into(), "600"), ("600".into(), "999999"), ("650".into(), "1")];
         for (pid, parent) in &pids {
             let at = dir.join(pid);
             std::fs::create_dir(&at).unwrap();
             std::fs::write(at.join("stat"), format!("{pid} (bash) S {parent} {pid} {pid} 0 -1\n")).unwrap();
-            // 600 is only an ancestry node of the foreign chain: it stands outside the room.
-            let stands_in = if pid == "600" { dir.join("elsewhere") } else { room.clone() };
+            // 501 and 600 are only ancestry nodes: they stand outside the room.
+            let stands_in = if *pid == "501" || *pid == "600" { dir.join("elsewhere") } else { room.clone() };
             std::os::unix::fs::symlink(&stands_in, at.join("cwd")).unwrap();
         }
         let paths = [room.to_str().unwrap()];
-        let census = occupants_in(&paths, &dir, usize::MAX, false);
+        let held = occupants_from(Some(400), &paths, &dir, usize::MAX, false);
+        let by_this_program = occupants_from(None, &paths, &dir, usize::MAX, false);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(census.cwd[paths[0]], vec!["650".to_owned(), "700".to_owned(), "900".to_owned()], "the caller's own chain is dropped; everything below or beside it holds the room");
+        assert_eq!(held.cwd[paths[0]], vec!["650".to_owned(), "700".to_owned(), "900".to_owned()], "the caller's own chain is dropped; everything below or beside it holds the room");
+        assert_eq!(by_this_program.cwd[paths[0]], vec!["400".to_owned(), "500".to_owned(), "650".to_owned(), "700".to_owned(), "900".to_owned()], "with no caller named, another seat's processes hold the room");
     }
 
     /// pid 800 is git answering a read from the room, pid 900 is a program working in it: only 900 holds the room.

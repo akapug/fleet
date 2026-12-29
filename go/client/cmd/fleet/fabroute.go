@@ -9,7 +9,7 @@ package main
 //
 //	{"projects": {"project": {"remote": "github.com/example/project", "client_root": "/abs/dir", "verbs": ["fab land"]}}}
 //
-// A call of a listed verb from a checkout whose origin is that remote (host/owner/name, however the URL spells it) runs with
+// A call of a listed verb from a checkout whose origin (else another remote) is that remote (host/owner/name, however the URL spells it) runs with
 // that client root bound; any other checkout keeps the old release. This only picks a client root: the binding's project and
 // repo, and fabd's own checks of who may land what where, stay the authority. The shape is the old tree's per-project
 // `fabd.route` setting (fab/fabdroute.py), whose client roots this file names.
@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -31,6 +30,7 @@ import (
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 const fabRoutesFile = "fabd-routes.json"
@@ -104,17 +104,26 @@ func enrolledRoot(verb string, args []string) (string, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return "", fmt.Errorf("%s does not read: %v", path, err)
 	}
-	remote := repositoryOf(checkoutRemote(repoArg(args)))
-	if remote == "" {
-		return "", nil
+	// The same order as fabd.MatchProject: origin, else the other remotes.
+	var remotes []fabd.Remote
+	if top := repoOf(args); top != "" {
+		remotes = fabd.Remotes(fabd.CommonGitDir(top))
 	}
 	var names []string
-	for name, row := range doc.Projects {
-		if repositoryOf(row.Remote) == remote && slices.Contains(row.Verbs, verb) {
-			names = append(names, name)
+	var remote string
+	for i, at := range remotes {
+		if i == 1 && remotes[0].Name == "origin" && len(names) > 0 {
+			break
+		}
+		own := repositoryOf(at.URL)
+		for name, row := range doc.Projects {
+			if own != "" && repositoryOf(row.Remote) == own && slices.Contains(row.Verbs, verb) {
+				names, remote = append(names, name), own
+			}
 		}
 	}
 	sort.Strings(names)
+	names = slices.Compact(names)
 	switch {
 	case len(names) == 0:
 		return "", nil
@@ -129,30 +138,6 @@ func enrolledRoot(verb string, args []string) (string, error) {
 		return "", fmt.Errorf("%s routes %s for project %s to %s, which holds no fabd-client.json", path, verb, names[0], row.ClientRoot)
 	}
 	return row.ClientRoot, nil
-}
-
-// repoArg is the checkout a command line is about: --repo before any `--`, else the working directory.
-func repoArg(args []string) string {
-	for i, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "--repo" && i+1 < len(args) {
-			return args[i+1]
-		}
-		if v, ok := strings.CutPrefix(arg, "--repo="); ok {
-			return v
-		}
-	}
-	return "."
-}
-
-func checkoutRemote(dir string) string {
-	out, err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
 }
 
 var (

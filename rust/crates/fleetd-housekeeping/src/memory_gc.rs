@@ -69,20 +69,22 @@ impl Default for MemoryGcSettings {
     }
 }
 
+const MAX_TTL_H: f64 = 720.0;
 const PROMOTE_AFTER_RENEWALS: i64 = 2;
 const GC_CADENCE_S: f64 = 3600.0;
+const DUPLICATE_SIMILARITY: f64 = 0.5;
 
 impl MemoryGcSettings {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
-            max_ttl_h: s.number("memory.max_ttl_h"),
+            max_ttl_h: MAX_TTL_H,
             promote_after_renewals: PROMOTE_AFTER_RENEWALS,
             refused_types: s.words("memory.refused_types"),
             claude_homes: s.words("memory.gc.claude_homes"),
             fleet_home_path: s.text("accounts.fleet_home_path"),
             cadence_s: GC_CADENCE_S,
-            duplicate_similarity: s.number("memory.gc.duplicate_similarity"),
-            index_names: s.words("memory.index_names"),
+            duplicate_similarity: DUPLICATE_SIMILARITY,
+            index_names: default_index_names(),
         }
     }
 }
@@ -743,7 +745,7 @@ pub fn plan_folder(
             out.far.push((
                 name.clone(),
                 format!(
-                    "until {until_raw} is past memory.max_ttl_h: a lasting fact is a pinned store rule (`fleet store add`, then `fleet store pin <id> <reason>`)"
+                    "until {until_raw} is past the 720h max TTL: a lasting fact is a pinned store rule (`fleet store add`, then `fleet store pin <id> <reason>`)"
                 ),
             ));
         }

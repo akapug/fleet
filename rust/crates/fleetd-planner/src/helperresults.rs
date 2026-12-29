@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::codemode;
+use crate::transcriptrow;
 use crate::settings::Settings;
 
 /// How long after its landing a piece is watched for a take-out or a cure.
@@ -56,7 +56,7 @@ impl Seen {
             let commits = line.contains("git commit") || line.contains(" commit -");
             self.wrote |= commits;
             // A helper calls its own wrapper too (`commit(files, message)`).
-            if (commits || line.contains("commit(")) && self.calls.len() < CALLS { self.calls.extend(codemode::stamp_of(raw)); }
+            if (commits || line.contains("commit(")) && self.calls.len() < CALLS { self.calls.extend(transcriptrow::stamp_of(raw)); }
         } else if self.ended && line.contains("\"origin\":{\"kind\":\"coordinator\"") {
             self.woken = true;
         }

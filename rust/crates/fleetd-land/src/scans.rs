@@ -108,10 +108,6 @@ impl Scans {
         }
         out
     }
-
-    pub fn approx_bytes(&self) -> u64 {
-        (self.past.len() * std::mem::size_of::<(u64, (u64, LandedRef, Said))>()) as u64
-    }
 }
 
 /// So many paths of a commit are named where the look itself named none of them.

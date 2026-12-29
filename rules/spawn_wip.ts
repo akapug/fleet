@@ -23,7 +23,7 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "payload:tool_input", "payload:cwd", "env:HOME",
-    "setting:classbrief.agent_types", "setting:spawn.wip_mode", "setting:spawn.wip_seat_max", "setting:spawn.wip_project_max",
+    "setting:spawn.wip_mode", "setting:spawn.wip_seat_max", "setting:spawn.wip_project_max",
     "setting:spawn.wip_lane_age_h", "setting:spawn.wip_repos", "setting:spawn.wip_base", "setting:spawn.wip_refs",
     "setting:spawn.wip_cache_s", "setting:spawn.wip_git_s", "setting:spawn.wip_stale_s", "setting:spawn.wip_verdicts_path",
     "setting:spawn.wip_settled_verdicts", "setting:spawn.new_work_needs_owner_clearance",
@@ -32,6 +32,7 @@ export const descriptor: RungDescriptor = {
 };
 
 const TAG = "[fleet spawn-wip]";
+const AGENT_TYPES: readonly string[] = ["builder", "fixer"];
 const ABSTAIN: Verdict = { kind: "abstain" };
 const OWNER_WORDS = "new work policy: new work requires 1) exhaustive search and evaluation of predecessor attempts, and 2) owner clearance";
 const RESCUE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?RESCUE`?[ \t]*:[ \t]*([^\n]*)/giu;
@@ -268,7 +269,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const raw = host.fact("payload", "tool_input");
   const inputs: Inputs = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Inputs) : {};
   const kind = typeof inputs.subagent_type === "string" ? inputs.subagent_type : "";
-  if (!words(host, "classbrief.agent_types").includes(kind)) return ABSTAIN;
+  if (!AGENT_TYPES.includes(kind)) return ABSTAIN;
   const brief = (typeof inputs.description === "string" ? inputs.description : "") + "\n" +
     (typeof inputs.prompt === "string" ? inputs.prompt : "");
   const refuseMode = text(host, "spawn.wip_mode") === "refuse";

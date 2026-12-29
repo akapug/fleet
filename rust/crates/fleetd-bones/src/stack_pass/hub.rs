@@ -37,6 +37,8 @@ pub struct Bars {
     pub layers: super::layers::LayerSettings,
 }
 
+/// Seconds after hook-host start kept out of steady hook p99 and resident read rate.
+pub const HOOK_START_GRACE_S: f64 = 420.0;
 /// Memory PSI percentage bar above which the hub item breaks.
 const PSI_MEMORY_PCT: f64 = 20.0;
 /// Minimum hours of disk fill runway before flagging broken.
@@ -57,12 +59,19 @@ const FAB_INFRA_FAIL_MAX_PCT: f64 = 10.0;
 const LIVE_MAX_BEHIND_MIN: f64 = 240.0;
 /// Window in seconds for the hook p99 sensor's second method.
 const HOOK_RECENT_S: f64 = 300.0;
+/// Minimum free inode percentage before the hub layer reads broken.
+const INODES_FREE_MIN_PCT: f64 = 10.0;
+/// Minimum hook calls before the hook p99 sensor is a reading.
+const HOOK_MIN_CALLS: usize = 100;
 
 impl Bars {
     pub fn read(values: &Map<String, Value>) -> Result<Bars, String> {
         let num = |key: &str| value(values, key).map(|v| v.as_f64().unwrap_or_default());
         Ok(Bars {
-            load_per_core: num("stack.hub.load_per_core")?,
+            load_per_core: {
+                const HUB_LOAD_PER_CORE: f64 = 1.5;
+                HUB_LOAD_PER_CORE
+            },
             psi_cpu_pct: num("stack.hub.psi_cpu_pct")?,
             psi_memory_pct: PSI_MEMORY_PCT,
             mem_available_min_pct: {
@@ -71,17 +80,17 @@ impl Bars {
             },
             disk_free_min_pct: num("stack.hub.disk_free_min_pct")?,
             disk_runway_min_h: DISK_RUNWAY_MIN_H,
-            inodes_free_min_pct: num("stack.hub.inodes_free_min_pct")?,
-            hook_p99_ms: num("stack.hub.hook_p99_ms")?,
+            inodes_free_min_pct: INODES_FREE_MIN_PCT,
+            hook_p99_ms: super::hook_bar::HOOK_P99_MS,
             disk_paths: value(values, "stack.hub.disk_paths")?
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default(),
-            hook_start_grace_s: num("stack.hub.hook_start_grace_s")?,
-            hook_min_calls: num("stack.hub.hook_min_calls")? as usize,
+            hook_start_grace_s: HOOK_START_GRACE_S,
+            hook_min_calls: HOOK_MIN_CALLS,
             hook_recent_s: HOOK_RECENT_S,
             call_walk: true,
-            pass_stale_multiple: num("stack.hub.pass_stale_multiple")?,
+            pass_stale_multiple: PASS_STALE_MULTIPLE,
             page_p50_ms: PAGE_P50_MS,
             page_p95_ms: PAGE_P95_MS,
             page_min_draws: num("stack.hub.page_min_draws")? as usize,
@@ -124,7 +133,7 @@ pub struct HubReading {
     /// True when `statvfs` succeeded on a dynamic-inode filesystem (`f_files == 0`, e.g. Btrfs) and no watched path
     /// reported a fixed inode table (`inodes_free_pct` is `None`).
     pub inodes_dynamic: bool,
-    /// Calls past `stack.hub.hook_start_grace_s` of the hook host's start, and their p99 at `stack.hub.hook_min_calls`
+    /// Calls past the 420 s start grace (`HOOK_START_GRACE_S`) of the hook host's start, and their p99 at 100 calls
     /// or more; the warm-up's calls and p99 beside them, kept out of the bar.
     pub hook_calls: usize,
     pub hook_p99_ms: Option<f64>,
@@ -323,18 +332,17 @@ pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
         .iter()
         .map(|&(got, key, name, bar, high, places, unit)| {
             let bar_text = format!("{}{}{unit}", if high { "< " } else { ">= " }, fmt_g(bar));
+            // One low minimum proves a breach. A healthy minimum (or dynamic inodes) needs every path.
+            let broken = got.is_some_and(|x| if high { x >= bar } else { x < bar });
+            if let Some(why) = r.why.get(key).filter(|_| !broken) {
+                return StackItem::new(name, LayerState::Unmeasured, why.clone(), bar_text);
+            }
             match got {
                 None if key == "inodes_free_pct" && r.inodes_dynamic => {
                     StackItem::new(name, LayerState::Ok, "dynamic (no fixed inode table)", bar_text)
                 }
-                None => StackItem::new(
-                    name,
-                    LayerState::Unmeasured,
-                    r.why.get(key).cloned().unwrap_or_else(|| "unread".into()),
-                    bar_text,
-                ),
+                None => StackItem::new(name, LayerState::Unmeasured, "unread", bar_text),
                 Some(x) => {
-                    let broken = if high { x >= bar } else { x < bar };
                     let state = if broken { LayerState::Broken } else { LayerState::Ok };
                     let mut reading = format!("{x:.places$}{unit}");
                     // A broken CPU bar names the processes that eat the CPU.
@@ -564,6 +572,11 @@ pub fn clock_cost(book: impl Fn() -> Totals + Send + Sync + 'static) -> CostRead
     })
 }
 
+/// Multiple of a timed pass's own interval after which a missed completion reads stale.
+pub const PASS_STALE_MULTIPLE: f64 = 2.0;
+/// Seconds after the front starts whose whole bones.cost window is read as the start's cost.
+const FRONT_START_GRACE_S: f64 = 600.0;
+
 /// `bones.cost.window_s`, `bones.cost.share_pct` and `bones.cost.tick_ms`, read at each look.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostSettings {
@@ -574,7 +587,7 @@ pub struct CostSettings {
     pub start_grace_s: f64,
     pub tick_ms: BTreeMap<String, f64>,
     /// Calls a job or an obligation family needs inside the window, its first since start left out, before its cost per call is
-    /// judged (`bones.cost.family_calls`).
+    /// judged (default 5).
     pub family_calls: u64,
 }
 
@@ -585,7 +598,9 @@ impl CostSettings {
             Some(m) if !m.is_empty() => m.iter().filter_map(|(k, v)| v.as_f64().map(|v| (k.clone(), v))).collect(),
             _ => BTreeMap::from([("*".to_owned(), 250.0)]),
         };
-        Ok(CostSettings { window_s: 600.0, share_pct: num("bones.cost.share_pct")?, start_grace_s: num("stack.hub.front_start_grace_s")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
+        /// Calls a job or an obligation family needs inside the window before its cost per call is judged.
+        const FAMILY_CALLS: u64 = 5;
+        Ok(CostSettings { window_s: 600.0, share_pct: num("bones.cost.share_pct")?, start_grace_s: FRONT_START_GRACE_S, tick_ms, family_calls: FAMILY_CALLS })
     }
 
     /// A job's CPU ms a call: the budget its job id (an obligation's family) names, else its legacy `fleet q clock` alias
@@ -624,7 +639,7 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
     let mut named: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
     // A job's first call since start, in the window, is no part of its rate (`CostWindow::cold`): what is left is judged,
     // and a job with nothing left reads none. Not for obligations: each id is a job of its own whose one call is its first,
-    // judged by family instead (`bones.cost.family_calls`).
+    // judged by family instead (default 5 calls).
     let mut cold: BTreeMap<&str, f64> = BTreeMap::new();
     for (job, (cpu, calls)) in &got.jobs {
         let family = obligation_family(job);
@@ -638,20 +653,25 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
     jobs.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
     let top = jobs.iter().take(3).map(|(job, (cpu, _))| format!("{job} {cpu:.1}s")).collect::<Vec<_>>().join(", ");
     let start_window = settings.start_grace_s > 0.0 && got.since_start_s < settings.start_grace_s;
+    let cold_s: f64 = cold.values().sum();
+    let steady_pct = 100.0 * (got.cpu_s - cold_s).max(0.0) / got.elapsed_s;
     let mut share = StackItem::new(
         "bones clock cpu",
-        if start_window { LayerState::Ok } else if got.share_pct >= settings.share_pct { LayerState::Broken } else { LayerState::Ok },
+        if start_window { LayerState::Ok } else if steady_pct >= settings.share_pct { LayerState::Broken } else { LayerState::Ok },
         format!(
-            "{:.1}% of a core over {} ({:.1} CPU-s; top: {})",
+            "{:.1}% of a core over {} ({:.1} CPU-s{}; top: {})",
             got.share_pct,
             fleetd_infra::time::pk_span(got.elapsed_s),
             got.cpu_s,
+            if cold_s > 0.0 { format!(", {:.1} of it the first calls since start", cold_s) } else { String::new() },
             if top.is_empty() { "no job ran" } else { &top }
         ),
         format!("< {}% of a core", fmt_g(settings.share_pct)),
     );
     if start_window {
         share.reading.push_str(&format!("; inside the {} start window, read as the start's cost", fmt_g(settings.start_grace_s)));
+    } else if cold_s > 0.0 {
+        share.reading.push_str(&format!("; {steady_pct:.1}% of a core past the first calls since start"));
     }
     // (job, ms per call, calls judged, bar, ms over bar, the first call left out)
     type Judged<'a> = (&'a str, f64, u64, f64, f64, Option<f64>);

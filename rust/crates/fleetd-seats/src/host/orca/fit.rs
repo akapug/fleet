@@ -101,9 +101,8 @@ pub(super) fn widest(screen: &str) -> usize {
     screen.lines().map(|row| row.chars().count()).max().unwrap_or(0)
 }
 
-/// The setting that names the narrowest pane a start leaves as Orca made it, and its shipped value: the one number the
-/// seat-health pane sensor holds a pane too narrow to read to.
-pub(super) use crate::health::MIN_COLS_KEY;
+/// The narrowest pane a start leaves as Orca made it: the one number the seat-health pane sensor holds a pane too
+/// narrow to read to.
 const MIN_COLS_DEFAULT: u64 = crate::health::MIN_COLS_DEFAULT as u64;
 /// Orca's grid for a pane no window has measured (1.4.316 `firstPaneSize`'s last answer).
 pub(super) const UNMEASURED: (u64, u64) = (120, 40);
@@ -118,9 +117,8 @@ pub(super) struct Fit {
 }
 
 impl Fit {
-    pub(super) fn read(settings: &dyn Settings) -> Self {
-        // A setting that does not read holds the shipped width.
-        Fit { min_cols: settings.count(MIN_COLS_KEY).map_or(MIN_COLS_DEFAULT, |n| n.max(0) as u64) }
+    pub(super) fn read(_settings: &dyn Settings) -> Self {
+        Fit { min_cols: MIN_COLS_DEFAULT }
     }
 }
 
@@ -155,7 +153,7 @@ impl Orca {
                 let _ = self.ask(&runtime, "terminal.resizeForClient", json!({"terminal": handle, "mode": "restore", "clientId": CLIENT}));
                 None
             }
-            (Some(was), Some(high)) => Some(format!("its pane was {was}x{high}, under {MIN_COLS_KEY} {}: fleet set it to {cols}x{rows}", self.fit.min_cols)),
+            (Some(was), Some(high)) => Some(format!("its pane was {was}x{high}, under min {} cols: fleet set it to {cols}x{rows}", self.fit.min_cols)),
             _ => Some(format!("its pane's grid before was not named: fleet set it to {cols}x{rows}")),
         })
     }
@@ -178,7 +176,7 @@ impl Orca {
             return Ok(read);
         }
         // No width is named: it moves with what the program draws, and a queue held by this says it once.
-        let says = format!("its pane {handle} is too narrow to read (no row as wide as {MIN_COLS_KEY} {})", self.fit.min_cols);
+        let says = format!("its pane {handle} is too narrow to read (no row as wide as min {} cols)", self.fit.min_cols);
         if let Some(said) = READABLE_NARROW.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() {
             read.narrow = Some(format!("{says}: {said}, and its program has not drawn at that width yet"));
             return Ok(read);
@@ -236,7 +234,7 @@ impl Orca {
             }
             before = look.fitted;
         }
-        let reads = format!("reads narrow (widest row {wide} columns, {MIN_COLS_KEY} {})", self.fit.min_cols);
+        let reads = format!("reads narrow (widest row {wide} columns, min {} cols)", self.fit.min_cols);
         // A pane a phone holds is the phone's; one it lets go still narrow is fitted on the next look.
         let sized = self.phone_free(handle).and_then(|()| self.fitted(handle, true));
         let mut looks = held();

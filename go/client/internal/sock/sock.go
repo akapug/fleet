@@ -60,7 +60,12 @@ type Client struct {
 	key    *seatkey.Key // nil: no proof, the ops that need none
 	used   bool         // one request per connection (PROTOCOL.md lifecycle)
 	native bool         // true when connected to the explicit native endpoint
+	answered int64
 }
+
+// Answered is how many bytes of answers this connection read, so a caller that asks a slow verb once more can say what
+// held it instead of only how long it waited.
+func (c *Client) Answered() int64 { return c.answered }
 
 // Dial connects and completes the version-floor handshake. Each phase —
 // connect, hello round trip, then each Call — gets its own deadline of
@@ -197,7 +202,7 @@ func (c *Client) FrontGeneration() *FrontGeneration {
 }
 
 // MaxFrameBytes is the largest request body the connected front reads: the max_frame_bytes its hello says
-// (fleetd.max_frame_bytes) when that is a whole number inside the protocol's bound, else the protocol's MaxFrameBytes.
+// when that is a whole number inside the protocol's bound, else the protocol's MaxFrameBytes.
 func (c *Client) MaxFrameBytes() int {
 	if c == nil || len(c.ack.MaxFrameBytes) == 0 {
 		return proto.MaxFrameBytes
@@ -222,7 +227,7 @@ func (c *Client) RequestFrame(req proto.Request) ([]byte, error) {
 type FrameTooLarge struct{ Size, Limit int }
 
 func (e *FrameTooLarge) Error() string {
-	return fmt.Sprintf("request of %d bytes passes the %d bytes the front reads (fleetd.max_frame_bytes); nothing was sent", e.Size, e.Limit)
+	return fmt.Sprintf("request of %d bytes passes the %d bytes the front reads (max_frame_bytes); nothing was sent", e.Size, e.Limit)
 }
 
 // Call sends one request and reads its response. The deadline covers the
@@ -264,12 +269,19 @@ func (c *Client) Call(req proto.Request, timeout time.Duration) (proto.Response,
 		}
 		return resp, wrapNative(fmt.Errorf("write: %w", err))
 	}
-	if err := proto.ReadFrame(c.conn, &resp); err != nil {
-		if dropped(err) {
-			return resp, wrapNative(&TransportDrop{Phase: "read", Err: err})
-		}
-		return resp, wrapNative(fmt.Errorf("read: %w", err))
+	// The answer is read as its body, not straight into the response: how big it is is what a slow read is judged
+	// against (Answered), and ReadFrame is only ReadBody plus the same unmarshal.
+	body, rerr := proto.ReadBody(c.conn)
+	if rerr == nil {
+		rerr = json.Unmarshal(body, &resp)
 	}
+	if rerr != nil {
+		if dropped(rerr) {
+			return resp, wrapNative(&TransportDrop{Phase: "read", Err: rerr})
+		}
+		return resp, wrapNative(fmt.Errorf("read: %w", rerr))
+	}
+	c.answered += int64(len(body))
 	return resp, nil
 }
 

@@ -11,7 +11,6 @@ use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
-use fleetd_infra::heap::Reading;
 use fleetd_infra::lines::read_span;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Value};
@@ -29,7 +28,7 @@ const DEFAULT_DIGEST_LINE_CHARS: usize = 160;
 const DEFAULT_MAX_POSTS_PER_PASS: usize = 32;
 const TRAILERS: &[&str] = &["This is how Claude Code surfaces messages", "Address this before completing your current task."];
 
-fn safe_component(s: &str) -> bool {
+pub(crate) fn safe_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\\') && !s.contains('\0')
 }
 
@@ -349,20 +348,6 @@ fn saecho_cache_store(path: PathBuf, stamp: FileStamp, entry: SaechoPendingEntry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .put(path, stamp, entry, cost);
-}
-
-/// Non-blocking heap census reading for `saecho.pending` incremental transcript line cache.
-pub(crate) fn saecho_pending_census() -> Reading {
-    let base = Reading::new(
-        "hooks.saecho.pending",
-        "settle/lifecycle.rs:SAECHO_PENDING_CACHE",
-        "SAECHO_PENDING_CACHE_MAX (256) incremental subagent transcript line counts and owner entries",
-    )
-    .bound(SAECHO_PENDING_CACHE_MAX);
-    let Some(m) = SAECHO_PENDING_CACHE.get() else {
-        return base.entries(0).bytes(0);
-    };
-    base.read(m, |r, c| r.entries(c.len()).bytes(c.total_bytes() as u64))
 }
 
 /// Exact complete-line count in `[start, min(size, start + MAX_TRANSCRIPT_SCAN_BYTES))` matching

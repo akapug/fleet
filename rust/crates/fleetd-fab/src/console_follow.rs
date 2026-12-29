@@ -22,7 +22,6 @@ pub const RECEIPT_DEFAULT: &str = "staging/console-pass.json";
 pub const CONSOLE_PORT_KEY: &str = "console.port";
 pub const CANDIDATE_KEY: &str = "bones.goal.candidate";
 pub const RECEIPTS_DIR_KEY: &str = "bones.goal.receipts_dir";
-pub const WIDTHS_KEY: &str = "bones.goal.console_walk_widths";
 pub const SURFACE_KEY: &str = "bones.goal.console_walk_surface";
 
 pub const DUE: &str = "due";
@@ -1253,19 +1252,7 @@ pub fn run(
     out
 }
 
-pub fn status_lines(
-    estate: &Path,
-    global_dir: &Path,
-    tree: &Path,
-    cfg: &ConsoleFollowConfig,
-    site: &SiteSettings,
-    live: Option<&str>,
-    now: Option<f64>,
-) -> (Vec<String>, Value) {
-    status_lines_with_probe(estate, global_dir, tree, cfg, site, live, now, |_| None)
-}
 
-/// As [`status_lines`], with `probe_browser` answering a browser ask; `pub` for the follow walk and its tests.
 #[allow(clippy::too_many_arguments)]
 pub fn status_lines_with_probe(
     estate: &Path,

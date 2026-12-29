@@ -496,60 +496,6 @@ pub fn summary(store: &ChatStore, room: &str) -> Summary {
     out
 }
 
-/// The rooms held parsed: each room's parsed rows, bounded to `chat.rows_hold_bytes` of heap bytes (least recently read
-/// dropped first), and the room summaries. An incomplete reading reports why instead of returning partial totals.
-pub(crate) fn census(store: &ChatStore) -> Vec<fleetd_infra::heap::Reading> {
-    vec![census_in(hold(), store), summary_census_in(sum_hold())]
-}
-
-fn census_in(cache: &Mutex<Hold>, store: &ChatStore) -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::{peek, Reading};
-    let budget = store.settings().usize("chat.rows_hold_bytes") as u64;
-    let reading = Reading::new("chat.rows.hold", "rows.rs:HOLD", "chat.rows_hold_bytes").bound_bytes(budget);
-    let slots: Vec<HeldSlot> = match peek(cache) {
-        Ok(hold) => hold.rooms.values().map(|e| Arc::clone(&e.0)).collect(),
-        Err(why) => return reading.skipped(why),
-    };
-    let (mut rows, mut bytes) = (0usize, 0u64);
-    for slot in slots {
-        let held = match peek(&slot) {
-            Ok(held) => held,
-            Err(why) => return reading.skipped(why),
-        };
-        if let Some(h) = held.as_ref() {
-            rows += h.rows.rows.len();
-            bytes += held_heap_bytes(h);
-        }
-    }
-    reading.entries(rows).bytes(bytes)
-}
-
-/// The room summaries held: one newest row and a probe per room, at most `ROOM_SUMMARIES_HELD` rooms.
-fn summary_census_in(cache: &Mutex<SumHold>) -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::{bytes_of, peek, take_sampled, Reading};
-    let reading = Reading::new("chat.rows.summaries", "rows.rs:SUM_HOLD", "ROOM_SUMMARIES_HELD (rooms)")
-        .bound(crate::settings::ROOM_SUMMARIES_HELD);
-    let slots: Vec<SumSlot> = match peek(cache) {
-        Ok(hold) => hold.rooms.values().map(|e| Arc::clone(&e.0)).collect(),
-        Err(why) => return reading.skipped(why),
-    };
-    let mut bytes = 0;
-    for slot in &slots {
-        let held = match peek(slot) {
-            Ok(held) => held,
-            Err(why) => {
-                // Discard the sampling flag along with the partial measurement.
-                take_sampled();
-                return reading.skipped(why);
-            }
-        };
-        if let Some(h) = held.as_ref() {
-            bytes += bytes_of(&h.sum.last) + h.probe.capacity() as u64;
-        }
-    }
-    reading.entries(slots.len()).bytes(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,7 +523,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("fleet-chat-rows-hold-cap-{}-{nanos}", std::process::id()));
         let chat = root.join("chat");
         std::fs::create_dir_all(&chat).unwrap();
-        let cap: u64 = 32_768;
+        let cap: u64 = 16_384;
         std::fs::write(root.join("settings.json"), serde_json::json!({"chat.rows_hold_bytes": cap}).to_string()).unwrap();
         let store = ChatStore::new(&chat, &root);
         let cache = Mutex::new(Hold::default());
@@ -585,8 +531,8 @@ mod tests {
             format!("{}\n", serde_json::json!({"id": id, "from": "bob", "ts": "2026-12-08T00:00:00Z", "text": format!("m{i}")}))
         };
 
-        // 4 small rooms whose combined raw JSONL is well under `cap` (~5.5 KiB << 32 KiB),
-        // while their parsed Row heap (BTreeMap nodes + strings) exceeds `cap` (~66 KiB > 32 KiB).
+        // 4 small rooms whose combined raw JSONL is well under `cap` (~5.5 KiB << 16 KiB),
+        // while their parsed Row heap (map entries + strings) exceeds `cap` (~25 KiB > 16 KiB).
         let mut raw_total = 0u64;
         for r in 0..4 {
             let mut body = String::new();
@@ -602,11 +548,7 @@ mod tests {
             let got = read_checked_in(&cache, &store, &store.room_path(&format!("r{r}")));
             assert_eq!(got.rows.len(), 20);
         }
-        let reading = census_in(&cache, &store);
-        let held_bytes = reading.bytes.expect("bytes reported");
-        assert!(reading.entries > 0, "at least the newest room must stay held");
-        let rooms_held = (0..4).filter(|r| is_held(&cache, &store, &format!("r{r}"))).count();
-        assert_eq!(reading.entries, 20 * rooms_held, "the census counts every row of every room held");
+        let held_bytes = cache.lock().unwrap().total;
         assert!(held_bytes <= cap, "chat.rows.hold heap ({held_bytes} B) exceeded cap ({cap} B) despite raw JSONL {raw_total} B");
         // Verify incremental held_heap_bytes matches full bytes_of walk directly.
         let direct_bytes: u64 = cache
@@ -639,8 +581,7 @@ mod tests {
         assert_eq!(got_big.rows.len(), 55);
         assert!(!is_held(&cache, &store, "big"), "single room exceeding heap cap must not be held");
         assert!(is_held(&cache, &store, "r3"), "unheld oversized room must not evict existing held rooms");
-        let after = census_in(&cache, &store);
-        let after_bytes = after.bytes.expect("bytes reported");
+        let after_bytes = cache.lock().unwrap().total;
         assert!(after_bytes <= cap, "chat.rows.hold heap ({after_bytes} B) exceeded cap ({cap} B) after oversized room");
 
         // Appending enough rows to push an already-held room past `cap` drops it cleanly instead of exceeding `cap`.
@@ -653,8 +594,6 @@ mod tests {
         let grown = read_checked_in(&cache, &store, &store.room_path("r3"));
         assert_eq!(grown.rows.len(), 65);
         assert!(!is_held(&cache, &store, "r3"), "room grown past heap cap must be dropped");
-        let grown_census = census_in(&cache, &store);
-        assert!(grown_census.bytes.expect("bytes") <= cap);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -710,35 +649,6 @@ mod tests {
         assert_eq!(total, charge);
         std::fs::remove_dir_all(&root).unwrap();
     }
-
-    #[test]
-    fn incomplete_room_censuses_report_why_without_totals() {
-        use fleetd_infra::heap::{set_pass_deadline, Skip};
-        let (root, store) = scratch_store_for_heap_test("census", 32_768);
-        let path = store.room_path("room");
-        let rows = Arc::new(Mutex::new(None));
-        let summaries = Arc::new(Mutex::new(None));
-        let room_cache = Mutex::new(Hold { rooms: HashMap::from([(path.clone(), (Arc::clone(&rows), 0, 0))]), ..Hold::default() });
-        let summary_cache = Mutex::new(SumHold { rooms: HashMap::from([(path, (Arc::clone(&summaries), 0))]), ..SumHold::default() });
-        let assert_skipped = |why: Skip| {
-            for reading in [census_in(&room_cache, &store), summary_census_in(&summary_cache)] {
-                assert_eq!(reading.skipped.as_deref(), Some(why.said()));
-                assert_eq!((reading.entries, reading.bytes), (0, None));
-            }
-        };
-        {
-            let _room = rows.lock().unwrap();
-            let _summary = summaries.lock().unwrap();
-            assert_skipped(Skip::Busy);
-        }
-        assert_eq!(census_in(&room_cache, &store).bytes, Some(0));
-        assert_eq!(summary_census_in(&summary_cache).bytes, Some(0));
-        set_pass_deadline(Some(std::time::Instant::now()));
-        assert_skipped(Skip::OverBudget);
-        set_pass_deadline(None);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
 }
 
 #[cfg(test)]

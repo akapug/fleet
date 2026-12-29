@@ -373,7 +373,7 @@ impl OwnerDoor {
         }
         // Signed out already: nothing to press, so say so, and how to come back.
         if !signed_in {
-            let main = r#"<section class="asked-form"><h2>You are signed out</h2><p>Sign in with <code>fleet door</code> to change things again.</p><p><a href="/">Back to the console</a></p></section>"#;
+            let main = r#"<section class="asked-form"><h2>You are signed out</h2><p>Sign in with <code>fleet door</code> to change things again.</p><p><a class="lone" href="/">Back to the console</a></p></section>"#;
             return html_ok(crate::render::door_shell("Signed out", &console.unwrap_or_default(), main));
         }
         html_ok(self.owner_html(console.unwrap_or_default()))

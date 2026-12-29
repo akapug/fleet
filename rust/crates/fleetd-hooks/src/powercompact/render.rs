@@ -101,7 +101,7 @@ pub struct Carry<'a> {
 }
 
 /// An owner word's id as a carry says it: the first 8 signs of a UUID, which `fleet chat ack` and `--relay-owner` take for the whole while one word alone begins so.
-pub(super) fn short_id(id: &str) -> &str {
+fn short_id(id: &str) -> &str {
     let uuid = id.len() == 36 && id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
     if uuid { &id[..8] } else { id }
 }
@@ -111,29 +111,84 @@ fn to_second(ts: &str) -> String {
     ts.split_once('.').filter(|(_, rest)| rest.ends_with('Z')).map_or_else(|| ts.to_owned(), |(s, _)| format!("{s}Z"))
 }
 
-/// Whether the carry message holds the word said at `ts`: its run's ends are read from the lines, so to the second.
-fn inline_holds(carried: Option<&InlineCarry>, ts: &str) -> bool {
-    let ts = to_second(ts);
-    carried.is_some_and(|c| c.inline > 0 && to_second(&c.oldest) <= ts && ts <= to_second(&c.newest))
+/// A plugin cut can split one second. If more words fit the reported interval than the plugin
+/// actually carried, the stamps cannot prove which ones it holds. Repeat rather than lose a word.
+/// Older plugin records kept fractional endpoints: compare those at their original precision.
+fn inline_holds(carried: Option<&InlineCarry>, words: &[OwnerWord]) -> Vec<bool> {
+    use super::lineage::stamp_epoch;
+    let mut held = vec![false; words.len()];
+    let Some(c) = carried.filter(|c| c.inline > 0) else { return held };
+    let (Some(first), Some(last)) = (stamp_epoch(&c.oldest), stamp_epoch(&c.newest)) else { return held };
+    let whole_second = !c.newest.contains('.');
+    let mut count = 0;
+    for (slot, word) in held.iter_mut().zip(words) {
+        let Some(at) = stamp_epoch(&word.ts) else { continue };
+        let end = if whole_second { at.floor() } else { at };
+        if first <= at && end <= last {
+            count += 1;
+            if count > c.inline {
+                held.fill(false);
+                break;
+            }
+            *slot = true;
+        }
+    }
+    held
 }
 
-/// How an owner word's line begins: its id and time, to the second.
-pub(super) fn owner_stamp(w: &OwnerWord) -> String {
-    format!("  - [{} {}]", short_id(&w.id), to_second(&w.ts))
-}
+/// Use one spelling throughout a carry, including the overflow, reply marks and open directives.
+/// Two distinct ids with the same abbreviation must retain their full ids.
+pub(super) struct CarryIds<'a>(std::collections::BTreeMap<&'a str, Option<&'a str>>);
 
-/// One owner word's line, without its reply mark ([`mark_lines`]).
-pub(super) fn owner_entry(w: &OwnerWord) -> String {
-    let doubt = if w.id.starts_with(fleetd_infra::ownerwords::LISTED_ID) { " [NOT PROVEN his: agy's list does not say who typed it]" } else { "" };
-    format!("{}{}{doubt}: {}", owner_stamp(w), if w.is_correction { " [CORRECTION]" } else { "" }, w.text)
+impl<'a> CarryIds<'a> {
+    pub(super) fn new(ids: impl Iterator<Item = &'a str>) -> Self {
+        let mut names = std::collections::BTreeMap::new();
+        for id in ids {
+            let entry = names.entry(short_id(id)).or_insert(Some(id));
+            if *entry != Some(id) { *entry = None; }
+        }
+        Self(names)
+    }
+
+    pub(super) fn of(words: &'a [OwnerWord]) -> Self {
+        Self::new(words.iter().map(|w| w.id.as_str()))
+    }
+
+    /// An eight-character literal id can itself be an ambiguous legacy UUID abbreviation.
+    pub(super) fn ambiguous(&self, token: &str) -> bool {
+        self.0.get(token) == Some(&None)
+    }
+
+    pub(super) fn shown<'b>(&self, id: &'b str) -> &'b str {
+        let short = short_id(id);
+        if self.0.get(short) == Some(&Some(id)) { short } else { id }
+    }
+
+    /// How an owner word's line begins: its id and time, to the second.
+    pub(super) fn owner_stamp(&self, w: &OwnerWord) -> String {
+        format!("  - [{} {}]", self.shown(&w.id), to_second(&w.ts))
+    }
+
+    /// One owner word's line, without its reply mark ([`mark_lines`]).
+    pub(super) fn owner_entry(&self, w: &OwnerWord) -> String {
+        let doubt = if w.id.starts_with(fleetd_infra::ownerwords::LISTED_ID) {
+            " [NOT PROVEN his: agy's list does not say who typed it]".to_owned()
+        } else if w.family == super::lineage::BY_PHONE {
+            format!(" [{}]", fleetd_infra::ownerwords::heard_by_phone(self.shown(&w.id)))
+        } else {
+            String::new()
+        };
+        format!("{}{}{doubt}: {}", self.owner_stamp(w), if w.is_correction { " [CORRECTION]" } else { "" }, w.text)
+    }
 }
 
 /// `block` with each of `words`' lines (newest first) given its reply mark after its id and time, within `room` more
 /// bytes: the oldest mark is the first left out, and no word or other line ever is.
 pub(super) fn mark_lines(mut block: String, words: &[OwnerWord], mut room: usize) -> String {
+    let ids = CarryIds::of(words);
     let mut from = 0;
     for w in words {
-        let Some(at) = block[from..].find(&owner_entry(w)).map(|i| from + i) else { continue };
+        let Some(at) = block[from..].find(&ids.owner_entry(w)).map(|i| from + i) else { continue };
         from = at + 1;
         let marks = w.reply.marks();
         if marks.is_empty() {
@@ -141,7 +196,7 @@ pub(super) fn mark_lines(mut block: String, words: &[OwnerWord], mut room: usize
         }
         let Some(mark) = marks.into_iter().find(|m| m.len() <= room) else { break };
         room -= mark.len();
-        block.insert_str(at + owner_stamp(w).len(), &mark);
+        block.insert_str(at + ids.owner_stamp(w).len(), &mark);
     }
     block
 }
@@ -301,10 +356,11 @@ pub fn tail_section(c: &Carry<'_>, budget: usize) -> Vec<String> {
 
 /// The person's own words with nothing beside them, for a start that injects nothing else (`inject.enabled` off): `words`
 /// newest first, each whole, as many as `cap` bytes hold, and `file` named for the ones left out. A word the carry
-/// plugin's message of this compaction holds (`carried`) is not said twice. "" when nothing is left to say.
+/// plugin's message of this compaction provably holds (`carried`) is not said twice. "" when nothing is left to say.
 pub fn words_alone(words: &[OwnerWord], cap: usize, file: &Path, carried: Option<&InlineCarry>) -> String {
-    let held = |w: &OwnerWord| inline_holds(carried, &w.ts);
-    let entries: Vec<String> = words.iter().filter(|w| !held(w)).map(owner_entry).collect();
+    let ids = CarryIds::of(words);
+    let held = inline_holds(carried, words);
+    let entries: Vec<String> = words.iter().zip(held).filter(|(_, held)| !held).map(|(w, _)| ids.owner_entry(w)).collect();
     if entries.is_empty() {
         return String::new();
     }
@@ -362,7 +418,8 @@ fn verbatim_with_frame_inner(
 ) -> (String, usize) {
     let selfcheck_whole = selfcheck_line(frame, None);
     let tag = VERBATIM_TAG.to_string();
-    let entries: Vec<String> = c.owner_words.iter().map(owner_entry).collect();
+    let ids = CarryIds::of(c.owner_words);
+    let entries: Vec<String> = c.owner_words.iter().map(|w| ids.owner_entry(w)).collect();
     let owner_section: Vec<String> =
         if entries.is_empty() { vec![NO_OWNER.into()] } else { std::iter::once(OWNER_HEAD.to_string()).chain(entries.iter().cloned()).collect() };
     let mut relayed_lines = Vec::new();
@@ -469,11 +526,9 @@ fn verbatim_with_frame_inner(
     // The owner's words claim the answer's room first, newest first, each whole; the fixed lines are counted at their
     // longest (the self-check naming the file and a count), so the block holds.
     let total = entries.len();
-    let stamps: Vec<String> = c.owner_words.iter().map(|w| w.ts.clone()).collect();
-    // The carry message holds owner word i: inside the run it carried inline, by the same stamps (newest first).
-    let held = |i: usize| inline_holds(carried, &stamps[i]);
+    let held = inline_holds(carried, c.owner_words);
     // Of the words older than the newest `kept` this answer gives, those the carry message does not hold either.
-    let file_only = |kept: usize| (kept..total).filter(|&i| !held(i)).count();
+    let file_only = |kept: usize| (kept..total).filter(|&i| !held[i]).count();
     let read_first = [
         read_first_text(overflow, total, None, total),
         read_first_text(overflow, total, carried, total),

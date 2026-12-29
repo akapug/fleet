@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions, StagedReplace};
-use fleetd_infra::heap::HeapSize;
 use fleetd_infra::pyjson::float_repr;
-use fleetd_infra::shell::quote as shlex_quote;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer as _};
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
@@ -23,11 +21,10 @@ use serde_json::{json, Map, Number, Value};
 pub const PIPE: &str = " | ";
 /// Between the members of a call priced as one: what a dear call of several commands is remembered by.
 pub const CALL: &str = " ; ";
-/// Legacy Python-owned ledger (`hubcost.LEDGER`), native Rust ledger, v2 book snapshot, and one-time seed.
+/// Legacy Python-owned ledger (`hubcost.LEDGER`), native Rust ledger, v2 book snapshot.
 pub const LEDGER: &str = "hub-cost.jsonl";
 pub const NATIVE_LEDGER: &str = "hub-cost-native.jsonl";
 pub const SNAPSHOT: &str = "hub-cost.book.json";
-pub const SEED: &str = "hub-cost.seed.jsonl";
 /// The snapshot's key for per-family cells, which no shape text can be (`hubcost.PROGRAMS`).
 pub const PROGRAMS: &str = "\0programs";
 /// The prefix of a shape's node cells (`hubcost.NODE`).
@@ -213,8 +210,6 @@ pub struct BookConf {
     pub cost_fade: f64,
     pub ledger_max_bytes: u64,
     pub book_max_shapes: usize,
-    pub fab_cost_journal: String,
-    pub hub_core_speed: f64,
     pub launchers: Vec<String>,
     pub shape_words: usize,
     /// `hub_cost.command_groups`: programs (or program-verb pairs) whose next word is the command, kept in the shape.
@@ -247,59 +242,40 @@ impl BookConf {
                 .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
                 .unwrap_or(fallback)
         };
-        let runs = |key: &str, fallback: i64| 1.0 - 1.0 / int(key, fallback).max(1) as f64;
-        let fab_cost_journal = crate::hubcost::setting(settings, "hub_cost.fab_cost_journal")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let hub_core_speed = num("hub_cost.hub_core_speed", 0.45).clamp(0.01, 100.0);
-        let launchers = crate::hubcost::setting(settings, "hub_cost.launchers")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-            .unwrap_or_else(|| {
-                [
-                    "npx", "bunx", "pnpm exec", "pnpm dlx", "npm exec", "yarn exec", "yarn dlx",
-                    "uv run", "poetry run", "pipx run",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-            });
+        const LIGHT_RUNS: f64 = 1.0;
+        const MEMORY_RUNS: i64 = 20;
+        const COST_MEMORY_RUNS: i64 = 4;
+        const BOOK_MAX_SHAPES: usize = 50_000;
+        const TREE_BUCKET_DOUBLINGS: u32 = 1;
+        const NAMED_PATHS_MAX: usize = 9;
+        const LAUNCHERS: &[&str] = &[
+            "npx", "bunx", "pnpm exec", "pnpm dlx", "npm exec", "yarn exec", "yarn dlx",
+            "uv run", "poetry run", "pipx run",
+        ];
+        let launchers = LAUNCHERS.iter().map(|s| (*s).to_owned()).collect();
         let command_groups = crate::hubcost::setting(settings, "hub_cost.command_groups")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
         Self {
             heavy_cpu_s: num("hub_cost.heavy_cpu_s", 180.0),
-            background_wall_s: num("hub_cost.background_wall_s", 30.0),
-            rate_cores: num("hub_cost.rate_cores", 1.0),
-            light_runs: num("hub_cost.light_runs", 1.0),
-            share: num("hub_cost.heavy_share", 0.5),
-            fade: runs("hub_cost.memory_runs", 20),
-            cost_fade: runs("hub_cost.cost_memory_runs", 4),
+            background_wall_s: crate::hubcost::BACKGROUND_WALL_S,
+            rate_cores: crate::hubcost::RATE_CORES,
+            light_runs: LIGHT_RUNS,
+            share: 0.5,
+            fade: 1.0 - 1.0 / MEMORY_RUNS as f64,
+            cost_fade: 1.0 - 1.0 / COST_MEMORY_RUNS as f64,
             ledger_max_bytes: int("hub_cost.ledger_max_bytes", 4 << 20).max(0) as u64,
-            book_max_shapes: int("hub_cost.book_max_shapes", 50_000).max(0) as usize,
-            fab_cost_journal,
-            hub_core_speed,
+            book_max_shapes: BOOK_MAX_SHAPES,
             launchers,
             shape_words: int("hub_cost.shape_words", 1).clamp(0, 4) as usize,
             command_groups,
-            named_paths_max: int("hub_cost.named_paths_max", 9).max(0) as usize,
-            tree_bucket_doublings: int("hub_cost.tree_bucket_doublings", 1).clamp(1, 8) as u32,
-            stale_s: num("hub_cost.stale_s", 604_800.0).max(0.0),
+            named_paths_max: NAMED_PATHS_MAX,
+            tree_bucket_doublings: TREE_BUCKET_DOUBLINGS,
+            stale_s: 604_800.0,
             max_repo_cells: MAX_REPO_CELLS_PER_SHAPE,
         }
     }
-}
-
-pub fn node_cpu(event: &Value, conf: &BookConf) -> Option<f64> {
-    let cpu = event.get("cpu_s").and_then(Value::as_f64).filter(|v| v.is_finite())?;
-    let speed = event
-        .get("core_speed")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1.0);
-    Some(cpu * speed / conf.hub_core_speed.max(1e-6))
 }
 
 const FREE_BUILTINS: &[&str] = &[
@@ -616,58 +592,13 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
     Some(parts.join(" "))
 }
 
-fn tree_bucket(files: u64, doublings: u32) -> String {
-    let bits = u64::BITS - files.leading_zeros();
-    (bits / doublings.max(1)).to_string()
+pub fn keys_of_cmd(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<String> {
+    if cmd.origin == "remote" {
+        return None;
+    }
+    shape_command(cmd, conf)
 }
 
-pub fn node_keys(event: &Value, conf: &BookConf) -> Vec<Key> {
-    let Some(argv) = event.get("argv").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    if argv.is_empty() {
-        return Vec::new();
-    }
-    let Some(words) = argv.iter().map(Value::as_str).collect::<Option<Vec<&str>>>() else {
-        return Vec::new();
-    };
-    let text = words.into_iter().map(shlex_quote).collect::<Vec<_>>().join(" ");
-    let files = event
-        .get("files")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
-        })
-        .unwrap_or(0);
-    let bucket = tree_bucket(files, conf.tree_bucket_doublings);
-    let repo = event
-        .get("tree_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let Ok(parsed) = crate::shellread::read_with_config(
-        &text,
-        None,
-        &BTreeMap::new(),
-        crate::shellread::ShellReadConfig::default(),
-    ) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Key> = Vec::new();
-    for cmd in &parsed.commands {
-        if cmd.origin == "remote" {
-            continue;
-        }
-        if let Some(spelled) = shape_command(cmd, conf) {
-            let key = Key { text: spelled, bucket: bucket.clone(), repo: repo.clone() };
-            if !out.contains(&key) {
-                out.push(key);
-            }
-        }
-    }
-    out
-}
 
 /// Whether a call's CPU measurement counts as heavy (`hubcost._cpu_heavy`).
 pub fn cpu_heavy(cpu: f64, wall: Option<f64>, conf: &BookConf, rate: Option<f64>) -> bool {
@@ -846,7 +777,6 @@ impl Serialize for SnapshotRatesJson<'_> {
 struct SnapshotV2Json<'a> {
     t: f64,
     cursor: &'a Value,
-    seeded: bool,
     ledger_ino: Option<u64>,
     native_offset: u64,
     native_ino: Option<u64>,
@@ -856,11 +786,10 @@ struct SnapshotV2Json<'a> {
 
 impl Serialize for SnapshotV2Json<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(9))?;
+        let mut map = serializer.serialize_map(Some(8))?;
         map.serialize_entry("v", &2u8)?;
         map.serialize_entry("t", &clean_finite(self.t))?;
         map.serialize_entry("cursor", self.cursor)?;
-        map.serialize_entry("seeded", &self.seeded)?;
         map.serialize_entry("ledger_ino", &self.ledger_ino)?;
         map.serialize_entry("native_offset", &self.native_offset)?;
         map.serialize_entry("native_ino", &self.native_ino)?;
@@ -1004,11 +933,6 @@ impl Shape {
     }
 }
 
-impl HeapSize for Shape {
-    fn heap_bytes(&self) -> usize {
-        self.cells.heap_bytes()
-    }
-}
 
 impl Shape {
     /// Most recent `SEEN` timestamp across cells, or `0.0` if none.
@@ -1147,13 +1071,10 @@ fn number(v: Option<&Value>) -> Result<Option<f64>, ()> {
     }
 }
 
-/// Whether `<root>/.state` holds a book snapshot, cost ledger, or one-time seed.
+/// Whether `<root>/.state` holds a book snapshot or a cost ledger.
 pub fn has_backing_files(root: &Path) -> bool {
     let dir = root.join(".state");
-    dir.join(SNAPSHOT).is_file()
-        || dir.join(LEDGER).is_file()
-        || dir.join(NATIVE_LEDGER).is_file()
-        || dir.join(SEED).is_file()
+    dir.join(SNAPSHOT).is_file() || dir.join(LEDGER).is_file() || dir.join(NATIVE_LEDGER).is_file()
 }
 
 /// Build the published JSON object for one shape (`{ bucket: [12 rounded floats] }`), or `None` if quiet.
@@ -1205,7 +1126,6 @@ pub struct Book {
     pub programs: HashMap<Arc<str>, Cell>,
     next_seq: u64,
     cursor: Value,
-    seeded: bool,
     ledger: Tail,
     native: Tail,
     pending: u64,
@@ -1219,18 +1139,6 @@ pub struct Book {
     compacted_once: bool,
 }
 
-impl HeapSize for Book {
-    fn heap_bytes(&self) -> usize {
-        self.root
-            .heap_bytes()
-            .saturating_add(self.shapes.heap_bytes())
-            .saturating_add(self.programs.heap_bytes())
-            .saturating_add(self.cursor.heap_bytes())
-            .saturating_add(self.dirty_shapes.heap_bytes())
-            .saturating_add(self.dirty_fams.heap_bytes())
-            .saturating_add(self.folding.heap_bytes())
-    }
-}
 
 impl Book {
     /// Create an empty book rooted at `root`.
@@ -1241,7 +1149,6 @@ impl Book {
             programs: HashMap::new(),
             next_seq: 0,
             cursor: Value::Null,
-            seeded: false,
             ledger: Tail::default(),
             native: Tail::default(),
             pending: 0,
@@ -1340,7 +1247,6 @@ impl Book {
         if let Some(doc) = &snap {
             book.has_data = true;
             book.cursor = doc.get("cursor").cloned().unwrap_or(Value::Null);
-            book.seeded = doc.get("seeded").is_some_and(truthy);
             book.native = Tail {
                 ino: doc.get("native_ino").and_then(Value::as_u64),
                 offset: doc.get("native_offset").and_then(Value::as_u64).unwrap_or(0),
@@ -1353,7 +1259,7 @@ impl Book {
             if covered_ino != Some(ino) {
                 let lines: Vec<&[u8]> = lines.collect();
                 for line in lines {
-                    book.fold_line(line, true, conf);
+                    book.fold_line(line, conf);
                 }
             }
             book.ledger = Tail { ino: Some(ino), offset: end };
@@ -1369,53 +1275,9 @@ impl Book {
             }
         }
         book.max_shapes = conf.book_max_shapes;
-        if !book.seeded {
-            book.seed(conf);
-        }
         book.changed = true;
         book.notable = false;
         book
-    }
-
-    pub fn seed(&mut self, conf: &BookConf) -> bool {
-        if self.seeded {
-            return false;
-        }
-        let dir = self.state_dir();
-        let path = dir.join(SEED);
-        let Ok(data) = read_regular(&path) else {
-            return false;
-        };
-        for raw in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let Ok(event @ Value::Object(_)) = serde_json::from_slice::<Value>(raw) else {
-                continue;
-            };
-            let keys = node_keys(&event, conf);
-            let Some(cpu) = node_cpu(&event, conf) else { continue };
-            if keys.is_empty() {
-                continue;
-            }
-            let t = event.get("t").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
-            self.fold(keys, Some(cpu), None, t, conf, true, None);
-        }
-        self.seeded = true;
-        self.has_data = true;
-        let now = fleetd_infra::time::UtcTimestamp::now()
-            .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
-            .unwrap_or(0.0);
-        if fs::create_dir_all(&dir).is_ok() {
-            let _ = write_snapshot_v2(
-                &dir.join(SNAPSHOT),
-                now,
-                self.ledger.ino,
-                &self.cursor,
-                self.seeded,
-                self.native,
-                &self.shapes,
-                &self.programs,
-            );
-        }
-        true
     }
 
     fn load_snapshot(&mut self, path: &Path) -> Option<Value> {
@@ -1714,14 +1576,10 @@ impl Book {
     }
 
     /// Fold one JSONL ledger line (`control`: true for `hub-cost.jsonl`, false for `hub-cost-native.jsonl`).
-    pub fn fold_line(&mut self, line: &[u8], control: bool, conf: &BookConf) {
+    pub fn fold_line(&mut self, line: &[u8], conf: &BookConf) {
         let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(line) else { return };
         if let Some(cursor) = row.get("o") {
             self.cursor = cursor.clone();
-            return;
-        }
-        if control && row.contains_key("seeded") {
-            self.seeded = true;
             return;
         }
         let Some(raw) = row.get("k").and_then(Value::as_array) else { return };
@@ -1753,7 +1611,7 @@ impl Book {
         let (lines, end) = whole_lines(&data);
         let lines: Vec<&[u8]> = lines.collect();
         for line in lines {
-            self.fold_line(line, false, conf);
+            self.fold_line(line, conf);
         }
         self.native = Tail { ino: Some(ino), offset: offset + end };
     }
@@ -1774,7 +1632,7 @@ impl Book {
                     let (lines, end) = whole_lines(&data);
                     let lines: Vec<&[u8]> = lines.collect();
                     for line in lines {
-                        self.fold_line(line, true, conf);
+                        self.fold_line(line, conf);
                     }
                     self.pending = self.pending.saturating_add(end);
                 }
@@ -1792,7 +1650,7 @@ impl Book {
         let (lines, end) = whole_lines(&data);
         let lines: Vec<&[u8]> = lines.collect();
         for line in lines {
-            self.fold_line(line, true, conf);
+            self.fold_line(line, conf);
         }
         self.pending = self.pending.saturating_add(end);
         self.ledger = Tail { ino: Some(ino), offset: tail.offset + end };
@@ -1821,126 +1679,11 @@ impl Book {
     }
 }
 
-struct FabCostBatch {
-    raw_lines: usize,
-    ino: u64,
-    offset: u64,
-    events: Vec<(Vec<Key>, f64, f64)>,
-}
-
-fn parse_cursor(v: &Value) -> (Option<u64>, u64) {
-    let Some(arr) = v.as_array() else { return (None, 0) };
-    let ino = arr.first().and_then(Value::as_u64);
-    let offset = arr.get(1).and_then(Value::as_u64).unwrap_or(0);
-    (ino, offset)
-}
-
-fn read_fab_cost_batch(cursor: &Value, conf: &BookConf) -> Option<FabCostBatch> {
-    let journal = conf.fab_cost_journal.trim();
-    if journal.is_empty() {
-        return None;
-    }
-    let path = Path::new(journal);
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let (cur_ino, mut cur_off) = parse_cursor(cursor);
-    if cur_ino == Some(meta.ino()) && cur_off == meta.len() {
-        return None;
-    }
-    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
-    if cur_ino.is_some() && cur_ino != Some(meta.ino()) {
-        let rotated = PathBuf::from(format!("{journal}.1"));
-        if fs::symlink_metadata(&rotated)
-            .is_ok_and(|m| m.file_type().is_file() && Some(m.ino()) == cur_ino)
-        {
-            if let Ok((_, data)) = read_from(&rotated, cur_off) {
-                let (lines, _) = whole_lines(&data);
-                raw_lines.extend(lines.map(|l| l.to_vec()));
-            }
-        }
-        cur_off = 0;
-    }
-    if cur_ino.is_none() || meta.len() < cur_off {
-        cur_off = 0;
-    }
-    let (read_ino, data) = read_from(path, cur_off).ok()?;
-    let (lines, consumed) = whole_lines(&data);
-    raw_lines.extend(lines.map(|l| l.to_vec()));
-    let new_offset = cur_off.saturating_add(consumed);
-    let now = fleetd_infra::time::UtcTimestamp::now()
-        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
-        .unwrap_or(0.0);
-    let mut events = Vec::new();
-    for raw in &raw_lines {
-        let Ok(event @ Value::Object(_)) = serde_json::from_slice::<Value>(raw) else {
-            continue;
-        };
-        let keys = node_keys(&event, conf);
-        let Some(cpu) = node_cpu(&event, conf) else { continue };
-        if keys.is_empty() {
-            continue;
-        }
-        let t = event.get("t").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(now);
-        events.push((keys, cpu, t));
-    }
-    Some(FabCostBatch {
-        raw_lines: raw_lines.len(),
-        ino: read_ino,
-        offset: new_offset,
-        events,
-    })
-}
-
-fn append_native_fab_batch(
-    state_root: &Path,
-    events: &[(Vec<Key>, f64, f64)],
-    cursor: &Value,
-) -> io::Result<()> {
-    if state_root.as_os_str().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "empty state_root"));
-    }
-    let mut bytes = Vec::new();
-    for (keys, cpu, t) in events {
-        let raw_keys: Vec<Value> = keys
-            .iter()
-            .map(|k| match k.repo() {
-                Some(r) => json!([k.text, k.bucket, r]),
-                None => json!([k.text, k.bucket]),
-            })
-            .collect();
-        let row = json!({
-            "k": raw_keys,
-            "c": finite_json(*cpu),
-            "w": Value::Null,
-            "t": finite_json(py_round(*t, 1)),
-            "n": 1,
-        });
-        serde_json::to_writer(&mut bytes, &row).map_err(json_io)?;
-        bytes.push(b'\n');
-    }
-    let cur_row = json!({ "o": cursor });
-    serde_json::to_writer(&mut bytes, &cur_row).map_err(json_io)?;
-    bytes.push(b'\n');
-    let dir = state_root.join(".state");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(NATIVE_LEDGER);
-    let mut file = open_no_follow(
-        &path,
-        OpenOptions::new().create(true).append(true).mode(0o644),
-        false,
-    )?;
-    file.write_all(&bytes)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn write_snapshot_v2(
     path: &Path,
     now: f64,
     ledger_ino: Option<u64>,
     cursor: &Value,
-    seeded: bool,
     native: Tail,
     shapes: &HashMap<Arc<str>, Shape>,
     programs: &HashMap<Arc<str>, Cell>,
@@ -1954,7 +1697,6 @@ fn write_snapshot_v2(
         let snap = SnapshotV2Json {
             t: py_round(now, 1),
             cursor,
-            seeded,
             ledger_ino,
             native_offset: native.offset,
             native_ino: native.ino,
@@ -2077,6 +1819,7 @@ impl SharedBook {
         Self::new(Book::load(root, conf))
     }
 
+    #[cfg(test)]
     pub(crate) fn book_arc(&self) -> Arc<RwLock<Book>> {
         Arc::clone(&self.book)
     }
@@ -2091,44 +1834,6 @@ impl SharedBook {
 
     pub fn tail(&self, conf: &BookConf) {
         self.book.write().unwrap_or_else(|e| e.into_inner()).tail(conf);
-    }
-
-    /// Tail `conf.fab_cost_journal` past `self.cursor` (`[ino, offset]`, following `.1` rotation),
-    /// folding new fab node events with `node = true` (`node_cpu` + `node_keys`) and advancing `self.cursor`.
-    /// Performs file I/O and JSON parsing outside the book lock (`ledger_lock` -> `book` lock order).
-    pub fn feed_fab_cost(&self, conf: &BookConf) -> usize {
-        if conf.fab_cost_journal.trim().is_empty() {
-            return 0;
-        }
-        let _ledger_guard = self.ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (cursor, root) = {
-            let b = self.book.read().unwrap_or_else(|e| e.into_inner());
-            (b.cursor.clone(), b.root.clone())
-        };
-        let Some(batch) = read_fab_cost_batch(&cursor, conf) else {
-            return 0;
-        };
-        let count = batch.raw_lines;
-        let next_cursor = json!([batch.ino, batch.offset]);
-        let persisted = append_native_fab_batch(&root, &batch.events, &next_cursor).is_ok();
-        let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
-        if persisted {
-            let before = b.native.offset;
-            let native_ino = b.native.ino;
-            b.tail_native(conf);
-            if b.native.ino == native_ino {
-                b.pending = b.pending.saturating_add(b.native.offset.saturating_sub(before));
-            } else {
-                b.pending = b.pending.saturating_add(b.native.offset);
-            }
-        } else {
-            for (keys, cpu, t) in batch.events {
-                b.fold(keys, Some(cpu), None, t, conf, true, None);
-            }
-        }
-        b.cursor = next_cursor;
-        b.has_data = true;
-        count
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2307,7 +2012,7 @@ impl SharedBook {
         // covers, so the compaction-time trim below drops every folded row), disarm folding, re-copy mid-fold
         // credits, capture meta.
         hook(CompactHook::BeforeFinalHold);
-        let (root, cursor, seeded, native, taken_pending) = {
+        let (root, cursor, native, taken_pending) = {
             let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
             b.tail_ledger(conf);
             b.tail_native(conf);
@@ -2327,7 +2032,7 @@ impl SharedBook {
             max_shapes_per_hold = max_shapes_per_hold
                 .max(again_shapes.len())
                 .max(again_fams.len());
-            (b.root.clone(), b.cursor.clone(), b.seeded, b.native, b.pending)
+            (b.root.clone(), b.cursor.clone(), b.native, b.pending)
         };
 
         // Out-of-lock: stream v2 snapshot directly into a staged file without fsync, rotate legacy ledger to .1.
@@ -2338,16 +2043,7 @@ impl SharedBook {
             .filter(|m| m.file_type().is_file())
             .map(|m| m.ino());
         fs::create_dir_all(&dir)?;
-        write_snapshot_v2(
-            &dir.join(SNAPSHOT),
-            now,
-            ledger_ino,
-            &cursor,
-            seeded,
-            native,
-            &cells,
-            &fcells,
-        )?;
+        write_snapshot_v2(&dir.join(SNAPSHOT), now, ledger_ino, &cursor, native, &cells, &fcells)?;
         if ledger_ino.is_some() {
             match fs::rename(&ledger, dir.join(format!("{LEDGER}.1"))) {
                 Ok(()) => {}

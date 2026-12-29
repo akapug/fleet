@@ -112,39 +112,17 @@ func loginUser() string {
 
 var initLocalAtom = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-// registryProject is the registered git project whose path is the checkout at cwd (or its git toplevel
-// real path), "" when none. It reads <fleet home>/_global/registry.json the way the fab router does.
+// registryProject is the registered git project the checkout at cwd serves, as the fab router answers it; "" when none.
 func registryProject(globalDir, checkout string) string {
-	raw, err := os.ReadFile(filepath.Join(globalDir, "registry.json"))
+	records, err := (&fabd.RouteState{Registry: filepath.Join(globalDir, "registry.json")}).Registered()
 	if err != nil {
 		return ""
 	}
-	var doc struct {
-		Projects map[string]map[string]any `json:"projects"`
+	if top := repoOf([]string{"--repo", checkout}); top != "" {
+		checkout = top
 	}
-	if json.Unmarshal(raw, &doc) != nil {
-		return ""
-	}
-	top := realPath(checkout)
-	if out, err := exec.Command("git", "-C", checkout, "rev-parse", "--show-toplevel").Output(); err == nil {
-		top = realPath(strings.TrimSpace(string(out)))
-	}
-	var found []string
-	for key, rec := range doc.Projects {
-		if rec["kind"] != "git" {
-			continue
-		}
-		name, _ := rec["name"].(string)
-		if name == "" {
-			name = key
-		}
-		path, _ := rec["path"].(string)
-		if path != "" && realPath(path) == top && initLocalAtom.MatchString(name) {
-			found = append(found, name)
-		}
-	}
-	if len(found) == 1 {
-		return found[0]
+	if name, _ := fabd.MatchProject(records, checkout); initLocalAtom.MatchString(name) {
+		return name
 	}
 	return ""
 }

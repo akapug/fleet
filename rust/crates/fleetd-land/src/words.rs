@@ -69,7 +69,7 @@ pub const UNDO: &str = "usage: fleet land undo CHANGE|SHA [--read-first] WHY... 
 /// Printed under a successful undo when the take-out holds the lane read-first for its next entry.
 pub const UNDO_READ_FIRST: &str = "held read-first: its lane's next entry waits until another family runs fleet land read SHA on the new tip";
 
-pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
+pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway and the project names no reader for its author, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; the seat that holds the hand may give it on to the seat --hand names, and a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
 
 pub const READ_BARE: &str = "it counts, and is recorded as BARE: say what you opened, as fleet land read SHA \"FILE:LINE what you saw\" or \"nothing found in FILE\"";
 
@@ -123,7 +123,7 @@ pub fn say_undo(project: &Project, change: &ChangeId, undone: &Entered, with: &[
         }
         Entered::Refused(why) => why,
     };
-    let (what, next) = refusal(&project.trunk, why, "another family reads the undo first", "", words);
+    let (what, next) = refusal(&project.trunk, why, "another family reads the undo first", "", false, words);
     (false, vec![format!("not out: {}: {what}", change.0), format!("next: {next}")])
 }
 
@@ -169,7 +169,8 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
         Entered::Refused(why) => why,
     };
     let read_first = read_first_next(change);
-    let (what, next) = refusal(&project.trunk, why, &read_first, change.tip.as_str(), words);
+    let reader_named = project.reader_ms(&change.author).is_some();
+    let (what, next) = refusal(&project.trunk, why, &read_first, change.tip.as_str(), reader_named, words);
     let mut said = vec![format!("not landed: {who}: {what}"), format!("next: {next}")];
     // One that waits for a read is on its way in. Only a lane has a folder that fab made.
     if let (false, Some(lane)) = (matches!(why, Refusal::ReadFirst(_)), crate::desk::branch_of(&change.id).strip_prefix("lane/")) {
@@ -463,8 +464,12 @@ pub fn say_taken_back(out: &Oid) -> String {
 }
 
 /// What is wrong, and the next step.
-fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, words: Words) -> (String, String) {
+fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, reader_named: bool, words: Words) -> (String, String) {
     match why {
+        Refusal::NotAllowed(said) if is_no(why) && reader_named => {
+            let by = crate::desk::seat_of(said.split(" of family ").next().unwrap_or_default());
+            (said.clone(), format!("cure it in a newer commit and enter that one; or, where you hold the no to be wrong, ask {by}, who said it, or another reader to read it again: {by}'s fleet land read {tip} lifts it, another family's with words (fleet land read {tip} WORDS)"))
+        }
         Refusal::NotAllowed(said) if is_no(why) => (said.clone(), format!("cure it in a newer commit and enter that one; or a seat of a family that wrote no part of it says fleet land read {tip} WORDS after it, and it goes in (where no record names your family: two seats of two families); or, only where it is not read first anyway, enter it again with --because REASON, which is logged and told to who said no")),
         Refusal::Conflict { with, paths, words } => {
             let with: Vec<&str> = with.iter().map(|c| c.0.as_str()).collect();
@@ -530,6 +535,21 @@ pub fn whose_pass(did: &str) -> Option<ChangeId> {
     Some(ChangeId(did.strip_prefix(PASS_LOST)?.split_once(PASS_AGAIN)?.0.into()))
 }
 
+/// One push to main, by the clock of the log.
+pub fn say_pushed(began_ms: u64, ended_ms: u64, changes: usize, landed: impl Into<Option<bool>>) -> String {
+    let outcome = match landed.into() {
+        Some(true) => "",
+        Some(false) => ", main did not take it",
+        None => ", whether main took it is UNKNOWN",
+    };
+    format!("push: began {began_ms}, ended {ended_ms}, changes {changes}{outcome}")
+}
+
+/// How long a change that could go in stood behind the turn of another.
+pub fn say_waited(change: &ChangeId, who: &str, ms: u64) -> String {
+    format!("turn: {} waited {ms} ms behind {who}", change.0)
+}
+
 const JUDGED: &str = "judged: ";
 
 /// Why the project's judge wants a reader for `c`, or wanted one that it has had.
@@ -563,6 +583,8 @@ const READ_AS: &str = "read before: ";
 /// Engine-emitted first-rank reader ask when a flagged change lands unread under `dangers_mode = "flag"`.
 pub const READ_ASK: &str = "read asked: ";
 
+pub const READ_HOW: &str = "\n1. Attack each guard, filter, stored state and number in the diff with a concrete input that breaks it: two actors at once or one after the other (the second overwrites the first), absent against empty against unreadable (.ok(), a default, an empty list), a fallback wider than what it stands in for, a position (first word, first match) taken for a meaning, a clamp or an order of steps that throws something away.\n2. Follow every changed field, argument and started program past the diff to its end: callers, callees, the environment it runs in. Where is the value dropped?\n3. Prove the suspicion in the code of that commit before you call it a fault: path:line and the input that reaches it. Style, wording and missing tests are no faults. No guess.\nFound one: fleet land unread found SHA WHY; cured: fleet land unread fix SHA COMMIT WHY.";
+
 /// Structured beat line written by the door at landing time when a flagged change lands unread.
 pub fn say_flagged_ask(landed: &Landed) -> String {
     let dangers = landed.touched.danger_labels();
@@ -573,7 +595,7 @@ pub fn say_flagged_ask(landed: &Landed) -> String {
         landed.place.commit,
         crate::desk::seat_of(&landed.author),
         dangers.join(", ")
-    )
+    ) + READ_HOW
 }
 
 /// A change that needs no new reader: this commit of it was read, and `c` holds the same.
@@ -620,8 +642,8 @@ pub struct No {
     pub by: String,
     pub family: String,
     pub why: String,
-    /// Who cures this finding: the reader by default, or whoever claimed the hand first (for example, the author).
-    /// Absent in older log rows: defaults to `seat_of(&by)`.
+    /// Who cures this finding: the reader by default, whoever claimed the hand first (for example, the author), or the
+    /// seat the holder gives it on to. Absent in older log rows: defaults to `seat_of(&by)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand: Option<String>,
 }
@@ -702,7 +724,7 @@ pub fn finding_doubles_in_week(rows: &[crate::log::Entry], now_ms: u64) -> Findi
     // Map each landed commit and lane tip to a canonical change key so lane-tip and merge-commit findings group together.
     let mut tip_of_change: HashMap<ChangeId, Oid> = HashMap::new();
     let mut canon: HashMap<Oid, Oid> = HashMap::new();
-    let mut recent_landings: Vec<(u64, String, BTreeSet<String>)> = Vec::new();
+    let mut recent_landings: Vec<(u64, String, crate::kinds::Names)> = Vec::new();
     for e in rows {
         match &e.event {
             Event::Asked(c) if c.through.is_none() => {
@@ -941,6 +963,22 @@ pub fn could_not_tell(did: &str) -> Option<(Oid, &str)> {
     Some((Oid::try_from(tip.to_owned()).ok()?, words))
 }
 
+const PUT_BACK: &str = "put-back: ";
+
+/// The files of a change that main held before landings of others, as the look at what it adds names them: names and shas,
+/// and the command that takes main's (put_back_check in scripts/land-secrets-check). Nothing else that it printed is taken
+/// over. None: it names none, as for nearly every change.
+pub fn say_put_back(change: &ChangeId, tip: &Oid, printed: &str) -> Option<String> {
+    let said = printed.lines().find_map(|l| l.strip_prefix(PUT_BACK))?;
+    Some(format!("{PUT_BACK}{} ({tip}): {}", change.0, cut_to(said, 2 * WIDE_FINDING)))
+}
+
+/// The commit of a row that [say_put_back] wrote, and the line for its author and its reader.
+pub fn put_back(did: &str) -> Option<(Oid, String)> {
+    let (tip, words) = did.strip_prefix(PUT_BACK)?.split_once(" (")?.1.split_once("): ")?;
+    Some((Oid::try_from(tip.to_owned()).ok()?, format!("{PUT_BACK}{words}")))
+}
+
 const GIVEN_UP: &str = "given up: ";
 
 /// A refused change that its author or the project's lead said is given up.
@@ -999,9 +1037,9 @@ pub fn proof_again(did: &str) -> Option<(Oid, ProofAgain, &str)> {
 }
 
 /// A refused change that nobody took up again.
-pub fn say_left(trunk: &str, c: &Change, why: &Refusal, min: u64) -> String {
+pub fn say_left(trunk: &str, reader_named: bool, c: &Change, why: &Refusal, min: u64) -> String {
     let read_first = read_first_next(c);
-    let (what, next) = refusal(trunk, why, &read_first, c.tip.as_str(), &|_| None);
+    let (what, next) = refusal(trunk, why, &read_first, c.tip.as_str(), reader_named, &|_| None);
     let lane = crate::desk::branch_of(&c.id);
     format!("{} ({}) of {} was refused {min} min ago and nobody came back to it: {what}. Next: {next}; or fleet land giveup {lane} WHY", c.id.0, c.tip, c.author)
 }

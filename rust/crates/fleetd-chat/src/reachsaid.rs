@@ -8,7 +8,6 @@
 use crate::error::Result;
 use crate::types::ChatRow;
 use crate::store::ChatStore;
-use fleetd_infra::heap::{peek, Reading};
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -191,17 +190,6 @@ pub(crate) fn of<T>(store: &ChatStore, room: &str, tip: &str, ask: impl FnOnce(&
     let answer = ask(&RoomSaid { last: &idx.last, named });
     all.insert(path, idx);
     Ok(answer)
-}
-
-/// Heap census reading of what is held (`chat.reach.said`).
-pub(crate) fn census() -> Vec<Reading> {
-    let reading = Reading::new("chat.reach.said", "reachsaid.rs:HELD", "MAX_HELD / MAX_HELD_BYTES")
-        .bound(MAX_HELD)
-        .bound_bytes(MAX_HELD_BYTES as u64);
-    vec![match peek(held()) {
-        Ok(all) => reading.entries(all.rooms.len()).bytes(all.total_bytes as u64),
-        Err(why) => reading.skipped(why),
-    }]
 }
 
 #[cfg(all(test, target_os = "linux"))]

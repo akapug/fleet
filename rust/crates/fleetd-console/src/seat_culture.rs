@@ -43,19 +43,6 @@ static HUB_CACHE: OnceLock<Mutex<Vec<CachedHub>>> = OnceLock::new();
 
 fn hub_cache() -> &'static Mutex<Vec<CachedHub>> {
     HUB_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.seat_culture.hub_cache",
-                "seat_culture.rs:HUB_CACHE",
-                "stat-keyed skills-hub directory snapshot cache",
-            )
-            .bound(HUB_CACHE_MAX_ENTRIES);
-            let Some(held) = HUB_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }

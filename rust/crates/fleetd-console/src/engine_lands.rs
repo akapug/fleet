@@ -18,10 +18,13 @@ pub(crate) const STILL_READING: &str = "the landing log is still being read";
 const KEEP: usize = 20_000;
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 
+/// The landings of a log, shared with whoever follows it.
+pub(crate) type Landed = Vec<Arc<Land>>;
+
 /// What one log says, oldest first.
 #[derive(Default)]
 pub(crate) struct Said {
-    pub landed: Vec<Land>,
+    pub landed: Landed,
     pub back: Vec<Back>,
     pub waits: Vec<(String, String, u64)>,
 }
@@ -146,17 +149,6 @@ fn waits_of(lands: &Lands) -> Vec<(String, String, u64)> {
 fn followed() -> &'static Mutex<BTreeMap<PathBuf, Arc<Followed>>> {
     static LOGS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Followed>>>> = OnceLock::new();
     LOGS.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("console.estate.engine_lands", "engine_lands.rs:LOGS", "KEEP").bound(KEEP);
-            Some(vec![match LOGS.get() {
-                None => r.entries(0).bytes(0),
-                Some(logs) => r.read(logs, |r, logs| {
-                    let n: usize = logs.values().map(|f| f.seen.lock().map_or(0, |s| s.said.landed.len() + s.said.back.len())).sum();
-                    r.entries(n).bytes((n * 256) as u64)
-                }),
-            }])
-        });
         Mutex::default()
     })
 }

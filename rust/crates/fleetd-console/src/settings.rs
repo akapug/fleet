@@ -184,6 +184,7 @@ settings_struct! {
         chat_quiet_days: f64 = 1.0,
         chat_unread_cap: usize = 200,
         chat_ttl_s: f64 = 10.0,
+        chat_images_max_total_bytes: usize = crate::chat_image::DEFAULT_MAX_TOTAL,
         seats_ttl_s: f64 = 30.0,
         quota_ttl_s: f64 = 60.0,
         vitals_ttl_s: f64 = 60.0,
@@ -201,7 +202,6 @@ settings_struct! {
         work_ttl_s: f64 = 60.0,
         morning_trend_file: String = "{global}/.state/morning-trend.jsonl".into(),
         lands_shown: usize = 60,
-        models_ttl_s: f64 = 60.0,
         lands_ttl_s: f64 = 60.0,
         lanes_ttl_s: f64 = 300.0,
         projects_ttl_s: f64 = 60.0,
@@ -218,9 +218,8 @@ settings_struct! {
         max_json_document_bytes: usize = 1_048_576,
         /// `console.decisions_read_bytes`: the owner-decision and owner-ask ledgers read whole up to this, else UNKNOWN.
         decisions_read_bytes: usize = 4_194_304,
-        /// `console.owner_ask_label`: the label that marks a task row as one of the owner's asks, read from the records.
-        /// The code holds no owner's name: this installation sets it to its own label in its config.
-        owner_ask_label: String = "owner-ask".into(),
+        /// The label that marks a task row as one of the owner's asks, read from the records.
+        owner_ask_label: String = fleetd_infra::owner_wait::OWNER_ASK_LABEL.into(),
         work_default: String = "probe".into(),
         /// `console.owner_wait_phrases`: the words in a task row's next step, note or last clock move that say the owner must act
         /// (`{owner}` is his name). A row that says one reads "waiting on you" on /on-you and sorts first.
@@ -312,12 +311,6 @@ fn ov_f64_between(map: &Map<String, Value>, key: &str, min: f64, max: f64, dst: 
     }
 }
 
-fn ov_text(map: &Map<String, Value>, key: &str, dst: &mut String) {
-    if let Some(v) = map.get(key).and_then(Value::as_str) {
-        *dst = v.to_owned();
-    }
-}
-
 fn ov_words(map: &Map<String, Value>, key: &str, dst: &mut Vec<String>) {
     let Some(raw) = map.get(key) else { return };
     if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(dst, raw) {
@@ -333,15 +326,6 @@ fn ov_words(map: &Map<String, Value>, key: &str, dst: &mut Vec<String>) {
 fn ov_choice(map: &Map<String, Value>, key: &str, choices: &[&str], dst: &mut String) {
     if let Some(v) = map.get(key).and_then(Value::as_str).filter(|v| choices.contains(v)) {
         *dst = v.to_owned();
-    }
-}
-
-fn ov_ranks_usize(map: &Map<String, Value>, key: &str, dst: &mut BTreeMap<String, usize>) {
-    let Some(obj) = map.get(key).and_then(Value::as_object) else { return };
-    for (name, value) in obj {
-        if let Some(n) = value.as_u64().and_then(|n| usize::try_from(n).ok()) {
-            dst.insert(name.clone(), n);
-        }
     }
 }
 
@@ -426,7 +410,6 @@ impl ConsoleSettings {
             "nodes" => self.fabd_ttl_s,
             "sessions" => self.sessions_ttl_s,
             "work" => self.work_ttl_s,
-            "models" => self.models_ttl_s,
             "landed" => self.lands_ttl_s,
             "lanes" => self.lanes_ttl_s,
             "projects" => self.projects_ttl_s,
@@ -499,10 +482,7 @@ impl ConsoleSettings {
             self.health_hook_p95_ms = v;
         }
         if let Some(v) = map.get("console.health_unanswered_max").and_then(Value::as_u64) { self.health_unanswered_max = v; }
-        ov_bool(map, "console.warm_on_start", &mut self.warm_on_start);
-        ov_usize_min(map, "console.decisions_read_bytes", 1024, &mut self.decisions_read_bytes);
         ov_usize_min(map, "console.max_memo_entries", 1, &mut self.max_memo_entries);
-        ov_usize_min(map, "console.json_cache_max_bytes", 1024, &mut self.json_cache_max_bytes);
         ov_f64_max(map, "console.gauge_refresh_after_s", 86_400.0, &mut self.gauge_refresh_after_s);
         ov_f64_max(map, "console.memo_idle_s", 86_400.0, &mut self.memo_idle_s);
         ov_f64_max(map, "console.memo_hidden_idle_s", 86_400.0, &mut self.memo_hidden_idle_s);
@@ -511,31 +491,19 @@ impl ConsoleSettings {
 
         // The catalog keys the struct already holds. A value outside the catalog's bounds keeps the default.
         ov_usize_between(map, "console.chat_rooms_shown", 1, 10_000, &mut self.chat_rooms_shown);
-        ov_usize_between(map, "console.chat_exchanges", 0, 8, &mut self.chat_exchanges);
-        ov_f64_between(map, "console.chat_ttl_s", 0.0, 3_600.0, &mut self.chat_ttl_s);
-        ov_usize_between(map, "console.lands_shown", 1, 5_000, &mut self.lands_shown);
         ov_f64_between(map, "console.lanes_ttl_s", 0.0, 3_600.0, &mut self.lanes_ttl_s);
         ov_words(map, "console.ledger_projects", &mut self.ledger_projects);
-        ov_text(map, "console.notice", &mut self.notice);
-        ov_text(map, "console.theme", &mut self.theme);
         if let Some(v) = nonempty_str(map, "console.timezone").or_else(|| nonempty_str(map, "fabd_node.reboot_window_tz")) {
             self.timezone = v.to_owned();
         }
-        ov_text(map, "console.owner_ask_label", &mut self.owner_ask_label);
         if let Some(v) = nonempty_str(map, "tasks.work_default") { self.work_default = v.to_owned(); }
         // `clock.zone` is the owner's clock for every owner-facing time (the morning report, the burn clock, the intent
         // log all read it). The console reads the same key so its times are in the owner's zone, not UTC.
         if let Some(v) = nonempty_str(map, "clock.zone") { self.clock_zone = v.to_owned(); }
-        ov_ranks_usize(map, "console.page_budget_bytes", &mut self.budgets.bytes);
         ov_words(map, "console.readonly_ledgers", &mut self.readonly_ledgers);
-        ov_u64_between(map, "console.refresh_s", 0, 3_600, &mut self.refresh_s);
-        ov_f64_between(map, "console.seats_ttl_s", 0.0, 3_600.0, &mut self.seats_ttl_s);
-        ov_f64_between(map, "console.signing_seats_ttl_s", 0.0, 3_600.0, &mut self.signing_seats_ttl_s);
         // 0 is "until I sign out"; a value out of range or of another kind leaves what stood.
         ov_u64_between(map, WINDOW_TTL, 0, 2_592_000, &mut self.window_ttl_s);
-        ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
         ov_words(map, "console.call_program", &mut self.call_program);
-        ov_u16(map, "console.call_port", &mut self.call_port);
         ov_choice(map, "user.mode", &["vibecoder", "engineer"], &mut self.user_mode);
     }
 }
@@ -599,17 +567,18 @@ mod tests {
     fn a_host_override_reaches_each_catalog_key_the_console_holds() {
         let mut settings = ConsoleSettings::default();
         let doc = json!({
-            "console.notice": "hello",
-            "console.chat_ttl_s": 4.5,
-            "console.page_budget_bytes": {"chat": 1000},
+            "console.chat_rooms_shown": 15,
+            "console.lanes_ttl_s": 45.0,
             "user.mode": "engineer",
         });
         settings.apply_overrides(doc.as_object().unwrap());
         assert_eq!(settings.tray_max, 20);
-        assert_eq!(settings.notice, "hello");
-        assert_eq!(settings.chat_ttl_s, 4.5);
-        assert_eq!(settings.budgets.bytes.get("chat"), Some(&1000));
-        assert_eq!(settings.budgets.bytes.get("*"), Some(&65_536), "a named page does not wipe the other budgets");
+        assert_eq!(settings.chat_rooms_shown, 15);
+        assert_eq!(settings.lanes_ttl_s, 45.0);
+        assert_eq!(settings.notice, "");
+        assert_eq!(settings.chat_ttl_s, 10.0);
+        assert_eq!(settings.budgets.bytes.get("chat"), Some(&114_688));
+        assert_eq!(settings.budgets.bytes.get("*"), Some(&65_536));
         assert_eq!(settings.user_mode, "engineer");
 
         let mut kept = ConsoleSettings::default();

@@ -412,7 +412,7 @@ fn words_doc(op: &LocalOp, words: &[&str]) -> Result<Value, String> {
 }
 
 pub(crate) fn is_inactive_seat(live: Option<&str>) -> bool {
-    live.is_some_and(|w| w.eq_ignore_ascii_case("retired") || w.eq_ignore_ascii_case("archived") || w.eq_ignore_ascii_case("gone"))
+    live.is_some_and(|w| w.eq_ignore_ascii_case("retired") || w.eq_ignore_ascii_case("archived") || w.eq_ignore_ascii_case("gone") || w.eq_ignore_ascii_case(fleetd_seats::state::NOT_STARTED))
 }
 
 /// Net free lanes across living seats, never overcounting a shared pool.

@@ -35,7 +35,7 @@ pub(super) struct Told {
     down: bool,
     /// The port that listens now.
     pub(super) open: Option<u16>,
-    up_since: Option<u64>,
+    pub(super) up_since: Option<u64>,
     /// When the last call began and how many seconds it lasted.
     last: Option<(u64, u64)>,
     /// Connections of other devices, closed without a word.
@@ -46,6 +46,7 @@ pub(super) struct Told {
 pub(super) struct Calls {
     bell: Mutex<Option<UnixStream>>,
     told: Mutex<Told>,
+    hang_up: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -55,6 +56,12 @@ impl Calls {
         if let Some(bell) = &*self.bell.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = (&*bell).write(&[1]);
         }
+    }
+
+    /// The call that is up is to end; the window stands. With none up this does nothing.
+    pub(super) fn end(&self) {
+        self.hang_up.store(true, Ordering::SeqCst);
+        self.ring();
     }
 
     pub(super) fn told(&self) -> Told { self.told.lock().unwrap_or_else(|e| e.into_inner()).clone() }
@@ -152,7 +159,7 @@ impl Console {
             return Ok(json!({"state": "off", "phone": self.is_phone(addr, device)}));
         };
         if window.binding != device.binding {
-            return Ok(json!({"state": "other", "device": window.device}));
+            return Ok(json!({"state": "other", "device": window.device, "up_since": self.calls.told().up_since}));
         }
         let told = self.calls.told();
         let ip = self.tailnet.as_ref().map(|t| t.bind_ip.to_string()).unwrap_or_default();
@@ -174,6 +181,9 @@ impl Line {
             if looked.is_none_or(|at| at.elapsed() >= every) {
                 let read = self.look(&mut listener);
                 looked = (read || self.call.is_some()).then(Instant::now);
+            }
+            if self.calls.hang_up.swap(false, Ordering::SeqCst) {
+                self.end_call();
             }
             self.watch_call();
             let wait = match (&self.call, looked) {

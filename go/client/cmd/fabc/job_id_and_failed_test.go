@@ -11,7 +11,7 @@ import (
 func TestJobIDBesideJobIDAndFailedList(t *testing.T) {
 	f1 := fabdtest.Job("FAILED", map[string]any{
 		"job_id": "job_fail000000000000000001", "exit_code": 1,
-		"serves": map[string]any{"seat": "fleet-demonc-qwen-2", "lane": "lane/demo"},
+		"serves": map[string]any{"seat": "fleet-demoqc-qwen-2", "lane": "lane/demo"},
 	})
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
 		switch op {
@@ -32,7 +32,7 @@ func TestJobIDBesideJobIDAndFailedList(t *testing.T) {
 		t.Fatalf("job list --failed --json: code=%d err=%q out=%q", code, stderr, out)
 	}
 	r := listDoc.Jobs[0]
-	if r["id"] != "job_fail000000000000000001" || r["job_id"] != r["id"] || r["lane"] != "lane/demo" || r["seat"] != "fleet-demonc-qwen-2" || r["log_cmd"] != "fab job log job_fail000000000000000001" {
+	if r["id"] != "job_fail000000000000000001" || r["job_id"] != r["id"] || r["lane"] != "lane/demo" || r["seat"] != "fleet-demoqc-qwen-2" || r["log_cmd"] != "fab job log job_fail000000000000000001" {
 		t.Fatalf("failed row = %v", r)
 	}
 	code, out, stderr = captureLogCommand(t, "job", "log", r["id"].(string))

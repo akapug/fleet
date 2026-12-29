@@ -291,7 +291,6 @@ pub struct StatCache<K, V, S = FileStamp> {
     cap: usize,
     max_bytes: Option<usize>,
     max_item_bytes: Option<usize>,
-    idle_ttl: Option<Duration>,
     last_sweep: Instant,
     tick: u64,
     total_bytes: usize,
@@ -307,7 +306,6 @@ where
             cap: cap.max(1),
             max_bytes: None,
             max_item_bytes: None,
-            idle_ttl: Some(DEFAULT_IDLE_TTL),
             last_sweep: Instant::now(),
             tick: 0,
             total_bytes: 0,
@@ -325,19 +323,13 @@ where
         self
     }
 
-    pub fn with_idle_ttl(mut self, idle_ttl: Option<Duration>) -> Self {
-        self.idle_ttl = idle_ttl;
-        self
-    }
-
-    /// Evict entries untouched for at least `idle_ttl` as of `now`, returning how many went.
+    /// Evict entries untouched for at least [DEFAULT_IDLE_TTL] as of `now`, returning how many went.
     pub fn prune_idle(&mut self, now: Instant) -> usize {
         self.last_sweep = now;
-        let Some(ttl) = self.idle_ttl else { return 0 };
         let before = self.entries.len();
         let mut total = 0usize;
         self.entries.retain(|_, (_, at, _, b, _)| {
-            let keep = now.saturating_duration_since(*at) < ttl;
+            let keep = now.saturating_duration_since(*at) < DEFAULT_IDLE_TTL;
             if keep {
                 total = total.saturating_add(*b);
             }
@@ -348,7 +340,7 @@ where
     }
 
     fn maybe_sweep(&mut self, now: Instant) {
-        if self.idle_ttl.is_some() && now.saturating_duration_since(self.last_sweep) >= IDLE_SWEEP_STRIDE {
+        if now.saturating_duration_since(self.last_sweep) >= IDLE_SWEEP_STRIDE {
             self.prune_idle(now);
         }
     }
@@ -362,12 +354,6 @@ where
         self.total_bytes
     }
 
-    pub fn shallow_bytes(&self) -> usize {
-        self.entries
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(K, (u64, Instant, S, usize, V))>())
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&K, &S, &V, usize)> {
         self.entries.iter().map(|(k, (_, _, s, b, v))| (k, s, v, *b))
     }
@@ -378,7 +364,7 @@ where
     {
         let now = Instant::now();
         self.maybe_sweep(now);
-        if self.idle_ttl.is_some_and(|ttl| self.entries.get(key).is_some_and(|slot| now.saturating_duration_since(slot.1) >= ttl)) {
+        if self.entries.get(key).is_some_and(|slot| now.saturating_duration_since(slot.1) >= DEFAULT_IDLE_TTL) {
             self.remove(key);
             return None;
         }
@@ -537,14 +523,6 @@ impl<T: Clone> AppendLogCache<T> {
         Ok(state)
     }
 
-    /// `reading` of what the cache holds, each log's state measured by `bytes`.
-    pub fn census(&self, reading: crate::heap::Reading, bytes: impl Fn(&T) -> u64) -> crate::heap::Reading {
-        reading.bound(self.cap).read(&self.entries, |r, held| {
-            let held_bytes = |e: &AppendLogEntry<T>| (e.path.as_os_str().len() + e.probe.head.len() + e.probe.tail.len()) as u64 + bytes(&e.state);
-            r.entries(held.len()).bytes(held.iter().map(held_bytes).sum())
-        })
-    }
-
     /// Save the folded prefix `[0..read_to]` when `file` still matches `post_stamp` after scanning.
     pub fn store(&self, path: &Path, file: &mut fs::File, post_stamp: FileStamp, read_to: u64, state: T) {
         if read_to == 0 {
@@ -620,21 +598,8 @@ static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| {
-        crate::heap::register(|| Some(vec![census()]));
         Mutex::new(Cache::default())
     })
-}
-
-/// The cache's heap-census reading (registered once, reported through `crate::heap::registered`).
-pub fn census() -> crate::heap::Reading {
-    use crate::heap::Reading;
-    let r = Reading::new("infra.filecache", "filecache.rs:CACHE", "filecache bounds")
-        .bound(CACHE_MAX_ENTRIES)
-        .bound_bytes(CACHE_MAX_BYTES as u64);
-    let Some(held) = CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| r.entries(c.entries.len()).bytes(c.bytes as u64))
 }
 
 /// The stamp of `meta` and whether it has settled.

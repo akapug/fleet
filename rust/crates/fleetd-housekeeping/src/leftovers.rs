@@ -21,7 +21,7 @@ use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular};
 use fleetd_infra::peer::effective_uid;
 use fleetd_infra::proc::{clock_ticks, process_starttime, term_pid};
 use fleetd_infra::regex::{python as compile_python_regex, Regex};
-use fleetd_infra::time::{safe_duration_secs, UtcTimestamp};
+use fleetd_infra::time::{epoch_ts_f64, safe_duration_secs, UtcTimestamp};
 use fleetd_seats::host;
 use fleetd_seats::record::Register;
 use serde::{Deserialize, Serialize};
@@ -39,18 +39,14 @@ use std::time::Duration;
 pub const TICK: &str = "timer:kernel:tick:leftovers";
 /// Short name used as the keyed DM prefix (`leftovers/<key>`).
 pub const NAME: &str = "leftovers";
-/// Actor name recorded in the fleet intent log (`home.intent_log_file`).
+/// Actor name recorded in the fleet intent log (`intent-log.txt`).
 pub const WHO: &str = "leftovers-gc";
 /// State file written atomically under `<global>/.state/`.
 pub const STATE_NAME: &str = "leftovers.json";
 
 const ENABLED_KEY: &str = "bones.leftovers.enabled";
 const ACT_FROM_KEY: &str = "bones.leftovers.act_from";
-const HUNG_STDIN_S_KEY: &str = "bones.leftovers.hung_stdin_s";
-const ORPHAN_S_KEY: &str = "bones.leftovers.orphan_s";
-const PROBE_S_KEY: &str = "bones.leftovers.probe_s";
 const PANE_IDLE_S_KEY: &str = "bones.leftovers.pane_idle_s";
-const INTENT_LOG_KEY: &str = "home.intent_log_file";
 
 const DEFAULT_EVERY_S: f64 = 600.0;
 const DEFAULT_HUNG_STDIN_S: f64 = 1800.0;
@@ -626,15 +622,15 @@ impl ResolvedConfig {
             enabled: bool_of(ENABLED_KEY, true),
             every_s: DEFAULT_EVERY_S,
             act_from_raw: text_of(ACT_FROM_KEY, ""),
-            hung_stdin_s: num_of(HUNG_STDIN_S_KEY, DEFAULT_HUNG_STDIN_S),
-            orphan_s: num_of(ORPHAN_S_KEY, DEFAULT_ORPHAN_S),
-            probe_s: num_of(PROBE_S_KEY, DEFAULT_PROBE_S),
+            hung_stdin_s: DEFAULT_HUNG_STDIN_S,
+            orphan_s: DEFAULT_ORPHAN_S,
+            probe_s: DEFAULT_PROBE_S,
             pane_idle_s: num_of(PANE_IDLE_S_KEY, DEFAULT_PANE_IDLE_S),
             scratchpad_re: DEFAULT_SCRATCHPAD_RE.to_owned(),
             agent_names: DEFAULT_AGENT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
             probe_env: DEFAULT_PROBE_ENV.iter().map(|s| (*s).to_owned()).collect(),
             shells: DEFAULT_SHELLS.iter().map(|s| (*s).to_owned()).collect(),
-            intent_log_file: text_of(INTENT_LOG_KEY, DEFAULT_INTENT_LOG),
+            intent_log_file: DEFAULT_INTENT_LOG.to_owned(),
         }
     }
 }
@@ -995,17 +991,6 @@ fn page_text(item: &Candidate, acted: bool) -> String {
     }
 }
 
-fn epoch_ts(now: f64) -> String {
-    let secs = if now.is_finite() && now >= 0.0 {
-        now as i64
-    } else {
-        0
-    };
-    UtcTimestamp::from_unix_parts(secs, 0)
-        .map(UtcTimestamp::format_utc_seconds)
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
-}
-
 // writes: fleet's own
 fn append_intent(global: &Path, intent_file: &str, line: &str, now: f64) -> Option<String> {
     let expanded = crate::gc_retain::expand_user(intent_file);
@@ -1026,7 +1011,7 @@ fn append_intent(global: &Path, intent_file: &str, line: &str, now: f64) -> Opti
         Err(err) => return Some(format!("intent log write failed: {err}")),
     };
     let clean = line.replace('\n', " ");
-    let row = format!("{} {}: {}\n", epoch_ts(now), WHO, clean);
+    let row = format!("{} {}: {}\n", epoch_ts_f64(now), WHO, clean);
     if let Err(err) = fh.write_all(row.as_bytes()) {
         return Some(format!("intent log write failed: {err}"));
     }
@@ -1306,7 +1291,7 @@ mod atomic_append_tests {
         let content = fs::read_to_string(dir.join("conc.log")).unwrap();
         let mut lines: Vec<&str> = content.lines().collect();
         lines.sort_unstable();
-        let prefix = format!("{} {}: ", epoch_ts(1_700_000_000.0), WHO);
+        let prefix = format!("{} {}: ", epoch_ts_f64(1_700_000_000.0), WHO);
         let prefix_ref = prefix.as_str();
         let pad_ref = pad.as_str();
         let mut expected: Vec<String> = (0..8usize)

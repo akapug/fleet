@@ -11,7 +11,7 @@ use crate::settings::Settings;
 use crate::store::is_machine;
 use crate::wordre::{AskWords, WordList};
 use serde_json::{Map, Value};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// fleet/seatevents.py's sender (`SEAT_EVENTS`).
 pub const SEAT_EVENTS: &str = "seat-events";
@@ -64,7 +64,7 @@ fn rfrom_matches(row: &Row, names: &[String]) -> bool {
 }
 
 fn is_broadcast(settings: &Settings, row: &Row, text: &str) -> bool {
-    broadcast(text, settings.flag("wake.broadcast_lead_only"), owner_message(row, settings))
+    broadcast(text, true, owner_message(row, settings))
 }
 
 /// The `addressees` stamp is one the classifier can read: every entry a JOINED, resolved, named seat.
@@ -145,31 +145,53 @@ pub fn known_names(names: &[String]) -> bool {
     !names.is_empty() && names.iter().all(|n| !n.trim().is_empty() && n.trim() == n)
 }
 
-fn setting_words(settings: &Settings, key: &str) -> Option<Vec<String>> {
-    let words = settings.words(key);
-    (!words.is_empty() && words.iter().all(|w| !w.trim().is_empty())).then_some(words)
-}
+const URGENT_WORDS: &[&str] = &[
+    "deadline",
+    "overdue",
+    r"due\s+(?:by|before|at|in)",
+    r"veto\s+window",
+    "expir(?:e|es|ed|ing|y)",
+    "fail(?:s|ed|ing|ure|ures)?",
+    "refused",
+    "broken",
+    "outage",
+    "error",
+    "regress(?:ed|ion|ions)?",
+    "blocker",
+    "urgent",
+    "p0",
+];
 
-/// Each urgency list's compiled alternation by its text, cleared whole past 64 (read by the heap census, crate::heap_census).
-pub(crate) static COMPILED: OnceLock<Mutex<std::collections::HashMap<String, Option<WordList>>>> = OnceLock::new();
+const URGENT_OVER_FYI_WORDS: &[&str] = &[
+    "deadline",
+    "overdue",
+    r"due\s+(?:by|before|at|in)",
+    r"veto\s+window",
+    "expiry",
+    "outage",
+    "urgent",
+    "p0",
+];
 
-fn urgency_re(settings: &Settings, key: &str) -> Option<WordList> {
-    let words = setting_words(settings, key)?;
-    let mut held = COMPILED.get_or_init(Default::default).lock().ok()?;
-    if held.len() > 64 { held.clear(); }
-    held.entry(words.join("|")).or_insert_with(|| WordList::compile(&words)).clone()
-}
+static URGENT_RE: OnceLock<Option<WordList>> = OnceLock::new();
+static URGENT_OVER_FYI_RE: OnceLock<Option<WordList>> = OnceLock::new();
 
-fn urgent_key(settings: &Settings, row: &Row, key: &str) -> bool {
+fn urgent_list(cell: &OnceLock<Option<WordList>>, words: &[&str], row: &Row) -> bool {
     let Some(text) = text_of(row).filter(|t| !t.is_empty()) else { return false };
-    urgency_re(settings, key).is_none_or(|list| list.hits(text))
+    cell.get_or_init(|| {
+        let owned: Vec<String> = words.iter().map(|s| (*s).to_owned()).collect();
+        WordList::compile(&owned)
+    })
+    .as_ref()
+    .is_none_or(|list| list.hits(text))
 }
 
-/// `needs_act.urgent_words`: a deadline or a failure.
-pub fn urgent(settings: &Settings, row: &Row) -> bool { urgent_key(settings, row, "needs_act.urgent_words") }
+pub fn urgent(_settings: &Settings, row: &Row) -> bool { urgent_list(&URGENT_RE, URGENT_WORDS, row) }
 
-/// `needs_act.urgent_over_fyi_words`: the narrower list a poster's own typed FYI still answers to.
-pub fn urgent_over_fyi(settings: &Settings, row: &Row) -> bool { urgent_key(settings, row, "needs_act.urgent_over_fyi_words") }
+/// Narrower urgency words that still outrank a non-machine poster's typed FYI.
+pub fn urgent_over_fyi(_settings: &Settings, row: &Row) -> bool {
+    urgent_list(&URGENT_OVER_FYI_RE, URGENT_OVER_FYI_WORDS, row)
+}
 
 /// `stalebot_sweep`: from stale-bot and tagged `[stale-bot]`.
 pub fn stalebot_sweep(row: &Row) -> bool {
@@ -666,10 +688,10 @@ pub fn report_lead(_settings: &Settings, text: &str) -> Option<String> {
 
 /// `lead_mention`: `text` led by this seat's @mention when the delivery line would cut every mention of it.
 pub fn lead_mention(text: &str, names: &[String], cap: usize) -> String {
-    if text.len() <= cap { return text.to_string(); }
+    let (shown, cut) = crate::names::scrub_cut(text, cap);
+    if !cut { return text.to_string(); }
     let clean = strip_code_spans(text);
     let hits: Vec<(&String, usize)> = names.iter().filter(|n| !n.is_empty()).filter_map(|n| mention_at(&clean, n).map(|at| (n, at))).collect();
-    let shown = crate::names::clip(&crate::render::launder(text), cap);
     if hits.is_empty() || hits.iter().any(|(n, _)| mention_in(&shown, n)) { return text.to_string(); }
     let lead: String = clean.chars().skip(hits[0].1).take_while(|c| *c != ' ' && *c != '\n').collect();
     format!("{lead}, named past the cut: {text}")

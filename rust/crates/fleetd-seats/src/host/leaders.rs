@@ -1,5 +1,5 @@
 //! BOUNDS. Never a whole read of a growing log: each file is followed by a cursor ([`fleetd_infra::tail::Tail`]), so a
-//! look costs a stat and the bytes appended since, at most `seats.orca_daemon_log_read_bytes` per file per look (the
+//! look costs a stat and the bytes appended since, at most `DAEMON_LOG_READ_BYTES_DEFAULT` (5 MiB) per file per look (the
 //! rest is read by the next look), whole lines only: a line still being written is read whole on the next look. A file
 //! replaced (a rotation) or cut short (a truncation) is read again from its start; the stamps keep the newest line.
 //!
@@ -134,6 +134,10 @@ static HELD: Mutex<BTreeMap<PathBuf, Arc<Mutex<Held>>>> = Mutex::new(BTreeMap::n
 
 /// `seats.orca_leaders_max`'s shipped default, for a settings layer that cannot name the key (a test stub).
 pub const LEADERS_MAX_DEFAULT: usize = 4096;
+/// Allowed skew (seconds) between `/proc/<pid>/stat` birth and Orca's `session-created` stamp.
+pub const PTY_START_SLACK_S_DEFAULT: f64 = 5.0;
+/// Maximum bytes read per Orca daemon log file per look (5 MiB, matching Orca's rotation size).
+pub const DAEMON_LOG_READ_BYTES_DEFAULT: u64 = 5_242_880;
 
 /// `seats.orca_leaders_max` as the last look read it, for the census (0 until a look).
 static LEADERS_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -289,34 +293,6 @@ pub fn leader_of(pty: &str, leaders: &Leaders, slack_s: f64, proc_root: &Path, b
     ((born - at).abs() <= slack_s).then_some(pid)
 }
 
-/// The pty leaders held per Orca daemon log: one map per log, each pty's newest session-created line, at most
-/// `seats.orca_leaders_max` a log.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{peek, shallow_hash, take_sampled, HeapSize, Reading};
-    let reading = Reading::new("seats.host.leaders", "host/leaders.rs:HELD", "seats.orca_leaders_max");
-    let reading = match LEADERS_MAX.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => reading,
-        max => reading.bound(max),
-    };
-    let logs: Vec<Arc<Mutex<Held>>> = match peek(&HELD) {
-        Ok(held) => held.values().cloned().collect(),
-        Err(why) => return vec![reading.skipped(why)],
-    };
-    let (mut ptys, mut bytes, mut sampled) = (0usize, 0usize, false);
-    for log in logs {
-        match peek(&log) {
-            Ok(held) => {
-                ptys += held.map.len();
-                bytes += shallow_hash(&held.map) + held.rotated.head.capacity() + held.live.head.capacity() + held.rotated.path.heap_bytes() + held.live.path.heap_bytes();
-                sampled |= take_sampled();
-            }
-            Err(why) => return vec![reading.entries(ptys).skipped(why)],
-        }
-    }
-    let reading = reading.entries(ptys).bytes(bytes as u64);
-    vec![if sampled { reading.estimate() } else { reading }]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,8 +308,6 @@ mod tests {
         assert_eq!(kept, vec!["p8", "p9", "tie-a"], "{map:?}");
         keep_newest(&mut map, 5);
         assert_eq!(map.len(), 3, "under the bound nothing goes");
-        let kinds: Vec<String> = census().into_iter().map(|r| r.bound_kind).collect();
-        assert_eq!(kinds, vec!["seats.orca_leaders_max".to_string()]);
     }
 
     #[test]

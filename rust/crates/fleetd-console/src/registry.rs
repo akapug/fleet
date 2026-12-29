@@ -93,7 +93,7 @@ pub const PAGES: &[Page] = &[
     page!("drives", "Drives", "disk storage space full", "stable", "fleet vitals collect --dry", "drives_read", SourceKind::Vitals),
     page!("settings", "Settings", "option password login key", "stable", "fleet settings get KEY", "settings_read", SourceKind::SettingsFold),
     page!("choices", "Choices", "choose change option how when", "stable", "fleet settings; fleet settings --json", "fleetd_store::settings::choices::read", SourceKind::SettingsFold),
-    page!("guards", "Guards", "rule refused blocked stop off note", "stable", "fleet friction --days 7 --json", "console_guards.read", SourceKind::Guards),
+    page!("guards", "Guards", "rule refused blocked stop off note", "stable", "fleet friction --days 7 --json", "console_guards.read", SourceKind::Guards, stream: false, parts: &["rest"]),
     page!("actuators", "Switches", "automatic fix toggle", "stable", "fleet toggle [NAME [on|off|status]]; fleet actuators; fleet actuators sample", "actuators_read", SourceKind::Actuators),
     page!("health", "Health", "broken error down slow status", "stable", "fleet q board health; fleet pieces list; timer probe; socket ops chat.index, hook.stats, identity.stats; fronts' gauges from run/fleetd-rs.sock.handoff-stats.json, hooks-unanswered.jsonl and /proc", "health_read", SourceKind::Health),
     page!("seats", "Agents", "agent seat who team lead", "stable", "fleet seat list --json; fleet team PROJECT", "seats_read", SourceKind::SeatRecords),

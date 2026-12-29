@@ -87,17 +87,6 @@ pub fn serve(global: &Path, state_root: &Path, args: &[String]) -> CliAnswer {
     }
 }
 
-fn setting_num(settings: &DutyHostSettings<'_>, key: &str) -> Result<f64, String> {
-    let val = settings.get(key)?;
-    let f = match &val {
-        Value::Number(n) => n.as_f64().ok_or_else(|| format!("{key} is not a number"))?,
-        Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("{key} is not a number ({s:?})"))?,
-        Value::Bool(b) => if *b { 1.0 } else { 0.0 },
-        other => return Err(format!("{key} is not a number ({other})")),
-    };
-    if f.is_finite() && f >= 0.0 { Ok(f) } else { Err(format!("{key} is not a non-negative finite number")) }
-}
-
 enum CvRows {
     Found(Vec<Map<String, Value>>),
     Absent(crate::sessions::CvOff),
@@ -116,10 +105,7 @@ fn cv_rows(global: &Path, settings: &DutyHostSettings<'_>) -> CvRows {
         Ok(Err(why)) => return CvRows::Why(why),
         Err(off) => return CvRows::Absent(off),
     };
-    let bound = match setting_num(settings, "sessions.cv_timeout_s") {
-        Ok(b) => b,
-        Err(why) => return CvRows::Why(why),
-    };
+    let bound = crate::sessions::CV_DEFAULT_TIMEOUT.as_secs_f64();
     let tmpdir = match settings.get("sessions.cv_tmpdir") {
         Ok(Value::String(s)) => s,
         _ => String::new(),

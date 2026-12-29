@@ -102,6 +102,10 @@ pub(crate) fn draw(facts: &Value, press: bool) -> String {
         }
         return out;
     };
+    if rows.is_empty() {
+        out.push_str(r#"<p class="sub">None yet. A project shows here once you have allowed a public push of it.</p>"#);
+        return out;
+    }
     out.push_str(r#"<p class="sub">Each time: a card asks you before a public push. By itself: it goes out after the leak checks. Times are Pacific.</p><div class="gds">"#);
     for row in rows {
         let (project, open) = (row["project"].as_str().unwrap_or(""), row["open"] == true);

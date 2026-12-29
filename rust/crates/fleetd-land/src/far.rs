@@ -465,9 +465,10 @@ impl Far {
                         return;
                     }
                     let has = held(&has).clone();
-                    let site = |on: &str| held(&shared.free).boxes.entry(on.to_owned()).or_insert_with(|| Site { lines: Arc::default(), open: first, read_ms: 0 }).lines.clone();
-                    if let Some(line) = greet(call, &word, &has, site) {
+                    if let Some(mut line) = greet(call, &word, &has) {
                         let mut free = held(&shared.free);
+                        // Counted (`at_once`) under the lock that puts it in line and says it was wanted: a room seen there is both.
+                        line._open = free.boxes.entry(line.on.clone()).or_insert_with(|| Site { lines: Arc::default(), open: first, read_ms: 0 }).lines.clone();
                         if !free.shut {
                             if idle {
                                 free.wanted_ms = time.now_ms();
@@ -1266,6 +1267,13 @@ impl Run for Arc<Far> {
     fn spare(&self, ask: &Ask) -> Option<Proof> {
         Some(self.try_it(ask).unwrap_or_else(|why| self.no_answer(&ask.place, &[ask], &why).remove(0)))
     }
+    /// A room's words are in a file; those of an ordinary job are in its log.
+    fn words(&self, proof: &Proof) -> Option<String> {
+        if proof.job.starts_with('/') {
+            return std::fs::read(&proof.job).ok().map(|said| String::from_utf8_lossy(&said).into_owned()); // fail-open-allow: no words is an answer
+        }
+        self.jobs.words(proof)
+    }
     /// Neither in a room on such a box nor in a job there.
     fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
         self.asks(asks, not_on, None)
@@ -1315,7 +1323,7 @@ fn talk(line: &mut Line, place: &Place, checks: &[Vec<String>], pack: &[u8], lef
 }
 
 /// A caller that says the word, and then a known box, is a room. Unnamed or unknown rooms are refused.
-fn greet(call: TcpStream, word: &str, has: &Oid, open: impl FnOnce(&str) -> Arc<()>) -> Option<Line> {
+fn greet(call: TcpStream, word: &str, has: &Oid) -> Option<Line> {
     call.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
     call.set_nodelay(true).ok()?;
     let mut hear = BufReader::new(call.try_clone().ok()?);
@@ -1324,7 +1332,7 @@ fn greet(call: TcpStream, word: &str, has: &Oid, open: impl FnOnce(&str) -> Arc<
     let mut said = said.split_whitespace();
     let ok = said.next() == Some(word);
     let on = said.next().and_then(crate::take_out::box_of)?;
-    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), built: None, warm_seq: 0, _open: open(on) })
+    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), built: None, warm_seq: 0, _open: Arc::default() })
 }
 
 /// Runs the job until it ends by itself or the rooms are not wanted any more. True: it was ended for want of work.
@@ -1467,7 +1475,8 @@ mod tests {
             let mut room = TcpStream::connect(door.local_addr().unwrap()).unwrap();
             room.write_all(format!("word {on}\n").as_bytes()).unwrap();
             let site = |on: &str| held(&self.far.shared.free).boxes.entry(on.to_owned()).or_insert_with(|| Site { lines: Arc::default(), open: usize::MAX, read_ms: 0 }).lines.clone();
-            let line = greet(door.accept().unwrap().0, "word", &self.head, site).unwrap();
+            let mut line = greet(door.accept().unwrap().0, "word", &self.head).unwrap();
+            line._open = site(&line.on);
             held(&self.far.shared.free).lines.push_back(line);
             room
         }
@@ -1965,7 +1974,7 @@ cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exe
         let say = |hello: &str| {
             let mut room = TcpStream::connect(door.local_addr().unwrap()).unwrap();
             room.write_all(hello.as_bytes()).unwrap();
-            greet(door.accept().unwrap().0, "word", &toy.head, |_| Arc::default())
+            greet(door.accept().unwrap().0, "word", &toy.head)
         };
         for bad in ["word\n", "word   \n", "word unknown\n", "word fab\n", "word one two\n", "wrong alpha\n"] {
             assert!(say(bad).is_none(), "expected refusal for {bad:?}");

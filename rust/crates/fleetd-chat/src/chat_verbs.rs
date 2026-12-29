@@ -10,7 +10,7 @@ pub type RetireRoomsFn = Arc<dyn Fn(&[&str]) -> CliAnswer + Send + Sync>;
 
 const MELD_INVITE: &str = "fleet chat meld invite PEER[,PEER...] TOPIC";
 
-const COUNCIL_INTRO: &str = "fleet chat council is consolidated into `fleet chat meld` (docs/meld-first.md): a team that meets as a council sets `meeting.style=council` in its project settings, and the meld runs it -- every invited seat closes with an AGREED block on the tip (docs/meetings.md). There is no sealed vote and no tally: the owner dropped it 11-06. Open the meeting with `fleet chat meld standing <peer>` or `fleet chat meld invite <seats> <topic>`";
+const COUNCIL_INTRO: &str = "fleet chat council is consolidated into `fleet chat meld`: a team that meets as a council sets `meeting.style=council` in its project settings, and the meld runs it -- every invited seat closes with an AGREED block on the tip. There is no sealed vote and no tally: the owner dropped it 11-06. Open the meeting with `fleet chat meld standing <peer>` or `fleet chat meld invite <seats> <topic>`";
 
 const LEDGER_NOTE: &str = " The `verdict`/`reveal` records themselves are kept, unchanged, in `<global>/councils/<room>.jsonl`; read them as files, not through a verb.";
 

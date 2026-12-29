@@ -3,15 +3,15 @@
 //! minutes until the unit was restarted by hand.
 //!
 //! EVENT FIRST, BOUNDED BACKSTOP. The kernel's own address groups (rtnetlink NEWADDR/DELADDR, subscribed before the first
-//! reconciliation) mark the address view dirty; a ready batch is drained before one reconciliation. `proxyaddr.sweep_s` is
+//! reconciliation) mark the address view dirty; a ready batch is drained before one reconciliation. The 300 s sweep is
 //! the backstop for a quietly lost final notification. One address dump and one read of the two TCP tables find the
 //! ESTABLISHED binds whose local address left; healthy sweeps never walk process fd tables, and stale binds share one owner
 //! walk. Discovery is not authority: each act rechecks its exact service, pid incarnation, held socket and current address
-//! absence; a re-add or UNKNOWN cancels it. Failed acts back off inside one sweep, at most `proxyaddr.retry_max` per
+//! absence; a re-add or UNKNOWN cancels it. Failed acts back off inside one sweep, at most 3 per
 //! seat/proxy incarnation episode, then one CRASHED alert, never a loop.
 //!
 //! A DEAD PROXY. Each sweep also asks for the running seats whose own proxy is gone ([`Parts::revive`], duty 2's
-//! `SeatsDuty::revive_proxies`) and has each started again: at most `proxyaddr.retry_max` sweeps in a row for one seat, then one
+//! `SeatsDuty::revive_proxies`) and has each started again: at most 3 sweeps in a row for one seat, then one
 //! CRASHED alert. A sweep that finds the seat's proxy up gives its tries back; a restart of the front does not (the record keeps
 //! them): each release restarts it, and a proxy that can not stand would be started and told as crashed at every one.
 //!
@@ -64,15 +64,6 @@ pub const KEEP_LAST: usize = 20;
 const RECV_MAX: usize = 65535;
 
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
-
-pub(crate) fn num(s: &Setting, key: &str) -> f64 {
-    s(key).as_f64().unwrap_or(0.0)
-}
-
-pub(crate) fn int(s: &Setting, key: &str) -> i64 {
-    let v = s(key);
-    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).unwrap_or(0)
-}
 
 pub(crate) fn words(s: &Setting, key: &str) -> Vec<String> {
     s(key).as_array().map(|a| a.iter().filter_map(Value::as_str).filter(|w| !w.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
@@ -812,15 +803,13 @@ impl Core {
 
     /// Geometric retry slots that sum to less than one sweep.
     fn backoff(&self, count: i64) -> f64 {
-        let sweep = num(&self.setting, "proxyaddr.sweep_s");
-        if !sweep.is_finite() || sweep <= 0.0 {
-            return 0.0;
-        }
-        let exp = int(&self.setting, "proxyaddr.retry_max")
+        const SWEEP_S: f64 = 300.0;
+        const RETRY_MAX: i64 = 3;
+        let exp = RETRY_MAX
             .saturating_sub(count)
             .saturating_add(1)
             .clamp(0, 1023) as i32;
-        sweep / 2f64.powi(exp)
+        SWEEP_S / 2f64.powi(exp)
     }
 
     fn due_attempts_to(&mut self, now: f64, to: f64) {
@@ -840,13 +829,13 @@ impl Core {
         }
     }
 
-    /// Have each dead seat proxy started, within `proxyaddr.retry_max` sweeps in a row for one seat.
+    /// Have each dead seat proxy started, within 3 sweeps in a row for one seat.
     fn revive_dead(&mut self) {
         if self.closed() || self.piece_off().is_some() {
             return;
         }
         let Some(revive) = self.revive.as_mut() else { return };
-        let retry_max = int(&self.setting, "proxyaddr.retry_max");
+        let retry_max: i64 = 3;
         let spent: BTreeSet<String> = self.dead.iter().filter(|(_, tries)| **tries >= retry_max).map(|(seat, _)| seat.clone()).collect();
         let rows = match revive(&spent) {
             Ok(rows) => rows,
@@ -908,9 +897,9 @@ impl Core {
         let prior_error = self.error.clone();
         let sweeping = now >= self.sweep_at;
         if sweeping {
-            self.sweep_at = now + num(&self.setting, "proxyaddr.sweep_s");
+            self.sweep_at = now + 300.0;
         }
-        let retry_max = int(&self.setting, "proxyaddr.retry_max");
+        let retry_max: i64 = 3;
         let Some(present) = (self.addresses)() else {
             self.error = Some("the address set does not read (UNKNOWN); nothing restarts".into());
             // Cap expedited read retries too. The ordinary backstop can observe recovery, but never acts on UNKNOWN.
@@ -1063,7 +1052,6 @@ pub struct Watcher {
     pub waits: Arc<AtomicU64>,
     bell: Mutex<Option<UnixDatagram>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    setting: Setting,
 }
 
 impl Watcher {
@@ -1073,7 +1061,6 @@ impl Watcher {
         let published = Arc::new(Mutex::new(Value::Null));
         let started = (parts.clock)();
         let now = (parts.now)();
-        let setting = Arc::clone(&parts.setting);
         let answers_status = parts.answers.as_ref().map_or(Value::Null, Answers::status);
         let dead = kept_tries(&parts.global_dir);
         let core = Core {
@@ -1119,7 +1106,6 @@ impl Watcher {
             waits: Arc::new(AtomicU64::new(0)),
             bell: Mutex::new(None),
             thread: Mutex::new(None),
-            setting,
         }
     }
 
@@ -1150,7 +1136,7 @@ impl Watcher {
     }
 
     pub fn pass_clock(&self) -> Value {
-        json!({"name": "proxyaddr", "last": *hold(&self.completed), "every": num(&self.setting, "proxyaddr.sweep_s"), "since": self.started})
+        json!({"name": "proxyaddr", "last": *hold(&self.completed), "every": 300.0, "since": self.started})
     }
 
     /// Watch this node's addresses through the kernel's own groups. False (nothing started) where this process may not
@@ -1183,9 +1169,9 @@ impl Watcher {
         {
             // The first reconciliation waits for the first sweep (or the first address event), never the start: a release
             // restarts the front every few minutes, and a dump plus two TCP-table reads at each start would be paid at every
-            // one. A removal while the front was down is a lost notification, which `proxyaddr.sweep_s` already bounds.
+            // one. A removal while the front was down is a lost notification, which the 300 s sweep already bounds.
             let mut core = self.core();
-            core.sweep_at = (core.now)() + num(&core.setting, "proxyaddr.sweep_s");
+            core.sweep_at = (core.now)() + 300.0;
             let doc = core.status();
             *hold(&core.published) = doc;
         }

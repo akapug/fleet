@@ -3206,35 +3206,6 @@ pub fn run_door_command(
             let said = if dry_run { format!("WOULD {said}") } else { said };
             Ok(CommandOutput::ok(said, Some(serde_json::to_value(&out)?)))
         }
-        DoorCommand::StartRehearsal { sha, channel } => {
-            validate_sha(&sha, settings.sha_hex_len)?;
-            let release_dir = channel.releases_root(estate_root, &settings.door).join(&sha);
-            if !release_dir.is_dir() {
-                return Err(ReleaseError::NotFound(format!(
-                    "release {sha} not found in channel {}",
-                    channel.as_str()
-                )));
-            }
-            match crate::probes::run_start_rehearsal_for(&release_dir, settings) {
-                Some(true) => Ok(CommandOutput::ok(
-                    format!("start-rehearsal ok for {sha}"),
-                    Some(serde_json::json!({ "sha": sha, "rehearsed": true })),
-                )),
-                Some(false) => Err(ReleaseError::GateFailed {
-                    gate: "start-rehearsal".to_owned(),
-                    detail: format!(
-                        "the release {sha}'s own fleetd could not start on a private copy of this host's store \
-                         (start-rehearsal reported a failure)"
-                    ),
-                }),
-                None => Err(ReleaseError::Blocked(format!(
-                    "start-rehearsal cannot run: the release {sha} ships no start-rehearsal program \
-                     ({} relative to the release root or configured absolute), and verifying the sealed artifact is \
-                     not that rehearsal. Nothing ran",
-                    settings.door.gate_start_rehearsal_rel
-                ))),
-            }
-        }
         DoorCommand::RestartResidents { units: unit_list } => do_restart_residents(estate_root, &unit_list, None, None, settings),
         DoorCommand::RestartResidentsPaced { units: unit_list, live_jobs, batch_size } => {
             do_restart_residents(estate_root, &unit_list, live_jobs, batch_size, settings)

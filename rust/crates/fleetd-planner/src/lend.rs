@@ -146,16 +146,26 @@ pub fn limit_for(rules: &[LendRule], project: &str, seat_family: &str, s: &Setti
         .map(|r| (r.family.clone(), r.limit))
 }
 
+/// Whether a row's `lent` mark (`SEAT@PROJECT`, written by the handoff) is `seat`'s for `project`. A later rewrite of the
+/// row's owner or project, by whatever door, leaves a mark that is nobody's.
+pub fn handed(lent: Option<&Value>, project: &str, seat: &str) -> bool {
+    lent.and_then(Value::as_str).and_then(|m| m.split_once('@')).is_some_and(|(to, of)| to == seat && of == project)
+}
+
 /// Why `seat` may not begin `row` of another project `project`: None where the loan lets it.
 #[allow(clippy::too_many_arguments)]
 pub fn not_lent_why(root: &Path, row: &Value, project: &str, seat: &str, seat_family: Option<&str>, seat_record: Option<&Value>,
                     rules: &[LendRule], s: &Settings) -> Option<String> {
+    let training = seat_record.and_then(fleetd_seats::record::chats_to_training_why);
+    if training.is_none() && handed(row.get("lent"), project, seat) {
+        return None;
+    }
     let family = seat_family.unwrap_or("UNKNOWN");
     let why = if !seat_family.is_some_and(|fam| limit_for(rules, project, fam, s).is_some()) {
         format!("{project} has no loan for {family}")
     } else if !is_lender_seat(seat, s) {
         format!("{seat} is not named in {LENDERS_KEY}")
-    } else if let Some(why) = seat_record.and_then(fleetd_seats::record::chats_to_training_why) {
+    } else if let Some(why) = training {
         format!("{why} (chats_to_training)")
     } else if !row_allows(row) {
         format!("{project}, no label {LEND_LABEL}")
@@ -202,10 +212,18 @@ pub fn loan_held<'a>(
 pub struct ProjectBorrow {
     /// Total open rows of this project currently held by seats of other projects (`None` if the task fold did not read).
     pub count: Option<usize>,
+    /// Rows of this project whose lending helper RUNS or is starting — the count the limit itself is judged by
+    /// ([`loan_held`]'s `held`). This is the number the board's borrowing line prints before "of"; `count` (open rows)
+    /// is a different thing and stands behind it in words. `None` when the running read did not answer.
+    pub running: Option<usize>,
+    /// The running read was bound but a seat's answer failed: `running` reads UNKNOWN, never the open-row count.
+    pub running_unread: bool,
     /// Total borrowed helper limit across all configured families for this project.
     pub limit: usize,
     /// Per rule-family `(borrowed_count, limit)`.
     pub by_family: BTreeMap<String, (Option<usize>, usize)>,
+    /// Per rule-family count of rows whose lending helper runs or is starting (the limit's own judgement, per family).
+    pub by_family_running: BTreeMap<String, Option<usize>>,
     /// Borrowed open row ids (sorted).
     pub rows: Vec<String>,
     /// Open rows labelled [`LEND_LABEL`] that no other project's seat holds.
@@ -216,23 +234,31 @@ impl ProjectBorrow {
     pub fn to_json(&self) -> Value {
         let mut by_fam = Map::new();
         for (fam, (count, limit)) in &self.by_family {
-            by_fam.insert(fam.clone(), json!({"count": count, "limit": limit}));
+            let running = self.by_family_running.get(fam).cloned().unwrap_or(None);
+            by_fam.insert(fam.clone(), json!({"count": count, "running": running, "limit": limit}));
         }
-        json!({
+        let mut doc = json!({
             "count": self.count,
+            "running": self.running,
             "limit": self.limit,
             "by_family": by_fam,
             "rows": self.rows,
             "wait": self.wait,
-        })
+        });
+        if self.running_unread {
+            doc["running_unread"] = json!(true);
+        }
+        doc
     }
 
     /// Compact clause for the capacity board's per-project header line (e.g. `borrowing 1 of 2 (gemini 1/2)`).
     pub fn line_clause(doc: &Value) -> Option<String> {
         let obj = doc.as_object()?;
+        let running = obj.get("running").and_then(Value::as_u64);
         let count = obj.get("count").and_then(Value::as_u64);
         let limit = obj.get("limit").and_then(Value::as_u64).unwrap_or(0);
-        if count.unwrap_or(0) == 0 && limit == 0 {
+        let unread = obj.get("running_unread").and_then(Value::as_bool).unwrap_or(false);
+        if running.unwrap_or(0) == 0 && count.unwrap_or(0) == 0 && limit == 0 {
             return None;
         }
         let by_fam: Vec<String> = obj
@@ -241,17 +267,38 @@ impl ProjectBorrow {
             .into_iter()
             .flatten()
             .map(|(fam, v)| {
-                let c = v.get("count").and_then(Value::as_u64).map_or_else(|| "?".to_owned(), |n| n.to_string());
+                let r = v.get("running").and_then(Value::as_u64);
+                let c = v.get("count").and_then(Value::as_u64);
                 let l = v.get("limit").and_then(Value::as_u64).unwrap_or(0);
-                if l > 0 { format!("{fam} {c}/{l}") } else { format!("{fam} {c}") }
+                let shown = if unread {
+                    "?".to_owned()
+                } else {
+                    r.or(c).map_or_else(|| "?".to_owned(), |n| n.to_string())
+                };
+                if l > 0 { format!("{fam} {shown}/{l}") } else { format!("{fam} {shown}") }
             })
             .collect();
         let detail = if by_fam.is_empty() { String::new() } else { format!(" ({})", by_fam.join(", ")) };
-        let head = match (count, limit) {
-            (Some(c), l) if l > 0 => format!("borrowing {c} of {l}"),
-            (Some(c), _) => format!("borrowing {c}"),
-            (None, l) if l > 0 => format!("borrowing UNKNOWN of {l}"),
-            (None, _) => return None,
+        // The head is the RUNNING count (the limit's own judgement). When the open-row count differs and both read, it
+        // stands behind in words so no reader takes the held-row total for the loan the limit judges. When the running
+        // read was bound but did not answer, the line says UNKNOWN — the held count is never printed as the loan's.
+        // When the source is unbound, the line falls back to the count for backward compatibility.
+        let head = if unread {
+            if limit > 0 { format!("borrowing UNKNOWN of {limit}") } else { "borrowing UNKNOWN".to_owned() }
+        } else {
+            match (running, count, limit) {
+                (Some(r), Some(c), l) if l > 0 => {
+                    let tail = if c != r { format!("; {c} rows held") } else { String::new() };
+                    format!("borrowing {r} of {l}{tail}")
+                }
+                (Some(r), _, l) if l > 0 => format!("borrowing {r} of {l}"),
+                (Some(r), _, _) => format!("borrowing {r}"),
+                // Running unknown (source unbound): fall back to the count for backward compatibility.
+                (None, Some(c), l) if l > 0 => format!("borrowing {c} of {l}"),
+                (None, Some(c), _) => format!("borrowing {c}"),
+                (None, None, l) if l > 0 => format!("borrowing UNKNOWN of {l}"),
+                (None, None, _) => return None,
+            }
         };
         let wait = obj.get("wait").and_then(Value::as_u64).filter(|n| *n > 0);
         let wait = wait.map_or_else(String::new, |n| format!("; {n} rows labelled {LEND_LABEL} wait"));
@@ -260,13 +307,17 @@ impl ProjectBorrow {
 }
 
 /// Compute per-project borrowing summaries from `rules`, open task `rows` (`None` if the task fold did not read), and
-/// each seat's `(canonical_project, family)` map. Returns empty when `rules` is empty (shipped default
-/// `runnext.lend_projects` empty changes nothing); otherwise only projects with `limit > 0` or `count > 0` appear.
+/// each seat's `(canonical_project, family)` map. `running` reads the task rows each seat's LIVING helpers carry (the
+/// loan judge's own read, [`crate::planlead::Carried`]): a row whose id is in a lender seat's running set is one whose
+/// helper runs or is starting, which is the count the limit itself is judged by ([`loan_held`]'s `held`). Returns empty
+/// when `rules` is empty (shipped default `runnext.lend_projects` empty changes nothing); otherwise only projects with
+/// `limit > 0`, `count > 0` or `running > 0` appear.
 pub fn project_borrowing(
     root: &Path,
     rules: &[LendRule],
     open: Option<&[Value]>,
     seat_info: &BTreeMap<String, (String, Option<String>)>,
+    running: Option<&crate::planlead::Carried>,
     s: &Settings,
 ) -> BTreeMap<String, ProjectBorrow> {
     let mut out: BTreeMap<String, ProjectBorrow> = BTreeMap::new();
@@ -277,6 +328,7 @@ pub fn project_borrowing(
         let entry = out.entry(rule.project.clone()).or_default();
         entry.limit += rule.limit;
         entry.by_family.insert(rule.family.clone(), (open.map(|_| 0), rule.limit));
+        entry.by_family_running.insert(rule.family.clone(), running.is_some().then_some(0));
         if open.is_some() && entry.count.is_none() {
             entry.count = Some(0);
         }
@@ -287,6 +339,11 @@ pub fn project_borrowing(
             seat_info.iter().find(|(k, _)| k.eq_ignore_ascii_case(who)).map(|(_, v)| v)
         })
     };
+    // The rows each seat's living helpers carry, read once per seat that owns an open row of a lent project. A row whose
+    // id is in its owner seat's running set is one whose helper runs or is starting: the count the limit judges. A seat
+    // whose read did not answer leaves its rows out of the running count (the open count still stands), never a guessed 0.
+    let mut running_sets: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut running_unread = false;
     for row in rows {
         let Some(owner) = row.as_object().map(fleetd_tasks::record::owner_of).filter(|o| !o.is_empty()) else { continue };
         let Some((seat_proj, seat_fam)) = seat_lookup(owner) else { continue };
@@ -300,8 +357,39 @@ pub fn project_borrowing(
         }
         let entry = out.entry(row_proj.clone()).or_default();
         *entry.count.get_or_insert(0) += 1;
-        if let Some(id) = row["id"].as_str().map(str::trim).filter(|id| !id.is_empty()) {
+        let row_id = row["id"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+        if let Some(id) = row_id.as_deref() {
             entry.rows.push(id.to_owned());
+        }
+        // The running count: this row's helper runs or is starting, judged as loan_held judges — only a seat named in
+        // runnext.move_seats lends, so a row another seat holds never enters the loan's count.
+        if let (Some(read), Some(fam)) = (running, seat_fam.as_deref()) {
+            if is_lender_seat(owner, s) {
+                let set = running_sets
+                    .entry(owner.to_owned())
+                    .or_insert_with(|| match read(owner) {
+                        Ok(set) => Some(set),
+                        Err(_) => {
+                            running_unread = true;
+                            None
+                        }
+                    })
+                    .clone();
+                let is_running = row_id.as_deref().is_some_and(|id| set.as_ref().is_some_and(|s| s.contains(id)));
+                if is_running {
+                    let matched = entry
+                        .by_family
+                        .keys()
+                        .find(|rule_fam| family_matches(rule_fam, fam, s))
+                        .cloned();
+                    if let Some(rule_fam) = matched {
+                        *entry.by_family_running.entry(rule_fam).or_insert(None).get_or_insert(0) += 1;
+                    } else {
+                        let key = fam.to_ascii_lowercase();
+                        *entry.by_family_running.entry(key).or_insert(Some(0)).get_or_insert(0) += 1;
+                    }
+                }
+            }
         }
         if let Some(fam) = seat_fam.as_deref() {
             let matched = entry
@@ -323,6 +411,36 @@ pub fn project_borrowing(
         pb.rows.sort();
         pb.wait = rows.iter().filter(|r| row_allows(r) && canonical_project(root, r["project"].as_str().unwrap_or_default()) == *project
             && !r["id"].as_str().is_some_and(|id| pb.rows.iter().any(|x| x == id))).count();
+        if running.is_some() {
+            for fam in pb.by_family.keys() {
+                pb.by_family_running.entry(fam.clone()).or_insert(Some(0));
+            }
+        }
+        // The loan's own number, summed as loan_held sums it: with rules, the running rows of the families a rule
+        // names; without, every family's. A bound read that failed anywhere leaves it UNKNOWN (running_unread), never
+        // the held count; an unbound source leaves it unread so the line falls back to the open count.
+        pb.running_unread = running.is_some() && running_unread;
+        if pb.running_unread {
+            for v in pb.by_family_running.values_mut() {
+                *v = None;
+            }
+        }
+        pb.running = if running.is_none() || pb.running_unread {
+            None
+        } else {
+            let mut total = 0usize;
+            let mut unknown = false;
+            for (fam, v) in &pb.by_family_running {
+                let ruled = pb.limit == 0 || pb.by_family.get(fam).is_some_and(|(_, l)| *l > 0);
+                if ruled {
+                    match v {
+                        Some(n) => total += n,
+                        None => unknown = true,
+                    }
+                }
+            }
+            (!unknown).then_some(total)
+        };
     }
     out
 }

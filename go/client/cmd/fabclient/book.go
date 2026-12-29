@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 )
 
 const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N]]] [--client-root DIR]\n" +
+	"       fab book HOST --at TIME --hours N --purpose 'cards=C,C TEXT' [--cores N [--fixed]] [--mem-gb N]   (a round for a later hour)\n" +
 	"       fab book HOST --hours N --cores N [--fixed] [--mem-gb N [--unit U,U]] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started]\n" +
 	"       fab book HOST --hours N --whole WHY [--start now|drained] [--prio P] [--purpose TEXT] [--holder NAME] [--started]\n" +
 	"       fab book HOST end (--id B | --holder NAME) [--force --why TEXT] [--by NAME]\n" +
@@ -23,6 +26,8 @@ const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N]]] [--cli
 	"  --mem-gb is then counted once, not kept from other jobs a second time.\n" +
 	"--cores N is N CPUs (threads), as everywhere in fab. A booking is one of two kinds:\n" +
 	"  flexible (no --fixed): the CPUs are yours when you need them; idle ones are lent to waiting jobs.\n" +
+	"--at TIME is HH:MM, 3PM or 3:04PM (the next one), or 'YYYY-MM-DD HH:MM', in your own time zone. The round holds nothing\n" +
+	"  until then and is a booking like any other from then; its card is refused to any other in its hours.\n" +
 	"  fixed (--fixed): whole cores that cover N (16 CPUs = 8 two-thread cores, odd N rounds up), no other fab job on them\n" +
 	"  once the run starts (--started, or `fab book HOST started` later). For a timing run:\n" +
 	"  fab book HOST --hours 1 --cores 4 --fixed --started   then   fab test --booking ID -- CMD"
@@ -241,13 +246,23 @@ func maintAnswerErr(err error) int {
 	return 1
 }
 
+var utcMoment = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ`)
+
 func bookErr(err error) int {
 	if code, said := fabd.SaidUnchanged(err); said {
 		return code
 	}
 	var refused *fabd.Refused
 	if errors.As(err, &refused) {
-		fmt.Fprintf(os.Stderr, "fab: fab book: %s\n", refused.Detail)
+		// fabd says its hours in UTC; the reader gets them on their own clock.
+		said := utcMoment.ReplaceAllStringFunc(refused.Detail, func(text string) string {
+			t, err := time.Parse(time.RFC3339, text)
+			if err != nil {
+				return text
+			}
+			return readerClock(t.Unix())
+		})
+		fmt.Fprintf(os.Stderr, "fab: fab book: %s\n", said)
 		return fabd.ExitRefused
 	}
 	return maintAnswerErr(err)
@@ -337,10 +352,62 @@ func bookList(b *fabd.Binding, argv []string) int {
 			node, fabd.Str(book["state"]), fabd.Str(book["holder"]), fabd.Str(book["id"]),
 			node, fabd.WhenSaidUTC(holdUntilEpoch(row)))
 	}
+	planned, _ := reply["planned"].([]any)
 	if !said {
 		fmt.Println("no nodes booked")
 	}
+	for _, line := range plannedLines(planned) {
+		fmt.Println(line)
+	}
 	return 0
+}
+
+// readerClock is a moment as the reader's own clock says it.
+func readerClock(epoch int64) string { return time.Unix(epoch, 0).Format("Mon 3:04 PM MST") }
+
+// plannedAt reads --at in the reader's time zone; a time of day alone is the next one.
+func plannedAt(text string, now time.Time) (int64, bool) {
+	word := strings.ToUpper(strings.TrimSpace(text))
+	word = strings.ReplaceAll(strings.ReplaceAll(word, " AM", "AM"), " PM", "PM")
+	if t, err := time.ParseInLocation("2006-01-02 15:04", word, now.Location()); err == nil {
+		return t.Unix(), true
+	}
+	for _, layout := range []string{"15:04", "3:04PM", "3PM"} {
+		if t, err := time.Parse(layout, word); err == nil {
+			next := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
+			if !next.After(now) {
+				next = next.AddDate(0, 0, 1)
+			}
+			return next.Unix(), true
+		}
+	}
+	return 0, false
+}
+
+// plannedLines lists the rounds booked for a later hour, by node and card and then by hour. They start with PLANNED, not BOOKED:
+// whoever reads BOOKED lines takes each for a booking in force.
+func plannedLines(rows []any) []string {
+	var lines []string
+	for _, one := range rows {
+		row, _ := one.(map[string]any)
+		book, _ := row["book"].(map[string]any)
+		var cards []string
+		for _, word := range strings.Fields(fabd.Str(book["purpose"])) {
+			if named, ok := strings.CutPrefix(word, "cards="); ok {
+				cards = append(cards, named)
+			}
+		}
+		at := fabd.NumInt(book["at"])
+		lines = append(lines, fmt.Sprintf("PLANNED %s cards=%s  %d\x00%s to %s  holder=%s book=%s  purpose: %s",
+			fabd.HoldNodeName(row), strings.Join(cards, ","), at, readerClock(at), readerClock(holdUntilEpoch(row)),
+			fabd.Str(book["holder"]), fabd.Str(book["id"]), fabd.Str(book["purpose"])))
+	}
+	sort.Strings(lines)
+	for i, line := range lines {
+		head, rest, _ := strings.Cut(line, "\x00")
+		lines[i] = head[:strings.LastIndex(head, " ")+1] + rest
+	}
+	return lines
 }
 
 func cmdBook(args []string) int {
@@ -543,7 +610,7 @@ func fixedCoresSaid(host string, book map[string]any) {
 func bookSet(b *fabd.Binding, host string, rest []string) int {
 	started, rest := hasFlag(rest, "--started")
 	fixed, rest := hasFlag(rest, "--fixed")
-	vals, rest, err := takeFlagValues(rest, "--hours", "--prio", "--cores", "--mem-gb", "--start", "--purpose", "--holder", "--whole", "--unit")
+	vals, rest, err := takeFlagValues(rest, "--hours", "--prio", "--cores", "--mem-gb", "--start", "--purpose", "--holder", "--whole", "--unit", "--at")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
@@ -580,6 +647,15 @@ func bookSet(b *fabd.Binding, host string, rest []string) int {
 	if fixed {
 		fields["fixed"] = true
 	}
+	at := int64(0)
+	if text := vals["--at"]; text != "" {
+		var ok bool
+		if at, ok = plannedAt(text, time.Now()); !ok {
+			fmt.Fprintf(os.Stderr, "fab book: --at is HH:MM, 3PM, 3:04PM or 'YYYY-MM-DD HH:MM' (got '%s')\n", text)
+			return 1
+		}
+		fields["at"] = at
+	}
 	for _, opt := range []struct {
 		flag, field, unit string
 	}{
@@ -601,6 +677,16 @@ func bookSet(b *fabd.Binding, host string, rest []string) int {
 	}
 	book, _ := reply["book"].(map[string]any)
 	state := fabd.Str(book["state"])
+	if at > 0 {
+		// A fabd that does not know --at books at once: say so, never call that a planned round.
+		if fabd.NumInt(book["at"]) != at {
+			fmt.Fprintf(os.Stderr, "fab book: this fabd does not know --at and booked %s NOW: fab book %s end --id %s\n", host, host, fabd.Str(book["id"]))
+			return 1
+		}
+		fmt.Printf("fab book: %s planned for %s, %s to %s (book=%s)\n  it holds nothing until then, and is a booking like any other from then\n  take it back: fab book %s end --id %s\n",
+			host, fabd.Str(book["holder"]), readerClock(at), readerClock(holdUntilEpoch(reply)), fabd.Str(book["id"]), host, fabd.Str(book["id"]))
+		return 0
+	}
 	fmt.Printf("fab book: %s booked for %s, %dh at prio %d (book=%s), %s\n",
 		host, fabd.Str(book["holder"]), hours, prio, fabd.Str(book["id"]), state)
 	if started {

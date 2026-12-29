@@ -861,7 +861,7 @@ static TRACE_SHAPE_CACHE: OnceLock<Mutex<TraceShapeCache>> = OnceLock::new();
 
 fn trace_shape_cache() -> &'static Mutex<TraceShapeCache> {
     TRACE_SHAPE_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![trace_shape_cache_census()]));
+        fleetd_infra::heap::sweep_static(trace_shape_cache, TraceShapeCache::drop_idle);
         Mutex::new(TraceShapeCache::default())
     })
 }
@@ -972,30 +972,6 @@ fn note_scanned((dev, ino): (u64, u64), from: u64, to: u64) {
         }
     };
     cache.unkept = cache.unkept.saturating_add(new);
-}
-
-fn trace_shape_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let defaults = TraceCacheLimits::default();
-    let r = Reading::new(
-        "bones.trace.trace-shapes",
-        "trace.rs:TRACE_SHAPE_CACHE",
-        "trace.cache_max_files",
-    )
-    .bound(defaults.max_files)
-    .bound_bytes(defaults.max_bytes as u64);
-    let Some(cache) = TRACE_SHAPE_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    if let Ok(mut held) = cache.try_lock() {
-        held.drop_idle();
-    }
-    r.read(cache, |r, st| {
-        r.bound(st.limits.max_files)
-            .bound_bytes(st.limits.max_bytes as u64)
-            .entries(st.entries.len())
-            .bytes(st.bytes as u64)
-    })
 }
 
 #[cfg(all(test, unix))]
@@ -2152,29 +2128,7 @@ static TRACE_CHAT_TAIL_CACHE: OnceLock<Mutex<TraceChatTailCache>> = OnceLock::ne
 
 fn trace_chat_tail_cache() -> &'static Mutex<TraceChatTailCache> {
     TRACE_CHAT_TAIL_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![trace_chat_tail_cache_census()]));
         Mutex::new(TraceChatTailCache::default())
-    })
-}
-
-fn trace_chat_tail_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let defaults = TraceChatTailCache::eff(TraceCacheLimits::default());
-    let r = Reading::new(
-        "bones.trace.chat-tails",
-        "trace.rs:TRACE_CHAT_TAIL_CACHE",
-        "trace.cache_max_files",
-    )
-    .bound(defaults.max_files)
-    .bound_bytes(defaults.max_bytes as u64);
-    let Some(cache) = TRACE_CHAT_TAIL_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| {
-        r.bound(st.limits.max_files)
-            .bound_bytes(st.limits.max_bytes as u64)
-            .entries(st.entries.len())
-            .bytes(st.bytes as u64)
     })
 }
 
@@ -3309,13 +3263,6 @@ mod tests {
             warm_rchar as f64 / 1024.0
         );
 
-        let reading = crate::census_row::of("bones.trace.trace-shapes", fleetd_infra::heap::registered);
-        assert_eq!(reading.bound_kind, "trace.cache_max_files");
-        assert_eq!(reading.bound, Some(limits.max_files));
-        assert_eq!(reading.bound_bytes, Some(limits.max_bytes as u64));
-        assert!(reading.entries >= 1, "expected cached entries >= 1, got {reading:?}");
-        assert!(reading.bytes.unwrap_or(0) > 0, "expected cached bytes > 0, got {reading:?}");
-
         let cold_oracle = build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home_b), None, &[], limits);
         assert_eq!(warm_delta_doc, cold_oracle, "warm delta refresh must match cold build byte-for-byte");
         assert_eq!(warm_steady_doc, cold_oracle, "warm steady refresh must match cold build byte-for-byte");
@@ -3511,13 +3458,13 @@ mod tests {
     }
 
     #[test]
-    fn trace_shape_cache_enforces_lru_file_and_byte_bounds_and_heap_census() {
+    fn trace_shape_cache_enforces_lru_file_and_byte_bounds() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = ScratchDir::new("lru-bounds");
         let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
         let limits = TraceCacheLimits::default();
 
-        // Populate DEFAULT_TRACE_CACHE_MAX_FILES + 12 distinct files through shapes() and verify global cap + census.
+        // Populate DEFAULT_TRACE_CACHE_MAX_FILES + 12 distinct files through shapes() and verify global cap.
         let mut failures = Vec::new();
         let line = padded_assistant_line(now_ts - 300.0, "msg_lru_01", "claude-opus-5-5", 64);
         let total_files = limits.max_files + 12;
@@ -3547,13 +3494,6 @@ mod tests {
             bytes,
             limits.max_bytes
         );
-
-        let reading = crate::census_row::of("bones.trace.trace-shapes", fleetd_infra::heap::registered);
-        assert_eq!(reading.bound_kind, "trace.cache_max_files");
-        assert_eq!(reading.entries, entries);
-        assert_eq!(reading.bytes, Some(bytes as u64));
-        assert_eq!(reading.bound, Some(limits.max_files));
-        assert_eq!(reading.bound_bytes, Some(limits.max_bytes as u64));
 
         // Verify byte-cap LRU eviction and oversize single-entry rejection deterministically.
         let mk_entry = |bytes: usize| TraceShapeEntry {
@@ -3716,11 +3656,6 @@ mod tests {
             assert_eq!(cache.entries.len(), 0, "max_files=0 must clear existing entries and insert none");
             assert_eq!(cache.bytes, 0);
         }
-        let reading = crate::census_row::of("bones.trace.trace-shapes", || vec![trace_shape_cache_census()]);
-        assert_eq!(reading.bound, Some(0));
-        assert_eq!(reading.bound_bytes, Some(defaults.max_bytes as u64));
-        assert_eq!(reading.entries, 0);
-        assert_eq!(reading.bytes, Some(0));
 
         // Re-populate cache under defaults, then disable via max_bytes = 0.
         let _ = build(t0, t1, (&seats, &unfiltered), std::slice::from_ref(&home), None, &[], defaults);
@@ -3734,11 +3669,6 @@ mod tests {
             assert_eq!(cache.entries.len(), 0, "max_bytes=0 must clear existing entries and insert none");
             assert_eq!(cache.bytes, 0);
         }
-        let reading = crate::census_row::of("bones.trace.trace-shapes", || vec![trace_shape_cache_census()]);
-        assert_eq!(reading.bound, Some(defaults.max_files));
-        assert_eq!(reading.bound_bytes, Some(0));
-        assert_eq!(reading.entries, 0);
-        assert_eq!(reading.bytes, Some(0));
 
         // Restore default limits on global cache for subsequent tests.
         trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).apply_limits(defaults);

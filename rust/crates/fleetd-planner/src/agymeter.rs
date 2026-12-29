@@ -385,13 +385,13 @@ fn reading_into(out: &mut Value, got: &Result<OrcaReading, String>) {
     }
 }
 
-/// Why Orca's reading of `a` is past `bound` (`autoswitch.agy_usage_max_age_s`) at `now`, or None while it is
-/// current or names no read time. Orca re-reads only the active Antigravity account, so an inactive account's
-/// reading is as old as the last time it was active.
+/// Why Orca's reading of `a` is past `bound` (1200s) at `now`, or None while it is current or names no read time.
+/// Orca re-reads only the active Antigravity account, so an inactive account's reading is as old as the last time
+/// it was active.
 pub fn orca_old(a: &OrcaAccount, r: &OrcaReading, now: f64, bound: f64) -> Option<String> {
     let age = now - r.updated_at?;
     (age > bound).then(|| if a.active {
-        format!("Orca last read it {:.1}h ago, past autoswitch.agy_usage_max_age_s {}s", age / 3600.0, bound as i64)
+        format!("Orca last read it {:.1}h ago, past {}s", age / 3600.0, bound as i64)
     } else {
         format!("Orca last read it {:.1}h ago; Orca does not re-read an inactive Antigravity account", age / 3600.0)
     })
@@ -496,11 +496,11 @@ fn exhausted_limit_reading(kept: Option<&Value>, a: &OrcaAccount, home: &str, ol
     }
 }
 
-/// A home read is current for `autoswitch.agy_usage_max_age_s`, as Orca's own reading is: `kept` (the record this
-/// meter last wrote, and how long past `now` the answer must stay current) answers for the account while its row is
-/// that home's own read and stays inside the bound that long; otherwise the vendor CLI runs again. The meter, which
-/// writes the record, asks for its next pass (`autoswitch.agy_usage_poll_s`), so its row never ages past the bound
-/// between passes; the switch asks for none.
+/// A home read is current for 1200s, as Orca's own reading is: `kept` (the record this meter last wrote, and how
+/// long past `now` the answer must stay current) answers for the account while its row is that home's own read and
+/// stays inside the bound that long; otherwise the vendor CLI runs again. The meter, which writes the record, asks
+/// for its next pass (`autoswitch.agy_usage_poll_s`), so its row never ages past the bound between passes; the
+/// switch asks for none.
 pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>, listing: &mut OrcaListing, now: f64) -> BTreeMap<String, RowNote> {
     let mut empty = BTreeMap::new();
     reread_old_with_extras(exec, s, kept, listing, &mut empty, now).0
@@ -561,7 +561,7 @@ pub(crate) fn reread_old_with_extras(
     extras: &mut BTreeMap<String, OrcaListing>,
     now: f64,
 ) -> (RowNotes, ExtraNotes, Option<f64>) {
-    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let bound = 1200.0;
     let homes = agy::accounts(&s.words("autoswitch.agy_accounts"));
     let (binary, bucket) = (s.text("autoswitch.agy_binary"), s.text("autoswitch.agy_weekly_bucket"));
     let timeout = s.number("autoswitch.agy_usage_timeout_s").unwrap_or(60.0);
@@ -958,13 +958,13 @@ pub fn read_at(row: &Value, doc: &Value) -> Option<f64> {
     row["read_at"].as_f64().or_else(|| doc["at"].as_f64()).filter(|f| f.is_finite())
 }
 
-/// Why one row's reading is past `max_age` (`autoswitch.agy_usage_max_age_s`) at `now`: its own `why` (what the pass
+/// Why one row's reading is past `max_age` (1200s) at `now`: its own `why` (what the pass
 /// wrote, `orca_old`), else its age. None while it is current: every reader ages a row by its own read time, never the
 /// record's.
 pub fn row_old(row: &Value, doc: &Value, now: f64, max_age: f64) -> Option<String> {
     let age = now - read_at(row, doc)?;
     (age > max_age).then(|| row["why"].as_str().filter(|w| !w.is_empty()).map_or_else(
-        || format!("read {:.1}h ago, past autoswitch.agy_usage_max_age_s {}s", age / 3600.0, max_age as i64), str::to_owned))
+        || format!("read {:.1}h ago, past {}s", age / 3600.0, max_age as i64), str::to_owned))
 }
 
 /// The identity one record row names. None when it carries neither an account ID nor a weekly reset.
@@ -1073,8 +1073,8 @@ pub fn logins(s: &Settings, doc: &Value) -> Vec<Vec<String>> {
 /// The active ambient account named by a fresh Orca `agy-usage.json` (`active_account_id`, else the unique
 /// `ambient: true` row): what an Antigravity seat running on the default home (no `HOME=` in `agent_cmd`)
 /// actually draws when Orca switches the ambient login. None when the record is absent, stale, or non-Orca.
-pub(crate) fn ambient_account(doc: &Value, s: &Settings, now: f64) -> Option<String> {
-    let max_age = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+pub(crate) fn ambient_account(doc: &Value, _s: &Settings, now: f64) -> Option<String> {
+    let max_age = 1200.0;
     let at = doc["at"].as_f64().filter(|t| t.is_finite())?;
     if now - at > max_age {
         return None;
@@ -1129,7 +1129,7 @@ pub fn same_account_note(group: &[String], rows: &BTreeMap<&str, &Value>) -> Opt
 /// The pool's measured room as one number for the lane cap: every DISTINCT login's weekly fraction summed (one login
 /// counts once, however many homes it is signed into), the lanes `capacity.agy_lanes_per_100pct` buys at that room,
 /// bounded by `capacity.agy_lanes_max`, and the same-account note when configured accounts are fewer logins than names.
-/// None when the record is absent, unreadable, stale (past `autoswitch.agy_usage_max_age_s`), or has no valid reading.
+/// None when the record is absent, unreadable, stale (past 1200s), or has no valid reading.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomReading {
     pub left_pct: f64,
@@ -1185,9 +1185,9 @@ fn carry_idle(view: &mut std::borrow::Cow<'_, Value>, i: usize, now: f64, bound:
 /// A failed poll is not a new sample. Only planning may use the history tail, and only
 /// with its own window: a fraction alone cannot identify a login or predict a refill.
 /// Project before grouping so a missed read never counts the same login twice.
-fn planning_doc<'a>(doc: &'a Value, s: &Settings, now: f64) -> std::borrow::Cow<'a, Value> {
+fn planning_doc<'a>(doc: &'a Value, _s: &Settings, now: f64) -> std::borrow::Cow<'a, Value> {
     let mut view = std::borrow::Cow::Borrowed(doc);
-    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let bound = 1200.0;
     for (i, row) in doc["accounts"].as_array().into_iter().flatten().enumerate() {
         if carry_idle(&mut view, i, now, bound) {
             continue;
@@ -1212,7 +1212,7 @@ fn planning_doc<'a>(doc: &'a Value, s: &Settings, now: f64) -> std::borrow::Cow<
 /// Compute Antigravity pool room from an already-loaded `agy-usage.json` document (avoids re-reading it per round).
 pub fn room_from_doc(doc: &Value, s: &Settings, now: f64) -> Option<RoomReading> {
     let doc = &*planning_doc(doc, s, now);
-    let max_age = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let max_age = 1200.0;
     let at = doc["at"].as_f64()?;
     if now - at > max_age {
         return None;
@@ -1305,7 +1305,7 @@ fn orca_record_for_bucket(bucket: &str, bound: f64, listing: &OrcaListing, notes
 /// The record one Orca pass writes: every managed Orca account in registry/Orca order, keyed by `account_id`, each row
 /// with its own read time and `notes`' (`reread_old`) source or why.
 pub fn orca_record(s: &Settings, listing: &OrcaListing, notes: &BTreeMap<String, RowNote>, now: f64) -> Value {
-    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let bound = 1200.0;
     orca_record_for_bucket(&s.text("autoswitch.agy_weekly_bucket"), bound, listing, notes, now)
 }
 
@@ -1317,7 +1317,7 @@ fn orca_record_with_extras(
     extra_notes: &BTreeMap<String, BTreeMap<String, RowNote>>,
     now: f64,
 ) -> Value {
-    let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let bound = 1200.0;
     let primary = s.text("autoswitch.agy_weekly_bucket");
     let mut doc = orca_record(s, listing, notes, now);
     let empty_notes = BTreeMap::new();
@@ -1438,9 +1438,9 @@ fn account_pools_for(
     let group_of = |r: &Value| r["group"].as_str().filter(|g| !g.is_empty()).map(str::to_lowercase);
     // No account read names the model group its bucket is in, so no pool can be named for it: nothing is proven.
     let Some(fallback) = rows.iter().find_map(group_of) else { return pools };
-    let max_age = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let max_age = 1200.0;
     let age = (now - at).max(0.0);
-    let stale = (age > max_age).then(|| format!("agy usage record {} old (autoswitch.agy_usage_max_age_s {}s)", pools::span(age), max_age as i64));
+    let stale = (age > max_age).then(|| format!("agy usage record {} old ({}s)", pools::span(age), max_age as i64));
     let named = crate::modes::pool_accounts(s);
     let doc_ambient = doc_ambient_accounts(doc, rows);
     let has_explicit_ambient = !doc_ambient.is_empty()
@@ -1545,7 +1545,7 @@ fn account_pools_for(
         // the same weekly meter. In particular the pane's 24h fold can straddle a weekly reset.
         let best = best_got["name"].as_str().unwrap_or(lead);
         let pace = if stale.is_none() {
-            meter_pace(&doc["history"][best], now, s, Some(best), best_got["login_digest"].as_str())
+            meter_pace(&doc["history"][best], now, s, "antigravity", Some(best), best_got["login_digest"].as_str())
         } else { json!([]) };
         let hist = if stale.is_none() && doc["history"][best].is_array() { doc["history"][best].clone() } else { json!([]) };
         let weekly = remaining.filter(|_| why.is_none() && group_of(best_got).as_ref() == Some(&group))
@@ -1670,11 +1670,12 @@ pub(crate) const PACE_DAY_S: f64 = 86_400.0;
 /// The windows a meter-read account's own samples pace (the fold's windows, crate::modes `pace_window` reads them).
 const PACE_WINDOWS: [(&str, f64); 3] = [("1h", 3600.0), ("2h", 7200.0), ("24h", PACE_DAY_S)];
 
-/// One account's fold pace from the record's `history` (`[[at, remaining fraction],...]`, oldest first): per window, the samples since its last refill inside it; spent over the span they cover.
+/// One account's fold pace from a meter record's `history` (`[[at, remaining fraction],...]`, oldest first): per window, the samples since its last refill inside it; spent over the span they cover.
 pub(crate) fn meter_pace(
     history: &Value,
     now: f64,
     s: &Settings,
+    family: &str,
     member: Option<&str>,
     login_digest: Option<&str>,
 ) -> Value {
@@ -1687,7 +1688,7 @@ pub(crate) fn meter_pace(
     if let Some(cut) = points.windows(2).rposition(|w| w[1].1 > w[0].1 && w[1].1 >= w[0].1 + jump) {
         points.drain(..=cut);
     }
-    let breaks = crate::modes::multiplier_ends(s, "antigravity", member, member, login_digest);
+    let breaks = crate::modes::multiplier_ends(s, family, member, member, login_digest);
     json!(PACE_WINDOWS.iter().map(|(word, secs)| {
         let inside: Vec<(f64, f64)> = points.iter().copied().filter(|(t, _)| *t >= now - secs).collect();
         let (span, raw_spent, count) = if inside.len() < 2
@@ -1728,7 +1729,7 @@ pub(crate) fn meter_pace(
 /// (a missing one is never counted as zero), or when nothing burned.
 pub(crate) fn joint_pace(root: &Path, s: &Settings, now: f64) -> Option<f64> {
     let doc = load(root, s).ok().flatten()?;
-    let max_age = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let max_age = 1200.0;
     if doc["bucket"].as_str().is_some_and(|b| b != s.text("autoswitch.agy_weekly_bucket")) || !(0.0..=max_age).contains(&(now - doc["at"].as_f64()?)) {
         return None;
     }
@@ -1740,7 +1741,7 @@ pub(crate) fn joint_pace(root: &Path, s: &Settings, now: f64) -> Option<f64> {
         .collect();
     let mut spent = 0.0;
     for login in logins(s, &doc) {
-        let day = |name: &String| meter_pace(&doc["history"][name], now, s, Some(name), digests.get(name.as_str()).copied()).as_array()?.iter()
+        let day = |name: &String| meter_pace(&doc["history"][name], now, s, "antigravity", Some(name), digests.get(name.as_str()).copied()).as_array()?.iter()
             .find(|w| w["seconds"].as_f64() == Some(PACE_DAY_S))?["pct_per_h"].as_f64();
         spent += login.iter().find_map(day)? * (PACE_DAY_S / 3600.0) / 100.0;
     }
@@ -1843,7 +1844,10 @@ fn drawn_accounts(root: &Path, s: &Settings, seats: &dyn crate::autoswitch::Seam
     let mut held = std::collections::BTreeSet::new();
     seats.begin_pass();
     for (seat, rec) in &records {
-        let Some(cmd) = rec["agent_cmd"].as_str().filter(|c| agy::binary_of(c).is_some()) else { continue };
+        if agy::record_binary(s, rec).is_none() {
+            continue;
+        }
+        let cmd = rec["agent_cmd"].as_str().unwrap_or_default().trim();
         // Only a proved absence clears a record: an unread or ambiguous process counts as running.
         if matches!(seats.agy_live(seat, rec), Ok(None)) {
             continue;
@@ -1977,7 +1981,9 @@ impl Pass {
         }).collect())
     }
 
-    /// Seconds from the last pass to the next one, `poll` being `autoswitch.agy_usage_poll_s`.
+const AGY_USAGE_POLL_S: f64 = 900.0;
+
+    /// Seconds from the last pass to the next one.
     pub fn next_in(&self, poll: f64) -> f64 {
         let retry = f64::from_bits(self.retry_s.load(std::sync::atomic::Ordering::Relaxed));
         if retry.is_finite() && retry > 0.0 { poll.min(retry) } else { poll }
@@ -2006,7 +2012,7 @@ impl Pass {
                         }
                     }
                     let kept = load(&self.root, &s).ok().flatten();
-                    let next = s.number("autoswitch.agy_usage_poll_s").unwrap_or(900.0);
+                    let next = Self::AGY_USAGE_POLL_S;
                     let (notes, extra_notes, min_fallback_rem) =
                         reread_old_with_extras(&*self.exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, &mut extras, now);
                     if let Some(rem) = min_fallback_rem {
@@ -2063,9 +2069,8 @@ impl Pass {
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let poll = Settings::load(&self.root).ok().and_then(|s| s.number("autoswitch.agy_usage_poll_s")).unwrap_or(900.0);
         let got = self.tick(now);
-        ctx.wake_in(safe_duration(self.next_in(poll), 1.0, 86_400.0, 900.0));
+        ctx.wake_in(safe_duration(self.next_in(Self::AGY_USAGE_POLL_S), 1.0, 86_400.0, Self::AGY_USAGE_POLL_S));
         match got {
             Ok(said) if said.is_empty() => Outcome::Unchanged,
             Ok(said) => {
@@ -2145,11 +2150,10 @@ mod hardening_w2_tests {
         let dir = std::env::temp_dir().join(format!("g5-w2-agymeter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = json!({"autoswitch.agy_enabled": false, "autoswitch.agy_usage_poll_s": 1e30});
+        let cfg = json!({"autoswitch.agy_enabled": false});
         std::fs::write(dir.join(crate::settings::OVERRIDES), cfg.to_string()).unwrap();
 
         let loaded = Settings::load(&dir).expect("load the fixture settings");
-        assert!(loaded.number("autoswitch.agy_usage_poll_s").is_some_and(|secs| secs > u64::MAX as f64));
         assert!(!loaded.flag("autoswitch.agy_enabled"));
 
         let bones = fleetd_bones::Bones::start_in(&dir, &|_| None).expect("start the clock");
@@ -2189,8 +2193,6 @@ mod exhausted_cache_tests {
 
     fn fixture_settings() -> Settings {
         let mut map = serde_json::Map::new();
-        map.insert("autoswitch.agy_usage_max_age_s".into(), json!(MAX_AGE_S));
-        map.insert("autoswitch.agy_usage_poll_s".into(), json!(POLL_S));
         map.insert("autoswitch.agy_weekly_bucket".into(), json!("gemini-weekly"));
         map.insert(
             "autoswitch.agy_accounts".into(),

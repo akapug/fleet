@@ -221,7 +221,7 @@ pub fn scope_rules(global_dir: &Path, settings: &BTreeMap<String, Value>) -> BTr
 
 /// What the clock mounts: one round at the wall clock now, with this process's environment.
 /// `bones.snapshot_publish.enabled` is the caller's switch (the look clock reads it once) and the
-/// clock's own cadence (`bones.snapshot_publish_s`, at most 50 s) is this round's cadence, so a
+/// clock's own cadence (30 s, at most 50 s) is this round's cadence, so a
 /// round here always publishes.
 pub fn publish_due(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Report {
     let now = fleetd_infra::time::UtcTimestamp::now()

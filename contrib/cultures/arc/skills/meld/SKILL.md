@@ -49,7 +49,7 @@ references/rounds.md at your first round: the exact forms, what the pack holds a
   restore service beside the cause. It never permits skipping a check: references/er.md.
 - **Coordinate meld**: sharing hardware, a rollout order, a handoff: `--kind coordinate`, with no converge switch and no `--tip`. Each invited seat
 closes with one plain `[DONE]` and no MELD OUTCOME; the room closes when all have. A stall wakes only the seats that owe
-DONE (`meld.coordinate_stall_m`, `meld.coordinate_abandon_h`).
+DONE (30 m stall, 24 h abandon).
 ## Rules that earned their keep
 
 - **Cross-family eyes** on every quality-critical diagnosis, design or hard seam.

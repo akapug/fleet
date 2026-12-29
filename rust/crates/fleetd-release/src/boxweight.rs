@@ -20,7 +20,7 @@ const GIB: u64 = 1_073_741_824;
 const BUSY_RETRY_DROPIN: &str = "40-busy-retry.conf";
 
 /// Marker for the busy-retry drop-in.
-const BUSY_RETRY_MARK: &str = "# Written by fleet current.";
+const BUSY_RETRY_MARK: &str = "# Written by fleet.";
 
 const BOXWEIGHT_GRAMMAR: Grammar<'static> = Grammar {
     flags: &[
@@ -165,7 +165,7 @@ impl Config {
             dropin: d.dropin,
             reload_timeout_s: RELOAD_TIMEOUT_S,
             pane_slices: read_words(&flat, "box_weight.pane_slices", d.pane_slices)?,
-            pane_memory_high_gb: read_int(&flat, "box_weight.pane_memory_high_gb", d.pane_memory_high_gb as i64, 0, 1024)? as u64,
+            pane_memory_high_gb: d.pane_memory_high_gb,
         })
     }
 }

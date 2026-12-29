@@ -74,7 +74,7 @@ pub(crate) fn check_resident_growth(
         if g.span < settings.growth_min_s {
             continue;
         }
-        let (Some(rss), Some(smaps)) = (g.mb_h, g.smaps_mbh) else {
+        let Some((rss, smaps)) = g.checked else {
             continue;
         };
         compared.push(format!("{unit}: status {rss:+.0} vs smaps {smaps:+.0} MB/h"));
@@ -456,7 +456,8 @@ impl Sensors {
             *hold(&self.board) = board;
             return;
         };
-        let (stage_s, min_looks) = (s.num("sensors.stage_s"), 20u64);
+        const SENSORS_STAGE_S: f64 = 3600.0;
+        let (stage_s, min_looks) = (SENSORS_STAGE_S, 20u64);
         const SENSORS_DISAGREE_LOOKS: u64 = 3;
         let streak = SENSORS_DISAGREE_LOOKS;
         let max_gap_s = 4.0 * look_s;
@@ -593,7 +594,8 @@ fn lines(board: &Board, checks: &BTreeMap<String, Check>, s: &crate::settings::S
     if let Some(why) = &board.unread {
         return vec![format!("sensors: UNKNOWN ({why}); no sensor is read")];
     }
-    let (stage_s, min_looks) = (s.num("sensors.stage_s"), 20u64);
+    const SENSORS_STAGE_S: f64 = 3600.0;
+    let (stage_s, min_looks) = (SENSORS_STAGE_S, 20u64);
     let count = |w: &str| board.readings.values().filter(|r| r["trust"] == w).count();
     let mut out = vec![format!("sensors: {} trusted, {} staged, {} disagree, {} unchecked [read {} ago] · guidance fires from a trusted sensor only; a staged one logs what it would say (.state/{})",
         count(TRUSTED), count(STAGED), count(DISAGREE), count(UNCHECKED), fleetd_infra::time::ago_words(age), s.text("sensors.log_file"))];
@@ -734,7 +736,7 @@ fn page(sensors: Arc<Sensors>, tell: crate::bnw::Tell) -> crate::kernel::RemedyF
             return Answer::Done(format!("not paged: {sid} agrees again"));
         }
         let say = format!("@{seat} sensor {sid} reads two ways that disagree since {}: {}. It reads unmeasured, is never red and fires no guidance until both agree for {} again, so fix the reading or its second check method. fleet q sensors",
-            crate::health_passes::clock_hm(at as f64), t.why.as_deref().unwrap_or("?"), fleetd_infra::time::ago_words(sensors.live.now().num("sensors.stage_s")));
+            crate::health_passes::clock_hm(at as f64), t.why.as_deref().unwrap_or("?"), fleetd_infra::time::ago_words(3600.0));
         drop(board);
         let say = b.args["came"].as_str().map_or(say.clone(), |why| format!("{say} {why}"));
         let esc = |v: &str| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;");

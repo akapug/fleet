@@ -305,24 +305,23 @@ fn a_pool_seat_rests_until_the_soonest_account_and_never_by_a_pool_that_did_not_
 /// A real pool reset measures the work to offer. A poll, even one as far off as a real reset, does not.
 #[test]
 fn pool_cover_uses_the_actual_reset_but_not_the_next_look() {
-    use walldoor::{PoolLook, Wall, COVER_AFTER_KEY, POOL_LOOK_KEY};
+    use walldoor::{PoolLook, Wall, COVER_AFTER_KEY};
     let now = t("00:45:00");
     let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
     let seams = Seams { lanes: &lanes, tickets: &|_| (Some(Vec::new()), None), stop: None, resume: None,
         waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
     let walled = |minutes: f64| Ok(PoolLook::Walled(now + minutes * 60.0));
     let unknown = Err("stale pool".to_owned());
-    for (first, later, poll_minutes, effective_minutes, moved) in [
-        (walled(19.0), None, 5, 20, 0),
-        (walled(44.0), None, 5, 45, 1),
-        (unknown.clone(), None, 45, 45, 2),
-        (unknown.clone(), Some(walled(19.0)), 5, 20, 0),
-        (walled(4.0), Some(unknown), 5, 9, 2),
+    for (first, later, effective_minutes, moved) in [
+        (walled(19.0), None, 20, 0),
+        (walled(44.0), None, 45, 1),
+        (unknown.clone(), Some(walled(19.0)), 20, 0),
+        (walled(4.0), Some(unknown), 9, 2),
     ] {
         for delay in [0, 300] {
             if delay == 0 && later.is_some() { continue; }
             let e = Estate::new(yesterday(), false);
-            fs::write(e.global.join("settings.json"), json!({(COVER_AFTER_KEY): delay, (POOL_LOOK_KEY): poll_minutes * 60}).to_string()).unwrap();
+            fs::write(e.global.join("settings.json"), json!({(COVER_AFTER_KEY): delay}).to_string()).unwrap();
             let rows: crate::healthtick::RowsFn = Arc::new(|| {
                 let rows = [
                     ("task/1", json!({"status":"open", "owner":SEAT, "project":"alpha"})),

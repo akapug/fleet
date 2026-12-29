@@ -406,30 +406,6 @@ fn flat_deny_cache() -> &'static std::sync::Mutex<FlatDenyCache> {
     FLAT_DENY_CACHE.get_or_init(Default::default)
 }
 
-/// Heap census reading for the bounded flat deny/enforcement settings cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![fleetd_infra::heap::Reading::new(
-        "seats.identity.flat_deny",
-        "identity.rs:FLAT_DENY_CACHE",
-        "FLAT_DENY_CACHE_MAX",
-    )
-    .bound(FLAT_DENY_CACHE_MAX)
-    .read(flat_deny_cache(), |r, cache| {
-        let bytes: usize = cache
-            .entries
-            .iter()
-            .map(|((g, rel), e)| {
-                g.as_os_str().len()
-                    + rel.as_ref().map_or(0, |p| p.as_os_str().len())
-                    + e.deps.iter().map(|(p, _)| p.as_os_str().len() + 64).sum::<usize>()
-                    + e.dirs.iter().map(|(p, _)| p.as_os_str().len() + 32).sum::<usize>()
-                    + e.deny.iter().map(|s| s.capacity() + 24).sum::<usize>()
-            })
-            .sum();
-        r.entries(cache.entries.len()).bytes(bytes as u64)
-    })]
-}
-
 fn settled_regular_or_absent(path: &Path) -> Option<FlatFileStamp> {
     let st = match std::fs::symlink_metadata(path) {
         Ok(st) if st.file_type().is_file() => st,
@@ -835,7 +811,6 @@ pub const PANE_PROJECT_FOLDERS: &str = "seats.pane_project_folders";
 pub const PANE_PROVIDERS: &str = "seats.pane_title_providers";
 pub const PANE_MODELS: &str = "seats.pane_title_models";
 
-pub const CARRY: &str = "; printf '%s' \"$IN\" | ";
 
 pub fn family_of(record: &serde_json::Value) -> Option<String> {
     record
@@ -1093,8 +1068,9 @@ pub fn pane_name(global: Option<&Path>, record: &serde_json::Value, settings: Op
     let (Some(project), Some(provider)) = (pane_project(record, settings), pane_provider(record, settings)) else {
         return label(record, settings);
     };
-    let last = if record.as_object().is_some_and(|obj| {
-        global.is_some_and(|g| crate::duty::leads(g, seat, obj)) || record.get("role").and_then(|v| v.as_str()) == Some("lead")
+    let last = if record.as_object().is_some_and(|obj| match global {
+        Some(g) => crate::duty::leads(g, seat, obj),
+        None => record.get("role").and_then(|v| v.as_str()) == Some("lead"),
     }) {
         Some("lead".to_owned())
     } else {

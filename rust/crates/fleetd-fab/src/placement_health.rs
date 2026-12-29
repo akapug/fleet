@@ -383,15 +383,9 @@ fn slow_words(engine: &JobEngine, job: &JobRecord, Usual { own, family, p90_ms, 
         Some(cores) => format!("uses {cores:.2} of its {} cores", job.allocated_cores),
         None => format!("holds {} cores, its use not read", job.allocated_cores),
     };
-    let log = crate::job_log::source(engine.config_ref(), job).1.filter(|p| p.exists()).map(|p| crate::engine::read_log_tail(&p.to_string_lossy(), 8192));
-    let last = log.as_ref().and_then(|raw| String::from_utf8_lossy(raw).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(200).collect::<String>()));
-    let to_file = crate::programs::output_file(&job.command);
-    let log = match (log.is_some(), last, to_file) {
-        (_, Some(line), file) => format!("The last line of its log: {line:?}{}", file.map_or(String::new(), |f| format!(" (its script also sends output to a file, {f})"))),
-        (true, None, Some(file)) => format!("Its log is empty: your script sends its output to a file ({file}), where fab cannot show it"),
-        (true, None, None) => "Its log is empty".to_owned(),
-        (false, _, _) => "Its log is not read here".to_owned(),
-    };
+    // No line of its log goes in: it can hold a secret, and this text is kept on the job and printed when a DM fails.
+    let to_file = crate::programs::output_file(&job.command).map_or(String::new(), |f| format!(" (its script also sends output to a file, {f}, where fab cannot show it)"));
+    let log = format!("Its log: fab job log {}{to_file}", job.job_id);
     format!("fab job {} ({family}) has run {} on {}, where 9 of 10 of the {runs} finished runs of {} took at most {}. It {used} (asked {} to {}). {log}. fab does not stop it: `fab job top {}` shows what its processes do now.",
         job.job_id, span(elapsed_ms), job.assigned_host.as_deref().unwrap_or("its node"), if *own { "this command" } else { "the same programs" }, span(*p90_ms), job.min_cores, job.max_cores, job.job_id)
 }

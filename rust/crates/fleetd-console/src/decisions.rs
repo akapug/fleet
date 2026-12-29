@@ -376,9 +376,12 @@ impl DecisionStore {
     }
 
     /// [`DecisionStore::chat`] with what he typed for this press (`said`), which the page sends apart from the words its own buttons
-    /// write. It is one of the press's own fields, or it is not taken.
+    /// write. It is one of the press's own fields, or it is not taken. With nothing typed it is a press alone: the card and the option.
     fn chat_said(&self, payload: &Row, from: Option<&Sender>) -> StoreChat {
         let said = sk(payload, "said").trim().to_owned();
+        if said.is_empty() {
+            return self.chat().with_press(from, format!("{} {}", sk(payload, "id"), sk(payload, "choice")).trim());
+        }
         let stands = ["context", "comment", "text", "because", "title"].iter().any(|k| sk(payload, k).trim() == said);
         self.chat().with_said(from.filter(|_| stands), &said)
     }
@@ -473,7 +476,15 @@ impl DecisionStore {
     }
 
     fn file_route(&self, payload: &Row, from: Option<&Sender>) -> (u16, Value) {
-        match self.cards().file_request(&self.chat_said(payload, from), &sk(payload, "title"), &sk(payload, "context"), None, &sk(payload, "to"), WEB, Vec::new()) {
+        let to = sk(payload, "to");
+        let to = to.trim().trim_start_matches('@');
+        if !to.is_empty() && fleetd_chat::owner_cards::Chat::on_roster(&self.chat(), to) == Some(false) {
+            return err_json(400, format!("No agent is called {to}. Nothing was sent."));
+        }
+        if let Some(word) = crate::owner_writes_b2::set_aside_word(&self.global_dir, &self.state_root, to) {
+            return err_json(409, format!("{to} is {word}; nobody reads requests to it. Nothing was sent."));
+        }
+        match self.cards().file_request(&self.chat_said(payload, from), &sk(payload, "title"), &sk(payload, "context"), None, &sk(payload, "to"), WEB, Vec::new(), crate::chat::once_of(payload).unwrap_or_default()) {
             Err(why) => err_json(400, why),
             Ok((row, problem)) => answered(json!({"ok": true, "id": row.get("id"), "title": row.get("title"), "to": sk(&row, "to"), "status": row.get("status")}), problem),
         }
@@ -552,11 +563,9 @@ impl DecisionStore {
         }
     }
 
+    /// The door a typed `/away` is recorded under.
     fn prompt_door_prefix(&self) -> String {
-        ChatSettings::new(&self.global_dir)
-            .foreign("away.prompt_door_prefix")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_else(|| owneraway::PROMPT_DOOR_PREFIX.to_owned())
+        owneraway::PROMPT_DOOR_PREFIX.to_owned()
     }
 
     fn read_notice(&self) -> Value {
@@ -601,8 +610,8 @@ impl DecisionStore {
 
     fn declare_away(&self) -> Result<&'static str, String> {
         match owneraway::declare(&self.chat_dir, &self.owner_name, "web")? {
-            owneraway::Declared::Published => Ok("You are marked away. No agent is told or woken: say it to the one that should know."),
-            owneraway::Declared::Standing(_) => Ok("You were already marked away."),
+            owneraway::Declared::Published => Ok("The record now says you are away. No agent is told or woken: tell the one that should know."),
+            owneraway::Declared::Standing(_) => Ok("The record already says you are away."),
         }
     }
 
@@ -740,9 +749,12 @@ impl DecisionStore {
         let by = std::time::Instant::now() + std::time::Duration::from_secs(3600);
         let Some(((mut asks, why), age)) = self.held_marks(settings, ttl, Some(by)) else { return unknown(NOT_READ_YET) };
         if let Some(why) = why { return unknown(&why); }
-        mark_answered(&mut asks, list(&self.open_queue(), "requests"));
+        let queue = self.open_queue();
+        mark_answered(&mut asks, list(&queue, "requests"));
         let (late, _) = late_and_waiting(&asks, &owner_zone(settings), now_s());
-        (json!({"state": "ok", "late": late, "open": asks.len()}), age)
+        // As On You's sentence counts them: the labelled asks, and the requests filed from that page.
+        let filed = list(&queue, "requests").iter().filter(|r| str_field(r, "status") == "open").count();
+        (json!({"state": "ok", "late": late, "open": asks.len() + filed}), age)
     }
 
     /// Home's share of On You: the size of its list, split as it says it, and the card it opens with.
@@ -936,7 +948,13 @@ impl DecisionStore {
                 facts.insert("his_asks".into(), Value::Array(rows));
                 if tasks_unread { facts.insert("tasks_unread".into(), Value::Bool(true)); }
             }
-            Err(why) => { facts.insert("his_asks".into(), Value::Null); facts.insert("his_asks_why".into(), Value::String(why)); }
+            Err(why) => {
+                facts.insert("his_asks".into(), Value::Null);
+                // No file yet is nothing yet, as on a new fleet; only a file that does not read is warned of.
+                if !matches!(self.global_dir.join(crate::his_asks::FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    facts.insert("his_asks_why".into(), Value::String(why));
+                }
+            }
         }
         match self.pane_rows() {
             Some(Ok((mut rows, unread))) => {
@@ -1150,23 +1168,8 @@ impl OwnerWordsCache {
 
 static OWNER_WORDS_CACHE: OnceLock<Mutex<OwnerWordsCache>> = OnceLock::new();
 
-fn owner_words_cache_census() -> fleetd_infra::heap::Reading {
-    let base = fleetd_infra::heap::Reading::new(
-        "console.decisions.owner_words",
-        "decisions.rs:OWNER_WORDS_CACHE",
-        "stat-keyed parsed and folded tail cache for owner-words.jsonl",
-    )
-    .bound(OWNER_WORDS_CACHE_MAX_FILES)
-    .bound_bytes(OWNER_WORDS_CACHE_MAX_BYTES as u64);
-    match OWNER_WORDS_CACHE.get() {
-        Some(lock) => base.read(lock, |r, c| r.entries(c.entries.len()).bytes(c.bytes as u64)),
-        None => base.entries(0).bytes(0),
-    }
-}
-
 fn owner_words_cache() -> &'static Mutex<OwnerWordsCache> {
     OWNER_WORDS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![owner_words_cache_census()]));
         Mutex::new(OwnerWordsCache::default())
     })
 }
@@ -1217,7 +1220,10 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[OwnerWo
             if let Some(lock) = OWNER_WORDS_CACHE.get() {
                 lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_key(&key);
             }
-            return Err(format!("cannot read the owner's record: {e}"));
+            return Err(match e {
+                crate::backing::ReadError::NotFound => "the file that keeps what you typed is missing".to_owned(),
+                e => format!("the file that keeps what you typed did not read: {e}"),
+            });
         }
     };
     let slice: &[u8] = if start > 0 {
@@ -1754,8 +1760,9 @@ impl View<'_> {
             line(&Waiting::Question(c), Some("answered, not delivered".to_owned()), o);
         }));
         let missed: Vec<String> = self.facts.get("panes_missed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(who).collect();
-        if !missed.is_empty() {
-            let _ = write!(out, "<p class=\"sub\">A question may also stand in a window that was not read: {}.</p>", missed.join(", "));
+        if let Some((last, first)) = missed.split_last() {
+            let (windows, them) = if first.is_empty() { (format!("{last}'s window"), "there") } else { (format!("the windows of {} and {last}", first.join(", ")), "in them") };
+            let _ = write!(out, "<p class=\"sub\">Fleet could not look into {windows} just now, so a question {them} would not show here. It looks again by itself.</p>");
         }
         if !vague.is_empty() {
             let (n, s) = (vague.len(), if vague.len() == 1 { "" } else { "s" });
@@ -1812,7 +1819,7 @@ impl View<'_> {
         for key in ["closed", "sent"] {
             let Some(r) = self.list(key).iter().find(|c| str_field(c, "id") == id) else { continue };
             let detail = if key == "closed" {
-                format!("{}, {}", esc(str_field(r, "status")), linked_text(str_field(r, "because")))
+                format!("{}, {}", status_word(r), linked_text(str_field(r, "because")))
             } else {
                 format!("answered, {}", when(r))
             };
@@ -1901,7 +1908,7 @@ impl View<'_> {
             });
         }
         if record.is_none() { push_unread(out, self.facts, &[("owner_asks", "what you asked for")]); }
-        out.push_str("<p class=\"sub\"><a href=\"/work\">Who has what, on Work</a></p>");
+        out.push_str("<p class=\"sub\"><a class=\"lone\" href=\"/work\">Who has what, on Work</a></p>");
     }
 
     fn unclear(&self, out: &mut String) {
@@ -1921,22 +1928,27 @@ impl View<'_> {
         push_cards_a_day(out, self.rows("cards_a_day"));
         if !self.reads("asks") { push_unread(out, self.facts, &[("asks", "things only you can do")]); }
         if !self.reads("decisions") { return push_unread(out, self.facts, &[("decisions", "your questions")]); }
-        let (closed, earlier) = (self.list("closed"), self.sent().1);
+        let (closed, answered) = (self.list("closed"), self.list("sent"));
         let over: Vec<&Value> = self.list("requests").iter().filter(|r| str_field(r, "status") != "open").collect();
-        if closed.is_empty() && earlier.is_empty() && over.is_empty() { out.push_str("<p class=\"lead\">Nothing was answered or closed lately.</p>"); }
-        fold(out, "Answered or closed lately", closed.len() + earlier.len(), true, |o| {
+        if closed.is_empty() && answered.is_empty() && over.is_empty() { out.push_str("<p class=\"lead\">Nothing was answered or closed lately.</p>"); }
+        fold(out, "Answered or closed lately", closed.len() + answered.len(), true, |o| {
             o.push_str("<ul>");
-            for r in &earlier {
+            for r in answered {
                 let _ = write!(o, "<li>{} <span class=\"sub\">answered, {}: {}</span></li>", free_text(str_field(r, "title")), when(r), Some(his_answer(r)).filter(|a| !a.is_empty() || !self.facts.contains_key("hidden")).unwrap_or_else(|| crate::signed::SIGN_IN.into()));
             }
             for c in closed {
                 let _ = write!(o, "<li>{} <span class=\"sub\">{}, {}: {}</span></li>",
-                    free_text(str_field(c, "title")), esc(str_field(c, "status")), when(c), Some(linked_text(str_field(c, "because"))).filter(|b| !b.is_empty() || !self.facts.contains_key("hidden")).unwrap_or_else(|| crate::signed::SIGN_IN.into()));
+                    free_text(str_field(c, "title")), status_word(c), when(c), Some(linked_text(str_field(c, "because"))).filter(|b| !b.is_empty() || !self.facts.contains_key("hidden")).unwrap_or_else(|| crate::signed::SIGN_IN.into()));
             }
             o.push_str("</ul>");
         });
         fold(out, "What you asked agents for that is finished", over.len(), false, |o| cards(o, |o| for r in &over { draw_request(r, self.answers, &self.zone, self.now, o); }));
     }
+}
+
+/// A closed card's status in his words: "dismissed" is the record's.
+fn status_word(card: &Value) -> String {
+    match str_field(card, "status") { "dismissed" => "closed".to_owned(), other => esc(other) }
 }
 
 /// One card behind a fold, in one line: its title (a link that opens it alone at the top of the page), who asked, when,
@@ -2364,18 +2376,19 @@ fn end_card(card: &Value, ledger: OwnerLedger, answers: &[&str], words: &str, cl
     if dismiss && ask && card.as_object().and_then(asker_of).is_some() {
         let _ = write!(words, "<textarea data-draft aria-label=\"Your own words\" name=\"answer-{}\" rows=\"2\" autocomplete=\"off\"></textarea><button type=\"button\" data-decide=\"dismiss\" value=\"send\" data-kind=\"{}\">Send</button>", esc(str_field(card, "id")), ledger.kind());
     }
+    let back = if put_off(card) { format!("<p class=\"sub\">Back {}.</p>", owner_when(&field_str(card, "back_at"), clock.zone, clock.now)) } else { String::new() };
     if dismiss {
         // Done is the one thing to press on an errand; a question is answered by its options, and closed without an answer here.
         let (class, over) = match (ask, says_what(card)) { (true, true) => ("go", "Done"), (true, false) => ("soft", "Done"), _ => ("soft", "No answer needed") };
-        let _ = write!(out, "<div class=\"over\"><button type=\"button\" class=\"{class}\" data-decide=\"dismiss\" data-kind=\"{0}\">{over}</button><button type=\"button\" class=\"soft\" data-decide=\"later\" data-kind=\"{0}\">Not now</button></div>", ledger.kind());
-    } else if ask && answers.contains(&"window") {
-        out.push_str(ON_DEVICE);
+        // Put off already: where Not now stood, when it comes back.
+        let later = if back.is_empty() { format!("<button type=\"button\" class=\"soft\" data-decide=\"later\" data-kind=\"{}\">Not now</button>", ledger.kind()) } else { back };
+        let _ = write!(out, "<div class=\"over\"><button type=\"button\" class=\"{class}\" data-decide=\"dismiss\" data-kind=\"{}\">{over}</button>{later}</div>", ledger.kind());
+    } else {
+        if ask && answers.contains(&"window") { out.push_str(ON_DEVICE); }
+        out.push_str(&back);
     }
     if !words.is_empty() {
         let _ = write!(out, "<details class=\"quiet words\"{}><summary>Answer in your own words</summary>{words}</details>", if ask { "" } else { " open" });
-    }
-    if put_off(card) {
-        let _ = write!(out, "<p class=\"sub\">Back {}.</p>", owner_when(&field_str(card, "back_at"), clock.zone, clock.now));
     }
     out.push_str("</div>");
 }
@@ -2837,7 +2850,7 @@ mod asks_due_tests {
         let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("{s}: {html}"));
         assert!(html.contains("2 things need you: 1 question to answer and 1 thing to do."), "{html}");
         assert!(at("demo-lead waits for an answer in its terminal window") < at("move the cable"), "{html}");
-        for said in ["Since today ", ", for the project demo<", "Which &lt;color&gt;? 1:1", "Answer in the terminal window where demo-lead runs.", "A question may also stand in a window that was not read: demo-two."] { at(said); }
+        for said in ["Since today ", ", for the project demo<", "Which &lt;color&gt;? 1:1", "Answer in the terminal window where demo-lead runs.", "Fleet could not look into demo-two's window just now, so a question there would not show here. It looks again by itself."] { at(said); }
         assert_eq!(store.waiting_cards(&ConsoleSettings::default()).unwrap()[0], (Some("demo".to_owned()), Some("demo-lead".to_owned())));
         let tile = store.read_on_you_tile(&ConsoleSettings::default(), None);
         assert_eq!((&tile["panes"], &tile["first"]["title"]), (&json!(1), &json!("demo-lead waits for an answer in its terminal window")));
@@ -2845,6 +2858,10 @@ mod asks_due_tests {
         crate::signed::hide(&mut unsigned);
         let unsigned = draw_tab(&unsigned, "now");
         assert!(unsigned.contains("demo-lead waits") && !unsigned.contains("color"), "{unsigned}");
+
+        *read.lock().unwrap() = Ok(PaneQuestions { waiting: Vec::new(), unread: ["demo-two", "demo-three", "demo-four"].map(String::from).to_vec() });
+        let several = page(&store);
+        assert!(several.contains("Fleet could not look into the windows of demo-two, demo-three and demo-four just now, so a question in them would not show here."), "{several}");
 
         *read.lock().unwrap() = Ok(PaneQuestions::default());
         assert_eq!(page(&store), quiet, "answered, it leaves at the next read");
@@ -3188,16 +3205,11 @@ mod owner_asks_tests {
         json!({"id": id, "session": "sess-1", "seat": "fleet-main-qwen-2", "speaker": "owner", "text": text, "at": at})
     }
 
-    /// The settings carry the label the code reads: default, then the installation's own override.
+    /// The settings carry the shared owner-ask label constant from fleetd-infra.
     #[test]
     fn the_owner_ask_label_is_a_setting_not_a_literal() {
         let default = ConsoleSettings::default();
-        assert_eq!(default.owner_ask_label, "owner-ask", "the default label");
-        let mut map = Map::new();
-        map.insert("console.owner_ask_label".to_owned(), Value::String("seat-ask".to_owned()));
-        let mut overridden = ConsoleSettings::default();
-        overridden.apply_overrides(&map);
-        assert_eq!(overridden.owner_ask_label, "seat-ask", "the setting is read, the code holds no label literal");
+        assert_eq!(default.owner_ask_label, fleetd_infra::owner_wait::OWNER_ASK_LABEL, "the shared default label");
     }
 
     #[test]

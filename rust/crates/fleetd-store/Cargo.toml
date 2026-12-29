@@ -3,7 +3,7 @@ name = "fleetd-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Current Duty 11: typed knowledge store, JIT prompt resolver, prose budgeter, layered settings, and events/replica."
+description = "Fleet Duty 11: typed knowledge store, JIT prompt resolver, prose budgeter, layered settings, and events/replica."
 autotests = false
 
 [features]

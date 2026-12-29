@@ -76,7 +76,7 @@ fleet chat post --room app '[ACT] @app-claude: fix it in the folder you are in, 
 
 If you like the change, run `fleet land enter` in that folder, and again if it says `no answer yet`. Your tests run before it goes in.
 
-For the next job, run `fab work claim second-fix` from the first lane or your project folder, and start the agent again in the folder it prints: `fleet seat relaunch app-claude --cwd FOLDER`.
+For the next job, wait until the agent says it is done. Then run `fab work claim second-fix` from the first lane or your project folder, and start the agent again in the folder it prints: `fleet seat relaunch app-claude --cwd FOLDER`. You can post the job at once: Fleet gives it to the agent when it has moved.
 
 To stop, run `fleet seat stop app-claude`, then press Ctrl-C in terminal 1. It names any program that did not end; one that cut itself loose, such as a daemon, can go on.
 
@@ -92,7 +92,7 @@ To *land* a change is to put it on `main`. An agent commits it and runs `fleet l
 |---|---|---|
 | Commits on `main` in a day | 242 to 334 | 1,359 |
 
-The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing test for 881 of 1,440 minutes. Over our seven projects 1,484 changes landed in that time, half within 34 seconds of asking, and 47 went out again. These are counts of changes, not of quality. [How it works, how we counted, what it cost and when not to use it](docs/landing-at-scale.md).
+The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing test for 881 of 1,440 minutes. Over our seven projects 1,484 changes landed in that time, half within 34 seconds of asking, and 47 went out again. These are counts of changes, not of quality, from our own landing log, which is not in the download. [How it works, how we counted, what it cost and when not to use it](docs/landing-at-scale.md).
 
 ## What else is different
 
@@ -124,9 +124,10 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Status and limits
 
-This is version 0.1.10. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.11. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
+- Test jobs that run on the same computer as Fleet have no sandbox: they can read and change what you can. Jobs sent to another Linux machine run in one by default.
 - On a Mac there is no start at login, and the test jobs it runs for itself run without memory limits or a sandbox. [What we ran there](docs/install.md#macos-notes).
 - An agent on another computer can join as a full member, and a test can run on a Mac through Fab. [What we saw of each, and what not](docs/what-we-tested.md#on-another-computer).
 - Without Orca, some quota numbers read `UNKNOWN`.

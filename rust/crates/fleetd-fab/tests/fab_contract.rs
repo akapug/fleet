@@ -475,7 +475,22 @@ fn fabd_binary_lifecycle_settings_and_live_job_execution() {
     );
     assert_eq!(stats["ok"], json!(true));
 
+    // A local job still runs at the stop: the stop does not wait for it past its own bound (it held fabd to systemd's
+    // TimeoutStopSec and SIGKILL, and no job starts while fabd stops), and it writes no end for it, so the next fabd
+    // judges it anew.
+    let long = daemon.rpc(
+        Some(&daemon.token),
+        &json!({ "op": "job.submit", "project": "demo", "repo": "demo-repo", "kind": "TEST",
+            "argv": ["/bin/sleep", "600"], "idempotency_key": "live-bin-job-0002" }),
+    );
+    let long = long["job"].as_str().unwrap_or_else(|| panic!("job.submit: {long}")).to_owned();
+    let get = || daemon.rpc(Some(&daemon.token), &json!({ "project": "demo", "op": "job.get", "job_id": long }));
+    assert!(common::eventually(common::PATIENCE, || get()["job"]["state"] == "RUNNING"), "never ran: {}", get());
+    // The exit comes inside the service's own stop budget, long before the job's 600 s, with the job still running.
     daemon.stop_and_assert_clean();
+    let kept = fleetd_fab::sqlite_store::read_jobs(&state_root, 0).expect("read jobs");
+    let kept = kept.iter().find(|j| j.job_id == long).expect("the job is kept");
+    assert_eq!(kept.state, fleetd_fab::store::JobState::Running, "{kept:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -597,7 +597,7 @@ impl<'a> Rename<'a> {
         };
         let counts = plan.counts();
         // Even the first observer of the new chat label must see its rest.
-        if let Err(err) = plan.state.install(self.global_dir, &self.old, &self.new, &mut done) {
+        if let Err(err) = plan.state.install(self.global_dir, &self.old, &self.new, false, &mut done) {
             return rolled_back(&self.old, &self.new, "state", &err, done, said);
         }
         if let Err(err) = plan.keyed.install(&mut done) {
@@ -633,6 +633,9 @@ impl<'a> Rename<'a> {
         match side.step_undos(&mut said) {
             Ok(undos) => done.extend(undos),
             Err(err) => return rolled_back(&self.old, &self.new, "record", &err.to_string(), done, said),
+        }
+        if let Err(err) = plan.state.install(self.global_dir, &self.old, &self.new, true, &mut done) {
+            return rolled_back(&self.old, &self.new, "state", &err, done, said);
         }
         // A rename moves no folder, so the record says where the proxy's is (the record step's undo takes it back).
         if let Some(dir) = plan.folder.as_ref() {

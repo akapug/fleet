@@ -9,12 +9,8 @@ pub fn py_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-pub(crate) fn scan_while(t: &[char], mut i: usize, pred: impl Fn(char) -> bool) -> usize {
-    while i < t.len() && pred(t[i]) {
-        i += 1;
-    }
-    i
-}
+pub(crate) use fleetd_infra::chat_lead::scan_while;
+pub use fleetd_infra::chat_lead::{declared_act, has_tag, lead_tokens, FYI_LEAD};
 
 fn scan_indent(t: &[char], i: usize) -> usize {
     scan_while(&t[..t.len().min(i + 3)], i, |c| matches!(c, ' ' | '\t'))
@@ -138,7 +134,9 @@ pub fn addressee_tokens(text: &str) -> Vec<String> {
             && t.get(i + 1).is_some_and(char::is_ascii_alphanumeric)
         {
             let j = scan_while(&t, i + 1, |c| !addressee_stop(c) && c != '\u{60}');
-            if j == t.len() || addressee_stop(t[j]) {
+            // `@scope/name@version` is a package, not a seat.
+            let package = t.get(j) == Some(&'@') && t[i + 1..j].contains(&'/');
+            if !package && (j == t.len() || addressee_stop(t[j])) {
                 out.push(t[i + 1..j].iter().collect());
                 i = j;
                 continue;
@@ -230,6 +228,8 @@ pub fn addressed_tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// `broadcast(row)` with lead-only matching on: a broadcast token in a line's address lead. The
+/// owner's own rail row (`machine.owner_rail`) keeps the token-anywhere reading; `owner` says whether this row is one.
 pub fn broadcast(text: &str, lead_only: bool, owner: bool) -> bool {
     let clean = strip_code_spans(text);
     if !broadcast_token(&clean) {
@@ -237,33 +237,6 @@ pub fn broadcast(text: &str, lead_only: bool, owner: bool) -> bool {
     }
     !lead_only || owner || clean.split('\n').any(|line| broadcast_token(&line_lead(line).into_iter().collect::<String>()))
 }
-
-/// classify.py `_LEAD_TOKENS.match(text).group(0)`: leading @mentions and [TAG]s with their separators.
-pub fn lead_tokens(text: &str) -> String {
-    let t: Vec<char> = text.chars().collect();
-    t[..crate::tags::lead_end(&t)].iter().collect()
-}
-
-/// A tag's opening bracket (a chat tag, not JSON).
-const OPEN: char = '[';
-
-/// `_FYI_TAG` / `_ACT_TAG` searched in `lead`: `[NAME]` or `[NAME<sep>...]`, any case.
-pub fn has_tag(lead: &str, name: &str) -> bool {
-    let (t, n): (Vec<char>, usize) = (lead.chars().collect(), name.chars().count());
-    (0..t.len()).any(|i| {
-        if t[i] != OPEN || i + 1 + n > t.len() || !t[i + 1..i + 1 + n].iter().zip(name.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b)) {
-            return false;
-        }
-        match t.get(i + 1 + n) {
-            Some(']') => true,
-            Some(&c) if py_space(c) || ";:,/".contains(c) => t[i + 2 + n..].contains(&']'),
-            _ => false,
-        }
-    })
-}
-
-/// classify.py FYI_LEAD.
-pub const FYI_LEAD: &str = "FYI, nothing to do: ";
 
 fn quote_span_end(t: &[char], i: usize) -> Option<usize> {
     let close = match t.get(i)? {
@@ -283,15 +256,6 @@ pub fn declared_fyi(text: &str) -> bool {
     }
     let lead = lead_tokens(text);
     has_tag(&lead, "FYI") || text[lead.len()..].starts_with(FYI_LEAD)
-}
-
-/// classify.declared_act.
-pub fn declared_act(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let lead = lead_tokens(text);
-    has_tag(&lead, "ACT") || text[lead.len()..].strip_prefix(FYI_LEAD).is_some_and(|tail| has_tag(&lead_tokens(tail), "ACT"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

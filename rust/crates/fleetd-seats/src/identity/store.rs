@@ -27,7 +27,7 @@ pub mod sqlite;
 pub mod write;
 
 pub use code::StoreError;
-pub use driver::{Driver, Row, Sql, Tx, Unlinked, WriteScope};
+pub use driver::{Driver, Row, Sql, Tx, WriteScope};
 pub use model::Limits;
 pub use open::{open, schema_statements, Opened, Opening};
 pub use sqlite::Sqlite;

@@ -3,7 +3,7 @@
 //! a turn's end, or a seat this writer has no count for yet recounts that session's live subagents (the spawn door's own
 //! count, census.rs `live`); the cap is the door's own authorization (`subagent_cap.limit`), and free = cap - running. A
 //! memo is written when what it says moves, or when it is due for a fresh stamp (`stopguard.slots_memo_s`/2). A successful
-//! spawn's call schedules a recount `stopguard.spawn_recount_s` later, for its own seat alone. Each event also files the
+//! spawn's call schedules a recount `SPAWN_RECOUNT_S` (2 s) later, for its own seat alone. Each event also files the
 //! session its harness process holds (`<state>/harness-sessions/<pid>.json`), the census's only binding of a process to a
 //! session (fleetd-seats `sessions::hook_session`).
 //!
@@ -119,9 +119,12 @@ pub enum Unread {
     Other(String),
 }
 
+/// Seconds after an admitted spawn call or session end before recounting that session's delayed child birth.
+const SPAWN_RECOUNT_S: f64 = 2.0;
+
 pub trait Readers: Send + Sync {
     fn now(&self) -> f64;
-    /// `stopguard.slots_memo_s` and `stopguard.spawn_recount_s`.
+    /// `stopguard.slots_memo_s`.
     fn number(&self, key: &str) -> f64;
     /// How many times a seat's width its working and parked helpers may reach together (`ceilings::parked_x`).
     fn parked_x(&self, _seat: &str) -> f64 {
@@ -133,7 +136,7 @@ pub trait Readers: Send + Sync {
         self.state_dir()
     }
     /// The seat's cap as the spawn door admits it: a count, or for an uncapped word the declared width
-    /// (`subagent_cap.declared_uncapped_width`); None only when no law names a width.
+    /// (`fleetd_infra::DECLARED_UNCAPPED_WIDTH`); None only when no law names a width.
     fn limit(&self, seat: &str) -> Result<Option<i64>, Unread>;
     /// The seat's project and provider word, as its memo says them.
     fn project(&self, seat: &str) -> Value;
@@ -156,6 +159,10 @@ pub trait Readers: Send + Sync {
     fn tell_result(&self, seat: &str, line: &str, _rewritten: bool, now: f64) {
         self.tell(seat, line, now);
     }
+    /// Saves what the counts have read of the transcripts for the next start, when a save is due.
+    fn keep_followers(&self) {}
+    /// Writes what the status line says of each pool's helpers (`pool-helpers.json` beside the memos).
+    fn keep_pools(&self, _now: f64) {}
     /// The start ticks of `pid`, or None when it is gone or does not read.
     fn start_of(&self, pid: i64) -> Option<String>;
     /// The register's records, or why they did not read.
@@ -166,9 +173,6 @@ pub trait Readers: Send + Sync {
     /// is kept until it moves. None: never kept, read each time.
     fn generation(&self) -> Option<f64> {
         None
-    }
-    fn words(&self, _key: &str) -> Vec<String> {
-        Vec::new()
     }
     /// The agy conversation process `pid` holds by its presence lock (census.rs `agy_session`), or None.
     fn agy_session(&self, _pid: i64) -> Option<Map<String, Value>> {
@@ -323,18 +327,12 @@ fn guard_of(err: &str) -> String {
     }).unwrap_or_else(|| "unnamed".into())
 }
 
-fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<String>) -> Value {
-    let read = |key: &str| -> BTreeMap<String, i64> {
-        words(key).iter().filter_map(|w| w.split_once('=')).filter(|(_, v)| !v.trim().is_empty() && v.trim().bytes().all(|c| c.is_ascii_digit()))
-            .filter_map(|(k, v)| Some((k.trim().to_owned(), v.trim().parse().ok()?))).collect()
-    };
-    let (points, looped) = (read("mood.measured_points"), read("mood.measured_loop"));
-    let get = |m: &BTreeMap<String, i64>, k: &str, d: i64| m.get(k).copied().unwrap_or(d);
+fn measure(refusals: &[(f64, String)], now: f64) -> Value {
     let mut by: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for (at, guard) in refusals {
         by.entry(guard.as_str()).or_default().push(*at);
     }
-    let score = by.values().map(|v| get(&points, "refusal", 6) + get(&points, "repeat", 10) * (v.len() as i64 - 1)).sum::<i64>().min(get(&points, "cap", 50));
+    let score = by.values().map(|v| fleetd_infra::MOOD_MEASURED_REFUSAL_PTS + fleetd_infra::MOOD_MEASURED_REPEAT_PTS * (v.len() as i64 - 1)).sum::<i64>().min(fleetd_infra::MOOD_MEASURED_POINTS_CAP);
     let mins = |at: f64| (((now - at) / 60.0).ceil() as i64).max(1);
     let why = by.iter().min_by_key(|(g, v)| (std::cmp::Reverse(v.len()), *g)).map(|(guard, ats)| {
         let (total, first) = (refusals.len(), ats.iter().copied().fold(f64::INFINITY, f64::min));
@@ -346,14 +344,14 @@ fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<Str
     });
     let (mut run, mut guard, mut last): (i64, Option<&str>, Option<f64>) = (0, None, None);
     for (at, g) in refusals {
-        if guard == Some(g.as_str()) && last.is_some_and(|l| at - l <= get(&looped, "gap_s", 120) as f64) {
+        if guard == Some(g.as_str()) && last.is_some_and(|l| at - l <= fleetd_infra::MOOD_MEASURED_LOOP_GAP_S) {
             run += 1;
         } else {
             (run, guard) = (1, Some(g.as_str()));
         }
         last = Some(*at);
     }
-    if run >= get(&looped, "at", 4) {
+    if run >= fleetd_infra::MOOD_MEASURED_LOOP_AT {
         return json!({"state": "stuck", "score": score, "reason": format!("{run} refusals in a row by {}", guard.unwrap_or_default()), "cause": "loop:refusal"});
     }
     let state = if score as f64 >= 60.0 { "stuck" } else if score as f64 >= 25.0 { "grinding" } else { "flowing" };
@@ -473,7 +471,7 @@ impl<R: Readers> SeatLive<R> {
                     self.recount(&seat, rec, now);
                     self.write_slots(&seat, rec, now, true, false);
                 }
-                ("SessionEnd", Some(rec)) => rec.recounts.push_back(now + self.readers.number("stopguard.spawn_recount_s")),
+                ("SessionEnd", Some(rec)) => rec.recounts.push_back(now + SPAWN_RECOUNT_S),
                 _ => {}
             }
             return;
@@ -520,7 +518,7 @@ impl<R: Readers> SeatLive<R> {
             && (rec.own.as_ref().is_none_or(|(h, _)| *h != rec.harness) || n.event == "SessionStart" || rec.own_unread());
         self.readers.agent_start(&seat, n, now);
         if spawn && n.refused.is_none() {
-            rec.recounts.push_back(now + self.readers.number("stopguard.spawn_recount_s"));
+            rec.recounts.push_back(now + SPAWN_RECOUNT_S);
         }
         if let Some(refused) = n.refused.as_deref().filter(|_| GATE_EVENTS.contains(&n.event.as_str())) {
             rec.refusals.push_back((now, guard_of(refused)));
@@ -553,7 +551,7 @@ impl<R: Readers> SeatLive<R> {
         while rec.refusals.front().is_some_and(|(at, _)| *at < now - window) {
             rec.refusals.pop_front();
         }
-        let got = measure(rec.refusals.make_contiguous(), now, |k| self.readers.words(k));
+        let got = measure(rec.refusals.make_contiguous(), now);
         if !force && rec.mood.as_ref().is_some_and(|m| m["state"] == got["state"]) {
             return;
         }
@@ -915,6 +913,11 @@ impl<R: Readers> SeatLive<R> {
             }
             stamped += 1;
         }
+        drop(seats);
+        if !due_only {
+            self.readers.keep_followers();
+            self.readers.keep_pools(now);
+        }
         (stamped, dropped)
     }
 
@@ -1014,6 +1017,9 @@ pub struct Wired {
     pub sessions_dir: Option<PathBuf>,
     /// Whom a published count that differs is told to, once the front has bound its doors (`Planner::bodies`).
     pub red: Red,
+    /// The board's readers of the open rows and of the landing record, for each agent's line of its own work.
+    pub tasks: Option<crate::board::TaskReader>,
+    pub lands: Option<crate::board::LandsReader>,
 }
 
 /// The escalation seat, and the keyed row that tells it.
@@ -1022,6 +1028,32 @@ pub type Red = Arc<OnceLock<(crate::agentcost::Lead, crate::agentcost::Tell)>>;
 impl Wired {
     fn settings(&self) -> crate::settings::Settings {
         self.resident.held().inputs.settings.clone().unwrap_or_else(|_| crate::settings::Settings::empty())
+    }
+
+    /// Each agent's own work: the open rows the board counts as its own, and what of its changes entered main and was
+    /// taken out again since midnight Pacific, over every project. A source that did not read leaves its numbers null.
+    fn work<'a>(&self, seats: impl Iterator<Item = &'a String>, now: f64) -> Map<String, Value> {
+        let open = self.tasks.as_ref().and_then(|read| read(&|pick| pick(&crate::board::open_status)).ok());
+        let finished = fleetd_tasks::finished::Finished::of(&self.root, open.iter().flatten().filter_map(Value::as_object), now,
+            std::time::Duration::from_secs(10), None);
+        let lands = self.lands.as_ref().and_then(|read| read().ok());
+        let midnight_ms = fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").ok().map(|zone| {
+            let t = now as i64;
+            let local = t + zone.offset_at(t);
+            let start = local - local.rem_euclid(86_400);
+            (start - zone.offset_at(start - zone.offset_at(t))).max(0) as u64 * 1000
+        });
+        seats.map(|seat| {
+            let rows = open.as_ref().map(|rows| {
+                rows.iter().filter(|r| r["owner"].as_str() == Some(seat) && !r.as_object().is_some_and(|m| finished.row(m))).count()
+            });
+            let day = lands.as_ref().zip(midnight_ms).map(|(lands, from)| {
+                let mine = lands.iter().filter(|l| l.author == *seat);
+                let landed = mine.clone().filter(|l| l.out_at_ms.is_some() && l.at_ms >= from).count();
+                (landed, mine.filter(|l| l.out_at_ms.is_some_and(|at| at > 0 && at >= from)).count())
+            });
+            (seat.clone(), json!({"open": rows, "landed": day.map(|d| d.0), "out": day.map(|d| d.1)}))
+        }).collect()
     }
 }
 
@@ -1138,9 +1170,6 @@ impl Readers for Wired {
         let family = held.inputs.family_of(seat).ok();
         crate::ceilings::parked_x(&s, Some(seat), family.as_deref())
     }
-    fn words(&self, key: &str) -> Vec<String> {
-        self.settings().words(key)
-    }
     fn state_dir(&self) -> PathBuf {
         self.settings().path(&self.root, "planner.slots_dir")
     }
@@ -1161,7 +1190,7 @@ impl Readers for Wired {
                     .inputs
                     .word_width(s, -1)
                     .map(|w| Some(w as i64))
-                    .ok_or_else(|| Unread::Other(format!("{}: subagent_cap.declared_uncapped_width is no count", cap.source))),
+                    .ok_or_else(|| Unread::Other(format!("{}: declared uncapped width is no count", cap.source))),
                 Limit::Unknown => Err(Unread::Other(cap.source)),
             },
             Err(raised) if raised.kind == "FamilyUnknown" => Err(Unread::FamilyUnknown),
@@ -1229,6 +1258,34 @@ impl Readers for Wired {
         wired_count_cached(idle_count_cache(), &self.root, payload, || {
             self.resident.live_split(&Value::Object(payload.clone()))
         })
+    }
+    fn keep_followers(&self) {
+        self.resident.keep_followers();
+    }
+    /// The helpers working on each pool's seats, by their fresh memos, and the lanes in force for that pool
+    /// (`modes::family_width`: a family word, else its mode's lanes). Read by `fleetc statusline`.
+    fn keep_pools(&self, now: f64) {
+        let held = self.resident.held();
+        let Ok(s) = held.inputs.settings.as_ref() else { return };
+        let Ok(memos) = held.room.fresh(s, now) else { return };
+        let modes = crate::reading::modes_sample_from_held(&held.inputs, &held.room, held.publication_fresh_until, now)
+            .map(|(modes, _)| modes).unwrap_or_default();
+        let (mut seats, mut pools) = (Map::new(), BTreeMap::<String, (i64, Option<i64>)>::new());
+        for m in &memos {
+            let (Some(family), Some(running)) = (m.family.as_deref(), m.running) else { continue };
+            let pool = crate::doorb::pool_of(family, m.project.as_deref(), s);
+            let in_budget = |b: &crate::words::Budget| held.inputs.members(b).iter().any(|(n, _)| *n == m.name);
+            let (lanes, _, _) = crate::modes::family_width(family, m.project.as_deref(), Some(&m.name), in_budget, &held.inputs.budgets, &modes, s);
+            let (working, of) = pools.entry(pool.clone()).or_default();
+            *working += running - m.waiting.unwrap_or(0);
+            *of = of.or(lanes);
+            seats.insert(m.name.clone(), json!(pool));
+        }
+        let pools: Map<String, Value> = pools.into_iter().map(|(pool, (working, of))| (pool, json!({"working": working, "of": of}))).collect();
+        let work = self.work(seats.keys(), now);
+        let text = json!({"at": now, "seats": seats, "pools": pools, "work": work}).to_string();
+        let _ = fleetd_infra::fs::replace_atomic(&self.state_dir().join("pool-helpers.json"), text.as_bytes(),
+            fleetd_infra::fs::ReplaceOptions { mode: 0o644 });
     }
     fn start_of(&self, pid: i64) -> Option<String> {
         start_ticks(pid)
@@ -1603,7 +1660,6 @@ mod tests {
         fn number(&self, key: &str) -> f64 {
             match key {
                 "stopguard.slots_memo_s" => 4.0,
-                "stopguard.spawn_recount_s" => 2.0,
                 "planner.slots_memo_max_bytes" => 65536.0,
                 _ => 0.0,
             }
@@ -1811,7 +1867,6 @@ mod tests {
         fn number(&self, key: &str) -> f64 {
             match key {
                 "stopguard.slots_memo_s" => 4.0,
-                "stopguard.spawn_recount_s" => 2.0,
                 "planner.slots_memo_max_bytes" => 65536.0,
                 _ => 0.0,
             }
@@ -1980,10 +2035,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (slots, seats, chat) = (root.join("slots"), root.join("seats"), root.join("chat"));
         for d in [&slots, &seats, &chat] { std::fs::create_dir_all(d).unwrap(); }
-        // Uncapped family word (-1) with invalid declared_uncapped_width forces Wired::limit() -> Err(Unread::Other).
+        // Malformed seat-catalog.json forces Wired::limit() -> Err(Unread::Other).
         std::fs::write(root.join("settings.json"), json!({
-            "planner.slots_dir": slots, "subagent_cap.by_family": ["claude=-1"], "subagent_cap.declared_uncapped_width": "bad",
+            "planner.slots_dir": slots, "subagent_cap.by_family": ["claude=1"],
         }).to_string()).unwrap();
+        std::fs::write(root.join("seat-catalog.json"), "{").unwrap();
         std::fs::write(chat.join(".roster.json"), r#"{"seat-a": {}}"#).unwrap();
         std::fs::write(seats.join("seat-a.json"), json!({
             "v": 1, "seat": "seat-a", "harness": "claude-proxy", "directory": "/tmp", "family": "claude",
@@ -2009,7 +2065,7 @@ mod tests {
         let transcript = root.join("s1.jsonl");
         std::fs::write(&transcript, format!("{}\n", json!({"type": "assistant", "message": {"stop_reason": "end_turn"}}))).unwrap();
         let resident = Arc::new(crate::resident::Resident::start(&root));
-        let wired = Wired { resident, root: root.clone(), rows: None, chat_dir: Some(chat), sessions_dir: None, red };
+        let wired = Wired { resident, root: root.clone(), rows: None, chat_dir: Some(chat), sessions_dir: None, red, tasks: None, lands: None };
         let mut live = SeatLive::new(wired);
         live.diff_settle_s = 0.0; // this test reads the first sighting; the settle interval has its own tests
         let mut start = fake_note("seat-a", "SessionStart");
@@ -2110,6 +2166,8 @@ mod tests {
             chat_dir: Some(chat),
             sessions_dir: None,
             red: Red::default(),
+            tasks: None,
+            lands: None,
         };
 
         let rchar = || -> u64 {

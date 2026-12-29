@@ -499,8 +499,6 @@ fn booked_u32(row: &NodeHoldRow, field: &str) -> Option<u32> {
 
 /// Core booking count (`fab book HOST --cores N`), or `None` for a whole-node hold.
 pub fn booked_cores(row: &NodeHoldRow) -> Option<u32> { booked_u32(row, "cores") }
-/// Memory booking GiB (`fab book HOST --mem-gb N`), or `None`.
-pub fn booked_mem_gb(row: &NodeHoldRow) -> Option<u32> { booked_u32(row, "mem_gb") }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HoldFileState { holds: BTreeMap<String, NodeHoldRow> }
@@ -802,7 +800,8 @@ pub trait LifecycleHost: PowerTransport {
     fn power_binding(&self) -> Option<&PowerBinding>;
     fn node_power_fenced(&self) -> bool;
     fn probe_node(&self, node: &str) -> Result<NodeProbeSample, PowerTransportError>;
-    fn work_census(&self) -> Result<Vec<WorkCensusJob>, PowerUnsafe>;
+    /// Every live job as it stands at `now_s`, with the nodes that need to be on for it.
+    fn work_census(&self, now_s: i64) -> Result<Vec<WorkCensusJob>, PowerUnsafe>;
 }
 
 /// Per-node autosleep idle & awake-reason tracking (carried in probe cache).
@@ -854,7 +853,7 @@ impl<'a> NodeLifecycleController<'a> {
     }
 
     fn verify_quiet_on<H: LifecycleHost>(&self, host: &H, power: &PowerCustody<'_, H>, node: &str, now_s: i64, not_on_msg: &str, fenced: bool) -> Result<(), PowerUnsafe> {
-        let jobs = host.work_census()?;
+        let jobs = host.work_census(now_s)?;
         check_work_waiting(&self.executor_id, node, &jobs, &self.demand_dir, now_s, self.policy.demand_ttl_s, fenced)?;
         validate_quiet(&host.probe_node(node).map_err(|e| PowerUnsafe::new(e.to_string()))?, self.policy.autosleep_load_max)?;
         power.unfinished(node)?;
@@ -963,7 +962,7 @@ pub struct WakeCandidate {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct WakeLedger { pub wanted: BTreeMap<String, i64>, pub sent: BTreeMap<String, i64> }
+pub struct WakeLedger { pub wanted: BTreeMap<String, i64>, pub sent: BTreeMap<String, i64>, pub failed: BTreeSet<String> }
 
 impl WakeLedger {
     pub fn keep_only(&mut self, waiting: &BTreeSet<String>) { self.wanted.retain(|k, _| waiting.contains(k)); }
@@ -976,15 +975,26 @@ pub fn want_awake(
     let order = &policy.autowake_order;
     let mut ranked: Vec<&WakeCandidate> = order.iter().filter_map(|h| candidates.iter().find(|c| &c.host == h)).collect();
     ranked.extend(candidates.iter().filter(|c| !order.contains(&c.host)));
+    let mut first = None;
+    let mut retry: Option<(i64, &str)> = None;
     for c in ranked {
         if c.held || !c.dark || !c.autowake || c.threads.is_some_and(|t| t > 0 && cores > t) { continue; }
         let since = *ledger.wanted.entry(key.to_owned()).or_insert(moment);
         if (waited_s.unwrap_or(moment - since) as f64) < c.autowake_after_s.unwrap_or(policy.autowake_after_s) { continue; }
-        if ledger.sent.get(&c.host).is_some_and(|at| ((moment - at) as f64) < policy.autowake_retry_s) { return None; }
-        ledger.sent.insert(c.host.clone(), moment);
-        return Some(c.host.clone());
+        if let Some(&at) = ledger.sent.get(&c.host) {
+            let recent = ((moment - at) as f64) < policy.autowake_retry_s;
+            if ledger.failed.contains(&c.host) {
+                if !recent && retry.is_none_or(|(oldest, _)| at < oldest) { retry = Some((at, &c.host)); }
+                continue;
+            }
+            if recent { return None; }
+        }
+        first.get_or_insert(c.host.as_str());
     }
-    None
+    let host = first.or_else(|| retry.map(|(_, host)| host))?;
+    ledger.failed.remove(host);
+    ledger.sent.insert(host.to_owned(), moment);
+    Some(host.to_owned())
 }
 
 pub fn wake_argv<'b>(binding: Option<&'b PowerBinding>, node: &str) -> Result<&'b [String], String> {

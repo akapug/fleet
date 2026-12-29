@@ -688,7 +688,6 @@ pub const NODE_FIELDS: [&str; 8] = [
     "headless",
 ];
 
-
 // ---------------------------------------------------------------------------------------------
 // The walk. The thin reader, over a [`ProcFs`] so classification is testable without /proc.
 // ---------------------------------------------------------------------------------------------
@@ -782,13 +781,6 @@ pub struct NamedEnvCache {
 
 impl NamedEnvCache {
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-
-    pub fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
-        let bytes: u64 = self.entries.values()
-            .map(|(_, comm, name)| 64 + comm.capacity() as u64 + name.as_ref().map_or(0, |s| s.capacity() as u64))
-            .sum();
-        reading.entries(self.entries.len()).bytes(bytes).estimate()
-    }
 }
 
 /// [`named_processes`] backed by a bounded [`NamedEnvCache`]: skips re-reading `/proc/<pid>/environ` when a live
@@ -997,15 +989,6 @@ impl WalkPidEnv {
             _ => (None, None),
         }
     }
-
-    fn heap_bytes(&self) -> u64 {
-        [&self.seat, &self.claude_config_dir, &self.codex_home, &self.home, &self.family_env, &self.pane_env, &self.waiter_seat]
-            .into_iter()
-            .map(|opt| opt.as_ref().map_or(0, |s| s.capacity() as u64))
-            .sum::<u64>()
-            + self.fleet_words.iter().map(|(key, value)| (key.capacity() + value.capacity()) as u64 + 48).sum::<u64>()
-            + 192
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1031,24 +1014,6 @@ pub struct WalkPidCache {
 impl WalkPidCache {
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-
-    pub fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
-        let bytes: u64 = self.entries.values().map(WalkPidEntry::heap_bytes).sum();
-        reading.entries(self.entries.len()).bytes(bytes).estimate()
-    }
-}
-
-impl WalkPidEntry {
-    fn heap_bytes(&self) -> u64 {
-        let cmd_bytes: u64 = self.cmdline.as_ref().map_or(0, |v| {
-            (v.capacity() * std::mem::size_of::<String>()) as u64
-                + v.iter().map(|s| s.capacity() as u64).sum::<u64>()
-        });
-        96 + self.comm.capacity() as u64
-            + self.exe.as_ref().map_or(0, |s| s.capacity() as u64)
-            + cmd_bytes
-            + self.env.as_ref().map_or(0, WalkPidEnv::heap_bytes)
-    }
 }
 
 static WALK_PID_CACHE: std::sync::OnceLock<std::sync::Mutex<WalkPidCache>> =
@@ -1056,19 +1021,6 @@ static WALK_PID_CACHE: std::sync::OnceLock<std::sync::Mutex<WalkPidCache>> =
 
 fn walk_pid_cache() -> &'static std::sync::Mutex<WalkPidCache> {
     WALK_PID_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.census.walk_pid_cache",
-                "census.rs:WALK_PID_CACHE",
-                "bounded (pid, starttime, comm, exe) cmdline/environ cache for /proc census::walk",
-            )
-            .bound(WALK_PID_CACHE_CAP);
-            let Some(held) = WALK_PID_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| c.fill_reading(r))])
-        });
         std::sync::Mutex::new(WalkPidCache::default())
     })
 }
@@ -1574,6 +1526,8 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
         // every reader of `waiters` looks.
         let running = census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(&seat));
         let (seat, seat_pids) = running.map_or((seat, &[][..]), |(k, v)| (k.clone(), v.as_slice()));
+        let born = |p: &i32| stats.get(p).map(|s| s.1);
+        if seat_pids.iter().filter_map(born).min().zip(born(&pid)).is_some_and(|(agent, waiter)| waiter < agent) { continue; }
         match waiter_verdict(proc, pid, &argv, waiter_sink(proc, pid, follower, session, seat_pids), options.global_dir.as_deref()) {
             Sink::Wakes => census.waiters.entry(seat).or_default().push(pid),
             Sink::Unknown(why) => census.waiters_unproven.entry(seat).or_default().push((pid, why)),
@@ -1746,60 +1700,6 @@ fn waiter_hint_cache() -> &'static std::sync::Mutex<WaiterHintCache> {
 
 fn waiter_neg_cache() -> &'static std::sync::Mutex<WaiterNegCache> {
     WAITER_NEG_CACHE.get_or_init(Default::default)
-}
-
-/// Process-wide heap census readings for the waiter PID hint and short-TTL advisory negative-miss caches.
-pub fn waiter_hint_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, shallow_hash, shallow_tree, Reading};
-    let mut out = Vec::new();
-    if let Some(cache) = WAITER_HINT_CACHE.get() {
-        out.push(
-            Reading::new(
-                "seats.census.waiter_hints",
-                "census.rs:WAITER_HINT_CACHE",
-                "WAITER_HINT_CACHE_MAX",
-            )
-            .bound(WAITER_HINT_CACHE_MAX)
-            .read(cache, |r, held| {
-                let bytes: usize = shallow_hash(&held.entries)
-                    + shallow_tree(&held.order)
-                    + held
-                        .entries
-                        .iter()
-                        .map(|((p, home, s), (_, h))| {
-                            bytes_of(p) as usize
-                                + home.as_ref().map_or(0, |home| bytes_of(home) as usize)
-                                + s.capacity()
-                                + h.mains
-                                    .iter()
-                                    .map(|(_, _, c)| 16 + c.capacity())
-                                    .sum::<usize>()
-                        })
-                        .sum::<usize>();
-                r.entries(held.entries.len()).bytes(bytes as u64)
-            }),
-        );
-    }
-    if let Some(cache) = WAITER_NEG_CACHE.get() {
-        out.push(
-            Reading::new(
-                "seats.census.waiter_neg",
-                "census.rs:WAITER_NEG_CACHE",
-                "WAITER_HINT_CACHE_MAX",
-            )
-            .bound(WAITER_HINT_CACHE_MAX)
-            .read(cache, |r, held| {
-                let bytes: usize = shallow_hash(&held.entries)
-                    + held
-                        .entries
-                        .keys()
-                        .map(|(p, home, s)| bytes_of(p) as usize + home.as_ref().map_or(0, |home| bytes_of(home) as usize) + s.capacity())
-                        .sum::<usize>();
-                r.entries(held.entries.len()).bytes(bytes as u64)
-            }),
-        );
-    }
-    out
 }
 
 fn verify_waiter_hint(proc: &dyn ProcFs, global_dir: Option<&std::path::Path>, seat: &str, hint: &WaiterHint) -> bool {
@@ -2535,7 +2435,6 @@ pub fn read_stat(raw: &[u8]) -> Option<Option<Stat>> {
         starttime: number(rest.get(19)?)? as u64,
     }))
 }
-
 
 pub fn holder_liveness(census: &Census, holder: &str, session: Option<&str>, verdict: &mut dyn FnMut(&str) -> Result<Option<crate::state::Facts>, String>) -> Result<&'static str, String> {
     let session = session.filter(|s| !s.is_empty());

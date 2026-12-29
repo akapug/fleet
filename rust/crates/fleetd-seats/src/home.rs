@@ -101,11 +101,6 @@ pub enum HomeState {
 }
 
 impl HomeState {
-    /// May a caller create a fresh home here? Only when the path is genuinely [`HomeState::Absent`].
-    pub fn may_create(&self) -> bool {
-        matches!(self, HomeState::Absent)
-    }
-
     /// Is the home present and trusted?
     pub fn is_trusted(&self) -> bool {
         matches!(self, HomeState::Trusted)
@@ -1062,7 +1057,6 @@ fn normalize(path: &Path) -> PathBuf {
     }
     out
 }
-
 
 pub fn config_homes(patterns: &[String], fleet_home: &Path) -> Vec<PathBuf> {
     let home = fleet_home.display().to_string();
@@ -2154,15 +2148,13 @@ impl ProxyFollowLatch {
             && ensure.is_some()
             && set_aside_of(global_dir, &seat, verdict).is_none();
         if gated && owes {
+            const PROXY_FOLLOW_SPREAD_S: f64 = 600.0;
             let dir = proxy_seat_dir(record, global_dir, &seat).unwrap_or_else(|_| global_dir.join("seats").join(&seat));
-            let spread = crate::duty::read_settings_map(global_dir).ok()
-                .and_then(|m| m.get("proxy.freeze_front_follow_spread_s").and_then(Value::as_f64))
-                .unwrap_or(600.0);
             if let Some(&first) = self.owed.get(&seat) {
-                let due = first + spread * follow_share(&dir.join("config.yaml"));
+                let due = first + PROXY_FOLLOW_SPREAD_S * follow_share(&dir.join("config.yaml"));
                 if now < due {
                     return Ok((RenderRow { seat, action: "deferred".into(), state: None,
-                        why: format!("its share of proxy.freeze_front_follow_spread_s runs to {}", fleetd_infra::time::epoch_ts_f64(due)) }, false));
+                        why: format!("its share of the follow spread runs to {}", fleetd_infra::time::epoch_ts_f64(due)) }, false));
                 }
             }
         }
@@ -2291,10 +2283,6 @@ pub fn retire_compaction_words(
 }
 
 impl ProxyFollowLatch {
-    /// The seats set aside from following their proxy.
-    pub fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("seats.proxy_aside", "home.rs:ProxyFollowLatch::aside", "seats").of(self.aside.len(), &self.aside)
-    }
 }
 
 #[cfg(test)]

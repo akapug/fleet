@@ -13,6 +13,13 @@ area stands in one of LAYERS layers, a room builds again the lowest one that cha
 and the first layer with an error ends the check and hides what is wrong above it. "asked_at": the second at which each change
 comes, instead of rate. "areas", "bad", "clash" stand for AREAS, BAD and CLASH; "by_test": how many of the bad only a test sees.
 
+With "look_s" each change is looked at too: that long acted, from half to one and a half times as long, and red where the change
+adds the word PLANTED. "rules": such a share of the changes touch a file that says what a look asks, so that those that wait owe
+a new one; "secret": such a share are planted red. The table then counts the looks, those at once, how many one push took at the
+most, and "unlooked": what stands on main and was looked at nowhere as it stands, by the log and Git alone. "types_s": the type
+check only waits so long. "places": so many jobs run at once beside the rooms. "related": ten of eleven areas are
+built into one part more, as in a project whose parts nearly all meet somewhere; else each area is by itself.
+
 MANY PROJECTS: "projects": N stands N engines side by side, each with a home, a copy, rooms and authors of its own, each asked
 at "rate". "rates": [..] gives each its own pace instead; 0 leaves that one out and the others keep their number, so their
 changes. With "seed" set, project n asks the same changes in every rung: compare a rung with the rung of one project in the
@@ -52,6 +59,13 @@ for _ in range(7):
     if bad:
         break
 sys.exit(bad)
+"""
+LOOK = r"""
+import subprocess, sys, time
+parent, commit, look_s = sys.argv[1], sys.argv[2], float(sys.argv[3])
+time.sleep(look_s * (0.5 + int(commit[:4], 16) / 65535))
+adds = subprocess.run(["git", "diff", parent, commit], check=True, capture_output=True, text=True).stdout
+sys.exit(any(row.startswith("+") and "PLANTED" in row for row in adds.splitlines()))
 """
 LAYERS = 8
 LAYERED = r"""
@@ -104,7 +118,7 @@ def made(folder, count, seed, r):
     """The project and all its changes, each written on the first main: (tip, kind) in order. kind "clash": another holds its line."""
     copy, dice = os.path.join(folder, "copy.git"), random.Random(seed)
     AREAS_, BAD_, CLASH_, by_test = r.get("areas", AREAS), r.get("bad", BAD), r.get("clash", CLASH), r.get("by_test", 0.5)
-    check = f"LAYERS, LAYER_S = {LAYERS}, {r['layer_s']}\n" + LAYERED if "layer_s" in r else CHECK
+    check = f"LAYERS, LAYER_S = {LAYERS}, {r['layer_s']}\n" + LAYERED if "layer_s" in r else f"import time\ntime.sleep({r['types_s']})\n" if "types_s" in r else CHECK
     git(copy, "init", "-q", "--bare", copy)
     quiet(copy)
     lines = max(60, 3 * (count // AREAS_ + 1))  # Git joins two changes only where a line stands between them
@@ -114,18 +128,24 @@ def made(folder, count, seed, r):
     held = []
     stream, tips, who = [], [], "toy <toy@example.invalid> 1798000000 +0000"
     blob = lambda path, body: f"M 100644 inline {path}\ndata {len(body)}\n{body}\n"
-    files = {f"a{n}/m.py": "".join(text(n)) for n in range(AREAS_)} | {"check.py": check, "tests.py": TESTS}
+    files = {f"a{n}/m.py": "".join(text(n)) for n in range(AREAS_)} | {"check.py": check, "tests.py": TESTS, "look.py": LOOK}
     stream.append(f"commit refs/heads/main\nmark :1\ncommitter {who}\ndata 4\nseed\n" + "".join(blob(p, b) for p, b in files.items()))
     for n in range(count):
         kind = ("types" if dice.random() < 1 - by_test else "test") if dice.random() < BAD_ else None
+        more = ""
+        if "look_s" in r:
+            if kind is None and dice.random() < r.get("secret", 0.03):
+                kind, more = "secret", blob(f"s/{n}", "PLANTED\n")
+            elif dice.random() < r.get("rules", 0.09):
+                more = blob(f"rules/{n}", f"{n}\n")
         if kind is None and len(held) > 60 and dice.random() < CLASH_:  # the other one is in by then, so this one is refused
             kind, (area, line) = "clash", held.pop(dice.randrange(len(held) - 60))
         else:
             area, line = free.pop()
             held += [(area, line)] if kind is None else []
         now = text(area)
-        now[line] = now[line].rstrip() + f"  # {n}\n" if kind in (None, "clash") else f"K{area}_{line} = = {n}\n" if kind == "types" else f"K{area}_{line} = {100000 + n}\n"
-        stream.append(f"commit refs/tips/{n}\nmark :{n + 2}\ncommitter {who}\ndata {len(str(n))}\n{n}\nfrom :1\n" + blob(f"a{area}/m.py", "".join(now)))
+        now[line] = now[line].rstrip() + f"  # {n}\n" if kind in (None, "clash", "secret") else f"K{area}_{line} = = {n}\n" if kind == "types" else f"K{area}_{line} = {100000 + n}\n"
+        stream.append(f"commit refs/tips/{n}\nmark :{n + 2}\ncommitter {who}\ndata {len(str(n))}\n{n}\nfrom :1\n" + blob(f"a{area}/m.py", "".join(now)) + more)
         tips.append(kind)
     subprocess.run(["git", "--git-dir", copy, "fast-import", "--quiet"], check=True, env=ENV, input="".join(stream), text=True)
     names = dict(row.split()[::-1] for row in git(copy, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tips").splitlines())
@@ -184,7 +204,9 @@ class Project:
         engine["engine"]["behind"].update(cores=6, round_ms=30000)
         engine["engine"]["out"].update(apart_ms=120000, out_an_hour=5000, tests_at=["tests.py"])
         project = {"name": "toy", "url": self.copy, "trunk": "main", "secrets": [], "types": ["python3", "check.py"], "test": ["sh", "-c", "exit 0"], "tests": ["python3", "tests.py"],
-                   "parts": ["sh", "-c", 'git ls-tree -d --name-only "$1"', "parts", "{commit}"], "dangers": {}, "job": [], "door_core_ms": 1000, "chosen_core_ms": 1000}
+                   "parts": ["sh", "-c", 'd=$(git ls-tree -d --name-only "$1"); echo "$d"' + ("; echo top $(echo \"$d\" | awk NR%11)" if r.get("related") else ""), "parts", "{commit}"], "dangers": {}, "job": [], "door_core_ms": 1000, "chosen_core_ms": 1000}
+        if "look_s" in r:
+            project.update(secrets=["python3", "look.py", "{parent}", "{commit}", str(r["look_s"])], secrets_files=["rules/**"], joined="behind")
         start = ["bash", "-c", 'cd "$0" && exec "$@"', os.path.join(self.folder, "rooms-from"), os.path.join(SRC, "scripts/land-room"), "{port}", "{word}", str(rooms), "1", "first"]
         self.log, self.orders = os.path.join(land, "toy.jsonl"), os.path.join(land, "toy.orders")
         self.settings = os.path.join(land, "toy.json")
@@ -195,7 +217,7 @@ class Project:
 
     def start(self):
         self.said_to = open(os.path.join(self.folder, "engine.txt"), "w")
-        self.stands = subprocess.Popen([BINARY, "--home", os.path.join(self.folder, "home"), "run", "toy"], env=dict(ENV, CLIMB_WORK=self.folder, FAB_CACHE_HOME=self.folder), stdout=self.said_to, stderr=self.said_to)
+        self.stands = subprocess.Popen([BINARY, "--home", os.path.join(self.folder, "home"), "run", "toy"], env=dict(ENV, CLIMB_WORK=self.folder, CLIMB_SECOND=str(self.r.get("places", 6)), FAB_CACHE_HOME=self.folder), stdout=self.said_to, stderr=self.said_to)
 
     def hand_in(self, name, tip):
         path = os.path.join(self.orders, name)
@@ -247,13 +269,44 @@ class Project:
         refused = {name: e[1]["lines"][0].split("): ", 1)[-1] for name, e in ends.items() if not e[1]["done"]}
         unplanned = {name: words for name, words in refused.items() if not kind[name]}
         minutes_out = sorted((out[c] - at[c]) / 60000 for c in seen if c in at)
+        self.looks = looked_at(self.copy, self.seed, rows) if "look_s" in r else {}
         in_time = sum(e[0] - zero <= minutes * 60 for e in good.values())
         self.landed, self.innocent_out, self.bad_still_in = len(good), len([c for c in out if c not in bad]), sorted(c for c in good if c in bad and c not in out)
         print("TABLE", json.dumps({"rung": name, "project": self.i, "asked_an_hour": self.rate, "minutes": minutes, "push_ms_acted": r.get("push_ms", 0), "asked": self.n, "in": len(good), "in_an_hour_while_asked": round(in_time * 60 / minutes), "half_s": share(waits, 0.5), "p90_s": share(waits, 0.9), "p95_s": share(waits, 0.95), "last_in_s": round(max(e[0] for e in good.values()) - zero) if good else None, "worst_s": share(waits, 1),
               "line_by_minute": self.line, "no_answer": self.n - len(ends), "good_refused": len(unplanned), "why": [f"{name}: {words[:300]}" for name, words in list(unplanned.items())[:5]], "clashes": sum(k == "clash" for k in kind.values()), "clashes_refused": sum(kind[name] == "clash" for name in refused), "clash_words": next((words[:200] for name, words in refused.items() if kind[name] == "clash"), None),
               "bad_by_types": sum(k == "types" for k in kind.values()), "of_those_in": sum(kind[c] == "types" for c in good), "bad_by_test_in": sum(kind[c] == "test" for c in good), "bad_out": len(seen), "out_min_half": share(minutes_out, 0.5), "out_min_worst": share(minutes_out, 1), "bad_still_in": self.bad_still_in[:9], "innocent_out": self.innocent_out, "innocent_names": [c for c in out if c not in bad][:9],
               "waited_s_a_landing": {k: round(v / 1000 / max(1, len(good)), 2) for k, v in on.most_common()}, "types_checks": len(checks), "check_s_half": share(sorted((c["ended_ms"] - c["started_ms"]) / 1000 for c in checks), 0.5), "engine_mb_peak": self.peak, "engine_mb_by_minute": self.size, "written": self.wrote, "log_mb": round(os.path.getsize(self.log) / 1e6, 1), "log_rows": dict(kinds.most_common(6)),
-              "engine_cpu_s": self.own_cpu_s, "engine_children_cpu_s": self.children_cpu_s, "engine_died": self.died}), flush=True)
+              "engine_cpu_s": self.own_cpu_s, "engine_children_cpu_s": self.children_cpu_s, "engine_died": self.died, "secrets_in": sum(kind[c] == "secret" for c in good), "secrets_refused": sum(kind[c] == "secret" for c in refused), **self.looks}), flush=True)
+
+
+def looked_at(copy, seed, rows):
+    """What the log says of the looks and the pushes, and whether main holds what the log says went in, each looked at as it is."""
+    looks = [row["event"]["answered"] for row in rows if "answered" in row["event"] and row["event"]["answered"]["check"] == "secrets"]
+    landed = {row["event"]["landed"]["place"]["commit"]: row["event"]["landed"]["change"] for row in rows if "landed" in row["event"]}
+    landed.pop(seed, None)
+    store = os.path.join(os.path.dirname(copy), "home/_global/land/toy/.git")
+    pushes = [row["event"]["beat"]["did"] for row in rows if "beat" in row["event"] and row["event"]["beat"]["did"].startswith("push: ") and "main" not in row["event"]["beat"]["did"]]
+    main = git(copy, "rev-list", "--first-parent", f"{seed}..main").split()
+    adds = lambda place: git(store, "diff-tree", "-r", place["parent"], place["commit"])
+    green = collections.defaultdict(list)
+    for look in looks:
+        if look["answer"] == "passed":
+            green[git(store, "log", "-1", "--format=%P", look["place"]["commit"]).split()[-1]].append(look["place"])
+    unlooked = []
+    for commit in main:
+        parent, tip = git(copy, "log", "-1", "--format=%P", commit).split()
+        mine, seen = set(adds({"parent": parent, "commit": commit}).splitlines()), set()
+        for place in green[tip]:
+            # As good as a look at this one: no file that says what is asked differs between what the two stand on.
+            if not git(store, "diff", "--name-only", place["parent"], parent, "--", "rules"):
+                seen |= set(adds(place).splitlines())
+        if not mine <= seen:
+            unlooked.append(landed.get(commit, commit))
+    marks = sorted([(look["started_ms"], 1) for look in looks] + [(look["ended_ms"], -1) for look in looks])
+    now = most = 0
+    for _, step in marks:
+        most = max(most, now := now + step)
+    return {"looks": len(looks), "looks_at_once": most, "pushes": len(pushes), "most_in_one_push": max((int(p.split("changes ")[1].split(",")[0]) for p in pushes), default=0), "on_main": len(main), "main_is_the_log": sorted(main) == sorted(landed), "unlooked": unlooked}
 
 
 def share(all_, p):
@@ -291,7 +344,7 @@ def rung(number, r):
     zero, next_look, next_mark = time.time() + 20, 0, 60  # the rooms come up
     after, begun, waited = minutes * 60 + r.get("after_s", 300), core_s() or 0, waited_for_cpu_s()
     marks = 0
-    while (now := time.time() - zero) < after + 600 and all(p.stands.poll() is None for p in projects) and (any(len(p.ends) < len(p.changes) for p in projects) or now < after):
+    while (now := time.time() - zero) < after + r.get("grace_s", 600) and all(p.stands.poll() is None for p in projects) and (any(len(p.ends) < len(p.changes) for p in projects) or now < after):
         for p in projects:
             p.step(now)
         if now >= next_look:

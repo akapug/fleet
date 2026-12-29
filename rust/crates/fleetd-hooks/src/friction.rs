@@ -10,7 +10,7 @@ pub use dial::read_dial;
 /// Minimum wait before the first resident autopilot pass after startup, so rapid restarts never
 /// starve the loop while startup itself never blocks on a ledger scan.
 const FIRST_FLOOR_S: f64 = 30.0;
-/// Default interval between resident friction autopilot passes (`frictionpilot.pass_every_s`).
+/// Default interval between resident friction autopilot passes (900 s).
 pub const DEFAULT_PASS_EVERY_S: f64 = 900.0;
 
 use serde::{Deserialize, Serialize};
@@ -190,32 +190,6 @@ impl CensusAgg {
         }
     }
 
-    fn approx_bytes(&self) -> usize {
-        let map2 = |m: &BTreeMap<String, BTreeMap<String, i64>>| -> usize {
-            m.iter()
-                .map(|(k, v)| k.len() + 48 + v.keys().map(|k2| k2.len() + 40).sum::<usize>())
-                .sum()
-        };
-        let map1 = |m: &BTreeMap<String, i64>| -> usize { m.keys().map(|k| k.len() + 40).sum() };
-        let trig_b: usize = self.stop_reply_triggers.keys().map(|k| k.len() + 56).sum();
-        let whys_b: usize = self
-            .whys
-            .iter()
-            .map(|(k, v)| k.len() + 48 + v.keys().map(|w| w.len() + 40).sum::<usize>())
-            .sum();
-        let rung_b: usize = self.per_rung.iter().map(|(k, v)| k.len() + 48 + map2(v)).sum();
-        map2(&self.guards)
-            + rung_b
-            + map1(&self.shapes)
-            + map2(&self.shapes_by_rung)
-            + map2(&self.per_check)
-            + trig_b
-            + map2(&self.by_guard)
-            + map1(&self.by_env)
-            + map2(&self.by_gate)
-            + map1(&self.by_declared)
-            + whys_b
-    }
 }
 
 type FileCursor = AppendProbe;
@@ -388,29 +362,6 @@ struct CachedCensusFile {
     hours: BTreeMap<i64, CachedCensusHour>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-enum BreakKind {
-    Break,
-    Notice,
-    Fix,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedBreakEvent {
-    kind: BreakKind,
-    ref_key: String,
-    id_key: String,
-    at: f64,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedBreaksFile {
-    path: PathBuf,
-    cursor: FileCursor,
-    min_ts: Option<f64>,
-    events: Vec<CachedBreakEvent>,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedCostHour {
     min_ts: f64,
@@ -457,17 +408,12 @@ impl CachedIndexFile {
 }
 
 static CENSUS_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedCensusFile>>>> = OnceLock::new();
-static BREAKS_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedBreaksFile>>>> = OnceLock::new();
 static COST_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedCostFile>>>> = OnceLock::new();
 static INDEX_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedIndexFile>>>> = OnceLock::new();
 static INDEX_CKPT_CADENCE: OnceLock<CkptCadenceMap> = OnceLock::new();
 
 fn census_cache() -> &'static Mutex<Vec<Arc<CachedCensusFile>>> {
     CENSUS_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn breaks_cache() -> &'static Mutex<Vec<Arc<CachedBreaksFile>>> {
-    BREAKS_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn cost_cache() -> &'static Mutex<Vec<Arc<CachedCostFile>>> {
@@ -593,61 +539,6 @@ impl TestIndexCache {
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.path.clone()).collect()
     }
-}
-
-/// Heap census for the friction generation-file caches (`fleet friction`, `breaks`, `cost`).
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![
-        fleetd_infra::heap::Reading::new("hooks.friction.census_cache", "CENSUS_FILE_CACHE", "capped")
-            .bound(FRICTION_CACHE_MAX)
-            .read(census_cache(), |r, held| {
-                let bytes: u64 = held
-                    .iter()
-                    .map(|e| {
-                        (e.path.as_os_str().len()
-                            + e.prefix.len()
-                            + e.hours.values().map(|h| 64 + h.agg.approx_bytes()).sum::<usize>())
-                            as u64
-                    })
-                    .sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.friction.breaks_cache", "BREAKS_FILE_CACHE", "capped")
-            .bound(FRICTION_CACHE_MAX)
-            .read(breaks_cache(), |r, held| {
-                let bytes: u64 = held
-                    .iter()
-                    .map(|e| {
-                        (e.path.as_os_str().len()
-                            + e.events.iter().map(|ev| ev.ref_key.len() + ev.id_key.len() + 40).sum::<usize>())
-                            as u64
-                    })
-                    .sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.friction.cost_cache", "COST_FILE_CACHE", "capped")
-            .bound(FRICTION_CACHE_MAX)
-            .read(cost_cache(), |r, held| {
-                let bytes: u64 = held
-                    .iter()
-                    .map(|e| {
-                        (e.path.as_os_str().len()
-                            + e.hours
-                                .values()
-                                .map(|h| 64 + h.counts.keys().map(|k| k.len() + 40).sum::<usize>())
-                                .sum::<usize>()) as u64
-                    })
-                    .sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        fleetd_infra::heap::Reading::new("hooks.friction.index_cache", "INDEX_FILE_CACHE", "capped")
-            .bound(FRICTION_CACHE_MAX)
-            .read(index_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|e| e.approx_bytes() as u64).sum();
-                r.entries(held.len()).bytes(bytes)
-            }),
-        autopilot::heap_reading(),
-    ]
 }
 
 fn hour_bucket(at: f64) -> i64 {
@@ -826,68 +717,6 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
     Ok(())
 }
 
-fn load_breaks_file(path: &Path) -> std::io::Result<Option<Arc<CachedBreaksFile>>> {
-    fold_generation_cached(
-        breaks_cache(),
-        path,
-        "breaks",
-        None,
-        |e| e.path == path,
-        |a, b| a.path == b.path,
-        |loaded| {
-            loaded.path = path.to_path_buf();
-            true
-        },
-        |e| &e.cursor,
-        |e| &mut e.cursor,
-        || CachedBreaksFile {
-            path: path.to_path_buf(),
-            cursor: FileCursor::default(),
-            min_ts: None,
-            events: Vec::new(),
-        },
-        |_, _| Ok(true),
-        |file, start_off, entry| {
-            fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
-                if !line.terminated {
-                    return;
-                }
-                entry.cursor.read_to = line.at.saturating_add(line.len);
-                if line.over_long {
-                    return;
-                }
-                let Ok(row) = fleetd_infra::json::decode::<Value>(line.bytes()) else {
-                    return;
-                };
-                let at = row
-                    .get("ts")
-                    .and_then(Value::as_str)
-                    .and_then(UtcTimestamp::parse_utc_seconds)
-                    .map(UtcTimestamp::as_unix_f64);
-                if let Some(at) = at {
-                    entry.min_ts = Some(entry.min_ts.map_or(at, |r| r.min(at)));
-                }
-                let kind = match row.get("kind").and_then(Value::as_str) {
-                    Some("break") => BreakKind::Break,
-                    Some("notice") => BreakKind::Notice,
-                    Some("fix") => BreakKind::Fix,
-                    _ => return,
-                };
-                let Some(at) = at else {
-                    return;
-                };
-                entry.events.push(CachedBreakEvent {
-                    kind,
-                    ref_key: token_of(row.get("ref")),
-                    id_key: token_of(row.get("id")),
-                    at,
-                });
-            })
-            .map(|_| ())
-        },
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_cached_cost(
     cached: &CachedCostFile,
@@ -1035,7 +864,7 @@ fn fold_cost_file(
 
 use fleetd_infra::duty::{CliAnswer, Refusal};
 use fleetd_infra::pyjson::dumps_value;
-use fleetd_infra::time::{civil_from_days, days_from_civil, epoch_ts_f64, UtcTimestamp};
+use fleetd_infra::time::{epoch_ts_f64, UtcTimestamp};
 use serde_json::{json, Value};
 
 const WINDOW_DAYS: i64 = 7;
@@ -1047,17 +876,13 @@ const WHY_SHOWN_DEFAULT: i64 = 3;
 const WHY_MAX_CHARS_DEFAULT: i64 = 240;
 const COST_TOP_DEFAULT: i64 = 15;
 const BREAKS_EXPECTED_PER_WEEK_DEFAULT: i64 = 5;
-const BREAKS_WEEKS_DEFAULT: i64 = 4;
 
 pub const USAGE: &str = "usage: fleet friction [--days N] [--seat] [--json]
        fleet friction report [--days N] [--seat] [--json]
-       fleet friction breaks [--weeks N] [--json]
        fleet friction autopilot [--dry-run] [--json] | --tick | --status
-       fleet friction receipt-mark [--json]
        fleet friction dial [N] [--json]
        fleet friction record <guard> [--reason TOKEN]
        fleet friction cost [--days N] [--top N|--all] [--json]
-       fleet friction outcome REFUSAL-ID wrong-guard|prevented-mistake --proof TASK-NUMBER
        fleet friction outcome last|REFUSAL-ID wrong-guard --why TEXT
        fleet friction outcome - wrong-tool --call CMD --said ANSWER --why TEXT
   Refusals per guard over the window (default 7 days), read from the friction ledger; --seat adds the per-seat split.
@@ -1085,27 +910,19 @@ pub struct Settings {
     pub checks_shown: i64,
     pub why_shown: i64,
     pub why_max_chars: i64,
-    pub breaks_weeks: i64,
     pub breaks_expected_per_week: i64,
 }
 
 impl Settings {
     pub fn of(map: &BTreeMap<String, Value>) -> Settings {
         let text = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_owned);
-        let int = |key: &str, default: i64| {
-            map.get(key)
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-                .filter(|n| *n > 0)
-                .unwrap_or(default)
-        };
         Settings {
             bypass_prefix: text("friction.bypass_prefix").unwrap_or_else(|| BYPASS_PREFIX_DEFAULT.to_owned()),
-            retain_days: int("friction.retain_days", RETAIN_DAYS_DEFAULT),
+            retain_days: RETAIN_DAYS_DEFAULT,
             exclude_project_prefixes: vec!["ax-sandbox-".to_owned()],
             checks_shown: CHECKS_SHOWN_DEFAULT,
             why_shown: WHY_SHOWN_DEFAULT,
-            why_max_chars: int("friction.why_max_chars", WHY_MAX_CHARS_DEFAULT),
-            breaks_weeks: BREAKS_WEEKS_DEFAULT,
+            why_max_chars: WHY_MAX_CHARS_DEFAULT,
             breaks_expected_per_week: BREAKS_EXPECTED_PER_WEEK_DEFAULT,
         }
     }
@@ -1137,10 +954,7 @@ pub fn serve_with(
     if verb == Some("dial") {
         return dial::serve(global_dir, state_root, map, &args[1..], seat, now);
     }
-    if verb == Some("breaks") {
-        return breaks_serve(global_dir, map, &args[1..], now);
-    }
-    if matches!(verb, Some("receipt-mark" | "autopilot" | "outcome")) {
+    if matches!(verb, Some("autopilot" | "outcome")) {
         const NOT_COMPOSED: &str = "fleet friction: the resident's friction owner is not composed (frictionpilot.enabled is off or the state root is a throwaway); nothing was read";
         if map.get("frictionpilot.enabled").is_some_and(|v| v.as_bool() != Some(true)) {
             return Ok(CliAnswer::refuse(3, NOT_COMPOSED.into()));
@@ -1150,9 +964,6 @@ pub fn serve_with(
                 return Ok(CliAnswer::refuse(3, NOT_COMPOSED.into()));
             };
             return Ok(outcome::serve(global_dir, tasks, map, &args[1..], seat, seams, now));
-        }
-        if verb == Some("receipt-mark") {
-            return receipt_mark_serve(&args[1..]);
         }
         let flags = &args[1..];
         let allowed = ["--dry-run", "--json", "--tick", "--status"];
@@ -1207,46 +1018,19 @@ pub fn serve_with(
     Ok(CliAnswer::out(0, census_lines(&value, days, by_seat, settings.checks_shown)))
 }
 
-fn cost_days_of(map: &BTreeMap<String, Value>) -> Result<i64, Refusal> {
-    match map.get("friction.cost_days") {
-        None | Some(Value::Null) => Ok(WINDOW_DAYS),
-        Some(v) => v
-            .as_i64()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-            .filter(|n| *n > 0 && !v.is_boolean())
-            .ok_or_else(|| {
-                Refusal::with(
-                    "settings",
-                    format!(
-                        "fleet friction cost: friction.cost_days is {v} — days and top must be positive whole numbers"
-                    ),
-                )
-            }),
-    }
-}
-
 fn cost_source_bytes_of(map: &BTreeMap<String, Value>) -> Option<u64> {
     map.get("friction.cost_source_bytes")
         .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
         .filter(|&n| n > 0)
 }
 
-fn cost_inventory_bounds(map: &BTreeMap<String, Value>) -> (usize, usize) {
-    let files = map
-        .get("friction.cost_inventory_files")
-        .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
-        .filter(|&n| n > 0)
-        .unwrap_or(5000) as usize;
-    let header_bytes = map
-        .get("friction.cost_header_bytes")
-        .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
-        .filter(|&n| n > 0)
-        .unwrap_or(65_536) as usize;
-    (files, header_bytes)
-}
+/// Maximum metadata inventory files examined by `fleet friction cost`.
+const COST_INVENTORY_FILES: usize = 5000;
+/// Maximum fenced metadata header bytes read per store or reflex file by `fleet friction cost`.
+const COST_HEADER_BYTES: usize = 65_536;
 
-fn cost_inventory(global_dir: &Path, map: &BTreeMap<String, Value>) -> (Vec<Value>, Value) {
-    let (file_limit, header_limit) = cost_inventory_bounds(map);
+fn cost_inventory(global_dir: &Path) -> (Vec<Value>, Value) {
+    let (file_limit, header_limit) = (COST_INVENTORY_FILES, COST_HEADER_BYTES);
     let dirs = [
         ("store", global_dir.join("store")),
         ("reflex", global_dir.join("reflexes")),
@@ -1346,19 +1130,6 @@ fn cost_inventory(global_dir: &Path, map: &BTreeMap<String, Value>) -> (Vec<Valu
     (rules, json!({"complete": complete, "files": scanned}))
 }
 
-fn cost_top_of(map: &BTreeMap<String, Value>) -> Result<i64, Refusal> {
-    match map.get("friction.cost_top") {
-        None => Ok(COST_TOP_DEFAULT),
-        Some(v) => match v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|n| *n > 0) {
-            Some(n) => Ok(n),
-            None => Err(Refusal::with(
-                "settings",
-                format!("fleet friction cost: friction.cost_top is {v} — days and top must be positive whole numbers"),
-            )),
-        },
-    }
-}
-
 fn read_autopilot_state(global_dir: &Path) -> Value {
     let path = global_dir.join(".state/friction-autopilot.json");
     fleetd_infra::fs::read_regular(&path)
@@ -1400,10 +1171,10 @@ pub fn run_autopilot_tick(
     autopilot::run_pass(global_dir, map, &["--tick".to_owned()], now, tasks, seams)
 }
 
-fn autopilot_status(global_dir: &Path, map: &BTreeMap<String, Value>) -> CliAnswer {
+fn autopilot_status(global_dir: &Path, _map: &BTreeMap<String, Value>) -> CliAnswer {
     let state = read_autopilot_state(global_dir);
     let Some(at) = state["last_pass"].as_f64() else {
-        let every = map.get("frictionpilot.pass_every_s").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(900);
+        let every = DEFAULT_PASS_EVERY_S as u64;
         return CliAnswer::out(0, vec![format!(
             "friction autopilot: no resident pass has run yet and the state file carries none (every {every}s)"
         )]);
@@ -1421,285 +1192,6 @@ fn autopilot_status(global_dir: &Path, map: &BTreeMap<String, Value>) -> CliAnsw
 }
 
 const MARK: &str = "[fleet/friction-autopilot:";
-
-fn receipt_mark_serve(args: &[String]) -> Result<CliAnswer, Refusal> {
-    match args {
-        [] => Ok(CliAnswer::out(0, vec![MARK.to_owned()])),
-        [one] if one == "--json" => Ok(json_answer(&json!({"mark": MARK}))),
-        _ => Ok(refused("usage: fleet friction receipt-mark [--json]")),
-    }
-}
-
-fn iso_week(at: f64) -> (String, i64) {
-    let day = (at / 86_400.0).floor() as i64;
-    let (y, m, d) = civil_from_days(day);
-    let weekday = (days_from_civil(y, m, d) + 3).rem_euclid(7);
-    let monday = day - weekday;
-    // The ISO year is the year of the week's Thursday (monday + 3).
-    let (ty, _, _) = civil_from_days(monday + 3);
-    (format!("{:04}-W{:02}", ty, iso_week_number(monday, ty)), monday * 86_400)
-}
-
-/// The ISO week number of the Monday `monday` in ISO year `ty` (the Thursday's year): exactly Python's
-/// `date.isocalendar().week`. Week 1 is the week containing Jan 4 (the first Thursday of the year), so the count is
-/// the Monday's offset from the year's first ISO week's Monday — `(monday - jan1 + jan1_weekday) / 7 + 1`, minus one
-/// more when Jan 1 itself falls Thu..Sun (ISO weekday > 3), because then the year's first Monday belongs to the
-/// PREVIOUS year's last week and this year's week 1 starts a week later. `jan1_weekday` is ISO (Mon=0).
-fn iso_week_number(monday: i64, ty: i64) -> i64 {
-    let jan1 = days_from_civil(ty, 1, 1);
-    let jan1_weekday = (jan1 + 3).rem_euclid(7);
-    let week = (monday - jan1 + jan1_weekday).div_euclid(7) + 1;
-    if jan1_weekday > 3 {
-        week - 1
-    } else {
-        week
-    }
-}
-
-fn median(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = sorted.len() / 2;
-    Some(if sorted.len() % 2 == 1 {
-        sorted[mid]
-    } else {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
-    })
-}
-
-fn say_hours(seconds: Option<f64>) -> String {
-    match seconds {
-        None => "UNKNOWN".to_owned(),
-        Some(s) if s >= 172_800.0 => format!("{:.1}d", s / 86_400.0),
-        Some(s) => format!("{:.1}h", s / 3600.0),
-    }
-}
-
-fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String], now: f64) -> Result<CliAnswer, Refusal> {
-    const BREAKS_USAGE: &str = "fleet friction breaks [--weeks N] [--json]";
-    let mut weeks: Option<i64> = None;
-    let mut want_json = false;
-    let mut rest = args;
-    while let Some((head, tail)) = rest.split_first() {
-        rest = tail;
-        match head.as_str() {
-            "--help" | "-h" => return Ok(CliAnswer::out(0, vec![BREAKS_USAGE.to_owned()])),
-            "--json" => want_json = true,
-            "--weeks" => match rest.first().and_then(|v| v.trim().parse::<i64>().ok()).filter(|n| *n > 0) {
-                Some(n) => {
-                    weeks = Some(n);
-                    rest = &rest[1..];
-                }
-                None => return Ok(CliAnswer { lines: Vec::new(), notes: vec![BREAKS_USAGE.to_owned()], rc: 2 }),
-            },
-            _ => return Ok(CliAnswer { lines: Vec::new(), notes: vec![BREAKS_USAGE.to_owned()], rc: 2 }),
-        }
-    }
-    let settings = Settings::of(map);
-    let weeks = weeks.unwrap_or(settings.breaks_weeks);
-    if weeks <= 0 {
-        return Err(Refusal::with("settings", "fleet friction breaks: friction.breaks_weeks must be a positive whole number"));
-    }
-    let expected = settings.breaks_expected_per_week;
-    let since = now - weeks as f64 * 7.0 * 86_400.0;
-    if [since, now].iter().any(|at| UtcTimestamp::from_unix_parts(at.floor() as i64, 0).is_none()) {
-        return Ok(refused(BREAKS_USAGE));
-    }
-    let ledger = global_dir.join(".state").join("friction.jsonl");
-
-    let mut episodes: BTreeMap<String, Episode> = BTreeMap::new();
-    let mut unmatched_notice = 0_i64;
-    let mut unmatched_fix = 0_i64;
-    let mut retained: Option<f64> = None;
-    let window_end = epoch_ts_f64(now);
-    for file in read_generations(&ledger, weeks * 7, now, settings.retain_days) {
-        let cached = match load_breaks_file(&file) {
-            Ok(Some(c)) => c,
-            Ok(None) => continue,
-            Err(e) => {
-                let reason = match e.kind() {
-                    std::io::ErrorKind::PermissionDenied => "unreadable: PermissionError",
-                    std::io::ErrorKind::NotADirectory => "unreadable: NotADirectoryError",
-                    _ if file.is_dir() => "unreadable: IsADirectoryError",
-                    _ => "unreadable: OSError",
-                };
-                if want_json {
-                    let report = json!({
-                        "weeks": weeks, "ledger": ledger.display().to_string(), "unreadable": reason,
-                        "expected_per_week": expected, "by_week": null, "unmatched": null,
-                        "retained_since": null, "window_start": null, "window_end": window_end,
-                    });
-                    return Ok(CliAnswer::out(1, vec![dumps_value(&report, None, true)]));
-                }
-                return Ok(CliAnswer {
-                    lines: Vec::new(),
-                    notes: vec![format!("fleet friction breaks: UNREADABLE — {reason} ({}). This is NOT zero breaks.", ledger.display())],
-                    rc: 1,
-                });
-            }
-        };
-        if let Some(at) = cached.min_ts {
-            retained = Some(retained.map_or(at, |r| r.min(at)));
-        }
-        for ev in &cached.events {
-            match ev.kind {
-                BreakKind::Break => {
-                    let key = if !ev.ref_key.is_empty() {
-                        ev.ref_key.clone()
-                    } else if !ev.id_key.is_empty() {
-                        ev.id_key.clone()
-                    } else {
-                        "?".to_owned()
-                    };
-                    let ep = episodes.entry(key).or_insert_with(|| Episode { at: ev.at, notice_at: None, fix_at: None });
-                    ep.at = ep.at.min(ev.at);
-                }
-                BreakKind::Notice => match episodes.get_mut(&ev.ref_key) {
-                    Some(ep) if !ev.ref_key.is_empty() => {
-                        ep.notice_at.get_or_insert(ev.at);
-                    }
-                    _ => unmatched_notice += 1,
-                },
-                BreakKind::Fix => match episodes.get_mut(&ev.ref_key) {
-                    Some(ep) if !ev.ref_key.is_empty() => {
-                        ep.fix_at.get_or_insert(ev.at);
-                    }
-                    _ => unmatched_fix += 1,
-                },
-            }
-        }
-    }
-
-    let mut by_week: BTreeMap<String, WeekFold> = BTreeMap::new();
-    for ep in episodes.values() {
-        if !(since <= ep.at && ep.at <= now) {
-            continue;
-        }
-        let (wkey, _) = iso_week(ep.at);
-        let w = by_week.entry(wkey).or_default();
-        w.breaks += 1;
-        match ep.notice_at {
-            Some(n) => w.notice_s.push((n - ep.at).max(0.0)),
-            None => w.unnoticed += 1,
-        }
-        match ep.fix_at {
-            Some(f) => w.fix_s.push((f - ep.at).max(0.0)),
-            None => w.open += 1,
-        }
-    }
-
-    let start_day = (since / 86_400.0).floor() as i64;
-    let (sy, sm, sd) = civil_from_days(start_day);
-    let start_weekday = (days_from_civil(sy, sm, sd) + 3).rem_euclid(7);
-    let mut monday = start_day - start_weekday; // the Monday of the window's first day
-    let mut by_week_rows: Vec<Value> = Vec::new();
-    while monday * 86_400 <= (now as i64) {
-        let (wkey, monday_epoch) = iso_week(monday as f64 * 86_400.0);
-        let w = by_week.get(&wkey).cloned().unwrap_or_default();
-        let begin = since.max(monday_epoch as f64);
-        let end = if begin > now { begin } else { now.min(monday_epoch as f64 + 7.0 * 86_400.0) };
-        let coverage = match retained {
-            None => "none",
-            Some(r) if end < r => "none",
-            Some(r) if begin < r => "partial",
-            Some(_) => "full",
-        };
-        let known = coverage != "none";
-        by_week_rows.push(json!({
-            "week": wkey,
-            "breaks": if known { json!(w.breaks) } else { Value::Null },
-            "expected": expected,
-            "coverage": coverage,
-            "open": if known { json!(w.open) } else { Value::Null },
-            "unnoticed": if known { json!(w.unnoticed) } else { Value::Null },
-            "median_notice_s": median(&w.notice_s),
-            "median_fix_s": median(&w.fix_s),
-        }));
-        monday += 7; // a DAY number: calendar week advance is +7 days, not 7*86400 seconds
-    }
-
-    let window_start = epoch_ts_f64(since);
-    let retained_since = retained.map(epoch_ts_f64);
-    if want_json {
-        return Ok(json_answer(&json!({
-            "weeks": weeks,
-            "ledger": ledger.display().to_string(),
-            "unreadable": null,
-            "expected_per_week": expected,
-            "by_week": by_week_rows,
-            "unmatched": {"notice": unmatched_notice, "fix": unmatched_fix},
-            "retained_since": retained_since,
-            "window_start": window_start,
-            "window_end": window_end,
-        })));
-    }
-    let mut lines = vec![
-        format!(
-            "fleet friction breaks — reversible breaks per ISO week, {window_start} .. {window_end} (expected rate {expected}/week: a reported comparator, NOT an error budget or a paging threshold)"
-        ),
-        format!(
-            "  the ledger retains rows from {}; a week before that is UNKNOWN, never zero breaks",
-            retained_since.as_deref().unwrap_or("nothing (no rows)")
-        ),
-    ];
-    for w in &by_week_rows {
-        let week = w["week"].as_str().unwrap_or("?");
-        let expected = w["expected"].as_i64().unwrap_or(0);
-        match w["breaks"].as_i64() {
-            None => lines.push(format!(
-                "  {week}  UNKNOWN (expected {expected}): the ledger no longer holds this week"
-            )),
-            Some(breaks) => {
-                let coverage = w["coverage"].as_str().unwrap_or("full");
-                let notice = say_hours(w["median_notice_s"].as_f64());
-                let fix = say_hours(w["median_fix_s"].as_f64());
-                let open = w["open"].as_i64().unwrap_or(0);
-                let unnoticed = w["unnoticed"].as_i64().unwrap_or(0);
-                let mut line = format!(
-                    "  {week}  {breaks:>2} break{}{} (expected {expected}): noticed {notice}, fixed {fix}",
-                    if breaks == 1 { "" } else { "s" },
-                    if coverage == "partial" { " at least (partly retained)" } else { "" }
-                );
-                if open > 0 {
-                    line.push_str(&format!("; {open} still open"));
-                }
-                if unnoticed > 0 {
-                    line.push_str(&format!("; {unnoticed} unnoticed"));
-                }
-                lines.push(line);
-            }
-        }
-    }
-    if unmatched_notice > 0 || unmatched_fix > 0 {
-        lines.push(format!(
-            "  unmatched: {unmatched_notice} notice, {unmatched_fix} fix event{} named a break no break event recorded",
-            if unmatched_fix == 1 { "" } else { "s" }
-        ));
-    }
-    Ok(CliAnswer::out(0, lines))
-}
-
-/// One break/notice/fix episode in the fold: the break's earliest `at`, and the first `notice_at`/`fix_at` that
-/// matched its `ref` (None = no such event, so the latency is UNKNOWN).
-#[derive(Default)]
-struct Episode {
-    at: f64,
-    notice_at: Option<f64>,
-    fix_at: Option<f64>,
-}
-
-/// One ISO week's fold: the break count, the still-open and unnoticed counts, and the per-week latency samples.
-#[derive(Clone, Default)]
-struct WeekFold {
-    breaks: i64,
-    open: i64,
-    unnoticed: i64,
-    notice_s: Vec<f64>,
-    fix_s: Vec<f64>,
-}
 
 fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String], now: f64) -> Result<CliAnswer, Refusal> {
     const COST_USAGE: &str = "usage: fleet friction cost [--days N] [--top N|--all] [--json]\n  Read-only refusal-event counts over the retained window; --top and --all change only the view.";
@@ -1726,14 +1218,8 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
         }
     }
     let settings = Settings::of(map);
-    let days = match days {
-        Some(n) => n,
-        None => cost_days_of(map)?,
-    };
-    let top = match top {
-        Some(n) => n,
-        None => cost_top_of(map)?,
-    };
+    let days = days.unwrap_or(WINDOW_DAYS);
+    let top = top.unwrap_or(COST_TOP_DEFAULT);
     let source_bytes_cap = cost_source_bytes_of(map);
     let since = now - days as f64 * 86_400.0;
     let ledger = global_dir.join(".state").join("friction.jsonl");
@@ -1799,7 +1285,7 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
             })
         })
         .collect();
-    let (inv_rules, inv_coverage) = cost_inventory(global_dir, map);
+    let (inv_rules, inv_coverage) = cost_inventory(global_dir);
     let status = if unreadable { "UNKNOWN" } else { "observed" };
     let (start, end) = (epoch_ts_f64(since), epoch_ts_f64(now));
     let mut value = json!({

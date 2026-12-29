@@ -75,7 +75,7 @@ pub fn leads(global: &Path, seat: &str, record: &Map<String, Value>) -> bool {
 /// (reusing a caller-supplied [`crate::team::Policy`] when settings are already loaded) and memoizes
 /// validated teams per project key. Identical answers to [`leads`] with zero per-seat file I/O.
 pub struct LeadLookup {
-    registry_doc: Result<Option<std::sync::Arc<Map<String, Value>>>, String>,
+    projects: Result<Map<String, Value>, String>,
     authored_doc: Result<Option<std::sync::Arc<Map<String, Value>>>, String>,
     policy: Result<crate::team::Policy, String>,
     teams: std::collections::HashMap<String, Result<Option<crate::team::Team>, String>>,
@@ -85,7 +85,7 @@ impl LeadLookup {
     /// Build a pass-scoped lookup using a policy resolved from caller-held settings (0 `settings.json` reads).
     pub fn with_policy(global: &Path, policy: Result<crate::team::Policy, String>) -> Self {
         Self {
-            registry_doc: crate::team::registered_doc_shared(global),
+            projects: crate::team::registered(global),
             authored_doc: crate::team::authored_doc_shared(global),
             policy,
             teams: std::collections::HashMap::new(),
@@ -96,14 +96,7 @@ impl LeadLookup {
         let Some(named) = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()) else {
             return Ok(None);
         };
-        let doc = match &self.registry_doc {
-            Ok(Some(doc)) => doc,
-            Ok(None) => return Ok(None),
-            Err(why) => return Err(why.clone()),
-        };
-        let Some(projects) = doc.get("projects").and_then(Value::as_object) else {
-            return Ok(None);
-        };
+        let projects = self.projects.as_ref().map_err(String::clone)?;
         let Some((key, rec)) = crate::team::registered_as(projects, named) else {
             return Ok(None);
         };

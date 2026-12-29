@@ -63,7 +63,6 @@ export const descriptor: RungDescriptor = {
     "friction.bypass_prefix",
     "payload:session_id",
     "clock.time",
-    "setting:judge.stale_git_lock_min_age_s",
     "git.lock_held",
     "disk.held",
     "git.worktree",
@@ -1617,7 +1616,8 @@ function destructiveGit(host: Host, facts: Facts, read: ShellRead, notes: string
         "Refused. Set work aside: in your lane `cd LANE && fab work stash push MSG`; in any other checkout `git stash push -m MSG`. Fresh main: `fab work claim NEWLANE`. A room that must " +
         "stand on a commit that is not the trunk's tip is one claim, not a reset: `fab work claim NEWLANE --at SHA` (SHA must be a " +
         "commit this repository holds, and the lane must be new). Undo commits: `git switch -c NEW <commit>` or `git revert <commit>`. " +
-        "To take back your last commit and keep its files: `git reset --soft HEAD~1`; to change it: `git commit --amend`.\n" +
+        "To take back your last commit and keep its files: `git reset --soft HEAD~1`; to change it: `git commit --amend`. " +
+        "Never `git reset origin/main` without --hard: the files stay old, and the next commit of everything takes the landings since out of main again. Bring main in with `git merge origin/main`.\n" +
         (kept || "In a lane you hold, `git status` empty, `cd LANE && git reset ...` passes; before it only reads, joined by `&&`, none piped.");
       return stands({ kind: "refuse", reason: leaseOver(host, call) + reason, name: "destructive-git" });
     }
@@ -1844,8 +1844,14 @@ function ownLane(host: Host, facts: Facts, read: ShellRead, call: GitCall, said:
   if (branch === "main" || branch === "master") return "";
   if (branch === null || !holds(branch)) {
     const lane = basename(at);
-    return /^[A-Za-z0-9._-]+$/.test(lane) && holds(lane)
-      ? "HEAD in your lane is on " + (branch === null ? "no branch" : "another branch") + ": `cd LANE && git switch lane/" + lane + "` first, then it passes as a line of its own."
+    if (/^[A-Za-z0-9._-]+$/.test(lane) && holds(lane)) {
+      return "HEAD in your lane is on " + (branch === null ? "no branch" : "another branch") + ": `cd LANE && git switch lane/" + lane + "` first, then it passes as a line of its own.";
+    }
+    // A lane nobody holds by a live lease: say so, or the refusal names every cause but this one. A held one adds nothing.
+    const lease = branch === null ? null : state["worktree:" + repo + ":" + branch] as { readonly [key: string]: Json } | null | undefined;
+    const held = typeof lease === "object" && lease !== null && typeof lease.exp_mono === "number" && lease.exp_mono > now;
+    return tree.branch !== null && /^(?:refs\/heads\/)?lane\/[A-Za-z0-9._-]+$/.test(tree.branch) && !held
+      ? "You hold no claim on this lane: `fab work claim " + branch + "` first, then send this again as a line of its own."
       : "";
   }
   const clean = host.fact("git.clean_ff", { top: at, remote: "", branch: "" }).clean;
@@ -2126,8 +2132,9 @@ function moveWrites(host: Host, program: string, args: readonly Word[], cwd: str
 
 /** `file_write.stale_git_lock(path, cwd)`: null where the path is no stale-lock candidate (the ordinary protected-write
  *  refusal is the right one: not a `*.lock` in a repository's `.git/`, not a regular 0-byte file, or touched within
- *  `judge.stale_git_lock_min_age_s`), "" for a stale lock nothing holds (the removal passes), else why it may still be
+ *  600 s), "" for a stale lock nothing holds (the removal passes), else why it may still be
  *  held (`git.lock_held`, Python's `_unheld`: the process table, each process's open files and each git's git dir). */
+const STALE_GIT_LOCK_MIN_AGE_S = 600;
 function staleGitLock(host: Host, path: string, cwd: string | null): string | null {
   if (!path.endsWith(".lock")) return null;
   const joined = join(cwdOf(host, cwd), path);
@@ -2139,8 +2146,7 @@ function staleGitLock(host: Host, path: string, cwd: string | null): string | nu
   if (!held.exists) return null;
   if (held.kind !== "file" || held.size) return null;
   const now = host.fact("clock.time");
-  const minAge = Math.trunc(Number(host.fact("setting", "judge.stale_git_lock_min_age_s")));
-  if (held.mtime_ns === null || now - held.mtime_ns / 1e9 < minAge) return null;
+  if (held.mtime_ns === null || now - held.mtime_ns / 1e9 < STALE_GIT_LOCK_MIN_AGE_S) return null;
   return host.fact("git.lock_held", absolute, gitdir);
 }
 
@@ -2949,7 +2955,7 @@ function overWritten(host: Host, written: readonly Written[], judged: (host: Hos
       return guess.kind === "refuse" ? unknownCdRefusal(cd, relpath(w.path, realpath(host, w.cwd ?? "/")), false, true) : guess;
     }
   }
-  return all;
+  return null;
 }
 
 /** `writesShared` for a shell call. */

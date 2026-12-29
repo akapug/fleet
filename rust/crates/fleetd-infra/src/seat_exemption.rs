@@ -3,8 +3,8 @@
 //! one: the settings writer notes an off-word written with no end (fleetd-store), and the seat doctor and the capacity
 //! board review each against the ledger row that wrote it (fleetd-seats `exemptions`).
 
-/// The setting that bounds how long an off-word written with no `--until` stands before the review reads it RED.
-pub const REVIEW_DAYS_KEY: &str = "seats.exemption_review_days";
+/// Label in review-note prose for the fixed exemption review bound (`DEFAULT_REVIEW_DAYS`).
+const REVIEW_DAYS_LABEL: &str = "the review bound";
 /// Its shipped default (the catalog row in fleetd-store's shipped_fleet.json says the same; a housekeeping tooth holds
 /// the two equal).
 pub const DEFAULT_REVIEW_DAYS: f64 = 14.0;
@@ -83,7 +83,7 @@ pub fn seat_keyed(key: &str) -> bool {
 pub fn review_note(key: &str, words: &[String], days: f64) -> String {
     format!(
         "  review: {} in {key} {} no --until; `fleet seat doctor` and the capacity board read an exemption RED once it is \
-         older than {REVIEW_DAYS_KEY} ({days} d), or when the seat it names or a seat, unit or mechanism its --because rests \
+         older than {REVIEW_DAYS_LABEL} ({days} d), or when the seat it names or a seat, unit or mechanism its --because rests \
          on is gone; add --until TIME to give it an end",
         words.join(", "),
         if words.len() == 1 { "carries" } else { "carry" },

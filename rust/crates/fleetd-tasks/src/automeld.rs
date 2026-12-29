@@ -6,8 +6,8 @@
 //!    converge invite through `fleetd_chat::meld::invite_converge_blind` and posts each
 //!    prepared row as a signed keyed machine row (`from = "auto-meld"`).
 //! 3. When `meld.auto_open_prior_asks` is enabled and no `"PRIOR ASKS"` row is present,
-//!    runs `cv --frozen search` / `cv --frozen show --kind prompt --json`, each call bounded by
-//!    `meld.auto_open_prior_asks_timeout_s` and all of them by `meld.auto_open_prior_asks_budget_s`,
+//!    runs `cv --frozen search` / `cv --frozen show --kind prompt --json`, bounded by
+//!    its per-call timeout and total budget,
 //!    and posts the cited block as a keyed machine row (`key = "auto-meld/<rid>/prior-asks-v1"`).
 //! 4. Releases the room lock, then links `meld:<room>` onto the task row via CAS and clears
 //!    `meld_pending`.
@@ -1075,15 +1075,9 @@ mod tests {
         assert_eq!(peers_for(&fresh(), "seat-a", "handoff", &st), ["peer-x", "seat-b"]);
         assert_eq!(peers_for(&fresh(), "seat-a", "update", &st), ["peer-x", "seat-a", "seat-b"]);
 
-        let mut v = Map::new();
-        v.insert("meld.auto_open_triggers".into(), json!(["claim", "handoff", "update"]));
-        v.insert("meld.auto_open_prior_asks_timeout_s".into(), json!(3));
-        v.insert("meld.auto_open_prior_asks_budget_s".into(), json!(4));
-        let read = Settings::from_values(&v).unwrap();
-        assert_eq!(read.auto_meld.triggers, ["claim", "handoff", "update"]);
-        assert_eq!((read.auto_meld.prior_asks_timeout_s, read.auto_meld.prior_asks_budget_s), (3, 4));
-        v.insert("meld.auto_open_prior_asks_timeout_s".into(), json!(0));
-        assert!(Settings::from_values(&v).is_err(), "a zero cv timeout is refused");
+        let read = Settings::from_values(&Map::new()).unwrap();
+        assert_eq!(read.auto_meld.triggers, ["claim", "update"]);
+        assert_eq!((read.auto_meld.prior_asks_timeout_s, read.auto_meld.prior_asks_budget_s), (15, 20));
     }
 
     #[test]

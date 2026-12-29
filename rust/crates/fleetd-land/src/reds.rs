@@ -283,7 +283,7 @@ mod tests {
             reds.follow(&log).unwrap();
             for (test, until, line) in reds.new_words(&words, &|_| HashMap::new()) {
                 news += 1;
-                say(Event::Beat { part: "take_out".into(), round: 1, did: crate::words::say_new_words(&test, &until, &line), ended: None });
+                say(Event::Beat { tally: None, part: "take_out".into(), round: 1, did: crate::words::say_new_words(&test, &until, &line), ended: None });
             }
             reds.follow(&log).unwrap();
         }

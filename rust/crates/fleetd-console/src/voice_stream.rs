@@ -413,7 +413,7 @@ impl TalkStreamParser {
                 }
                 // Keep at most 7 trailing bytes in case `</think>` spans chunks.
                 if self.think_buf.len() > 7 {
-                    let drop_to = floor_char_boundary(&self.think_buf, self.think_buf.len() - 7);
+                    let drop_to = self.think_buf.floor_char_boundary(self.think_buf.len() - 7);
                     self.think_buf.drain(..drop_to);
                 }
                 break;
@@ -568,16 +568,6 @@ fn split_inline_directive(raw: &str) -> Option<(&str, &str)> {
         }
     }
     None
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 fn partial_tag_suffix(s: &str, tag: &str) -> usize {
@@ -932,6 +922,16 @@ pub(crate) fn is_cut_sentence(text: &str) -> bool {
     UNPUNCT_DANGLING.contains(&last_word.as_str())
 }
 
+/// With one of these it is no small talk, and what a microphone heard is about our work.
+pub(crate) const WORK_CUES: &[&str] = &[
+    "ask", "tell", "fix", "check", "pause", "stop", "start", "restart", "deploy", "release",
+    "build", "merge", "land", "bug", "broken", "fail", "failed", "failing", "error", "quiet",
+    "loud", "volume", "change", "update", "readme", "lead", "agent", "seat", "claude", "neon",
+    "codex", "gemini", "task", "ticket", "queue", "why", "what", "how", "when", "who", "where",
+    // What he wishes of our pages and programs without a name.
+    "page", "screen", "button", "font", "site", "server", "slow", "test", "run", "code", "status", "report", "project",
+];
+
 /// Deterministic guard (Contract §5 & Fault #1 from 9:44 PM): pure greetings, thanks, or call
 /// checks MUST NEVER wake an agent via `@pass`.
 pub(crate) fn is_pure_small_talk(utterance: &str) -> bool {
@@ -943,13 +943,6 @@ pub(crate) fn is_pure_small_talk(utterance: &str) -> bool {
     if words.len() > 14 {
         return false;
     }
-    // Never classify as small talk if it contains action/work/fault/agent cues.
-    const WORK_CUES: &[&str] = &[
-        "ask", "tell", "fix", "check", "pause", "stop", "start", "restart", "deploy", "release",
-        "build", "merge", "land", "bug", "broken", "fail", "failed", "failing", "error", "quiet",
-        "loud", "volume", "change", "update", "readme", "lead", "agent", "seat", "claude", "neon",
-        "codex", "gemini", "task", "ticket", "queue", "why", "what", "how", "when", "who", "where",
-    ];
     // Allow "can you hear me" / "how are you" even though they have "how" — handle explicitly first!
     const EXACT_SMALL_TALK: &[&str] = &[
         "hey can you hear me",
@@ -1164,9 +1157,19 @@ const NO_RECEIVER: &[&str] = &[
     "me", "us", "you", "myself", "yourself", "ourselves", "if", "whether", "how", "what", "when", "why", "which", "where",
     "who", "whos", "from", "by", "about", "a", "an", "that", "this",
 ];
+const PRONOUNS: &[&str] = &["him", "her", "them", "he", "she", "they"];
 const ASKING_WORDS: &[&str] = &["if", "whether", "how", "what", "whats", "when", "why", "which", "where", "who", "whos", "whose"];
 
-pub(crate) fn hand_on(utterance: &str, receivers: &[String]) -> HandOn {
+pub(crate) fn hand_on(utterance: &str, receivers: &[String]) -> HandOn { hand_on_by(utterance, receivers, true) }
+
+/// He hands something to "him" and names nobody beside it: whom he means stands in what was said before. "Them all" is everybody.
+pub(crate) fn hands_to_him(utterance: &str, receivers: &[String]) -> bool {
+    let hands = |pronouns| matches!(hand_on_by(utterance, receivers, pronouns), HandOn::Order | HandOn::Question);
+    hands(true) && !hands(false)
+}
+
+/// `pronouns`: whether "him" is a receiver too.
+fn hand_on_by(utterance: &str, receivers: &[String], pronouns: bool) -> HandOn {
     let text: String = utterance.chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).flat_map(char::to_lowercase).collect();
     let mut found = HandOn::No;
     for sentence in text.split_inclusive(['.', '?', '!', '\n']) {
@@ -1177,7 +1180,7 @@ pub(crate) fn hand_on(utterance: &str, receivers: &[String]) -> HandOn {
             if words.is_empty() {
                 continue;
             }
-            match hand_on_clause(&words, ends_asking, receivers) {
+            match hand_on_clause(&words, ends_asking, receivers, pronouns) {
                 HandOn::Order if !told_by_another => return HandOn::Order,
                 HandOn::Question if !told_by_another && found == HandOn::No => found = HandOn::Question,
                 HandOn::Forbidden => found = HandOn::Forbidden,
@@ -1191,11 +1194,11 @@ pub(crate) fn hand_on(utterance: &str, receivers: &[String]) -> HandOn {
     found
 }
 
-fn hand_on_clause(words: &[&str], ends_asking: bool, receivers: &[String]) -> HandOn {
+fn hand_on_clause(words: &[&str], ends_asking: bool, receivers: &[String], pronouns: bool) -> HandOn {
     let (start, polite) = lead_in(words);
     let mut found = HandOn::No;
     for (i, verb) in words.iter().enumerate() {
-        let handed = handed_on(verb, &words[i + 1..], receivers);
+        let handed = handed_on(verb, &words[i + 1..], receivers, pronouns);
         if handed == HandOn::No {
             continue;
         }
@@ -1265,9 +1268,10 @@ fn lead_in(words: &[&str]) -> (usize, bool) {
 }
 
 /// Whether `verb` with the words after it hands something to a named receiver.
-fn handed_on(verb: &str, rest: &[&str], receivers: &[String]) -> HandOn {
+fn handed_on(verb: &str, rest: &[&str], receivers: &[String], pronouns: bool) -> HandOn {
     let Some(first) = rest.first() else { return HandOn::No };
-    let named = !NO_RECEIVER.contains(first);
+    let is_one = |who: &str| !NO_RECEIVER.contains(&who) && (pronouns || !PRONOUNS.contains(&who));
+    let named = is_one(first) || rest.starts_with(&["them", "all"]);
     let soon = |word: &str, within: usize| rest.iter().take(within).skip(1).position(|w| *w == word).map(|at| at + 1);
     match verb {
         "tell" if named => HandOn::Order,
@@ -1276,10 +1280,10 @@ fn handed_on(verb: &str, rest: &[&str], receivers: &[String]) -> HandOn {
             _ => HandOn::Question,
         },
         "let" if named && soon("know", 7).is_some() => HandOn::Order,
-        "pass" => {
+        "pass" | "relay" | "forward" | "send" => {
             let on = matches!(*first, "on" | "along") || matches!(*first, "it" | "this" | "that" | "these" | "those" | "them");
             let to = soon("to", 9).and_then(|to| rest.get(to + 1));
-            if on && to.is_some_and(|who| !NO_RECEIVER.contains(who)) { HandOn::Order } else { HandOn::No }
+            if on && to.is_some_and(|who| is_one(who)) { HandOn::Order } else { HandOn::No }
         }
         "have" => {
             let Some(does) = named_receiver(rest, receivers).and_then(|n| rest.get(n)) else { return HandOn::No };
@@ -1350,6 +1354,23 @@ pub(crate) fn points_back(utterance: &str, receivers: &[String]) -> bool {
     own == 0 || (own == 1 && words.iter().any(|w| matches!(*w, "it" | "that" | "this" | "them" | "those" | "these" | "both" | "yes" | "yeah" | "yep")))
 }
 
+/// "That should be X", "not Y, X", "relay that to X": whom he names to get what he said before.
+pub(crate) fn redirects_to(utterance: &str, receivers: &[String]) -> Option<String> {
+    const CUES: &[&[&str]] = &[&["should", "be"], &["should", "go", "to"], &["should", "gone", "to"], &["should", "been"], &["meant", "for"], &["supposed", "to", "go", "to"]];
+    let norm = crate::voice_call::normalize_sentence(utterance);
+    let words: Vec<&str> = norm.split_whitespace().filter(|w| !matches!(*w, "really" | "actually" | "probably" | "have")).collect();
+    let start = lead_in(&words).0;
+    // Where a name may stand. "not Y, X": the one after Y, else Y is who should not have it.
+    let after_not = (words.get(start) == Some(&"not")).then(|| named_receiver(&words[start + 1..], receivers)).flatten().map(|n| start + 1 + n);
+    let after_cue = (0..words.len()).filter_map(|at| {
+        let rest = &words[at..];
+        let handed = matches!(rest, ["relay" | "pass" | "forward" | "send", "that" | "it" | "this", ..]);
+        let to = handed.then(|| 2 + usize::from(matches!(rest.get(2), Some(&("on" | "along"))))).filter(|to| rest.get(*to) == Some(&"to"));
+        CUES.iter().find(|cue| rest.starts_with(cue)).map(|cue| cue.len()).or_else(|| to.map(|to| to + 1)).map(|len| at + len)
+    });
+    after_cue.chain(after_not).find_map(|at| named_receiver(&words[at..], receivers).map(|n| words[at..at + n].join(" ")))
+}
+
 /// Whether he wants what he just told handed to somebody: "triage that", "are you passing them on?".
 /// Plain status questions ("what did the expert say about that?", "did anyone fix that?") are NOT hand-on requests.
 pub(crate) fn wants_it_handed_on(utterance: &str) -> bool {
@@ -1378,7 +1399,7 @@ pub(crate) fn wants_it_handed_on(utterance: &str) -> bool {
 pub(crate) fn tells_a_fault(utterance: &str) -> bool {
     const PLAIN: &[&str] = &[
         " bug ", " glitch ", " broken ", " crashes ", " crashed ", " keeps crashing ", " doesnt work ", " does not work ", " isnt working ", " not working ",
-        " stopped working ", " doesnt open ", " wont open ", " doesnt load ", " wont load ", " too quiet ", " too loud ", " cuts off ", " error message ",
+        " stopped working ", " doesnt open ", " wont open ", " doesnt load ", " wont load ", " too quiet ", " too loud ", " very quiet ", " very low ", " too low ", " took me out of ", " cuts off ", " error message ",
     ];
     const ODD: &[&str] = &[" strange ", " weird ", " odd ", " wrong ", " annoying ", " seems off ", " is off "];
     const HAPPENS: &[&str] = &[
@@ -1828,6 +1849,17 @@ fn asked_for_agent(said: &str) -> Option<LineWord> {
     (!name.is_empty() && name.len() <= 5 && !name.iter().any(|w| NO_NAME.contains(w))).then(|| LineWord::Get { name: name.join(" "), sure })
 }
 
+/// Whether he only says that what he said before was for her, whose seat is `her`.
+pub(crate) fn says_it_was_for_her(utterance: &str, her: &str) -> bool {
+    let norm = crate::voice_call::normalize_sentence(utterance);
+    let words: Vec<&str> = norm.split(' ').filter(|w| !her.split('-').any(|name| name.eq_ignore_ascii_case(w))).collect();
+    let (leads, said) = words.split_at(lead_in(&words).0);
+    match said.join(" ").as_str() {
+        "i was talking to you" | "im talking to you" | "i meant you" | "that was for you" | "i was asking you" => true,
+        said => said == "you" && leads.iter().any(|w| matches!(*w, "yes" | "yeah" | "yep")),
+    }
+}
+
 /// Whether he only tells the voice to wait or to be quiet.
 pub(crate) fn is_halt(utterance: &str) -> bool {
     let norm = crate::voice_call::normalize_sentence(utterance);
@@ -1906,7 +1938,7 @@ pub(crate) fn seats_by_sound(requested: &str, valid_seats: &[String]) -> Vec<Str
     scored.into_iter().take_while(|(score, _)| best - score < 0.08).map(|(_, seat)| seat.clone()).collect()
 }
 
-fn compact_alnum(s: &str) -> String {
+pub(crate) fn compact_alnum(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -2645,7 +2677,7 @@ mod tests {
         let table = vec![
             "beta-claude-next".to_owned(),
             "fleet-demohc-expert".to_owned(),
-            "fleet-demoxc-expert".to_owned(),
+            "fleet-demobd-expert".to_owned(),
             "harbor-neon".to_owned(),
             "project-a-platform-claude".to_owned(),
         ];
@@ -2813,6 +2845,12 @@ mod tests {
         ];
         for words in nobodys {
             assert_eq!(classify_pass_policy(words, &names), PassPolicy::Drop, "{words}");
+        }
+        for words in ["Tell him we are nearly there.", "Okay, let them know.", "Tell her that Friday is fine.", "Pass that on to them.", "Ask him when he is coming.", "Ask him to tell the lead."] {
+            assert!(hands_to_him(words, &names), "{words}");
+        }
+        for words in ["Tell the lead he is late.", "Tell them all to stop.", "Tell everybody we ship.", "Pass them on to the lead.", "Tell the lead, and tell him to hurry.", "Did you tell him?", "Don't tell him."] {
+            assert!(!hands_to_him(words, &names), "{words}");
         }
         assert_eq!(hand_on("Ask the lead when the next release comes out.", &names), HandOn::Question);
         assert!(instead_of_about(

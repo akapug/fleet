@@ -1,5 +1,5 @@
 
-use fleetd_housekeeping::shared_ff::{git_process_at_work, heal_stale_lock, Lock, RECORD_NAME, STALE_LOCK_KEY};
+use fleetd_housekeeping::shared_ff::{git_process_at_work, heal_stale_lock, Lock, RECORD_NAME};
 use fleetd_infra::child::{capped, QUIET_GIT};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{read_no_follow, shared_target, LockGuard};
@@ -32,7 +32,7 @@ const LOCAL_TIMEOUT_S: u64 = 60;
 const USAGE: &str = "usage: fleet shared-ff [--apply [--restore|--unlock]] [--repo PATH]\n\
 Fast-forwards the shared checkout to origin/<shared_ff.branch> when it is on that branch with no tracked \
 change, as fleetd's own timer does every shared_ff.interval_s. Bare, it fetches and says what --apply would do. \
---unlock first moves aside an index.lock older than shared_ff.stale_lock_s that no process holds open and no git at work there \
+--unlock first moves aside an index.lock older than 300s that no process holds open and no git at work there \
 owns; look that nothing else is writing the checkout. \
 --restore, from the seat shared_checkout.restore_seat names while its --until stands, first preserves the tracked changes under \
 refs/preserve/ and resets the tracked tree to HEAD; with --repo, only a shared checkout the registry holds. \
@@ -97,9 +97,7 @@ fn load_settings(global: &Path) -> SharedFfSettings {
     if let Some(s) = m.get("shared_ff.branch").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.branch = s.to_owned(); }
     if let Some(n) = m.get("shared_ff.interval_s").and_then(Value::as_i64) { out.interval_s = n.clamp(0, 86_400); }
     if let Some(n) = m.get("shared_ff.first_s").and_then(Value::as_i64).filter(|&n| n > 0) { out.first_s = (n as u64).min(86_400); }
-    if let Some(b) = m.get("shared_ff.follow_detached").and_then(Value::as_bool) { out.follow_detached = b; }
     if let Some(s) = m.get("judge.rail_profile").and_then(Value::as_str) { out.rail_profile = s.to_owned(); }
-    if let Some(n) = m.get(STALE_LOCK_KEY).and_then(Value::as_i64) { out.stale_lock_s = n.max(0) as u64; }
     out
 }
 
@@ -693,7 +691,7 @@ fn index_lock_stands(root: &str) -> bool {
 }
 
 /// `root`'s `index.lock` judged by housekeeping's one rule (age, then no process holding it open), and moved aside under
-/// `unlock`. `root` is a checkout `trusted_checkout` passed. None: no lock, or recovery is off (`shared_ff.stale_lock_s` 0).
+/// `unlock`. `root` is a checkout `trusted_checkout` passed. None: no lock, or recovery is off (`stale_lock_s` 0).
 /// The pass lock admits one mover, so a second never renames the lock a git writer took after the first.
 fn heal(root: &str, stale_lock_s: u64, unlock: bool) -> Option<(Lock, String)> {
     if stale_lock_s == 0 || !index_lock_stands(root) { return None; }
@@ -890,7 +888,7 @@ impl SharedFfPass {
             let (Lock::Stale, _) = heal(&root, s.stale_lock_s, false)? else { return None };
             let lock = fs::symlink_metadata(Path::new(&root).join(".git/index.lock")).ok()?;
             let line = format!(
-                "{root}'s index.lock looks dead: past shared_ff.stale_lock_s, no process has it open and no git is at work there. Nothing can write that checkout until it goes. If nobody is writing it, {} moves it aside",
+                "{root}'s index.lock looks dead: past 300s, no process has it open and no git is at work there. Nothing can write that checkout until it goes. If nobody is writing it, {} moves it aside",
                 unlock_command(&root)
             );
             Some((line, format!("shared-ff-dead-lock:{root}:{}:{}.{}", lock.ino(), lock.ctime(), lock.ctime_nsec())))

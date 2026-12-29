@@ -423,10 +423,9 @@ impl<'a> Server<'a> {
         let admit_value = |k: &str, old: &Value, new: &Value| {
             gate.admit_value_for(product, k, cli_project.as_deref(), old, new)
         };
-        if scope.is_none() {
-            if let Some(answer) = fabd_answer(product, &argv, admit) {
-                return answer;
-            }
+        // A scoped caller too: fabd judges its caller by its own rights and names the one that is missing.
+        if let Some(answer) = fabd_answer(product, &argv, admit) {
+            return answer;
         }
         let set_as = may_set(gate);
         let set_as = (sub == "revert").then(|| set_as.as_ref().map(Option::as_ref).map_err(|&why| why));

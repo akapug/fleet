@@ -463,23 +463,6 @@ pub struct IdentityCache {
 }
 
 impl IdentityCache {
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{bytes_of, Reading};
-        let bytes: u64 = self
-            .entries
-            .iter()
-            .map(|((p, _), _, (_, v))| {
-                p.as_os_str().len() as u64 + v.as_ref().map_or(0, bytes_of) + 96
-            })
-            .sum();
-        Reading::new(
-            "planner.publisher.identities",
-            "publisher/claude.rs:IdentityCache",
-            "stat-keyed identity blocks (max 256)",
-        )
-        .entries(self.entries.len())
-        .bytes(bytes)
-    }
 
     fn get(&mut self, path: &Path, cfg: bool, stamp: FileStamp) -> Option<IdentityResult> {
         let pos = self.entries.iter().position(|((p, c), s, _)| *c == cfg && *s == stamp && p == path)?;
@@ -814,7 +797,7 @@ pub struct ClaudeFacts {
     pub horizon: Value,
     pub orca: BTreeMap<String, Value>,
     pub observed: Vec<Observed>,
-    /// The switch's saved candidates/choose projection and its proven answers (`autoswitch.state_file`).
+    /// The switch's saved candidates/choose projection and its proven answers (`autoswitch.json`).
     pub evidence: Value,
     pub proven: Value,
     /// The plan-inventory read the accounts bind under (`Ok` names the baseline, `Err` leaves it UNKNOWN).
@@ -887,7 +870,7 @@ impl ClaudeFacts {
         let dormant = dormant(&usage, now, cfg.max_age_s);
         let horizon = load_horizon(&state, now, max, file_cache);
         let (reading, points) = read(cfg, &rule, s, &rows, now, &prior, census, None, default_account, Some(homed), policies, dormant);
-        let switch = doc(&s.text("autoswitch.state_file")).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let switch = doc(crate::autoswitch::STATE_FILE).filter(Value::is_object).unwrap_or_else(|| json!({}));
         ClaudeFacts {
             reading, points, horizon,
             orca: orca.map(|o| super::adapters::orca_readings(cfg, o, now)).unwrap_or_default(),
@@ -1042,7 +1025,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
     let s = &cfg.settings;
     let rule = Rule::of(s);
     let assumed = 0.0;
-    let orca_max = s.number("orcaread.max_age_s").unwrap_or_default();
+    let orca_max = crate::orcaread::MAX_AGE_S;
     let mut out: Vec<Value> = Vec::new();
     let mut series: Vec<(String, Vec<Point>)> = Vec::new();
     // The board's account list is the census's plus the autoswitch roster's (the pane host's kept logins), never the

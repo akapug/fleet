@@ -2,7 +2,7 @@
 
 One agent changes a file, another reviews the exact commit, and the change lands on `main`. Everything stays on your machine: the project, its remote and the tests. It takes two Claude Code sessions on your account, so it uses your quota.
 
-Before you begin, do steps 1 and 2 of the [Quickstart](../README.md#quickstart): install Fleet and start `fleetd` in terminal 1. You also need `make`, [Claude Code](https://code.claude.com/docs/en/setup) and a program for the agents' windows, tmux or Orca. We haven't run this demo on a Mac; there we ran a single Claude Code seat, and [OpenCode in tmux](which-agent-runs-best-where.md#opencode-with-your-own-model-server).
+Before you begin, do steps 1 and 2 of the [Quickstart](../README.md#quickstart): install Fleet and start `fleetd` in terminal 1. You also need `make`, [Claude Code](https://code.claude.com/docs/en/setup) and a program for the agents' windows, tmux or Orca. We haven't run this demo on a Mac; there we ran, with earlier versions, a single Claude Code seat and [OpenCode in tmux](which-agent-runs-best-where.md#opencode-with-your-own-model-server).
 
 **Agents start with permission prompts off**, and the practice remote is not a sandbox. Read [Security and privacy](security.md) first.
 
@@ -101,3 +101,24 @@ git fetch origin && git show origin/main:README.md
 ```
 
 **6. Stop.** Run `fleet seat stop demo-claude` and `fleet seat stop demo-claude-2`. Look for `stopped` for each seat. That ends the agent and what it started, and names any program that did not end. If a stop says `Its outcome goes to`, open the path that follows (ending in `seats/demo-claude.relaunch.log` or `seats/demo-claude-2.relaunch.log`) and check for `stopped` there. Only then press Ctrl-C in terminal 1. [Stop background Fab or remove Fleet](remove.md).
+
+## Press the buttons as a toy's owner
+
+An agent that wants to know whether the web page works starts a toy fleet of its own and is the owner there, so no person has to press anything; a [person's own console session](fleet/NEW_AGENT_GUIDE.md#write-to-others) stays theirs. The toy (Linux, with `bwrap`) makes its sign-in when it starts and keeps it in its own folder, and no other fleet takes it. It does not mount your fleet state; it does share `/etc` and the network.
+
+```sh
+A="$HOME/.fleet/_global/artifacts/fleet"
+R=$(readlink -e "$A/current/live" || readlink -e "$A/runtime/live") && T=$(mktemp -d) && mkdir -p "$T/.fleet/_global" && {
+  echo '{"console.port": 0, "console.host_name": "toy.localhost"}' > "$T/.fleet/_global/settings.json"
+  cat > "$T/toy" <<END
+exec env -i HOME="$T" PATH="$R/entry-points:/usr/bin" FLEET_ARTIFACT_ROOT="$R" FLEETD_KEY_FILE="$T/.fleet/_global/fleetd-front/admin-key.json" "\$@"
+END
+  sh "$T/toy" bwrap --unshare-pid --die-with-parent --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --ro-bind "$R" "$R" --bind "$T" "$T" "$R/bin/fleetd" & P=$!
+  sleep 5
+  printf 'Nothing hangs on it.\n* Blue :: It is painted blue.\n* Green :: It is painted green.\n' | sh "$T/toy" fleet decide file 'Pick a colour' --where 'this page' --takes 'one press' --if-not 'it stays grey'
+  sh "$T/toy" fleet door
+}
+```
+
+Open the link in a browser of your own (Playwright or agent-browser, never a person's) within five minutes, and press. `kill "$P"; wait "$P"; rm -rf "$T"` in the same shell ends the toy and its sign-in.

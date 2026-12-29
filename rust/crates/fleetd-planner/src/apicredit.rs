@@ -30,7 +30,13 @@ use std::path::Path;
 
 pub const BUDGETS_KEY: &str = "capacity.api_credit_budgets";
 pub const DRAIN_KEY: &str = "capacity.api_credit_drain_days";
-pub const FALLBACK_MODES_KEY: &str = "capacity.api_credit_fallback_modes";
+pub fn empty_seats(root: &Path, now: f64) -> BTreeMap<String, Option<(f64, f64)>> {
+    let Ok(s) = Settings::load(root) else { return BTreeMap::new() };
+    let Ok(register) = crate::capacity::read_register_with_front(root, &s) else { return BTreeMap::new() };
+    let credit = Credit::load_with_register(root, &s, now, Some(&register));
+    register.iter().filter_map(|(name, seat)| Some((name.clone(), credit.empty(name, seat.family.as_deref().ok())?))).collect()
+}
+
 /// The fold's checkpoint name under the ledger's `.state/capacity-board/`.
 pub const CHECKPOINT: &str = "api-credit-spend";
 const CHECKPOINT_V: u64 = 8;
@@ -783,14 +789,11 @@ fn drain_days(s: &Settings) -> usize {
     s.number(DRAIN_KEY).filter(|d| d.is_finite() && *d >= 0.0).map_or(DRAIN_DAYS, |d| d.floor() as usize)
 }
 
-/// The modes a fallback key's family must read to open it, when `capacity.api_credit_fallback_modes` does not read.
+/// The mode words that open a fallback key (upper-cased; UNKNOWN never opens one).
 const FALLBACK_MODES: [&str; 1] = ["WALLED"];
 
-/// The mode words that open a fallback key (`capacity.api_credit_fallback_modes`, upper-cased; UNKNOWN never opens one).
-fn fallback_modes(s: &Settings) -> Vec<String> {
-    let got: Vec<String> = s.words(FALLBACK_MODES_KEY).iter().map(|w| w.trim().to_uppercase())
-        .filter(|w| !w.is_empty() && w != "NONE" && w != "UNKNOWN").collect();
-    if got.is_empty() { FALLBACK_MODES.iter().map(|m| (*m).to_owned()).collect() } else { got }
+fn fallback_modes() -> Vec<String> {
+    FALLBACK_MODES.iter().map(|m| (*m).to_owned()).collect()
 }
 
 /// An instant as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -819,14 +822,14 @@ pub enum FamilyVerdict {
 pub struct Fallback {
     pub family: String,
     pub verdict: FamilyVerdict,
-    /// The modes that open the key (`capacity.api_credit_fallback_modes`).
+    /// The modes that open the key.
     pub opens: Vec<String>,
 }
 
 impl Fallback {
     /// The family's verdict at `now` over the modes ledger's newest row per family (`rows`, keyed by `modes::family_word`).
     pub fn read(family: &str, rows: &Result<BTreeMap<String, Value>, String>, s: &Settings, now: f64) -> Fallback {
-        let opens = fallback_modes(s);
+        let opens = fallback_modes();
         let verdict = match rows {
             Err(why) => FamilyVerdict::Unread(format!("the modes ledger did not read: {why}")),
             Ok(rows) => match rows.get(&crate::modes::family_word(family, s)) {
@@ -859,7 +862,7 @@ impl Fallback {
         match &self.verdict {
             FamilyVerdict::Walled(_) => None,
             FamilyVerdict::Room(mode) if crate::modes::LOUD.contains(&mode.as_str()) => Some(format!(
-                "{head}: {f} reads mode {mode}, which is not a wall ({FALLBACK_MODES_KEY} opens on {})", self.opens.join(", "))),
+                "{head}: {f} reads mode {mode}, which is not a wall (fallback opens on {})", self.opens.join(", "))),
             FamilyVerdict::Room(mode) => Some(format!("{head}: {f} has room (mode {mode})")),
             FamilyVerdict::Stale { mode, reset } => Some(format!(
                 "{head}: {f}'s {mode} row is past its recorded reset {}, so the wall is unproven until a newer row says {mode} again",
@@ -968,6 +971,13 @@ impl Credit {
     /// The key that names `seat` (its own, else its family's), read or held as broken.
     fn key_of<'a>(&self, seat: &'a str, family: Option<&'a str>) -> Option<&'a str> {
         [Some(seat), family].into_iter().flatten().find(|k| self.accounts.contains_key(*k) || self.broken.contains_key(*k))
+    }
+
+    /// Since when the vendor has refused the key of a seat of `family` as empty, and when it renews; `Some(None)` for a
+    /// key read as not empty, None for an unread one and a seat no key names.
+    pub fn empty(&self, seat: &str, family: Option<&str>) -> Option<Option<(f64, f64)>> {
+        let a = self.accounts.get(self.key_of(seat, family)?)?.as_ref().ok()?;
+        Some(a.empty_since.map(|since| (since, a.cycle.end)))
     }
 
     /// The gate for a seat of `family`: its own key's, else its family's; None when no key names it or it may start a row.

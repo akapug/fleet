@@ -19,7 +19,7 @@ pub(super) fn availability(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Scan::Words(words, flags) => (words, flags),
     };
     let [seat] = &words[..] else { return CliAnswer::refuse(2, AVAILABILITY_USAGE.into()) };
-    let verdict = match duty.resolve_record(&duty.register(), seat) {
+    let verdict = match duty.resolve_now(&duty.register(), seat) {
         Ok(Some((bound, record))) => named_seat_facts(duty, seat, &bound, &record).classify(),
         Ok(None) => return CliAnswer::refuse(1, format!("fleet seat availability: no seat named {seat}")),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat availability: the register did not read: {err}")),
@@ -60,7 +60,7 @@ pub(super) fn faces(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         return answer;
     }
     if rows.is_empty() {
-        return CliAnswer::out(0, vec!["no seat wears a face yet; a seat invents its own with `fleet seat face <glyph>`".into()]);
+        return CliAnswer::out(0, vec!["no seat wears a face yet; a seat invents its own with `fleet seat face '<glyph>'`".into()]);
     }
     let or_q = |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).unwrap_or("?").to_owned();
     let mut answer = CliAnswer::out(0, rows.iter().map(|row| {
@@ -490,7 +490,7 @@ fn add_place(duty: &SeatsDuty, docs: &mut [&mut Value]) {
 }
 
 /// `fleet seat land-rate`'s usage.
-const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over the last 12 hours; under land.seat_rate.read_first_below it asks for another family's read first; always exits 0)";
+const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over the last 12 hours; under 50% it asks for another family's read first; always exits 0)";
 
 /// `fleet seat land-rate <seat> [--json]`: in one line the seat's land share over the window, and under the bar an
 /// ask to have another model family read the tip first. The share is the console's (fleetd-console

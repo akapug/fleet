@@ -454,11 +454,32 @@ fn off_ends_the_child_and_the_line_at_once_and_a_second_call_takes_the_place_of_
     let key = note(&two)["key"].as_str().unwrap().to_owned();
     assert_eq!((status(&line.words(&old, "Hello.")), status(&line.words(&key, "Hello again."))), ("403", "200"));
 
+    // The line at the top of a page: on his signed-in device alone, and only while a call is up.
+    let page = |cookie: &str| line.send(5, "GET /", &format!("Cookie: {cookie}\r\n"), "");
+    assert!(page(&line.cookie).contains("<p class=\"oncall\""), "{:.300}", page(&line.cookie));
+    assert!(!page("fleet_owner=no").contains("oncall"));
+
+    // "End call" hangs up and leaves the window standing; with no call up it changes nothing.
+    assert_eq!(status(&line.press(5, "fleet_owner=no", "call-end")), "403", "nobody is signed in");
+    assert_eq!(status(&line.words(&key, "Still there?")), "200", "and the call goes on");
+    let ended = line.press(5, &line.cookie, "call-end");
+    assert!(ended.contains("\"state\":\"on\""), "{ended}");
+    assert_eq!(rest(&mut second), "bye\n");
+    until("no call is up", || line.console.calls.told().up_since.is_none());
+    assert_eq!(status(&line.words(&key, "Gone?")), "403");
+    let idle = line.press(5, &line.cookie, "call-end");
+    assert!(idle.contains("\"state\":\"on\"") && idle.contains("\"up_since\":null"), "{idle}");
+    assert!(!page(&line.cookie).contains("oncall"), "no call, no line");
+    let mut third = dial(&line);
+    hear(&mut third, "ready\n");
+    let three = children(&papers).into_iter().find(|c| *c != one && *c != two).unwrap();
+    let key = note(&three)["key"].as_str().unwrap().to_owned();
+
     let answer = line.press(5, &line.cookie, "call-off");
     assert!(answer.contains("\"state\":\"off\""), "{answer}");
     assert_eq!(status(&line.words(&key, "And now?")), "403");
-    assert_eq!(rest(&mut second), "bye\n");
-    for child in [&one, &two] {
+    assert_eq!(rest(&mut third), "bye\n");
+    for child in [&one, &two, &three] {
         gone("the child ends", child.file_name().unwrap().to_str().unwrap());
         gone("what the child started ends", &std::fs::read_to_string(child.join("helper")).unwrap());
     }

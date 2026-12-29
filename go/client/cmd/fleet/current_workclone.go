@@ -16,6 +16,7 @@ package main
 // publishes without replacement only after checkout succeeds; failure never cleans up DST.
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -342,7 +343,7 @@ func trunkDeclaration(root string) (remote, branch string, err error) {
 			return "", false, nil
 		}
 		if rc != 0 || e != "" {
-			return "", false, fmt.Errorf("declared trunk config unreadable (%s): %s", key, firstNonEmpty(e, fmt.Sprintf("git returned %d", rc)))
+			return "", false, fmt.Errorf("declared trunk config unreadable (%s): %s", key, cmp.Or(e, fmt.Sprintf("git returned %d", rc)))
 		}
 		if lines := strings.Split(out, "\n"); len(lines) != 1 {
 			return "", false, fmt.Errorf("%s is ambiguous: it holds %d values", key, len(lines))
@@ -382,7 +383,7 @@ func trunkDeclaration(root string) (remote, branch string, err error) {
 	if hasRemote && (held == "" || held == ".") {
 		held = "."
 	}
-	return firstNonEmpty(held, named, "origin"), branch, nil
+	return cmp.Or(held, named, "origin"), branch, nil
 }
 
 func baseBranch(root string) string {
@@ -653,7 +654,7 @@ func retainedMirror(src, release string) (*retainedStore, string) {
 		Lines  []string       `json:"lines"`
 	}
 	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil {
-		said := firstNonEmpty(strings.TrimSpace(stderr.String()), strings.TrimSpace(stdout.String()))
+		said := cmp.Or(strings.TrimSpace(stderr.String()), strings.TrimSpace(stdout.String()))
 		if len(said) > 400 {
 			said = said[:400]
 		}
@@ -666,15 +667,6 @@ func retainedMirror(src, release string) (*retainedStore, string) {
 		return nil, strings.Join(doc.Lines, "; ")
 	}
 	return doc.Mirror, ""
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func firstLine(s string) string {

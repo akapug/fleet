@@ -19,11 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::apart::{
-    ApartEngine, ApartLimits, ApartStats, ApartTracker, DEFAULT_POOL_SIZE, POOL_SIZE_KEY,
+    ApartEngine, ApartLimits, ApartStats, ApartTracker, DEFAULT_POOL_SIZE,
 };
 use crate::door_store::{DoorStoreConfig, DoorStoreWarmService};
-use crate::duty::POLICY_WORKERS_KEY;
-use fleetd_store::settings::products::{Layer, Resolved};
 use crate::effects::sinks::FleetEffectSink;
 use crate::effects::{batch_of, EffectExecutor, EffectsConfig, Phase, Ran, ValidatedEffect};
 use crate::facts::{FactCaps, Scalars};
@@ -100,6 +98,7 @@ pub struct ChainConfig {
     pub descriptors: Vec<OwnedSelectionDescriptor>,
     pub max_command_chars: usize,
     pub summary_chars: usize,
+    pub refusal_max_chars: usize,
     pub rulehost_pool_size: usize,
     pub cheap_mode: bool,
     pub fact_caps: FactCaps,
@@ -129,22 +128,11 @@ pub struct ChainConfig {
     pub fixture_clock: Option<Arc<dyn crate::apart::CpuClock>>,
     /// Optional git binary override for in-process callers (`None` runs `git` on PATH).
     pub git_bin: Option<PathBuf>,
-}
-
-/// The rulehost lane pool's size, from the resolved settings layers.
-///
-/// The layers matter because a value-only read cannot tell an override from the catalog's default: the engine answers
-/// an unset key with its catalog default as a present `Default` layer, so reading the value alone would size the pool
-/// from the catalog default (8) even when a host overrode the legacy key, and would never see the override at all.
-/// `Default` (the catalog default, incl. any `defaults.d` extension) is not a supplied value; Culture/Host/Project is.
-fn rulehost_pool_size_from(resolved: &BTreeMap<String, Resolved>) -> usize {
-    let supplied = |key: &str| {
-        resolved
-            .get(key)
-            .filter(|r| r.layer != Layer::Default)
-            .and_then(|r| r.value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n >= 1))
-    };
-    supplied(POOL_SIZE_KEY).or_else(|| supplied(POLICY_WORKERS_KEY)).unwrap_or(DEFAULT_POOL_SIZE)
+    pub edit_check: crate::editcheck::EditCheckOverrides,
+    pub idle_answers_max: Option<usize>,
+    pub answer_max_chars: Option<usize>,
+    pub ending_budget: Option<usize>,
+    pub snapshot_publish_s: Option<f64>,
 }
 
 impl ChainConfig {
@@ -159,10 +147,11 @@ impl ChainConfig {
         let global_dir = global_dir.into();
         let state_root = crate::hubcost::trap_root(&global_dir);
         let store_dir = Some(global_dir.clone());
-        let resolved = crate::facts::load_effective_settings_resolved(&global_dir);
-        let settings: BTreeMap<String, Value> =
-            resolved.iter().map(|(k, r)| (k.clone(), r.value.clone())).collect();
-        let rulehost_pool_size = rulehost_pool_size_from(&resolved);
+        let settings: BTreeMap<String, Value> = crate::facts::load_effective_settings_resolved(&global_dir)
+            .into_iter()
+            .map(|(k, r)| (k, r.value))
+            .collect();
+        let rulehost_pool_size = DEFAULT_POOL_SIZE;
         let effects_config = EffectsConfig::default();
         let inject_config = InjectConfig::default().with_settings(&|key| settings.get(key).cloned());
         Self {
@@ -178,6 +167,7 @@ impl ChainConfig {
             descriptors: Vec::new(),
             max_command_chars: DEFAULT_MAX_COMMAND_CHARS,
             summary_chars: DEFAULT_SUMMARY_CHARS,
+            refusal_max_chars: DEFAULT_REFUSAL_MAX_CHARS,
             rulehost_pool_size,
             cheap_mode: false,
             fact_caps: FactCaps::default(),
@@ -197,6 +187,11 @@ impl ChainConfig {
             afterfx_sync_hook: None,
             fixture_clock: None,
             git_bin: None,
+            edit_check: crate::editcheck::EditCheckOverrides::default(),
+            idle_answers_max: None,
+            answer_max_chars: None,
+            ending_budget: None,
+            snapshot_publish_s: None,
         }
     }
 
@@ -206,8 +201,8 @@ impl ChainConfig {
         if release_root.is_some() {
             let resolved =
                 crate::facts::load_effective_settings_resolved_in_release(&self.global_dir, release_root);
-            self.rulehost_pool_size = rulehost_pool_size_from(&resolved);
-            self.settings = resolved.iter().map(|(k, r)| (k.clone(), r.value.clone())).collect();
+            self.rulehost_pool_size = DEFAULT_POOL_SIZE;
+            self.settings = resolved.into_iter().map(|(k, r)| (k, r.value)).collect();
             self.effects_config = EffectsConfig::default();
             self.inject_config = InjectConfig::default().with_settings(&|key| self.settings.get(key).cloned());
         }
@@ -239,7 +234,7 @@ impl ChainConfig {
     }
 
     pub fn effective_refusal_max_chars(&self) -> usize {
-        self.setting_usize("judge.refusal_max_chars", DEFAULT_REFUSAL_MAX_CHARS)
+        self.refusal_max_chars
     }
 
     pub fn effective_capacity_rungs(&self) -> Vec<String> {
@@ -279,11 +274,7 @@ impl ChainConfig {
             .unwrap_or(crate::pa_hint::DEFAULT_REWRITE_GREP);
         hints.assistant = words("assistant.command").unwrap_or_default();
         hints.grep_hint_seats = words("pa_hint.grep_hint_seats").unwrap_or_else(crate::pa_hint::default_grep_hint_seats);
-        hints.grep_hint_every_s = self
-            .settings
-            .get("pa_hint.grep_hint_every_s")
-            .and_then(Value::as_u64)
-            .unwrap_or(crate::pa_hint::DEFAULT_GREP_HINT_EVERY_S);
+        hints.grep_hint_every_s = crate::pa_hint::DEFAULT_GREP_HINT_EVERY_S;
         hints
     }
 
@@ -556,7 +547,7 @@ impl ProductionRuleHost {
     }
 
     /// `(once_per_context, its cadence)` under the live settings
-    /// (`inject.pinned_once_per_context`, `inject.pinned_redeliver_every_turns`, `inject.pinned_redeliver_every_notices`),
+    /// (`inject.pinned_once_per_context`, plus the 8-turn / 24-notice cadence),
     /// so `fleet settings set` flips any of them without a restart: the prompt chain and the agy wake both ask
     /// here before holding back a pinned lane already heard.
     pub(crate) fn pinned_delivery_policy(&self) -> (bool, crate::settle::prompt::Cadence) {
@@ -618,22 +609,10 @@ impl ProductionRuleHost {
     ) -> Result<Result<EvaluatedCall, Late>, EvaluationError> {
         self.evaluate_call_inner(call, call_id, mode, Some(deadline))
     }
-
 }
 
 impl ProductionRuleHost {
-    /// The pinned rows held for the pinned lane, the warm door-store cache, and resident host maps.
-    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        let mut out = self.door_store.census();
-        out.push(self.lane.census());
-        out.push(self.history.census());
-        out.push(self.idle_answers.census());
-        out.push(self.pending_hints.census());
-        out.push(self.grep_hints.census());
-        out
-    }
 }
-
 
 impl RuleHost for ProductionRuleHost {
     fn evaluate(&mut self, call: &Call) -> Result<Judgment, EvaluationError> {

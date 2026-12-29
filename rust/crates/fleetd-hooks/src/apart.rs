@@ -28,8 +28,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryR
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
 use crate::host::{Compiled, Engine, FactHost, Fault, Hold, Json, RuleVerdict, ScriptOutcome};
 use crate::quickjs::{FactProvider, QuickJsLimits};
 use crate::Call;
@@ -39,8 +37,6 @@ pub const DEFAULT_POOL_SIZE: usize = 8;
 /// Idle TTL for pooled rule worker threads (10 min): burst lanes untouched for 10 minutes exit and
 /// drop their thread-local QuickJS runtimes while the hot LIFO lane stays warm.
 const WORKER_IDLE_TTL: Duration = fleetd_infra::filecache::DEFAULT_IDLE_TTL;
-/// Settings key configuring [`ApartEngine`] concurrency (`hooks.rulehost.pool_size`).
-pub const POOL_SIZE_KEY: &str = "hooks.rulehost.pool_size";
 
 /// How long past its budget's own length the caller waits for a rule whose thread has not run the
 /// budget out (frozen, not running) before abandoning that thread anyway. Every live call carries
@@ -195,16 +191,7 @@ impl From<QuickJsLimits> for ApartLimits {
 }
 
 impl ApartLimits {
-    pub fn from_settings(lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
-        Self::from(QuickJsLimits::from_settings(lookup))
-    }
-
-    /// Total CPU time (`wall_us + grace_us`) before a running worker thread is abandoned.
-    pub fn budget(&self) -> Duration {
-        Duration::from_micros(self.wall_us.saturating_add(self.grace_us))
-    }
-
-    /// [`Self::budget`] for one rule: a settle pack's runs past its own wall.
+    /// Total CPU time (the wall plus grace_us) before the worker thread of this rule is abandoned; a settle pack's runs past its own wall.
     pub fn budget_for(&self, descriptor: &crate::host::Descriptor) -> Duration {
         let wall = if descriptor.phase == "settle" { self.settle_wall_us.max(self.wall_us) } else { self.wall_us };
         Duration::from_micros(wall.saturating_add(self.grace_us))
@@ -699,15 +686,7 @@ pub struct Apart {
 }
 
 impl Apart {
-    pub fn new(
-        engine: Arc<dyn Engine>,
-        limits: ApartLimits,
-        tracker: Arc<ApartTracker>,
-    ) -> Self {
-        Self::with_clock(engine, limits, tracker, Arc::new(ProcClock))
-    }
-
-    /// [`Self::new`], reading CPU through `clock`.
+    /// Reads CPU through `clock`.
     pub fn with_clock(
         engine: Arc<dyn Engine>,
         limits: ApartLimits,

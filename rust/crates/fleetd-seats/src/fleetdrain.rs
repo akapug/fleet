@@ -38,12 +38,10 @@ const MIN_TAIL_BOUND: usize = 1;
 /// Minimum number of wake legs before spawning a concurrent worker pool.
 const MIN_POOL_LEGS: usize = 2;
 
-/// Settings keys read by whole-fleet drain (`shipped_fleet.json`).
-pub const KEY_EXIT_WAIT_S: &str = "fleet_drain.exit_wait_s";
-pub const KEY_DRAIN_POLL_S: &str = "fleet_drain.poll_s";
-
 /// Shipped defaults for whole-fleet drain and wake.
 pub const DEFAULT_BUSY_WAIT_S: f64 = 45.0;
+pub const DEFAULT_EXIT_WAIT_S: f64 = 10.0;
+pub const DEFAULT_DRAIN_POLL_S: f64 = 2.0;
 pub const DEFAULT_VERIFY_WAIT_S: f64 = 300.0;
 pub const DEFAULT_WAKE_POLL_S: f64 = 3.0;
 pub const DEFAULT_RESUME_CONCURRENCY: usize = 8;
@@ -62,12 +60,12 @@ pub struct DrainConfig {
 }
 
 impl DrainConfig {
-    /// Read and strictly validate `fleet_drain.*` settings (fail-closed on UNKNOWN).
-    pub fn read(settings: &dyn Settings) -> Result<Self, String> {
+    /// Shipped defaults for `fleet fleet drain`.
+    pub fn read(_settings: &dyn Settings) -> Result<Self, String> {
         Ok(Self {
             busy_wait_s: DEFAULT_BUSY_WAIT_S,
-            exit_wait_s: read_seconds(settings, KEY_EXIT_WAIT_S, false)?,
-            poll_s: read_seconds(settings, KEY_DRAIN_POLL_S, true)?,
+            exit_wait_s: DEFAULT_EXIT_WAIT_S,
+            poll_s: DEFAULT_DRAIN_POLL_S,
         })
     }
 }
@@ -93,17 +91,6 @@ impl WakeConfig {
             held_why_chars: DEFAULT_HELD_WHY_CHARS,
         })
     }
-}
-
-fn read_seconds(settings: &dyn Settings, key: &str, positive: bool) -> Result<f64, String> {
-    let val = settings.get(key).map_err(|_| format!("{key} is UNKNOWN"))?;
-    let Some(n) = val.as_f64() else {
-        return Err(format!("{key} is UNKNOWN"));
-    };
-    if !n.is_finite() || n < 0.0 || (positive && n <= 0.0) {
-        return Err(format!("{key} is UNKNOWN"));
-    }
-    Ok(n)
 }
 
 /// Scope filter for `--seat` or `--family` on `fleet fleet drain` / `fleet fleet wake`.
@@ -1108,7 +1095,7 @@ fn drain_step(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &D
             members[idx].exit = Some("unverified".to_owned());
             held.push(HeldEntry {
                 seat: Some(seat.clone()),
-                why: format!("exit UNVERIFIED: exit was requested but {seat} is still live past {KEY_EXIT_WAIT_S}"),
+                why: format!("exit UNVERIFIED: exit was requested but {seat} is still live past the {:.0}s exit wait bound", cfg.exit_wait_s),
             });
         }
         manifest.phase = "exits".to_owned();

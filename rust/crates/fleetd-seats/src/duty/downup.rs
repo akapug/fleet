@@ -125,7 +125,7 @@ pub fn seat_down_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &
     }
     let raw = if duty.fact_settings.is_some() { None } else { read_settings_map(&duty.global_dir).ok() };
     let setting = setting_lookup(duty, &raw);
-    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or_else(|| super::settings::shipped_num("seats.exit_wait_s"));
+    let wait_s = crate::host::tmux::EXIT_WAIT_DEFAULT_S;
     let setting_fn: crate::proxy::Setting<'_> = &setting;
     match crate::proxy::stop(&record, setting_fn, wait_s, &duty.proc_root, units, effects) {
         Err(exc) => CliAnswer::refuse(1, format!("fleet seat down: {seat} is marked desired-down, and its proxy did not stop: {exc}{drop_note}")),
@@ -206,7 +206,7 @@ impl SeatsDuty {
         let raw = if self.fact_settings.is_some() { None } else { read_settings_map(&self.global_dir).ok() };
         let setting = setting_lookup(self, &raw);
         let setting_fn: crate::proxy::Setting<'_> = &setting;
-        let probe_s = setting("seats.proxy_probe_s").and_then(|v| v.as_f64()).ok_or("seats.proxy_probe_s has no answer")?;
+        let probe_s = 2.0;
         let stopped = |record: &Map<String, Value>, seat: &str| crate::wake::rest::down_of(record).is_some()
             || match crate::wake::read::rest_record(&self.global_dir, seat) {
                 crate::wake::Reader::Absent => false,
@@ -233,7 +233,7 @@ impl SeatsDuty {
                 if stopped(&record, seat) { continue; }
                 let done = crate::proxy::start(&record, setting_fn, &self.proc_root, units);
                 if self.register().get_map(seat).ok().flatten().is_some_and(|r| crate::wake::rest::down_of(&r).is_some()) {
-                    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or_else(|| super::settings::shipped_num("seats.exit_wait_s"));
+                    let wait_s = crate::host::tmux::EXIT_WAIT_DEFAULT_S;
                     crate::proxy::stop(&record, setting_fn, wait_s, &self.proc_root, units, &crate::proxy::RealStop)?;
                     continue;
                 }

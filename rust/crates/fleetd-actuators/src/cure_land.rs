@@ -266,8 +266,6 @@ pub(crate) struct Finding {
     pub author: String,
     /// How the row begins.
     pub head: String,
-    /// Whether it takes a part of the change back.
-    pub takes: bool,
 }
 
 /// None: it takes nothing of the change, and does not only make a list longer.
@@ -275,13 +273,13 @@ pub(crate) fn finding(repo: &Path, red: &LandRed, patch: &str) -> Option<Finding
     let (from, to) = (before_it(red), cured_at(repo, red));
     if !is_there(repo, &from) {
         let why = "what stood there before the change does not read, so nobody has looked whether the patch takes a part of it back".to_owned();
-        return Some(Finding { why, change: String::new(), author: String::new(), head: String::new(), takes: false });
+        return Some(Finding { why, change: String::new(), author: String::new(), head: String::new() });
     }
     let compiler = !red.ids.is_empty() && red.ids.iter().all(|id| id.starts_with("types:"));
     let what = against(patch, compiler, &|path| text_at(repo, &from, path), &|path| text_at(repo, to, path))?;
     let Some((path, line)) = what.takes() else {
         let why = format!("{}. A green run does not prove that it belongs there: read it against what it names", what.says());
-        return Some(Finding { why, change: String::new(), author: String::new(), head: "ONLY MAKES A LIST LONGER. ".into(), takes: false });
+        return Some(Finding { why, change: String::new(), author: String::new(), head: "ONLY MAKES A LIST LONGER. ".into() });
     };
     let known = red.lane.strip_prefix(OUT).or_else(|| red.lane.strip_prefix(MAIN)?.strip_prefix("broken by ")).or((!red.lane.starts_with(MAIN)).then_some(&red.lane));
     let (change, author) = match known {
@@ -291,7 +289,7 @@ pub(crate) fn finding(repo: &Path, red: &LandRed, patch: &str) -> Option<Finding
     };
     let part = if change.is_empty() { "the change" } else { &change };
     let why = format!("{}. The change was made on purpose: look first for what it forgot", what.says());
-    Some(Finding { why, head: format!("TAKES PART OF {part} BACK: green, and its author says first whether that part may go. "), change, author, takes: true })
+    Some(Finding { why, head: format!("TAKES PART OF {part} BACK: green, and its author says first whether that part may go. "), change, author })
 }
 
 /// The newest landing between two commits of main that brought this line, or took it out, and who handed it in.

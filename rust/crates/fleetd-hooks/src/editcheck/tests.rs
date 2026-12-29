@@ -104,8 +104,8 @@
             assert_eq!(cut_suite(&work.join(name)), cut.then(|| (work.clone(), name.to_string(), 2)), "{name}: {line}");
         }
         assert!(cut_suite(&work.join("node_modules/../x-test")).is_none(), "parent traversal rejected");
-        assert!(knobs(&BTreeMap::from([(SUITE_HINT_KEY.into(), serde_json::json!("cmd"))])).is_some(), "suite_hint alone activates knobs");
-        assert!(knobs(&BTreeMap::new()).is_none(), "all off stays None");
+        assert!(knobs(&BTreeMap::from([(SUITE_HINT_KEY.into(), serde_json::json!("cmd"))]), EditCheckOverrides::default()).is_some(), "suite_hint alone activates knobs");
+        assert!(knobs(&BTreeMap::new(), EditCheckOverrides::default()).is_none(), "all off stays None");
 
         // TypeScript: tsconfig.json upward, node on PATH, the project's own node_modules/.bin/tsc before PATH's.
         let ts = work.join("bad.ts");
@@ -201,6 +201,22 @@ not an anchor line
                 ("a.rs".to_string(), 15, "bug".to_string(), "divides by zero when n == 0".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parse_output_reads_checker_finding_json() {
+        let (errors, hints) = parse_output(
+            "  {\"at\":\"site-ops.sh:31:9\",\"code\":\"SC1073\",\"message\":\"Couldn't parse this test expression. Fix to allow more checks.\",\"severity\":\"warning\"}\n\
+             {\"at\":\"/x/y/deep/a b.sh:7:2\",\"code\":\"syntax\",\"message\":\"unexpected end of file\",\"severity\":\"error\"}\n",
+        );
+        assert_eq!(
+            errors,
+            vec![
+                ("site-ops.sh".to_string(), 31, "SC1073: Couldn't parse this test expression. Fix to allow more checks.".to_string()),
+                ("/x/y/deep/a b.sh".to_string(), 7, "syntax: unexpected end of file".to_string()),
+            ]
+        );
+        assert!(hints.is_empty());
     }
 
     /// danger: lost-data: without this guard, daily checked-edit ledgers could prune non-ledger files/symlinks/subdirs,
@@ -411,6 +427,113 @@ not an anchor line
         std::fs::write(sd_danger.join(FINDINGS), format!("{}\n{}\n", danger_row(5, first), danger_row(6, first))).unwrap();
         let (notes2, _) = run_deliver(sid_danger);
         assert!(notes2.is_empty(), "the danger note must be spent once per session: {notes2:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deliver_findings_summarizes_faults_that_stood_before_the_edit() {
+        let dir = std::env::temp_dir().join(format!("g5-ec-old-faults-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        // The case's shape: faults at line 31, the edit at line 1270 — every line but 1270 stands.
+        let committed: String = (1..=1300).map(|n| format!("line {n:04}\n")).collect();
+        let sh = repo.join("site-ops.sh");
+        std::fs::write(&sh, &committed).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["add", "-A"]);
+        git_in(&repo, &["commit", "-q", "-m", "base"]);
+        std::fs::write(&sh, committed.replacen("line 1270\n", "line 1270 edited\n", 1)).unwrap();
+        // A file new in the lane has no HEAD to stand on.
+        let newf = repo.join("new.sh");
+        std::fs::write(&newf, "#!/bin/sh\necho hi\n").unwrap();
+
+        let sid = "s-old-faults";
+        let sd = session_dir(&dir, sid);
+        std::fs::create_dir_all(&sd).unwrap();
+        let row = |id: u64, file: &str, edited: &Path, line: u64, msg: &str| {
+            serde_json::json!({"id": id, "at": 1.0, "file": file, "line": line, "msg": msg, "edited": edited.to_string_lossy()})
+        };
+        let faults = [
+            ("site-ops.sh", 31, "SC1073: Couldn't parse this test expression. Fix to allow more checks."),
+            ("site-ops.sh", 33, "SC1072: Expected comparison operator."),
+            ("site-ops.sh", 40, "error[E0308]: mismatched types"),
+            ("site-ops.sh", 1290, "syntax error near unexpected token `)'"),
+            ("site-ops.sh", 1270, "SC2086: Double quote to prevent globbing."),
+            ("new.sh", 1, "SC2148: Tips depend on target shell."),
+        ];
+        let edited_of = |file: &str| if file == "new.sh" { newf.clone() } else { sh.clone() };
+        let mut body = String::new();
+        for (i, (file, line, msg)) in faults.iter().enumerate() {
+            body.push_str(&format!("{}\n", row(i as u64 + 1, file, &edited_of(file), *line, msg)));
+        }
+        std::fs::write(sd.join(FINDINGS), body).unwrap();
+
+        let mut payload = Map::new();
+        payload.insert("session_id".into(), Value::from(sid));
+        let mut notes = Vec::new();
+        let mut after = Vec::new();
+        deliver(&dir, &payload, &mut notes, &mut after);
+        // First sighting: nothing proves the faults stood before — all six are told as found.
+        assert_eq!(notes.len(), 1, "one note: {notes:?}");
+        assert!(notes[0].contains("found 6 problem(s)"), "{}", notes[0]);
+        let spend_all = |after: &[ValidatedEffect]| {
+            for eff in after {
+                if eff.op == "editcheck_spend" {
+                    spend(&dir, eff.args["session"].as_str().unwrap(), eff.args["offset"].as_str().unwrap(), &eff.args["held"]);
+                }
+            }
+        };
+        spend_all(&after);
+
+        // The next check reports the same triples again, as a re-check does: the two SC faults on
+        // unchanged lines were carried before, so they summarize; the rest are told.
+        let mut f = std::fs::OpenOptions::new().append(true).open(sd.join(FINDINGS)).unwrap();
+        use std::io::Write;
+        for (i, (file, line, msg)) in faults.iter().enumerate() {
+            writeln!(f, "{}", row(i as u64 + 10, file, &edited_of(file), *line, msg)).unwrap();
+        }
+        drop(f);
+        let mut notes2 = Vec::new();
+        let mut after2 = Vec::new();
+        deliver(&dir, &payload, &mut notes2, &mut after2);
+        assert_eq!(notes2.len(), 1, "one note: {notes2:?}");
+        let note = &notes2[0];
+        assert!(note.contains("found 4 problem(s)"), "{note}");
+        assert!(note.contains("site-ops.sh:1270: SC2086"), "{note}");
+        assert!(note.contains("site-ops.sh:40: error[E0308]"), "{note}");
+        assert!(note.contains("site-ops.sh:1290: syntax error"), "{note}");
+        assert!(note.contains("new.sh:1: SC2148"), "{note}");
+        assert!(note.contains("site-ops.sh: stood before your edit: 2, first at 31"), "{note}");
+        assert!(!note.contains("SC1073") && !note.contains("SC1072"), "old faults are not told as problems: {note}");
+        let prob = note.find("site-ops.sh:1270:").unwrap();
+        let old_at = note.find("stood before your edit").unwrap();
+        assert!(prob < old_at, "old faults are told after the others: {note}");
+        spend_all(&after2);
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(sd.join(FINDINGS)).unwrap();
+        writeln!(f, "{}", row(20, "site-ops.sh", &sh, 31, "syntax error: unexpected end of file")).unwrap();
+        drop(f);
+        let mut notes3 = Vec::new();
+        let mut after3 = Vec::new();
+        deliver(&dir, &payload, &mut notes3, &mut after3);
+        assert_eq!(notes3.len(), 1, "one note: {notes3:?}");
+        assert!(notes3[0].contains("found 1 problem(s)"), "{}", notes3[0]);
+        assert!(notes3[0].contains("site-ops.sh:31: syntax error"), "{}", notes3[0]);
+        assert!(!notes3[0].contains("stood before your edit"), "{}", notes3[0]);
+        spend_all(&after3);
+
+        // Once per file per session: the same standing fault carried again is spent silently.
+        let mut f = std::fs::OpenOptions::new().append(true).open(sd.join(FINDINGS)).unwrap();
+        writeln!(f, "{}", row(21, "site-ops.sh", &sh, 31, "SC1073: Couldn't parse this test expression. Fix to allow more checks.")).unwrap();
+        drop(f);
+        let mut notes4 = Vec::new();
+        let mut after4 = Vec::new();
+        deliver(&dir, &payload, &mut notes4, &mut after4);
+        assert!(notes4.is_empty(), "the file's old faults were told once: {notes4:?}");
+        assert!(after4.iter().any(|e| e.op == "editcheck_spend"), "the once-heard row is still spent: {after4:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1052,7 +1175,6 @@ not an anchor line
         settings.insert("edit_check.max_running".into(), serde_json::json!(2));
         settings.insert("edit_check.timeout_s".into(), serde_json::json!(10.0));
         settings.insert("edit_check.ask_again_max".into(), serde_json::json!(0));
-        settings.insert("edit_check.wait_max".into(), serde_json::json!(0));
         settings.insert("fleetd.check_slice".into(), serde_json::json!(""));
 
         let mut environ = BTreeMap::new();
@@ -1164,7 +1286,7 @@ not an anchor line
             call_id: format!("SubagentStop:{sid}:{agent}"), event: crate::Event::SubagentStop,
             payload: serde_json::json!({"session_id": sid, "agent_id": agent}).as_object().cloned().unwrap().into(),
             action: String::new(), stderr: String::new(), exit: 0, denied: false, at: 0.0, after: Vec::new(),
-            friction: Default::default(), reads: None, chat_name: None, chat_dir: None, canonical: None, held_notes: Vec::new(),
+            friction: Default::default(), chat_name: None, chat_dir: None, canonical: None, held_notes: Vec::new(),
         };
         let owed = |p: &Path| fleetd_infra::fs::read_regular(&p.join(OWED_HELPERS)).ok()
             .and_then(|b| serde_json::from_slice::<Map<String, Value>>(&b).ok()).unwrap_or_default();
@@ -1429,6 +1551,36 @@ not an anchor line
             spend_hint(&dir, sid, &((i + 1) as u64).to_string(), &serde_json::json!({"file": f.to_string_lossy(), "line": 1, "kind": "circle", "words": msg, "subject": msg, "seat": snap.seat}));
         }
         let surviving = tell_hint(&snap, &[], &target, &dir, None);
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(surviving.len() == 1 && surviving[0].3 == "target needs b");
+        // A change of allowed kinds before the next clean run applies to queued hints too.
+        snap.knobs.hint_kinds = ["bug".into()].into_iter().collect();
+        let bug = (target.to_string_lossy().into_owned(), 1, "bug".into(), "check target".into());
+        let replay = tell_hint(&snap, std::slice::from_ref(&bug), &target, &dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(replay, vec![bug], "a disabled waiting circle must not displace a fresh allowed hint");
     }
+
+#[test]
+fn prove_16048_two_gone_danger_tests_of_one_file_are_each_heard_once() {
+    let dir = std::env::temp_dir().join(format!("g5-ec-prove16048-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sd = session_dir(&dir, "s-two");
+    std::fs::create_dir_all(&sd).unwrap();
+    let row = |id: u64, t: &str| serde_json::json!({"id": id, "at": now_epoch(), "file": "a_test.go", "line": 1, "msg": format!("{t} guards a named danger and is gone")}).to_string() + "\n";
+    let mut findings = String::new();
+    let mut told = Vec::new();
+    for edit in 0..3 {
+        findings.push_str(&(row(edit * 2, "TestOne") + &row(edit * 2 + 1, "TestTwo")));
+        std::fs::write(sd.join(FINDINGS), &findings).unwrap();
+        let mut payload = Map::new();
+        payload.insert("session_id".into(), Value::from("s-two"));
+        let (mut notes, mut after) = (Vec::new(), Vec::new());
+        deliver(&dir, &payload, &mut notes, &mut after);
+        for eff in after.iter().filter(|e| e.op == "editcheck_spend") {
+            spend(&dir, "s-two", eff.args["offset"].as_str().unwrap(), &eff.args["held"]);
+        }
+        told.push(notes);
+    }
+    assert!(told[1].is_empty() && told[2].is_empty(), "told again at later edits: {told:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

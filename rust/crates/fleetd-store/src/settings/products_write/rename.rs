@@ -169,6 +169,12 @@ impl SettingsDuty {
                 if count == 0 { continue; }
                 let Some(entry) = product.cat.entry(key) else {
                     if let Some(why) = product.cat.retired_why(key) {
+                        let row = fleetd_infra::role_traits::carried(&|k| doc.get(k).map(val::to_serde)).into_iter()
+                            .find_map(|row| row.strip_prefix(&format!("seat:{}=", old.to_lowercase())).map(str::to_owned));
+                        if let Some(does) = row.filter(|_| name == "fleet" && fleetd_infra::role_traits::REPLACED.contains(&key.as_str())) {
+                            retired.push(format!("{name} settings {key}: retired, yet still read for {old} and NOT for {new}; before --apply: `fleet settings set seats.role_traits --add seat:{new}={does} --because TEXT`"));
+                            continue;
+                        }
                         retired.push(format!("{name} settings {key}: IGNORED (retired: {why}); `{name} settings revert {key} --because TEXT` ends it"));
                         continue;
                     }

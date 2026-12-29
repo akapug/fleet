@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::outcome::cause_ref;
 use super::{
     category, excluded, fold_generation_cached, json_answer, ledger_generations, token_of,
-    FileCursor, Settings, FRICTION_CACHE_MAX, MARK,
+    FileCursor, Settings, MARK,
 };
 
 /// Native task-verb operator bound by the front composition (`task.report`, `task.comment`, `task.update`).
@@ -66,6 +66,10 @@ pub(super) struct Bar {
     room: String,
 }
 
+const HITS_BAR: i64 = 10;
+const SEATS_BAR: i64 = 3;
+const REPEATS_BAR: i64 = 10;
+const MAX_WRITES: usize = 5;
 const RETRY_S: i64 = 1800;
 const WINDOW_S: i64 = 86_400;
 const SETTLE_S: i64 = 172_800;
@@ -75,12 +79,6 @@ const CURE_WINDOW_S: i64 = 172_800;
 
 impl Bar {
     pub(super) fn of(map: &BTreeMap<String, Value>) -> Self {
-        let int = |k: &str, d: i64| {
-            map.get(k)
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-                .filter(|&n| n > 0)
-                .unwrap_or(d)
-        };
         let text = |k: &str, d: &str| {
             map.get(k).and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| d.to_owned())
         };
@@ -89,10 +87,10 @@ impl Bar {
             None => ["door", "argv-guard", "stop-guard", "push-tests"].into_iter().map(str::to_owned).collect(),
         };
         Self {
-            hits: int("frictionpilot.hits_bar", 10),
-            seats: int("frictionpilot.seats_bar", 3),
+            hits: HITS_BAR,
+            seats: SEATS_BAR,
             retry_s: RETRY_S,
-            repeats_bar: int("frictionpilot.repeats_bar", 10),
+            repeats_bar: REPEATS_BAR,
             pain_seats: {
                 const PAIN_SEATS_BAR: i64 = 3;
                 PAIN_SEATS_BAR
@@ -101,7 +99,7 @@ impl Bar {
             window_s: WINDOW_S,
             settle_s: SETTLE_S,
             bump_every_s: BUMP_EVERY_S,
-            max_writes: int("frictionpilot.max_writes", 5) as usize,
+            max_writes: MAX_WRITES,
             quiet_close_s: QUIET_CLOSE_S,
             cure_window_s: CURE_WINDOW_S,
             observe_only_guards,
@@ -308,19 +306,6 @@ struct CachedRefusalRow {
     checks: String,
 }
 
-impl CachedRefusalRow {
-    fn approx_bytes(&self) -> usize {
-        96 + self.guard.len()
-            + self.seat.len()
-            + self.key.len()
-            + self.reason.as_ref().map_or(0, String::len)
-            + self.why.as_ref().map_or(0, String::len)
-            + self.event.as_ref().map_or(0, String::len)
-            + self.lane.len()
-            + self.checks.len()
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedAutopilotFile {
     #[serde(default)]
@@ -341,22 +326,6 @@ fn autopilot_cache() -> &'static Mutex<Vec<Arc<CachedAutopilotFile>>> {
 #[cfg(test)]
 pub(super) fn clear_cache() {
     autopilot_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
-}
-
-pub(super) fn heap_reading() -> fleetd_infra::heap::Reading {
-    fleetd_infra::heap::Reading::new("hooks.friction.autopilot_cache", "AUTOPILOT_FILE_CACHE", "capped")
-        .bound(FRICTION_CACHE_MAX)
-        .read(autopilot_cache(), |r, held| {
-            let bytes: u64 = held
-                .iter()
-                .map(|e| {
-                    (e.path.as_os_str().len()
-                        + e.bypass_prefix.len()
-                        + e.rows.iter().map(CachedRefusalRow::approx_bytes).sum::<usize>()) as u64
-                })
-                .sum();
-            r.entries(held.len()).bytes(bytes)
-        })
 }
 
 fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRefusalRow>) -> std::io::Result<()> {
@@ -600,7 +569,7 @@ fn collect_causes(rows: &[CachedRefusalRow], checkins: &[Value], now: f64, bar: 
         let blocker = r.get("blocker").and_then(Value::as_str).unwrap_or("");
         let why = r.get("why").and_then(Value::as_str).unwrap_or("");
         let mut pains = extract_tagged_tokens(blocker, "pain:", 48, false);
-        pains.retain(|slug| slug != "slug");
+        pains.retain(|slug| !fleetd_seats::moodsub::NO_CAUSE_PAINS.contains(&slug.as_str()));
         let says_none = {
             let lowered = blocker.to_lowercase();
             let trimmed = lowered.trim_end_matches('.');
@@ -819,7 +788,7 @@ fn cause_note(cause: &Cause, j: &Judged, now: f64, bar: &Bar) -> String {
     }
     let why_part = if j.why.is_empty() { String::new() } else { format!(" {}: {}.", j.priority, j.why) };
     format!(
-        "Filed by fleet's friction autopilot (fleet friction autopilot): cause {} crossed its bar at {} with {} signals (weighted {}, {} ledger rows) by {} seat(s) in the last 24h, {} of them a seat meeting it again within {} min.{}{why_part} The friction ledger records a refusal and cannot tell what the seat did next; all outcomes stay UNKNOWN until independent evidence names each refusal. A cause row's closure does not prove individual outcomes. Fix the cause. {} When this row closes the autopilot records the hit rate, and if the rate has not fallen {} h later the cause gets a new row citing this one. If this is a guard correctly stopping mistakes, close this row with a reason that starts '{GUARD_CORRECT}:' and the cause is retired. Refusals: `fleet friction --seat`.",
+        "Filed by fleet's friction autopilot (fleet friction autopilot): cause {} crossed its bar at {} with {} signals (weighted {}, {} ledger rows) by {} seat(s) in the last 24h, {} of them a seat meeting it again within {} min.{}{why_part} The friction ledger records a refusal and cannot tell what the seat did next; all outcomes stay UNKNOWN until independent evidence names each refusal. A cause row's closure does not prove individual outcomes. Fix the cause. {} When this row closes the autopilot records the hit rate, and if the rate has not fallen {} h later the cause gets a new row citing this one. If this is a guard correctly stopping mistakes, end task/N (this row) with `fleet step task/N --abandon '{GUARD_CORRECT}: WHY'` and the cause is retired. Refusals: `fleet friction --seat`.",
         cause.key,
         epoch_ts_f64(now),
         j.hits,

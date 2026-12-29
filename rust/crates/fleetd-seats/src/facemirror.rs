@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// The ledger's registration (ledger/duty5.jsonl).
 pub const TICK: &str = "timer:kernel:tick:face-mirror";
 /// The seconds between two tries.
-pub const RETRY_KEY: &str = "agentmint.face_retry_s";
+pub const FACE_RETRY_S: f64 = 3600.0;
 /// The event a changed answer is.
 pub const EVENT: &str = "seat.face_mirror";
 
@@ -44,7 +44,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), St
         inputs: Vec::new(),
         due_in: None,
         at_start: true,
-        doc: "a face the agent service refused for now is sent again every `agentmint.face_retry_s`".into(),
-        body: Box::new(Worker::new(Resend { duty, why: None }, "face-mirror", seams.setting, RETRY_KEY, 3600.0, Box::new(|_, _, _| {}))),
+        doc: "a face the agent service refused for now is sent again every 3600 s".into(),
+        body: Box::new(Worker::new(Resend { duty, why: None }, "face-mirror", seams.setting, "", FACE_RETRY_S, Box::new(|_, _, _| {}))),
     })
 }

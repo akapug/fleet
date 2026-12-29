@@ -318,7 +318,7 @@ const EPHEMERAL_JOB_EXTRA_KEYS: &[&str] = &[
 /// never rewrite the `attempts` row or its `executor_report` blob.
 const EPHEMERAL_ATTEMPT_EXTRA_KEYS: &[&str] = &[
     crate::write_rate::SAMPLE, // "write_sample"
-    "write_io",
+    crate::write_rate::ATTEMPT_IO_KEY, // "write_io"
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3291,7 +3291,7 @@ mod restart_agrees_tests {
         for op in ["room.share", "room.unshare", "room.post", "room.pull", "room.ack", "state.lease", "state.renew", "state.release"] {
             assert_eq!(svc.dispatch("root", op, json!({})).unwrap_err().message, format!("unknown rpc op '{op}'"));
         }
-        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "config.read"}));
         svc.dispatch("bob", "status.read", json!({})).expect("a current grant still counts");
     }
 
@@ -3321,7 +3321,7 @@ mod restart_agrees_tests {
         let mut given = Vec::new();
         for (n, to) in ["gone", "out"].into_iter().enumerate() {
             for (op, params) in [
-                ("admin.grant.add", json!({"principal": to, "project": "p", "capability": "job.read"})),
+                ("admin.grant.add", json!({"principal": to, "project": "p", "capability": "config.read"})),
                 ("admin.key.add", json!({"principal": to, "public_key_hex": format!("{n}a").repeat(32)})),
                 ("admin.token.add", json!({"principal": to, "token": format!("a token for {to}")})),
                 ("admin.domain.admin.add", json!({"principal": to})),
@@ -3360,7 +3360,7 @@ mod restart_agrees_tests {
         let svc = open(&r);
         ask(&svc, "admin.project.add", json!({"project": "p"}));
         ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
-        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "config.read"}));
         legacy_room(&svc, "root", "yard");
         ask(&svc, "admin.principal.delete", json!({"principal": "bob"}));
         ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
@@ -3391,7 +3391,8 @@ mod restart_agrees_tests {
             ask(&svc, "admin.domain.admin.add", json!({"principal": "giver"}));
             legacy_room(&svc, "giver", "yard");
             legacy_room(&svc, "other", "gate");
-            svc.dispatch("giver", "admin.grant.add", json!({"project": "p", "principal": "bob", "capability": "job.submit"})).unwrap();
+            ask(&svc, "admin.repo.add", json!({"project": "p", "repo": "r"}));
+            svc.dispatch("giver", "admin.grant.add", json!({"project": "p", "repo": "r", "principal": "bob", "capability": "job.submit"})).unwrap();
             legacy_share(&svc, "giver", "bob", "job.read");
             legacy_share(&svc, "other", "bob", "source.read");
             ask(&svc, "admin.domain.admin.remove", json!({"principal": "giver"}));
@@ -3431,7 +3432,7 @@ mod restart_agrees_tests {
         let svc = open(&r);
         ask(&svc, "admin.project.add", json!({"project": "p"}));
         ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
-        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "config.read"}));
         legacy_room(&svc, "root", "yard");
         ask(&svc, "admin.project.delete", json!({"project": "p"}));
         ask(&svc, "admin.project.add", json!({"project": "p"}));
@@ -3746,7 +3747,7 @@ mod perf_cure_tests {
         // write_rate::observe updates these two on every sweep; changing them alone writes no row.
         for (key, val) in [
             (crate::write_rate::SAMPLE.to_owned(), json!({"at_ms": 11_000, "bps": 1000})),
-            ("write_io".to_owned(), json!({"device": "nvme0n1", "boot": "boot-1", "time_ms": 11_000, "bytes": 4096})),
+            (crate::write_rate::ATTEMPT_IO_KEY.to_owned(), json!({"device": "nvme0n1", "boot": "boot-1", "time_ms": 11_000, "bytes": 4096})),
         ] {
             store.snapshot_mut().attempts.get_mut("att_1").unwrap().extra.insert(key, val);
             store.commit().unwrap();

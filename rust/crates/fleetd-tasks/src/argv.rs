@@ -1,4 +1,5 @@
 
+use fleetd_chat::meld::block::shlex_quote;
 use serde_json::{Map, Value};
 
 pub fn task_usage() -> &'static str {
@@ -80,9 +81,9 @@ const TASK_SPEC: FlagSpec = FlagSpec {
 
 pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     ("show", FlagSpec { switches: &["--json", "--comments"], valued: &["--ledger", "--project", "--limit", "--repo"], rest: &[] }),
-    ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json", "--evidence"], valued: &["--owner", "--project"], rest: &[] }),
+    ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json", "--evidence", "--comments"], valued: &["--owner", "--project", "--limit"], rest: &[] }),
     ("history", FlagSpec { switches: &["--json"], valued: &[], rest: &[] }),
-    ("priorities", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json"], valued: &["--owner", "--project"], rest: &[] }),
+    ("priorities", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json"], valued: &["--owner", "--project", "--limit"], rest: &[] }),
     ("health", FlagSpec { switches: &["--all-projects", "--json"], valued: &["--project"], rest: &[] }),
     ("burn", FlagSpec { switches: &["--json"], valued: &["--since", "--project"], rest: &[] }),
     ("handoff", FlagSpec { switches: &[], valued: &["--because", "--project"], rest: &[] }),
@@ -110,41 +111,63 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     }),
 ];
 
-pub fn close_call_that_works(args: &[String]) -> String {
-    let spec_valued: &[&str] = SUBVERB_FLAGS
-        .iter()
-        .find(|(name, _)| *name == "close")
-        .map(|(_, spec)| spec.valued)
-        .unwrap_or(&[]);
-    let mut id: Option<String> = None;
-    let mut reason: Vec<String> = Vec::new();
-    let mut i = 1;
-    while i < args.len() {
-        let word = args[i].as_str();
-        if word == "--" {
-            break;
+pub fn close_call(args: &[String], own: Option<&str>) -> String {
+    let (mut id, mut sha, mut seen, mut zero) = (None, None, None, None);
+    let mut words = args.iter().flat_map(|a| match a.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => vec![flag, value],
+        _ => vec![a.as_str()],
+    });
+    while let Some(word) = words.next() {
+        match word {
+            "--ref" | "--sha" | "--note" | "--comment" | "--because" | "--open-children-stay" | "--" => {}
+            flag if flag.starts_with("--") => { words.next(); }
+            text if text.starts_with("SEEN") => seen = Some(text),
+            text if crate::verbs::close::zero_reason(text) => zero = Some(text),
+            text if id.is_none() => id = Some(text),
+            text if (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit()) => sha = sha.or(Some(text)),
+            _ => {}
         }
-        if let Some(long) = word.strip_prefix("--") {
-            let name = long.split_once('=').map_or(word.to_owned(), |(n, _)| format!("--{n}"));
-            // A valued flag takes the next word as its value: skip it. Check BOTH the global flag pool (a flag close
-            // does not read, e.g. --ref) and close's own spec, so a valued flag's value is never read as reason text.
-            if VALUED.contains(&name.as_str()) || spec_valued.contains(&name.as_str()) {
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if id.is_none() {
-            id = Some(word.to_owned());
-        } else {
-            reason.push(word.to_owned());
-        }
-        i += 1;
     }
-    let id = id.unwrap_or_else(|| "task/N".to_owned());
-    let seen = if reason.is_empty() { "SEEN: I ran \"...\", it said \"...\"".to_owned() } else { reason.join(" ") };
-    format!("; the whole call that works, filled from what you typed: fab task close {id} FULL-SHA {}", fleetd_chat::meld::block::shlex_quote(&seen))
+    let id = id.unwrap_or("task/N");
+    match zero {
+        Some(reason) => format!("fab task close {id} {}", shlex_quote(reason)),
+        None => format!("fab task close {id} {} {}", sha.or(own).unwrap_or("FULL-SHA"),
+            shlex_quote(seen.unwrap_or("SEEN: I ran \"...\", it said \"...\""))),
+    }
+}
+
+/// `fab task close ID SHA --note WORDS` (or `--comment`) says the closing words, and `--ref`/`--sha` COMMIT the commit: the
+/// same argv without the flag, so the same checks judge it. The commit goes right after the id. None: a value that cannot
+/// stand there (a path as `--ref`, no value).
+pub fn close_words(args: &[String]) -> Option<Vec<String>> {
+    let (mut kept, mut commits, mut words) = (Vec::new(), Vec::new(), args.iter());
+    while let Some(word) = words.next() {
+        let (flag, inline) = word.split_once('=').map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--" => {
+                kept.push(word.clone());
+                kept.extend(words.by_ref().cloned());
+            }
+            "--ref" | "--sha" | "--note" | "--comment" => {
+                let value = inline.or_else(|| words.next().map(String::as_str)).filter(|v| !v.trim().is_empty() && !v.starts_with("--"))?;
+                if matches!(flag, "--note" | "--comment") {
+                    kept.push(value.to_owned());
+                } else if (7..=40).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    commits.push(value.to_owned());
+                } else {
+                    return None;
+                }
+            }
+            _ => kept.push(word.clone()),
+        }
+    }
+    if !commits.is_empty() {
+        if kept.first().is_none_or(|id| id.starts_with('-')) {
+            return None;
+        }
+        kept.splice(1..1, commits);
+    }
+    Some(kept)
 }
 
 /// The refusal of the first flag `fab task <subverb>` does not read, before anything runs; None when every flag either the subverb reads or another leg reads.
@@ -190,7 +213,7 @@ pub fn unknown_flag(args: &[String]) -> Option<String> {
                     None => format!("{prog} takes {}", known.join(", ")),
                 };
                 let way = if sub == Some("comment") { format!("; {COMMENT_FORM}") } else { String::new() };
-                let close_way = if sub == Some("close") { close_call_that_works(args) } else { String::new() };
+                let close_way = if sub == Some("close") { format!("; the whole call that works, filled from what you typed: {}", close_call(&args[1..], None)) } else { String::new() };
                 return Some(format!("unknown flag {word} for '{prog}'; {said}{way}{close_way}"));
             }
             if VALUED.contains(&name.as_str()) || spec.valued.contains(&name.as_str()) {
@@ -370,7 +393,15 @@ pub fn parse_with_appends_opt(
         }
     }
     unknown.extend(positional);
-    finish_parse(got, id, words, &missing, &unknown)
+    // A flag refused bare left the caller to guess the form (`update --next`, whose word is `--act`): name what is taken.
+    let flagged = unknown.iter().any(|w| w.starts_with('-'));
+    finish_parse(got, id, words, &missing, &unknown).map_err(|e| {
+        if !flagged || !e.starts_with("unrecognized arguments") {
+            return e;
+        }
+        let takes: Vec<&str> = opts.iter().map(|o| o.0).collect();
+        format!("{e}; the flags it takes: {}", takes.join(" "))
+    })
 }
 
 pub fn parse_titled(args: &[String], opts: &[Opt], appends: &[&str]) -> Result<Parsed, String> {

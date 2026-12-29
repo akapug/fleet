@@ -18,7 +18,33 @@ pub(crate) struct RefusalNotice {
     chat_dir: PathBuf,
     tell: fleetd_bones::bnw::Tell,
     close: crate::landtell::CloseRefusals,
-    told: Mutex<(i64, BTreeMap<String, String>)>,
+    told: Mutex<Told>,
+}
+
+/// What a UTC day's notices were: the granter told under each key, and when a seat last closed its asks (it is told of
+/// anew after that).
+#[derive(Default)]
+struct Told {
+    day: i64,
+    granters: BTreeMap<String, String>,
+    closed_at: BTreeMap<String, i64>,
+}
+
+impl Told {
+    fn on(&mut self, day: i64) -> &mut Self {
+        if self.day != day {
+            *self = Self { day, ..Self::default() };
+        }
+        self
+    }
+}
+
+/// A seat's asks to close: whom it was told to, and when it said so. Its leads' inboxes are read by
+/// [`RefusalNotice::close_asks`], after the seat has its answer.
+pub(crate) struct Closing {
+    caller: String,
+    granters: BTreeSet<String>,
+    said_at: String,
 }
 
 struct MissingRight {
@@ -32,12 +58,7 @@ impl RefusalNotice {
     pub(crate) fn new(global: PathBuf, state_root: PathBuf, chat_dir: PathBuf) -> Self {
         let tell = crate::landtell::bones(&chat_dir, &state_root);
         let close = crate::landtell::refusal_notice_close(&chat_dir, &state_root, &global);
-        Self { global, state_root, chat_dir, tell, close, told: Mutex::new((0, BTreeMap::new())) }
-    }
-
-    /// Non-blocking entry count of `told` for the live front heap census (`MAX_LATCH` daily cap).
-    pub(crate) fn census_count(&self) -> usize {
-        self.told.try_lock().map_or(0, |g| g.1.len())
+        Self { global, state_root, chat_dir, tell, close, told: Mutex::default() }
     }
 
     #[cfg(test)]
@@ -54,7 +75,8 @@ impl RefusalNotice {
 
     /// Inspect one completed duty call outcome; enrich missing-right refusals and notify the
     /// granter once per `(caller, right, utc_day)`. Also auto-closes open refusal asks when the
-    /// refused seat explicitly posts that no permission change is requested. Never alters
+    /// refused seat explicitly posts that no permission change is requested: `Some` is for
+    /// [`Self::close_asks`], once the post is answered. Never alters
     /// unrelated refusals or fixtures where no granter is configured.
     pub(crate) fn handle(
         &self,
@@ -62,14 +84,11 @@ impl RefusalNotice {
         request: &Map<String, Value>,
         caller: Option<&Value>,
         outcome: &mut Result<Value, Refusal>,
-    ) {
-        let Some(caller_name) = caller
+    ) -> Option<Closing> {
+        let caller_name = caller
             .and_then(|c| c.get("name").or_else(|| c.get("seat_id")).and_then(Value::as_str))
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("console"))
-        else {
-            return;
-        };
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("console"))?;
         let is_guest = caller
             .and_then(|c| c.get("role").and_then(Value::as_str))
             .is_some_and(|r| r.eq_ignore_ascii_case("guest"))
@@ -77,7 +96,7 @@ impl RefusalNotice {
         match outcome {
             Err(refusal) => {
                 if !matches!(refusal.reason, "capability_denied" | "AUTH_DENIED" | "capability_not_held") {
-                    return;
+                    return None;
                 }
                 let text = refusal.detail.as_deref().unwrap_or(refusal.reason);
                 if let Some(updated) = self.enrich(caller_name, is_guest, op, request, text) {
@@ -85,7 +104,7 @@ impl RefusalNotice {
                 }
             }
             Ok(data) => {
-                let Some(obj) = data.as_object_mut() else { return };
+                let obj = data.as_object_mut()?;
                 let rc = obj.get("rc").and_then(Value::as_i64).unwrap_or(0);
                 if rc == 0 {
                     if op == "chat.post" {
@@ -95,10 +114,10 @@ impl RefusalNotice {
                             .or_else(|| request.get("text"))
                             .and_then(Value::as_str);
                         if posted.is_some_and(declines_permission_change) {
-                            self.close_for_caller(caller_name, "caller said no permission change requested");
+                            return Some(self.closing(caller_name));
                         }
                     }
-                    return;
+                    return None;
                 }
                 for field in ["notes", "err", "lines"] {
                     let Some(arr) = obj.get_mut(field).and_then(Value::as_array_mut) else { continue };
@@ -109,12 +128,13 @@ impl RefusalNotice {
                         }
                         if let Some(updated) = self.enrich(caller_name, is_guest, op, request, line) {
                             *item = Value::String(updated);
-                            return;
+                            return None;
                         }
                     }
                 }
             }
         }
+        None
     }
 
     pub(crate) fn handle_external(&self, request: &Map<String, Value>) -> Value {
@@ -133,15 +153,11 @@ impl RefusalNotice {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("fab grant added");
-            self.close_for_caller(caller, why);
-            if let Some(granter) = request
-                .get("granter")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let _ = (self.close)(granter, caller, None, why);
-            }
+            let mut closing = self.closing(caller);
+            closing.granters.extend(
+                request.get("granter").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            );
+            self.close_asks(closing, why);
             return serde_json::json!({"ok": true, "closed": true});
         }
         if fleetd_seats::guest::is_guest(&self.global, caller) {
@@ -187,18 +203,16 @@ impl RefusalNotice {
             return false;
         }
         let day = (fleetd_infra::time::now_epoch() as i64).div_euclid(86_400);
-        let key = format!(
-            "refusal-told/{}/{}/{day}",
-            sanitize_token(&caller.to_ascii_lowercase()),
-            sanitize_token(&missing.right_key),
-        );
+        let who = sanitize_token(&caller.to_ascii_lowercase());
+        let mut key = format!("refusal-told/{who}/{}/{day}", sanitize_token(&missing.right_key));
         {
             let mut guard = self.told.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.0 != day {
-                guard.0 = day;
-                guard.1.clear();
+            let told = guard.on(day);
+            // The store drops a second post of one key: after a close the notice needs a key of its own.
+            if let Some(at) = told.closed_at.get(&who) {
+                key = format!("{key}/{at}");
             }
-            if guard.1.contains_key(&key) {
+            if told.granters.contains_key(&key) {
                 return true;
             }
         }
@@ -217,27 +231,35 @@ impl RefusalNotice {
             return false;
         }
         let mut guard = self.told.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0 != day {
-            guard.0 = day;
-            guard.1.clear();
-        }
-        if guard.1.len() < MAX_LATCH {
-            guard.1.insert(key, missing.granter.clone());
+        let told = guard.on(day);
+        if told.granters.len() < MAX_LATCH {
+            told.granters.insert(key, missing.granter.clone());
         }
         true
     }
 
-    fn close_for_caller(&self, caller: &str, why: &str) {
-        let prefix = format!("refusal-told/{}/", sanitize_token(&caller.to_ascii_lowercase()));
-        let mut granters: BTreeSet<String> = BTreeSet::new();
-        {
-            let guard = self.told.lock().unwrap_or_else(|e| e.into_inner());
-            for (k, g) in &guard.1 {
-                if k.starts_with(&prefix) {
-                    granters.insert(g.clone());
-                }
+    /// The asks of `caller` end now: its next refusal is told anew.
+    fn closing(&self, caller: &str) -> Closing {
+        let who = sanitize_token(&caller.to_ascii_lowercase());
+        let prefix = format!("refusal-told/{who}/");
+        let now = fleetd_infra::time::now_epoch() as i64;
+        let mut granters = BTreeSet::new();
+        let mut guard = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        let told = guard.on(now.div_euclid(86_400));
+        told.granters.retain(|key, granter| {
+            let ends = key.starts_with(&prefix);
+            if ends {
+                granters.insert(granter.clone());
             }
-        }
+            !ends
+        });
+        told.closed_at.insert(who, now);
+        Closing { caller: caller.to_owned(), granters, said_at: fleetd_infra::time::epoch_ts(now) }
+    }
+
+    /// Close what `closing` names in every inbox it may stand in. This reads each of them, so no answer waits for it.
+    pub(crate) fn close_asks(&self, closing: Closing, why: &str) {
+        let Closing { caller, mut granters, said_at } = closing;
         if let Some(g) = self.integrator_seat() {
             granters.insert(g);
         }
@@ -248,7 +270,7 @@ impl RefusalNotice {
             granters.insert(g);
         }
         for granter in granters {
-            let _ = (self.close)(&granter, caller, None, why);
+            let _ = (self.close)(&granter, &caller, &said_at, why);
         }
     }
 
@@ -280,7 +302,7 @@ impl RefusalNotice {
         // Require a known right from the canonical catalogs (zero false positives on prose like
         // "room X holds no delivery cursor", "block lacks FINDINGS", "holds no cores apart").
         let cap = extract_capability(text)?;
-        if is_high_priv_right(&cap) {
+        if fleetd_fab::policy::PolicyEngine::is_high_priv_right(&cap) {
             let granter = self.integrator_seat()?;
             return Some(MissingRight {
                 right_key: format!("cap:{cap}"),
@@ -385,27 +407,12 @@ fn is_known_right(cap: &str) -> bool {
         || fleetd_fab::policy::PolicyEngine::is_known_capability(cap)
 }
 
-/// High-privilege / owner-only rights: name who decides without printing a ready grant command
-/// and without sending an `[ACT]` DM.
-fn is_high_priv_right(cap: &str) -> bool {
-    matches!(
-        cap,
-        "identity.add"
-            | "tool_secrets.grant"
-            | "job.unsandboxed"
-            | "job.docker"
-            | "job.userns"
-            | "job.user_manager"
-    ) || cap.starts_with("judge.")
-        || cap.starts_with("custody.")
-}
-
 fn clean_cap(tok: &str) -> Option<String> {
     let c = tok.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.' && ch != '_');
     let ok = c.contains('.')
         && c.len() <= 64
         && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_'))
-        && (is_known_right(c) || is_high_priv_right(c));
+        && (is_known_right(c) || fleetd_fab::policy::PolicyEngine::is_high_priv_right(c));
     ok.then(|| c.to_owned())
 }
 
@@ -421,7 +428,7 @@ fn parse_fab_refusal(detail: &str) -> Option<MissingRight> {
         .filter(|s| !s.is_empty())?
         .to_owned();
     let cap = extract_fab_capability(detail)?;
-    if is_high_priv_right(&cap) {
+    if fleetd_fab::policy::PolicyEngine::is_high_priv_right(&cap) {
         return None;
     }
     let cmd = after_ask
@@ -758,7 +765,7 @@ mod tests {
         assert!(!last_dm.contains("UNTRUSTED_BLOB"), "DM must not paste raw untrusted text: {last_dm}");
 
         let closed: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-        let close_sink = Arc::clone(&closed);
+        let (close_sink, sent2) = (Arc::clone(&closed), Arc::clone(&sent));
         let notice2 = RefusalNotice::new(global.clone(), global.join("fleetd-front"), global.join("fleetd-front/chat"))
             .with_tell(Arc::new(move |to, body, key| { sent.lock().unwrap().push((to.into(), body.into(), key.into())); Ok(()) }))
             .with_close(Arc::new(move |g, s, _, _| { close_sink.lock().unwrap().push((g.into(), s.into())); Ok(()) }));
@@ -769,12 +776,20 @@ mod tests {
         let outsider = json!({"name": "seat-out", "seat_id": "seat-o"});
         let mut t2 = Ok(json!({"rc": 1, "lines": [], "notes": ["the team of projx does not name seat-out"]}));
         notice2.handle("cli.run", &wt_req, Some(&outsider), &mut t2);
-        assert_eq!(notice2.told.lock().unwrap().1.len(), 1);
+        assert_eq!(notice2.told.lock().unwrap().granters.len(), 1);
         wt_req.insert("row".into(), json!({"text": "still checking"}));
-        notice2.handle("chat.post", &wt_req, Some(&outsider), &mut Ok(json!({"rc": 0})));
-        assert!(closed.lock().unwrap().is_empty());
+        assert!(notice2.handle("chat.post", &wt_req, Some(&outsider), &mut Ok(json!({"rc": 0}))).is_none());
         wt_req.insert("row".into(), json!({"text": "no permission change requested."}));
-        notice2.handle("chat.post", &wt_req, Some(&outsider), &mut Ok(json!({"rc": 0})));
+        let closing = notice2.handle("chat.post", &wt_req, Some(&outsider), &mut Ok(json!({"rc": 0}))).expect("the asks end");
+        assert!(closed.lock().unwrap().is_empty(), "no inbox is read before the post is answered");
+        // Refused again: told again, once, under a key the store has not seen.
+        for _ in 0..2 {
+            let mut again = Ok(json!({"rc": 1, "lines": [], "notes": ["the team of projx does not name seat-out"]}));
+            notice2.handle("cli.run", &wt_req, Some(&outsider), &mut again);
+        }
+        let keys: Vec<String> = sent2.lock().unwrap().iter().filter(|(_, body, _)| body.contains("seat-out was refused")).map(|(_, _, key)| key.clone()).collect();
+        assert!(keys.len() == 2 && keys[0] != keys[1], "one notice before the close and one after: {keys:?}");
+        notice2.close_asks(closing, "declined");
         assert!(closed.lock().unwrap().iter().any(|(g, s)| g == "integ-seat" && s == "seat-out"));
 
         let _ = std::fs::remove_dir_all(&dir);

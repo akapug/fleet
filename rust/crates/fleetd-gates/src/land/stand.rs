@@ -14,6 +14,7 @@ use fleetd_land::behind;
 use fleetd_land::choose::{FromLog, Rules};
 use fleetd_land::desk::{self, seat_of, Asked, Desk, BY_HAND};
 use fleetd_land::engine::{self, is_own_out, Engine, Named, Order};
+use fleetd_land::unread::Said as WhatOpened;
 use fleetd_land::enter::{Door, Limits, Others};
 use fleetd_land::enter_merge::{Merge, Merger, Repo, Take};
 use fleetd_land::far::{self, Far};
@@ -21,7 +22,7 @@ use fleetd_land::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Faul
 use fleetd_land::log::{Ending, Entry, Event, Log, Rows, HELD};
 use fleetd_land::right::To;
 use fleetd_land::seams::{Enter, Run, Time, Wall};
-use fleetd_land::take_out::{self, engine_still_proving, has_said_all, Reach, Trees, BORN_RED, BY_ROW, GREEN_ON, SAYS};
+use fleetd_land::take_out::{self, engine_still_proving, has_said_all, Reach, Trees, BORN_RED, BY_ROW, GREEN_ON, NOT_ALONE, SAYS};
 use fleetd_land::hands::{Hands, Offer};
 use fleetd_land::names::{self, Names};
 use fleetd_land::unread_book::{self, Book};
@@ -39,7 +40,7 @@ const USAGE: &str = "usage: fleet-land [--home DIR] run|stop|heads|round PROJECT
        fleet-land [--home DIR] enter PROJECT [DIR]
        fleet-land [--home DIR] undo PROJECT CHANGE|SHA [--read-first] WHY... [--preview]
        fleet-land [--home DIR] giveup PROJECT LANE WHY...
-       fleet-land [--home DIR] read PROJECT SHA [--area FOLDER]
+       fleet-land [--home DIR] read PROJECT SHA [WHY...] [--area FOLDER] [--hand]
        fleet-land [--home DIR] judge PROJECT CHANGE|SHA right|wrong WHY...
        fleet-land merge REPO.json TIP
        fleet-land --version
@@ -51,9 +52,9 @@ unread lists what is on main owed a reading: the first rank to zero, and a sampl
 
 /// The settings of one standing process: its file, and under it [numbers] for each the file leaves out.
 #[derive(Debug, Clone, Deserialize)]
-struct Kept {
+pub(crate) struct Kept {
     /// Its url and trunk must be those of land.next.projects, unless the url is a folder of this machine: a private copy.
-    project: Project,
+    pub(crate) project: Project,
     log: PathBuf,
     /// The job client.
     fab: PathBuf,
@@ -233,7 +234,7 @@ pub(super) enum Asks {
     GiveUp { project: String, lane: String, by: String, why: String, is_lead: bool },
     Judge { project: String, name: String, by: String, right: bool, why: String },
     /// `by` has read exactly this commit.
-    Read { project: String, tip: String, by: String },
+    Read { project: String, tip: String, by: String, #[serde(default)] said: Option<WhatOpened>, #[serde(default, skip_serializing_if = "Option::is_none")] why: Option<String> },
     /// `by` says no to exactly this commit. Its own order, so that a process that does not know it takes it for no yes.
     No {
         project: String,
@@ -343,25 +344,23 @@ fn came(order: Signed, now_ms: u64, seen: &Mutex<HashSet<String>>) -> Result<Cam
     Ok(Came::Order(order.ask, true))
 }
 
+/// The most folders a wrong `--area` is answered with.
+const AREAS_NAMED: usize = 20;
+
 /// An area by the folder the project gives it, and the landing whose commit begins like this. A row about any other would count
 /// for nothing, and nobody would know.
 fn area_at(rows: &[Entry], area: &str, commit: &str) -> Result<(String, Oid), Fault> {
     let landings = || rows.iter().rev().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None });
     let area = area.trim_end_matches('/');
     if !landings().any(|l| l.touched.parts.contains(area)) {
-        return Err(Fault(format!("no change ever landed in an area {area:?}. Next: name the folder as fleet land heads prints it")));
+        // The folders that do count, the newest landing's first: `land heads` prints only the most owed one.
+        let mut seen = HashSet::new();
+        let known: Vec<&str> = landings().flat_map(|l| l.touched.parts.iter().map(String::as_str)).filter(|p| seen.insert(*p)).take(AREAS_NAMED).collect();
+        return Err(Fault(format!("no change ever landed in an area {area:?}. Next: name a folder a change landed in; the latest: {}", known.join(", "))));
     }
     let at = landings().map(|l| &l.place.commit).find(|c| commit.len() >= 7 && c.as_str().starts_with(commit));
     let at = at.ok_or_else(|| Fault(format!("{commit:?} is the commit of no landing. Next: name the commit of main you read, 7 signs or more")))?;
     Ok((area.to_owned(), at.clone()))
-}
-
-const LIFECYCLE_CACHE_MAX: usize = 32;
-
-pub(crate) fn lifecycle_census() -> fleetd_infra::heap::Reading {
-    fleetd_infra::heap::Reading::new("gates.land.lifecycle", "land/stand.rs:LIFECYCLE_CACHE", "shared with fleetd_land::heads::HEADS_CACHE")
-        .bound(LIFECYCLE_CACHE_MAX)
-        .entries(heads::cache_entries())
 }
 
 /// Incrementally reads the compact lifecycle entries (`Asked`, `Landed`, `Refused`, `TakenOut`, rewritten `Through`)
@@ -416,7 +415,7 @@ pub(super) fn hand_over(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wai
     let next = if matches!(ask, Asks::Try { .. }) {
         "Next: ask again. That is a new try, on main as it is then; this one's answer is told to nobody"
     } else {
-        "The work goes on, and the answer, landed or refused, comes to you by itself: do not ask again"
+        "The work goes on, and the answer, landed or refused, comes by itself: do not ask again. A helper that has seen none 5 minutes after it was given runs the same `fleet land enter` once: it joins this one, nothing is done twice"
     };
     let signed = serde_json::to_string(&Signed { id: next_id(), at_ms: Wall.now_ms(), ask }).map_err(|e| Fault(e.to_string()))?;
     let sig = seal(&[SEALED, signed.as_bytes()].concat()).map_err(|e| Fault(format!("the order was not signed: {e}")))?;
@@ -460,9 +459,9 @@ struct Heard {
 
 /// The seat, and what it asked about: two answers to the same question are one word to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Whose {
-    seat: String,
-    about: String,
+pub(super) struct Whose {
+    pub(super) seat: String,
+    pub(super) about: String,
 }
 
 /// Whose key the front proved for this order. One by hand is waited for by its shell.
@@ -498,10 +497,48 @@ pub(super) struct Untaken {
     pub(super) project: String,
     pub(super) row: String,
     pub(super) key: String,
-    to: Whose,
+    pub(super) to: Whose,
     name: String,
     /// One question asked again and again has as many answers, and is told once, when all of them lie there.
     pub(super) files: Vec<PathBuf>,
+    /// The seat and the helper of it that handed the change in: told in place of the room.
+    pub(super) helper: Option<(String, String)>,
+}
+
+impl Untaken {
+    /// Stable key for the helper's `.line`/`.heard` file: twin refusals of the same commit share `to.about`
+    /// even when a newer `.said` file changes `self.key`.
+    pub(super) fn helper_key(&self) -> String {
+        if self.to.about.is_empty() { self.key.clone() } else { format!("land-told/{}/{}", self.project, self.to.about) }
+    }
+}
+
+/// So long an answer waits for a call of the helper that handed in.
+pub(super) const HELPER_HEARS: Duration = Duration::from_secs(300);
+
+fn helper_record(home: &Path, project: &str, tip: &str) -> PathBuf {
+    home.join(desk::DIR).join(format!("{project}.helpers")).join(tip)
+}
+
+/// Which helper handed this commit in last; none: the seat itself, or one that nothing names.
+pub(super) fn keep_helper(home: &Path, project: &str, tip: &str, helper: Option<&str>) {
+    let file = helper_record(home, project, tip);
+    let Some(helper) = helper else {
+        let _ = std::fs::remove_file(file); // fail-open-allow: there is mostly none
+        return;
+    };
+    // One a day old is past: every answer comes within [NEWS].
+    let old = |p: &PathBuf| p.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|a| a > Duration::from_secs(86_400)));
+    file.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(old).for_each(|p| drop(std::fs::remove_file(p))); // fail-open-allow: tried again at the next hand-in
+    let kept = file.parent().map(std::fs::create_dir_all).and_then(Result::ok).and_then(|()| shared::publish_state(&file, helper.as_bytes()).ok());
+    if kept.is_none() {
+        eprintln!("{}: the answer goes to the seat", file.display());
+    }
+}
+
+fn helper_of(home: &Path, project: &str, tip: &str) -> Option<String> {
+    let read = std::fs::read_to_string(helper_record(home, project, tip)).ok(); // fail-open-allow: none, or unread: the seat is told
+    read.filter(|h| !h.is_empty())
 }
 
 /// A change that is on main, for the front to close the room's open [ACT] rows of its lane. Its file goes when they are.
@@ -515,11 +552,11 @@ pub(super) struct Landeds {
 
 /// A change of `lane` is on main at `sha`: a `landed-<id>` file in the project's orders dir, which the front's
 /// land-told pass drains into the close of the room's open [ACT] rows of that lane. Written whole or not at all.
-pub(super) fn note_landed(orders: &Path, lane: &str, sha: &str, by: &str) -> Result<(), String> {
+pub(super) fn note_landed(orders: &Path, lane: &str, sha: &str, by: &str, tip: &str) -> Result<(), String> {
     let _ = std::fs::create_dir_all(orders); // fail-open-allow: a project no standing process ever served has none yet
     let id = next_id();
     let there = orders.join(format!("landed-{id}"));
-    serde_json::to_vec(&serde_json::json!({"lane": lane, "sha": sha, "by": seat_of(by)}))
+    serde_json::to_vec(&serde_json::json!({"lane": lane, "sha": sha, "by": seat_of(by), "tip": tip}))
         .map_err(|e| e.to_string())
         .and_then(|t| shared::publish_state(&there, &t).map_err(|e| e.to_string()))
 }
@@ -531,6 +568,8 @@ struct LandedFile {
     sha: String,
     #[serde(default)]
     by: String,
+    #[serde(default)]
+    tip: String,
 }
 
 /// Every landed change no front pass has closed its [ACT] rows for yet, project by project. A marker waits out UNTAKEN
@@ -542,14 +581,17 @@ pub(super) fn landed(home: &Path) -> Vec<Landeds> {
         for file in listed(&orders).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("landed-") && !n.ends_with(".new"))) {
             if !lies(&file) { continue }
             let read = || serde_json::from_slice::<LandedFile>(&std::fs::read(&file).ok()?).ok(); // fail-open-allow: gone or half written, and looked at again
-            let Some(LandedFile { lane, sha, by }) = read() else { continue };
+            let Some(LandedFile { lane, sha, by, .. }) = read() else { continue };
             found.push(Landeds { project: project.clone(), lane, sha, by, file });
         }
     }
     found
 }
 
-const TOGETHER: Duration = Duration::from_secs(60);
+const TOGETHER: Duration = Duration::from_secs(20);
+
+/// So many landings a line names by name; the rest go as a count, for a session shows about 170 letters of a row.
+const NAMED_IN_A_LINE: usize = 6;
 
 /// The line for each author of landings no line has told him of (`told-` markers), once the first of them lay [TOGETHER].
 /// The room's long rows name their author and address nobody, so no session heard them: of 51 landings of one seat, 4.
@@ -557,24 +599,33 @@ pub(super) fn to_authors(home: &Path) -> Vec<Untaken> {
     let listed = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
     let mut found = Vec::new();
     for (project, orders) in orders_dirs(home) {
-        let mut by = std::collections::BTreeMap::<String, Vec<(PathBuf, LandedFile)>>::new();
+        let mut by = std::collections::BTreeMap::<(String, Option<String>, Option<String>), Vec<(PathBuf, LandedFile)>>::new();
         for file in listed(&orders).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("told-"))) {
             let read = std::fs::read(&file).ok().and_then(|t| serde_json::from_slice::<LandedFile>(&t).ok()); // fail-open-allow: gone, and looked at again
             if let Some(one) = read {
-                by.entry(one.by.clone()).or_default().push((file, one));
+                let helper = helper_of(home, &project, &one.tip);
+                let each = helper.is_some().then(|| one.sha.clone());
+                by.entry((one.by.clone(), helper, each)).or_default().push((file, one));
             }
         }
-        for (seat, mut all) in by {
+        for ((seat, helper, _), mut all) in by {
             if !all.iter().any(|(f, _)| f.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|a| a > TOGETHER))) {
                 continue;
             }
             all.sort_by(|a, b| a.0.cmp(&b.0));
-            let what = all.iter().map(|(_, l)| format!("{} as {}", l.lane, l.sha.get(..12).unwrap_or(&l.sha))).collect::<Vec<_>>().join(", ");
-            let behind = if all.len() == 1 { "its tests run behind it" } else { "their tests run behind them" };
+            let mut seen = std::collections::BTreeSet::new();
+            let named: Vec<String> = all.iter().filter(|(_, l)| seen.insert(l.sha.as_str())).map(|(_, l)| format!("{} as {}", l.lane.rsplit('/').next().unwrap_or(&l.lane), l.sha.get(..12).unwrap_or(&l.sha))).collect();
+            let what = match named.len() {
+                0 => String::new(),
+                n if n <= NAMED_IN_A_LINE => named.join(", "),
+                n => format!("{} and {} more (fleet q lands {project})", named[..NAMED_IN_A_LINE].join(", "), n - NAMED_IN_A_LINE),
+            };
+            let behind = if seen.len() == 1 { "its tests run behind it" } else { "their tests run behind them" };
             found.push(Untaken {
                 project: project.clone(),
                 row: format!("@{seat} {}{what}, {behind}", fleetd_chat::deliverable::LANDED_LEAD),
                 key: format!("land-author/{project}/{seat}/{}", &crypto::sha256_hex(what.as_bytes())[..16]),
+                helper: helper.map(|h| (seat.clone(), h)),
                 to: Whose { seat, about: String::new() },
                 name: String::new(),
                 files: all.into_iter().map(|(f, _)| f).collect(),
@@ -629,6 +680,20 @@ pub(super) fn caught_up(home: &Path, project: &str) {
     let _ = std::fs::remove_file(behind_file(home, project)); // fail-open-allow: one that stays is asked once more
 }
 
+fn red_ask_file(home: &Path, project: &str) -> PathBuf {
+    home.join(desk::DIR).join(format!("{project}.redask"))
+}
+
+pub(super) fn red_ask_seen(home: &Path, project: &str) -> Option<String> {
+    // fail-open-allow: a marker that cannot be read says nothing, so the room is looked at again
+    std::fs::read(red_ask_file(home, project)).ok().map(|t| String::from_utf8_lossy(&t).trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+pub(super) fn keep_red_ask(home: &Path, project: &str, seen: &str) {
+    // fail-open-allow: a marker that stays is looked at once more, and none at all is looked at too
+    let _ = std::fs::write(red_ask_file(home, project), seen);
+}
+
 /// What lay longer than this is no news: the front was away, or its author has asked again long ago.
 const NEWS: Duration = Duration::from_secs(1800);
 
@@ -662,7 +727,8 @@ pub(super) fn untaken(home: &Path) -> Vec<Untaken> {
             }
             let (seat, text) = (&to.seat, said.lines.join("\n"));
             let row = if said.done { format!("fleet land, {project}, for {seat}: {text}") } else { format!("[ACT] @{seat} fleet land, {project}: {text}") };
-            found.push(Untaken { project: project.clone(), row, key: format!("land-told/{project}/{name}"), to, name, files });
+            let helper = helper_of(home, &project, &to.about).map(|h| (to.seat.clone(), h));
+            found.push(Untaken { project: project.clone(), row, key: format!("land-told/{project}/{name}"), to, name, files, helper });
         }
     }
     found.retain(|u| u.files.iter().all(|f| lies(f)));
@@ -794,6 +860,8 @@ pub struct SeatNow {
     pub answers_only: bool,
     /// The mode of the pool it draws. None: no meter reads it.
     pub mode: Option<String>,
+    /// It runs on another computer: it can open only what is on the remote, so it is not asked to read before a landing.
+    pub elsewhere: bool,
 }
 
 /// (seat, family, seat record).
@@ -805,10 +873,34 @@ pub type SeatReads = fn(&Path) -> SeatReader<'static>;
 static SEAT_READS: OnceLock<SeatReads> = OnceLock::new();
 
 /// The program that links the seats and the planner hands their word to the door, which links neither: a tie would put
-/// the three one behind the other in every type check at the door. Where nobody hands it, no seat reads as held or
-/// walled, and every meter reads as unread.
+/// the three one behind the other in every type check at the door. Where nobody hands it, as in the engine, the pick reads
+/// what was last published ([published_reads]).
 pub fn hand_seat_reads(reads: SeatReads) {
     let _ = SEAT_READS.set(reads); // fail-open-allow: the first hand stands, and there is one
+}
+
+/// What fleet last published of each seat's state, read once for the pass. It names no mode, so a meter reads as unread,
+/// and no rest that answers asks. The words are fleetd-seats' state words, which the door does not link. A file that is
+/// missing, unreadable or older than its own `max_age_s` says nothing of any seat.
+fn published_reads(home: &Path) -> SeatReader<'static> {
+    let now = Wall.now_ms() as f64 / 1000.0;
+    let seats = fleetd_infra::filecache::read_bounded(&home.join("_global/.state/rulehost/seat-facts.json"), 8 << 20)
+        .ok() // fail-open-allow: a file that does not read drops nobody from the pick
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) // fail-open-allow: nor does one that does not parse
+        .filter(|doc| doc["at"].as_f64().zip(doc["max_age_s"].as_f64()).is_some_and(|(at, max)| now - at <= max))
+        .and_then(|mut doc| match doc["seats"].take() { serde_json::Value::Object(seats) => Some(seats), _ => None })
+        .unwrap_or_default();
+    Box::new(move |seat, _, _| {
+        let word = seats.get(seat).and_then(|row| row["live"].as_str()).unwrap_or_default();
+        SeatNow {
+            // Its turn is held or its account refuses it, or it is at rest.
+            held: matches!(word, "Cut off" | "Paused" | "Asleep"),
+            answers_only: false,
+            // A wall park holds it.
+            mode: (word == "Parked").then(|| "WALLED".to_owned()),
+            elsewhere: word == "On another computer",
+        }
+    })
 }
 
 impl<'a> Picker<'a> {
@@ -819,7 +911,7 @@ impl<'a> Picker<'a> {
         let window_s = next::words_of(&fleet, "stopguard.slots_memo_s").ok()
             .and_then(|w| w.first().and_then(|v| v.trim().parse::<f64>().ok()))
             .unwrap_or(MEMO_WINDOW_DEFAULT);
-        let seat_now: SeatReader<'a> = SEAT_READS.get().map_or_else(|| Box::new(|_: &str, _: &str, _: Option<&serde_json::Value>| SeatNow::default()) as SeatReader<'a>, |reads| reads(home));
+        let seat_now: SeatReader<'a> = SEAT_READS.get().map_or_else(|| published_reads(home) as SeatReader<'a>, |reads| reads(home));
         Self { slots: slots_dir(home), window_s, trait_rows, seat_record, home: home.to_owned(), seat_now }
     }
 
@@ -983,8 +1075,10 @@ pub(super) fn ask_first_read(rows: &[Entry], log: &Rows, change: &Change, seats:
     let asked: Vec<String> = claims.iter().map(|(by, ..)| seat_of(by).to_owned()).collect();
     // By the tip and not by a count of asks, so that who is named as next is who is asked next.
     let turn = change.tip.as_str().get(..8).and_then(|h| usize::from_str_radix(h, 16).ok()).unwrap_or(0);
+    // A commit that waits to be read first may be nowhere but here; after a landing main reaches every seat.
+    let far = |seat: &str, family: &str| seat_now(pick, seat, family).elsewhere;
     let next = |asked: &[String]| {
-        let rest: Vec<(String, String)> = seats.iter().filter(|(s, _)| !asked.iter().any(|a| a.eq_ignore_ascii_case(s))).cloned().collect();
+        let rest: Vec<(String, String)> = seats.iter().filter(|(s, f)| !asked.iter().any(|a| a.eq_ignore_ascii_case(s)) && !far(s, f)).cloned().collect();
         pick_flagged_reader(&change.author, &change.author_family, &rest, pairs, turn, false, pick).map(|(seat, _)| seat)
     };
     let then = |asked: &[String], until: u64| next(asked).map_or_else(
@@ -994,16 +1088,23 @@ pub(super) fn ask_first_read(rows: &[Entry], log: &Rows, change: &Change, seats:
         return Ok(FirstAsk { said: format!("asked: {by}, since {}; {}", pacific(*since), then(&asked, *until)), tell: None });
     }
     let Some(seat) = next(&asked) else {
-        let said = nobody_words(&left_out(&change.author, &change.author_family, seats, &asked, pick), lead);
-        let row = format!("read first: {} (tip {}) by {}: {said}", change.id.0, change.tip, change.author);
+        let mut out = left_out(&change.author, &change.author_family, seats, &asked, pick);
+        out.extend(seats.iter()
+            .filter(|(s, f)| fleetd_land::readers::counts(s, f, &change.author, &change.author_family) && !asked.iter().any(|a| a.eq_ignore_ascii_case(s)) && out_why(pick, s, f).is_none() && far(s, f))
+            .map(|(s, _)| format!("{s} on another computer, reads after a landing only")));
+        out.sort();
+        let said = nobody_words(&out, lead);
+        let row = format!("read first: {}, {} (tip {}) by {}: {said}", change.project, change.id.0, change.tip, change.author);
         return Ok(FirstAsk { said, tell: Some((None, row)) });
     };
     let family = seats.iter().find(|(s, _)| *s == seat).map_or_else(|| fleetd_land::readers::UNKNOWN.to_owned(), |(_, f)| f.clone());
     let until = now_ms.saturating_add((DEFAULT_READ_DEADLINE_S * 1000.0) as u64);
     log.append(now_ms, Event::Reading { change: change.tip.clone(), by: seat.clone(), family, until_ms: until })?;
     let said = format!("asked: {seat}, since {}; {}", pacific(now_ms), then(&[asked, vec![seat.clone()]].concat(), until));
-    let row = format!("read first: {} (tip {}) by {} waits for your read until {} — run: fleet land read {} WORDS (or --no WHY)",
-        change.id.0, change.tip, change.author, pacific(until), change.tip);
+    let put_back = rows.iter().rev().find_map(|e| if let Event::Beat { did, .. } = &e.event { words::put_back(did).filter(|(tip, _)| *tip == change.tip) } else { None });
+    let put_back = put_back.map_or_else(String::new, |(_, said)| format!(" — {said}"));
+    let row = format!("read first: {}, {} (tip {}) by {} waits for your read until {} — run: fleet land read {} WORDS (or --no WHY){put_back}",
+        change.project, change.id.0, change.tip, change.author, pacific(until), change.tip) + words::READ_HOW;
     Ok(FirstAsk { said, tell: Some((Some(seat), row)) })
 }
 
@@ -1011,8 +1112,8 @@ pub(super) fn ask_first_read(rows: &[Entry], log: &Rows, change: &Change, seats:
 fn silent_asks(log: &Rows, now_ms: u64) -> Vec<Change> {
     /// A claim that ran out longer ago than this is nobody's news.
     const OLD_MS: u64 = 86_400_000;
-    // The rows of a claim, an ask, its answer and a no: the lifecycle reading holds neither the claims nor the noes.
-    let rows = &log.only(|e| matches!(e, Event::Reading { .. } | Event::Asked(_)) || e.answers().is_some() || matches!(e, Event::Beat { did, .. } if words::no(did).is_some()));
+    // The lifecycle reading does not hold the claims.
+    let rows = &log.only(|e| matches!(e, Event::Reading { .. } | Event::Asked(_)) || e.answers().is_some());
     let mut until: HashMap<&Oid, u64> = HashMap::new();
     for e in rows {
         if let Event::Reading { change, until_ms, .. } = &e.event {
@@ -1026,14 +1127,17 @@ fn silent_asks(log: &Rows, now_ms: u64) -> Vec<Change> {
     }
     lands.add(rows.iter().filter(|e| matches!(e.event, Event::Asked(_)) || e.event.answers().is_some()).cloned().collect());
     let held: HashSet<&Oid> = lands.held().filter(|tip| late.contains(tip)).collect();
-    // A no holds the change whoever reads it next: its author cures it first.
-    let no: HashSet<Oid> = rows.iter()
-        .filter_map(|e| if let Event::Beat { did, .. } = &e.event { words::no(did).map(|no| no.tip) } else { None })
-        .collect();
+    if held.is_empty() { return Vec::new(); }
+    // Only a standing no suspends replacement. Read the history of these late tips alone.
+    let no = readers::standing_no(log.only(|e| match e {
+        Event::Beat { did, .. } => words::no(did).is_some_and(|n| held.contains(&n.tip)),
+        Event::Read { tip, .. } => held.contains(tip),
+        _ => false,
+    }));
     let mut out: Vec<Change> = Vec::new();
     for e in rows.iter().rev() {
         if let Event::Asked(c) = &e.event {
-            if c.through.is_none() && held.contains(&c.tip) && !no.contains(&c.tip) && !out.iter().any(|seen| seen.tip == c.tip) {
+            if c.through.is_none() && held.contains(&c.tip) && !no(c) && !out.iter().any(|seen| seen.tip == c.tip) {
                 out.push(c.clone());
             }
         }
@@ -1099,22 +1203,51 @@ pub(super) fn pick_flagged_reader(author: &str, author_fam: &str, seats: &[(Stri
 
 const READERS_MAX: usize = 5;
 const READERS_BUDGET: Duration = Duration::from_secs(5);
+/// How many words of one change are looked for.
+const READERS_WORDS: usize = 60;
+/// Files that hold what a program once wrote and read nothing: results kept in a repository would fill every place.
+const NO_READERS: [&str; 8] = [":!*.json", ":!*.jsonl", ":!*.log", ":!*.txt", ":!*.out", ":!*.stdout", ":!*.patch", ":!*.csv"];
 
-/// Where the file names a flagged change touched are read in the OTHER projects that land here: one `git grep` per project
-/// over its trunk, at most [READERS_MAX] of them, as `project path:line` and nothing of their text. `not looked at` when
-/// the look takes over [READERS_BUDGET] or a git refuses, so that the ask never waits on it.
-pub(super) fn readers_elsewhere(home: &Path, own: &str, landed: &Landed) -> String {
-    let words = |path: &str| {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let stem = name.split('.').next().unwrap_or(name);
-        [name, stem].into_iter().filter(|w| w.len() >= 4).map(String::from).collect::<Vec<_>>()
+/// What another repository can hold a copy of, out of a change's own diff: the setting keys (quoted, dotted) and the
+/// `const`/`static` names on its changed lines, and `folder/name` of a file it adds, renames or takes out. Never the bare
+/// name of a file it only touched: `next` alone stands on 40,000 lines of the other projects.
+fn words_elsewhere(diff: &str) -> Vec<String> {
+    let key = |w: &str| {
+        w.len() >= 8 && w.contains('.')
+            && w.split('.').all(|part| part.starts_with(|c: char| c.is_ascii_lowercase()) && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+            && !matches!(w.rsplit('.').next(), Some("rs" | "py" | "md" | "json" | "jsonl" | "toml" | "sh" | "js" | "ts" | "tsx" | "css" | "html" | "txt" | "yml" | "yaml" | "lock" | "go" | "log"))
     };
-    let mut patterns: Vec<String> = landed.touched.paths.iter().flat_map(|p| words(p)).collect();
-    patterns.sort();
-    patterns.dedup();
-    if patterns.is_empty() {
-        return "none found in 0 projects".to_owned();
+    let named = |path: &str| {
+        let mut parts = path.rsplitn(3, '/');
+        match (parts.next(), parts.next()) {
+            (Some(name), Some(folder)) => format!("{folder}/{name}"),
+            _ => path.to_owned(),
+        }
+    };
+    let (mut words, mut path) = (BTreeSet::new(), "");
+    for line in diff.lines() {
+        if let Some(head) = line.strip_prefix("diff --git a/") {
+            path = head.rsplit(" b/").next().unwrap_or(head);
+        } else if line.starts_with("new file mode") || line.starts_with("deleted file mode") {
+            words.insert(named(path));
+        } else if let Some(from) = line.strip_prefix("rename from ") {
+            words.insert(named(from));
+        } else if (line.starts_with('+') || line.starts_with('-')) && !line.starts_with("+++ ") && !line.starts_with("--- ") {
+            words.extend(line.split(['"', '\'', '`']).filter(|w| key(w)).map(String::from));
+            let mut said = line[1..].split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+            if said.any(|w| w == "const" || w == "static") {
+                words.extend(said.next().filter(|w| w.len() >= 8 && w.contains('_') && !w.contains(|c: char| c.is_ascii_lowercase())).map(String::from));
+            }
+        }
     }
+    words.into_iter().take(READERS_WORDS).collect()
+}
+
+/// Where the words of a flagged change ([words_elsewhere]) stand in the OTHER projects that land here: one `git grep` per
+/// project over its trunk, one line per file, at most [READERS_MAX] in all, as `project path:line` and nothing of their
+/// text. The ask waits for the look, at most [READERS_BUDGET]: with nothing found by then, or where git refuses the diff,
+/// `not looked at`.
+pub(super) fn readers_elsewhere(home: &Path, own: &str, landed: &Landed) -> String {
     let (rows, others) = projects_words(home).map(|rows| {
         let all = names_from(&rows);
         (rows, all.into_iter().filter(|name| name.as_str() != own).collect::<Vec<String>>())
@@ -1123,18 +1256,33 @@ pub(super) fn readers_elsewhere(home: &Path, own: &str, landed: &Landed) -> Stri
     if others.is_empty() {
         return "none found in 0 projects".to_owned();
     }
-    let needle = patterns.join("\n").into_bytes();
     let started = Instant::now();
+    let checkout = |name: &str| with_facts(home, |facts| right::checkout_at(facts.global, facts.fab_home, name));
+    let plain = [("GIT_CONFIG_GLOBAL", "/dev/null")];
+    let (from, to) = (landed.place.parent.as_str(), landed.place.commit.as_str());
+    // fail-open-allow: without the change's own diff there is nothing to look for, and the ask says so and goes on.
+    let Ok(at) = checkout(own) else { return "not looked at".to_owned() };
+    let diff = super::git::run(&at, &["diff", "--no-color", "--no-ext-diff", "-U0", "-M", from, to], READERS_BUDGET, &plain);
+    if diff.code != 0 {
+        return "not looked at".to_owned();
+    }
+    let words = words_elsewhere(&diff.out);
+    if words.is_empty() {
+        return "no key or file to look for".to_owned();
+    }
+    let needle = words.join("\n").into_bytes();
     let mut hits: Vec<String> = Vec::new();
     let mut looked = 0;
     for name in &others {
         let left = READERS_BUDGET.saturating_sub(started.elapsed());
-        if left.is_zero() {
+        if left.is_zero() || hits.len() == READERS_MAX {
             break;
         }
-        let Ok(root) = with_facts(home, |facts| right::checkout_at(facts.global, facts.fab_home, name.as_str())) else { continue };
+        let Ok(root) = checkout(name) else { continue };
         let trunk = project::named(name.as_str(), &rows).map(|p| p.trunk).unwrap_or_else(|_| "HEAD".to_owned());
-        let ran = super::git::run_input(&root, &["grep", "-n", "-F", "-f", "-", trunk.as_str(), "--", "."], left, &[("GIT_CONFIG_GLOBAL", "/dev/null")], Some(&needle));
+        let mut args = vec!["grep", "-n", "-I", "-F", "--max-count=1", "-f", "-", trunk.as_str(), "--", "."];
+        args.extend(NO_READERS);
+        let ran = super::git::run_input(&root, &args, left, &plain, Some(&needle));
         // fail-open-allow: a project whose git refuses, or whose trunk is not there, is one not looked at, and the ask goes on.
         if ran.code != 0 && ran.code != 1 {
             continue;
@@ -1152,7 +1300,7 @@ pub(super) fn readers_elsewhere(home: &Path, own: &str, landed: &Landed) -> Stri
             }
         }
     }
-    if started.elapsed() >= READERS_BUDGET {
+    if started.elapsed() >= READERS_BUDGET && hits.is_empty() {
         return "not looked at".to_owned();
     }
     if hits.is_empty() {
@@ -1201,7 +1349,7 @@ pub fn cli(args: &[String]) -> i32 {
                 return 2;
             }
         },
-        ["read", name, tip] => home().and_then(|h| order(&h, name, &Paper::Hand(Asks::Read { project: (*name).into(), tip: (*tip).into(), by: seat() }), PATIENCE)),
+        ["read", name, tip] => home().and_then(|h| order(&h, name, &Paper::Hand(Asks::Read { project: (*name).into(), tip: (*tip).into(), by: seat(), said: None, why: None }), PATIENCE)),
         ["read", name, tip, "--hand"] => home().and_then(|h| order(&h, name, &Paper::Hand(Asks::Hand { project: (*name).into(), tip: (*tip).into(), by: seat() }), PATIENCE)),
         ["judge", name, change, word @ ("right" | "wrong"), why @ ..] if reason(why).is_some() => home().and_then(|h| {
             let ask = Asks::Judge { project: (*name).into(), name: (*change).into(), by: seat(), right: *word == "right", why: reason(why).unwrap_or_default() };
@@ -1210,6 +1358,11 @@ pub fn cli(args: &[String]) -> i32 {
         ["read", name, commit, "--area", area] => home().and_then(|h| {
             let ask = Asks::Reread { project: (*name).into(), area: (*area).into(), commit: (*commit).into(), by: seat() };
             order(&h, name, &Paper::Hand(ask), PATIENCE)
+        }),
+        ["read", name, tip, why @ ..] if !why.iter().any(|word| word.starts_with("--")) => home().and_then(|h| {
+            let why = why.join(" ");
+            let why = why.chars().any(char::is_alphanumeric).then_some(why);
+            order(&h, name, &Paper::Hand(Asks::Read { project: (*name).into(), tip: (*tip).into(), by: seat(), said: None, why }), PATIENCE)
         }),
         ["stop", name] => home().and_then(|h| stop(&h, name)),
         ["round", name] => home().and_then(|h| order(&h, name, &Paper::Hand(Asks::Round { project: (*name).into(), by: seat() }), PATIENCE)),
@@ -1288,7 +1441,7 @@ pub(crate) fn room_of(home: &Path, fab_home: &Path, name: &str) -> Result<String
     super::lead::room_of(home, fab_home, &root)
 }
 
-fn kept(home: &Path, name: &str) -> Result<Kept, Fault> {
+pub(crate) fn kept(home: &Path, name: &str) -> Result<Kept, Fault> {
     let path = home.join(desk::DIR).join(format!("{name}.json"));
     let text = match std::fs::read(&path) { // fail-open-allow: only a file that is not there is passed over
         Ok(text) => Some(text),
@@ -1674,6 +1827,7 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
                     format!("then: fleet land unread clean {0}, or commit the cure, land it, and: fleet land unread fix {0} COMMIT WHY", &c.id.as_str()[..12]),
                     format!("it is yours for {} min", s.hold_ms / 60_000),
                 ];
+                said.lines.extend(words::READ_HOW.trim_start().lines().map(String::from));
             }
             Ok(said)
         }
@@ -1689,7 +1843,7 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
             Err(Fault("found owes a WHY that names the lane or seat that cures it. Next: fleet land unread found CHANGE WHY...".into()))
         }
         ["fix", change, commit, why @ ..] if reason(why).is_some() => {
-            let named = book.named(change).or_else(|why| book.found_named(change).map_err(|_| why))?;
+            let named = book.found_named(change)?;
             answer(named, Some(book.commit(commit)?), reason(why).unwrap_or_default())
         }
         _ => Err(Fault(UNREAD.into())),
@@ -2473,7 +2627,7 @@ impl Clerk<'_> {
         let pick = Picker::new(self.home, &trait_rows, seat_role);
         let lead = self.lead();
         // Not [Log::after], which copies every row of a log of hundreds of megabytes.
-        let rows = self.log.only(|e| matches!(e, Event::Reading { change: at, .. } if *at == change.tip));
+        let rows = self.log.only(|e| matches!(e, Event::Reading { change: at, .. } if *at == change.tip) || matches!(e, Event::Beat { did, .. } if words::put_back(did).is_some()));
         let ask = ask_first_read(&rows, self.log, change, &seats, &pairs, &pick, lead.as_deref(), now_ms)?;
         let none = matches!(ask.tell, Some((None, _)));
         if let Some((seat, row)) = ask.tell {
@@ -2593,17 +2747,23 @@ impl Clerk<'_> {
                 self.enter(Asked { from: self.project.url.clone().into(), ..asked }, false)
             }
             Came::Order(Asks::Request { .. }, false) => Err(Fault("a request is asked for by fleet land enter --request alone".into())),
-            Came::Order(Asks::Read { project, tip, mut by }, proved) if project == self.project.name => {
+            Came::Order(Asks::Read { project, tip, mut by, said, why }, proved) if project == self.project.name => {
                 if proved {
                     self.may(self.reads(), &by)?;
                 }
                 by.push_str(mark(proved));
                 let family = |name: &str| with_facts(self.home, |facts| right::family_of(seat_of(name), facts));
-                let (mut lines, on_main) = self.desk.read(self.project, &tip, &by, &family, &Wall)?;
+                let had_words = why.is_some();
+                let (mut lines, on_main) = self.desk.read(self.project, &tip, &by, &family, &Wall, (said, why))?;
                 if !on_main {
                     if let Some(change) = self.read_since(&tip)? {
                         match self.desk.standing_no(self.project, &change, self.parts)? {
-                            Some(no) => lines.push(format!("read booked; the no of {} on {} still stands: a seat of a third family lifts it", no.by, &no.tip.as_str()[..12])),
+                            Some(no) => {
+                                lines.push(format!("read booked; the no of {} on {} still stands: a seat of a third family lifts it", no.by, &no.tip.as_str()[..12]));
+                                if !had_words {
+                                    lines.push(format!("it carried no words, so it does not lift that no. Next: fleet land read {} WHY the no was wrong", tip));
+                                }
+                            }
                             None => lines.push("it was refused only for want of this, and goes in by itself now".into()),
                         }
                     }
@@ -2827,7 +2987,7 @@ impl Clerk<'_> {
             let asked: Option<&Change> = e.event.answers().and_then(|id| open.remove(id));
             match &e.event {
                 Event::Asked(c) if c.through.is_none() => drop(open.insert(&c.id, c)),
-                Event::Read { tip, by, family } => answers.entry(tip.clone()).or_default().push((by.clone(), family.clone(), e.at_ms)),
+                Event::Read { tip, by, family, .. } => answers.entry(tip.clone()).or_default().push((by.clone(), family.clone(), e.at_ms)),
                 Event::Beat { did, .. } => words::no(did).into_iter().for_each(|no| answers.entry(no.tip).or_default().push((no.by, no.family, e.at_ms))),
                 _ => {}
             }
@@ -2931,7 +3091,7 @@ impl Clerk<'_> {
                         read_target,
                         readers_elsewhere(self.home, &self.project.name, l)
                     );
-                    let line = line + nobody.as_deref().unwrap_or_default();
+                    let line = line + nobody.as_deref().unwrap_or_default() + &self.desk.put_back(&self.project.name, read_target) + words::READ_HOW;
                     // ONE claim: the ask is written to the log too, so `lanefill.unread_readers` does not start a second
                     // reader beside it. Its count reads `Event::Reading` as a claim on the change (unread.rs:322) and
                     // looks it up by the group's LAST commit, not by the merge commit on main (unread.rs:526), so the
@@ -3073,13 +3233,20 @@ impl Clerk<'_> {
                 Event::Hunted { guilty: Some(change), why: Some(why), .. } if why.starts_with(BORN_RED) && told_born(&self.log.after(0, usize::MAX)?, e.seq, change) => continue,
                 Event::Hunted { test, first_red, end, guilty: Some(change), why } => {
                     let proving = engine_still_proving(*end, why.as_deref());
-                    let next = match (proving, why.as_deref().filter(|why| has_said_all(*end, Some(why))), why.as_deref().and_then(|why| why.split_once(SAYS))) {
+                    // An undo cannot take out what does not come out alone, so it is not offered.
+                    let next = if let Some(why) = why.as_deref().filter(|why| why.starts_with(NOT_ALONE)) {
+                        let repairs = take_out::say_repairs("its author");
+                        match why.split_once(SAYS) {
+                            Some((files, line)) => format!(": {files} {repairs}.{SAYS}{line}"),
+                            None => format!(": {why}. {repairs}"),
+                        }
+                    } else { match (proving, why.as_deref().filter(|why| has_said_all(*end, Some(why))), why.as_deref().and_then(|why| why.split_once(SAYS))) {
                         (true, _, Some((_, line))) => format!(".{SAYS}{line}. The engine is still proving it and takes it out by itself if it is proven"),
                         (true, _, None) => ". The engine is still proving it and takes it out by itself if it is proven".into(),
                         (false, Some(why), _) => format!(": {why}"),
                         (false, None, Some((_, line))) => format!(".{SAYS}{line}. Next: enter its cure, or fleet land undo {} WHY", change.0),
                         (false, None, None) => format!(". Next: enter its cure, or fleet land undo {} WHY", change.0),
-                    };
+                    } };
                     (change, named(first_red, &test.to_string(), e.at_ms), format!("{} makes the test {test} red and is still on {}{next}", change.0, self.project.trunk), "", proving)
                 }
                 _ => continue,
@@ -3161,8 +3328,8 @@ impl Clerk<'_> {
         for e in &rows {
             match &e.event {
                 // A round that asked is over, or nothing is open any more: what waits is told.
-                Event::Beat { part, did, ended, .. } if part == behind::PART => {
-                    round_ended |= ended.is_some() || behind::tally(did).is_some_and(|t| t.due == 0);
+                Event::Beat { part, did, ended, tally, .. } if part == behind::PART => {
+                    round_ended |= ended.is_some() || tally.clone().or_else(|| behind::tally(did)).is_some_and(|t| t.due == 0);
                 }
                 Event::Answered(p) if p.answer == Answer::Failed => {
                     if let Check::Test(test) = &p.check {
@@ -3526,7 +3693,7 @@ impl Clerk<'_> {
     /// A change is on main: a file the front's land-told pass turns into the close of the room's open [ACT] rows of
     /// its lane. It stays until that pass has it, so a close that fails is tried again.
     fn landed(&self, change: &Change, commit: &Oid) {
-        if let Err(e) = note_landed(self.orders, &change.id.0, commit.as_str(), &change.author) {
+        if let Err(e) = note_landed(self.orders, &change.id.0, commit.as_str(), &change.author, change.tip.as_str()) {
             (self.say)(&format!("{}: {e}", self.orders.display()));
         }
     }
@@ -3587,7 +3754,7 @@ impl Clerk<'_> {
                         (landed.place.commit.clone(), landed.author.clone(), fam)
                     });
                     let rf = words::ReadFirstAsked { branch: desk::branch_of(change).to_owned(), tip, author, family, undo: Some(commit.clone()) };
-                    self.log.append(now, Event::Beat { part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
+                    self.log.append(now, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
                     lines.push(words::UNDO_READ_FIRST.into());
                 }
             }
@@ -3821,6 +3988,16 @@ fn format_jobs(rows: &[Entry], test: &TestId, upto: u64, failed: &str, passed: &
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// danger: refusal: the words of a reading are words, never another order of this shell
+    #[test]
+    fn read_with_a_flag_as_its_words_is_usage_and_not_a_yes() {
+        let words = ["read", "shop", "0".repeat(40).as_str(), "--no", "it loses a row"].map(str::to_owned);
+        assert_eq!(cli(&words), 2, "a flag among the words is usage, not a reading of {words:?}");
+        let mut later = words;
+        later.swap(3, 4);
+        assert_eq!(cli(&later), 2, "a flag after words is not a yes either");
+    }
 
     /// danger: refusal: a default stands in place of a number that a project's own file says
     #[test]
@@ -4224,7 +4401,7 @@ mod untaken_stale_tests {
             let pad = "p".repeat(1024);
             let mut batch = Vec::with_capacity(2048);
             for i in 0..2048 {
-                batch.push(Event::Beat { part: "behind".into(), round: i, did: format!("tick-{i}-{pad}"), ended: None });
+                batch.push(Event::Beat { tally: None, part: "behind".into(), round: i, did: format!("tick-{i}-{pad}"), ended: None });
             }
             rows.append_all(1_700_000_000_000, batch).unwrap();
         }
@@ -4237,6 +4414,8 @@ mod untaken_stale_tests {
             project: "toy".into(),
             tip: "a".repeat(40),
             by: "seat-a".into(),
+            said: None,
+            why: None,
         });
 
         // Case 1: no standing process holds the log lock -> waited() reports idle ("no process stands")
@@ -4275,7 +4454,7 @@ mod untaken_stale_tests {
         let root = std::env::temp_dir().join(format!("g5-stand-waited-gone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(desk::log_of(&root, "toy").parent().unwrap()).unwrap();
-        let paper = Paper::Hand(Asks::Read { project: "toy".into(), tip: "a".repeat(40), by: "seat-a".into() });
+        let paper = Paper::Hand(Asks::Read { project: "toy".into(), tip: "a".repeat(40), by: "seat-a".into(), said: None, why: None });
         // It comes back with these words and not with the "no process stands" of a wait that ran to its end.
         let err = waited_while(&root, "toy", &paper, Duration::from_secs(60), Duration::from_millis(500)).unwrap_err();
         assert!(err.0.starts_with(words::NOT_YET) && err.0.contains("no process has stood for toy"), "{}", err.0);
@@ -4318,7 +4497,7 @@ mod untaken_stale_tests {
         let seat_role = |_: &str| None;
         let traits = vec!["seat:off-a=reviews:off".to_owned()];
         let mut pick = Picker::new(&root, &traits, &seat_role);
-        pick.seat_now = Box::new(|seat, _, _| SeatNow { held: false, answers_only: false, mode: match seat {
+        pick.seat_now = Box::new(|seat, _, _| SeatNow { held: false, answers_only: false, elsewhere: seat == "far-a", mode: match seat {
             "wall-a" => Some("WALLED".to_owned()),
             "unread-a" => None,
             _ => Some("MIDDLE".to_owned()),
@@ -4333,12 +4512,15 @@ mod untaken_stale_tests {
         let log = Rows::open(&root.join("log.jsonl")).unwrap();
         log.append(1, Event::Asked(change.clone())).unwrap();
         log.append(2, Event::Refused { change: change.id.clone(), author: "ann".into(), why: Refusal::ReadFirst(BTreeSet::new()), legs: vec![] }).unwrap();
+        log.append(3, Event::Beat { tally: None, part: "enter".into(), round: 0, did: format!("put-back: lane/x ({tip}): 1 file(s) as main held them; files: app/a"), ended: None }).unwrap();
         let ask = |now_ms: u64| ask_first_read(&log.after(0, usize::MAX).unwrap(), &log, &change, &seats, &[], &pick, Some("lea"), now_ms).unwrap();
         // 1798351830 s is 10:10 PM on the Pacific clock.
         let t0 = 1_798_351_830_000;
         let first = ask(t0);
         assert_eq!(first.said, "asked: gem-a, since 10:10 PM PT; if it is silent until 10:25 PM PT, gem-b is asked next");
-        assert_eq!(first.tell.map(|(seat, _)| seat), Some(Some("gem-a".to_owned())));
+        let (seat, row) = first.tell.unwrap();
+        assert!(seat.as_deref() == Some("gem-a") && row.contains(" — put-back: 1 file(s) as main held them; files: app/a"), "{row}");
+        assert!(row.contains("read first: p, "), "the ask must name the project it reads: {row}");
         let again = ask(t0 + 60_000);
         assert_eq!((again.said.as_str(), again.tell.is_none()), (first.said.as_str(), true), "one ask while it runs");
         assert!(silent_asks(&log, t0 + 60_000).is_empty());
@@ -4346,6 +4528,41 @@ mod untaken_stale_tests {
         let then: Vec<String> = [900_000, 1_800_000, 2_700_000].iter().map(|after| ask(t0 + after).said).collect();
         assert!(then[0].starts_with("asked: gem-b,") && then[1].starts_with("asked: unread-a,"), "{then:?}");
         assert_eq!(then[2], "nobody could be asked to read it (gem-a asked, silent, gem-b asked, silent, off-a reviews off, rest-a at rest, unread-a asked, silent, wall-a walled); the lead lea is told");
+        // One on another computer is not asked before a landing, where the commit may not have left this one; after it, it is.
+        let far = [("far-a".to_owned(), "gemini".to_owned())];
+        let said = ask_first_read(&log.after(0, usize::MAX).unwrap(), &log, &change, &far, &[], &pick, Some("lea"), t0 + 3_600_000).unwrap().said;
+        assert_eq!(said, "nobody could be asked to read it (far-a on another computer, reads after a landing only); the lead lea is told");
+        assert_eq!(pick_flagged_reader("ann", "claude", &far, &[], 0, false, &pick).map(|(s, _)| s), Some("far-a".to_owned()));
+        // As the engine reads it, with no reads handed in: by what was last published, and by nothing once that is stale.
+        let published = root.join("_global/.state/rulehost/seat-facts.json");
+        std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+        let publish = |at: u64| std::fs::write(&published, serde_json::json!({"at": at, "max_age_s": 900.0, "seats": {"far-a": {"live": "On another computer"}, "held-a": {"live": "Cut off"}, "free-a": {"live": "Listening"}}}).to_string()).unwrap();
+        let both = [("far-a".to_owned(), "gemini".to_owned()), ("held-a".to_owned(), "gemini".to_owned())];
+        let three = [both[0].clone(), both[1].clone(), ("free-a".to_owned(), "gemini".to_owned())];
+        publish(Wall.now_ms() / 1000);
+        let pick = Picker::new(&root, &[], &seat_role);
+        let first = |seats: &[(String, String)], pick: &Picker<'_>, ms: u64| ask_first_read(&log.after(0, usize::MAX).unwrap(), &log, &change, seats, &[], pick, Some("lea"), ms).unwrap().said;
+        assert_eq!(first(&both, &pick, t0 + 4_500_000), "nobody could be asked to read it (far-a on another computer, reads after a landing only, held-a held); the lead lea is told");
+        assert!(first(&three, &pick, t0 + 5_400_000).starts_with("asked: free-a,"));
+        publish(Wall.now_ms() / 1000 - 2_000);
+        let stale = Picker::new(&root, &[], &seat_role);
+        assert_eq!(left_out("ann", "claude", &three, &[], &stale), Vec::<String>::new());
+
+        // danger: stuck: a guest needs two families. One retracts its no, the second is silent.
+        let guest = Rows::open(&root.join("guest.jsonl")).unwrap();
+        let c = Change { author_family: readers::UNKNOWN.into(), ..change.clone() };
+        guest.append(1, Event::Asked(c.clone())).unwrap();
+        guest.append(2, Event::Refused { change: c.id.clone(), author: c.author.clone(), why: Refusal::ReadFirst(BTreeSet::new()), legs: vec![] }).unwrap();
+        guest.append(3, Event::Reading { change: tip.clone(), by: "silent".into(), family: "blue".into(), until_ms: 100 }).unwrap();
+        let no = words::No { tip: tip.clone(), by: "first".into(), family: "yellow".into(), why: "check this".into(), hand: None };
+        let veto = || Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no), ended: None };
+        guest.append(4, veto()).unwrap();
+        assert!(silent_asks(&guest, 100).is_empty(), "a standing no still holds it");
+        guest.append(5, Event::Read { tip: tip.clone(), by: no.by.clone(), family: no.family.clone(), said: None, why: None }).unwrap();
+        assert!(desk::read_since(&guest.after(0, usize::MAX).unwrap()).is_empty(), "one family cannot admit the guest");
+        assert_eq!(silent_asks(&guest, 100), [c], "a retracted no must not suppress the replacement reader");
+        guest.append(6, veto()).unwrap();
+        assert!(silent_asks(&guest, 100).is_empty(), "the earlier retraction cannot lift a later no");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4626,9 +4843,9 @@ mod innocent_reenter_notice_tests {
         // Tick 2: B lands back; C clashes in lib/a.
         log.append(t0 + 30, Event::Landed(landed("good_b", "bob", 7, 6, None))).unwrap();
         let beat_b = words::Reentered { change: ChangeId("good_b".into()), out: oid(5), guilty: ChangeId("bad_a".into()), end: words::ReenterEnd::Landed { commit: oid(7) } };
-        log.append(t0 + 30, Event::Beat { part: "take_out".into(), round: 0, did: words::say_reenter(&beat_b), ended: None }).unwrap();
+        log.append(t0 + 30, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_reenter(&beat_b), ended: None }).unwrap();
         let beat_c = words::Reentered { change: ChangeId("needs_c".into()), out: oid(4), guilty: ChangeId("bad_a".into()), end: words::ReenterEnd::Conflict { paths: vec!["lib/a".into()] } };
-        log.append(t0 + 31, Event::Beat { part: "take_out".into(), round: 0, did: words::say_reenter(&beat_c), ended: None }).unwrap();
+        log.append(t0 + 31, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_reenter(&beat_c), ended: None }).unwrap();
 
         let _ = clerk.tell_outs_at(seq, t0 + 40).unwrap();
         let s2 = saids();
@@ -4693,7 +4910,7 @@ mod innocent_reenter_notice_tests {
         let upto = clerk.tell_outs_at(upto, now).unwrap();
         let beat = words::Reentered { change: ChangeId("slow_e".into()), out: oid(21), guilty: ChangeId("bad_a".into()), end: words::ReenterEnd::Landed { commit: oid(30) } };
         let came = now + WAIT_BACK_MS - 1;
-        log.append(came, Event::Beat { part: "take_out".into(), round: 0, did: words::say_reenter(&beat), ended: None }).unwrap();
+        log.append(came, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_reenter(&beat), ended: None }).unwrap();
         let upto = clerk.tell_outs_at(upto, now + WAIT_BACK_MS + 1).unwrap();
         assert!(saids().iter().all(|(seat, _)| seat != "fay"), "it is still on its way back: {:?}", saids());
         clerk.tell_outs_at(upto, came + WAIT_BACK_MS).unwrap();
@@ -4715,7 +4932,7 @@ mod innocent_reenter_notice_tests {
         log.append(t1 + 2, Event::TakenOut { change: ChangeId("feat~3".into()), commit: oid(42), because: sl_feat, reds: vec![] }).unwrap();
         let upto = clerk.tell_outs_at(upto, t1 + 3).unwrap();
         assert!(saids().iter().all(|(seat, _)| seat != "gus"), "tentative same-lane follower must wait: {:?}", saids());
-        log.append(t1 + 4, Event::Beat { part: "take_out".into(), round: 0, did: words::say_lane_alone(&ChangeId("feat".into())), ended: None }).unwrap();
+        log.append(t1 + 4, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_lane_alone(&ChangeId("feat".into())), ended: None }).unwrap();
         log.append(t1 + 5, Event::Landed(landed("uf", "ann", 43, 42, Some("feat")))).unwrap();
         log.append(t1 + 5, Event::TakenOut { change: ChangeId("feat".into()), commit: oid(43), because: Because::Word { by: "op".into(), why: "bad".into() }, reds: vec![] }).unwrap();
         let upto = clerk.tell_outs_at(upto, t1 + 6).unwrap();
@@ -4724,7 +4941,7 @@ mod innocent_reenter_notice_tests {
         assert!(waited.lines.iter().all(|l| !l.contains("feat~3")), "wait_out must drop feat~3 after lane_alone: {:?}", waited.lines);
         log.append(t1 + 7, Event::Landed(landed("feat~3", "gus", 44, 43, None))).unwrap();
         let back = words::Reentered { change: ChangeId("feat~3".into()), out: oid(42), guilty: ChangeId("feat".into()), end: words::ReenterEnd::Landed { commit: oid(44) } };
-        log.append(t1 + 7, Event::Beat { part: "take_out".into(), round: 0, did: words::say_reenter(&back), ended: None }).unwrap();
+        log.append(t1 + 7, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_reenter(&back), ended: None }).unwrap();
         let upto = clerk.tell_outs_at(upto, t1 + 8).unwrap();
         assert!(saids().iter().all(|(seat, _)| seat != "gus"), "gus must stay quiet after put-back: {:?}", saids());
 
@@ -4768,7 +4985,7 @@ mod innocent_reenter_notice_tests {
         log.append(t3 + 2, Event::TakenOut { change: ChangeId("ret~2".into()), commit: oid(72), because: sl_ret, reds: vec![] }).unwrap();
         log.append(t3 + 3, Event::Landed(landed("ret~2", "jay", 73, 72, None))).unwrap();
         let back_ret = words::Reentered { change: ChangeId("ret~2".into()), out: oid(72), guilty: ChangeId("ret".into()), end: words::ReenterEnd::Landed { commit: oid(73) } };
-        log.append(t3 + 3, Event::Beat { part: "take_out".into(), round: 0, did: words::say_reenter(&back_ret), ended: None }).unwrap();
+        log.append(t3 + 3, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_reenter(&back_ret), ended: None }).unwrap();
         let upto_ret = log.after(0, usize::MAX).unwrap().last().unwrap().seq;
         log.append(t3 + 5, Event::Landed(landed("uret", "ann", 74, 73, Some("ret")))).unwrap();
         log.append(t3 + 5, Event::TakenOut { change: ChangeId("ret".into()), commit: oid(74), because: Because::Word { by: "op".into(), why: "bad".into() }, reds: vec![] }).unwrap();
@@ -4787,7 +5004,7 @@ mod innocent_reenter_notice_tests {
         log.append(t4 + 2, Event::Landed(landed("uretc2", "kim", 82, 81, Some("retc~2")))).unwrap();
         log.append(t4 + 2, Event::TakenOut { change: ChangeId("retc~2".into()), commit: oid(82), because: sl_retc, reds: vec![] }).unwrap();
         let fail_retc = words::Reentered { change: ChangeId("retc~2".into()), out: oid(82), guilty: ChangeId("retc".into()), end: words::ReenterEnd::Conflict { paths: vec!["lib/a".into()] } };
-        log.append(t4 + 3, Event::Beat { part: "take_out".into(), round: 0, did: words::say_reenter(&fail_retc), ended: None }).unwrap();
+        log.append(t4 + 3, Event::Beat { tally: None, part: "take_out".into(), round: 0, did: words::say_reenter(&fail_retc), ended: None }).unwrap();
         log.append(t4 + 4, Event::Landed(landed("uretc", "ann", 83, 82, Some("retc")))).unwrap();
         log.append(t4 + 4, Event::TakenOut { change: ChangeId("retc".into()), commit: oid(83), because: Because::Word { by: "op".into(), why: "bad".into() }, reds: vec![] }).unwrap();
         let waited = wait_out(&log, &orders, &ChangeId("retc".into()), from_4, true, Duration::from_millis(50)).unwrap();
@@ -4898,7 +5115,8 @@ mod innocent_reenter_notice_tests {
         let claims = log.after(0, usize::MAX).unwrap().iter()
             .filter(|e| matches!(&e.event, Event::Reading { .. })).count();
         assert_eq!(claims, 0, "nobody was picked, so no Reading claim may be written");
-        assert!(heard.said.lines[0].contains("readers elsewhere: none found in 0 projects"), "with no other project registered the ask says so, and never waits: {:?}", heard.said.lines);
+        assert!(heard.said.lines[0].contains("readers elsewhere: not looked at"), "where the change's own diff cannot be read the ask says so and goes out all the same: {:?}", heard.said.lines);
+        assert!(heard.said.lines[0].ends_with(fleetd_land::words::READ_HOW), "the ask ends with the three points: {:?}", heard.said.lines);
 
         let git = |args: &[&str]| {
             let ran = std::process::Command::new("git").args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
@@ -4906,16 +5124,33 @@ mod innocent_reenter_notice_tests {
         };
         let (sib, global) = (root.join("sib"), root.join("_global"));
         std::fs::create_dir_all(sib.join("lib")).unwrap();
-        std::fs::write(sib.join("lib/jobs.rs"), "const JOB_PATTERN: &str = \"ship_app\";\n// jobs\n").unwrap();
-        let sib_at = sib.to_str().unwrap().to_owned();
+        std::fs::write(sib.join("lib/jobs.rs"), "// its own copy\nconst JOB_PATTERN: &str = \"ship_app\";\n").unwrap();
+        std::fs::write(sib.join("lib/key.py"), "settings.get('jobs.ship_app')\n").unwrap();
+        // The bare name of the touched file is no reader: `next` stands everywhere.
+        std::fs::write(sib.join("lib/a.txt"), "the next next.rs\n").unwrap();
+        // The change itself: its const and its setting key are written anew in a file that stands already.
+        let own = root.join("toy-src");
+        std::fs::create_dir_all(own.join("src")).unwrap();
+        std::fs::write(own.join("src/next.rs"), "const JOB_PATTERN: &str = \"ship\";\n").unwrap();
+        let (sib_at, own_at) = (sib.to_str().unwrap().to_owned(), own.to_str().unwrap().to_owned());
+        let commit = |at: &str| {
+            git(&["-C", at, "add", "-A"]);
+            git(&["-C", at, "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "one"]);
+            let ran = std::process::Command::new("git").args(["-C", at, "rev-parse", "HEAD"]).output().unwrap();
+            Oid::try_from(String::from_utf8(ran.stdout).unwrap().trim().to_owned()).unwrap()
+        };
         git(&["init", "-q", "-b", "main", sib_at.as_str()]);
-        git(&["-C", sib_at.as_str(), "add", "-A"]);
-        git(&["-C", sib_at.as_str(), "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "sib"]);
+        git(&["init", "-q", "-b", "main", own_at.as_str()]);
+        commit(&sib_at);
+        let before = commit(&own_at);
+        std::fs::write(own.join("src/next.rs"), "const JOB_PATTERN: &str = \"ship_app\";\nfn on() { get(\"jobs.ship_app\") }\n").unwrap();
+        let after = commit(&own_at);
         let row = |url: &str| serde_json::to_string(&serde_json::json!({"url": url, "trunk": "main", "secrets": [], "types": [], "test": [], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1})).unwrap();
         let rows: Vec<String> = vec![format!("toy={}", row("/x")), format!("sib={}", row(&sib_at))];
         std::fs::write(global.join("settings.json"), serde_json::to_string(&serde_json::json!({"land.next.projects": rows})).unwrap()).unwrap();
         let sib_row = PyJson::obj([("path", PyJson::str(&sib_at))]);
-        let projects = PyJson::obj([("sib", sib_row)]);
+        let own_row = PyJson::obj([("path", PyJson::str(&own_at))]);
+        let projects = PyJson::obj([("sib", sib_row), ("toy", own_row)]);
         let registry = PyJson::obj([("version", PyJson::int(1)), ("projects", projects)]);
         std::fs::write(global.join("registry.json"), fleetd_infra::pyjson::dumps(&registry)).unwrap();
         // The registry a checkout is read from is the one beside this fleet home, under the fab home this process names.
@@ -4923,16 +5158,16 @@ mod innocent_reenter_notice_tests {
         std::fs::create_dir_all(authored.parent().unwrap()).unwrap();
         std::fs::write(&authored, r#"{"version":1,"projects":{}}"#).unwrap();
         let flagged = Landed {
-            touched: Touched { dangers: [fleetd_land::kinds::Danger::Deletes].into_iter().collect(), paths: ["lib/jobs.rs".into()].into_iter().collect(), ..Touched::default() },
+            touched: Touched { dangers: [fleetd_land::kinds::Danger::Deletes].into_iter().collect(), paths: ["src/next.rs".into()].into_iter().collect(), ..Touched::default() },
             unread: true,
-            ..Landed::plain(ChangeId("flag-2".into()), "ann".into(), Place { commit: oid(910), tree: oid(911), parent: oid(909) }, 1_000)
+            ..Landed::plain(ChangeId("flag-2".into()), "ann".into(), Place { commit: after.clone(), tree: oid(911), parent: before }, 1_000)
         };
         let upto3 = log.after(0, usize::MAX).unwrap().last().unwrap().seq;
         log.append(now + WAIT_BACK_MS + 30, Event::Landed(flagged)).unwrap();
         clerk.tell_outs_at(upto3, now + WAIT_BACK_MS + 40).unwrap();
-        let named = orders.join(format!("flagged-read-{}-{}.said", &oid(910).as_str()[..12], now + WAIT_BACK_MS + 30));
+        let named = orders.join(format!("flagged-read-{}-{}.said", &after.as_str()[..12], now + WAIT_BACK_MS + 30));
         let heard: Heard = serde_json::from_slice(&std::fs::read(&named).unwrap_or_else(|e| panic!("the ask must go out: {e}"))).unwrap();
-        assert!(heard.said.lines[0].contains("readers elsewhere: 1: sib lib/jobs.rs:"), "the reader of the key in the other project is named: {:?}", heard.said.lines);
+        assert!(heard.said.lines[0].contains("readers elsewhere: 2: sib lib/jobs.rs:2, sib lib/key.py:1 —"), "the readers of the const and of the key in the other project are named, and nobody else: {:?}", heard.said.lines);
 
         let _ = upto;
         let _ = std::fs::remove_dir_all(&root);
@@ -4983,6 +5218,7 @@ mod innocent_reenter_notice_tests {
             Event::Landed(landed("lane/once", "author-a", 8)), hunted("t_once", 8, "lane/once", format!("red at one time only, it is asked again.{SAYS}FAIL: test_answer")),
             Event::Landed(landed("lane/hour", "author-a", 9)), hunted("t_hour", 9, "lane/hour", "it waits, 5 went out within the hour".into()),
             Event::Landed(landed("lane/held", "author-a", 10)), hunted("t_held", 10, "lane/held", format!("it takes another change out itself.{SAYS}FAIL: still_red")),
+            Event::Landed(landed("lane/alone", "author-a", 11)), hunted("t_alone", 11, "lane/alone", format!("it does not come out alone: a.rs b.rs.{SAYS}FAIL: clash_red")),
         ].into_iter().enumerate() { log.append(t0 + i as u64, ev).unwrap(); }
 
         clerk.tell_outs_at(0, t0 + 30).unwrap();
@@ -5009,6 +5245,8 @@ mod innocent_reenter_notice_tests {
         assert!(hour.1 == "author-a" && hour.2 && hour.3.contains("The engine is still proving it and takes it out by itself if it is proven") && !hour.3.contains("enter its cure"), "{hour:?}");
         let held = one("lane/held makes the test lib suite t_held red");
         assert!(held.1 == "author-a" && !held.2 && held.3.contains("Next: enter its cure, or fleet land undo lane/held WHY") && held.3.contains("FAIL: still_red"), "{held:?}");
+        let alone = one("lane/alone makes the test lib suite t_alone red");
+        assert!(alone.1 == "author-a" && alone.3.contains("it does not come out alone: a.rs b.rs.") && alone.3.contains("a cure on top of main") && alone.3.contains("FAIL: clash_red") && !alone.3.contains("fleet land undo"), "{alone:?}");
 
         // danger: reached-people: a reader who hears nothing: the lead is told at the third change in a row that nobody answered, once,
         // and again only after one was answered. One let in before its wait was over says nothing of the reader.
@@ -5019,7 +5257,7 @@ mod innocent_reenter_notice_tests {
                 read: None, through: None, message: None, because: because.map(Into::into), request: None, read_first: false };
             let upto = log.append(at, Event::Asked(c.clone())).unwrap();
             if let Some(family) = by {
-                log.append(at + 1, Event::Beat { part: "door".into(), round: 0, did: words::say_no(&words::No { tip: c.tip.clone(), by: format!("by-{family}"), family: family.into(), why: "w".into(), hand: None }), ended: None }).unwrap();
+                log.append(at + 1, Event::Beat { tally: None, part: "door".into(), round: 0, did: words::say_no(&words::No { tip: c.tip.clone(), by: format!("by-{family}"), family: family.into(), why: "w".into(), hand: None }), ended: None }).unwrap();
             }
             log.append(at + held_ms, Event::Landed(landed(&c.id.0, "waited", n))).unwrap();
             clerk.tell_outs_at(upto, at + held_ms).unwrap();

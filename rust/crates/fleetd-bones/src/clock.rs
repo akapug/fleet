@@ -216,6 +216,36 @@ impl Drop for PassReadArm {
     }
 }
 
+/// How a job asked to be armed after its run ends: a relative delay (`wake_in`) or the next whole wall-clock
+/// multiple (`wake_on`), resolved post-run so the body's own runtime never phase-shifts the boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    In(Duration),
+    On(Duration),
+}
+
+/// Minimum fraction of a `wake_on` period kept between run end and the next boundary (half a period).
+const WAKE_ON_MIN_SHARE: f64 = 0.5;
+
+impl Wake {
+    fn resolve(self, now: SystemTime) -> (Duration, Option<Duration>) {
+        match self {
+            Self::In(after) => (after, (after > Duration::ZERO).then_some(after)),
+            Self::On(every) => {
+                let step = every.as_secs_f64();
+                if !step.is_finite() || step <= 0.0 {
+                    return (Duration::ZERO, None);
+                }
+                let now_s = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                let left = step - now_s.rem_euclid(step);
+                let after = fleetd_infra::time::safe_duration_secs(if left < step * WAKE_ON_MIN_SHARE { left + step } else { left });
+                let period = after.max(every);
+                (after, (period > Duration::ZERO).then_some(period))
+            }
+        }
+    }
+}
+
 /// What one run is handed and may answer besides its outcome.
 pub struct Ctx {
     /// The input id, `deadline`, `start`, `asked` or `more` that caused this run.
@@ -225,7 +255,7 @@ pub struct Ctx {
     pub deltas: Vec<(PathBuf, Delta)>,
     /// The events of each `Input::Event` kind it declared, posted or emitted since its last run, in their order.
     heard: Vec<Event>,
-    wake: Option<Duration>,
+    wake: Option<Wake>,
     retire: bool,
     events: Vec<(String, String, Value, Option<SystemTime>)>,
     more: Option<String>,
@@ -254,7 +284,14 @@ impl Ctx {
 
     /// Hold a deadline: run again `after` from now (the trigger reads `deadline`), unless an input comes first.
     pub fn wake_in(&mut self, after: Duration) {
-        self.wake = Some(after);
+        self.wake = Some(Wake::In(after));
+    }
+
+    /// Run again at the next whole `every` of the wall clock, no nearer than half of one, resolved after this run
+    /// finishes so the body's own runtime never phase-shifts the deadline. Ticks of one period then come due
+    /// together, so the one walk of the process table a pass holds (`seats.census_ttl_s`) answers them all.
+    pub fn wake_on(&mut self, every: Duration) {
+        self.wake = Some(Wake::On(every));
     }
 
     /// This job has nothing left to watch: its inputs and deadline are dropped after this run.
@@ -369,12 +406,6 @@ pub trait Body: Send {
 
     fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
         self.query(args).map(Ok)
-    }
-
-    /// What this body keeps between runs (a fold, a cursor's retained rows, a memo), for the front's heap census. A body
-    /// that keeps nothing reports nothing. Read on the census thread with the body's cell held, never during a run.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        Vec::new()
     }
 }
 
@@ -666,7 +697,7 @@ pub(crate) struct WorkerFinished {
     outcome: Outcome,
     worker_spent: Spent,
     extra_worker: Option<Spent>,
-    wake: Option<Duration>,
+    wake: Option<Wake>,
     retire: bool,
     more: Option<String>,
     revalidate: bool,
@@ -723,39 +754,6 @@ impl Shared {
         self.waker
             .wake()
             .map_err(|e| format!("bones clock: wake: {e}"))
-    }
-
-    /// Every mounted body's census, each read with its cell held, and the clock's own book: its event ring and its
-    /// jobs. A body in a run is never waited for: it reads `skipped: busy` under its job's name.
-    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{bytes_of, peek, shallow_tree, Reading};
-        let cells: Vec<(String, Cell)> = match peek(&self.bodies) {
-            Ok(bodies) => bodies.iter().map(|(job, cell)| (job.clone(), Arc::clone(cell))).collect(),
-            Err(why) => return vec![Reading::new("bones.bodies", "clock.rs:Shared::bodies", "mounted jobs").skipped(why)],
-        };
-        let mut out: Vec<Reading> = Vec::new();
-        for (job, cell) in &cells {
-            match peek(cell) {
-                Ok(body) => out.extend(body.census()),
-                Err(why) => out.push(Reading::new(&format!("bones.body.{job}"), "clock.rs:Shared::bodies", "a body's own census").skipped(why)),
-            }
-        }
-        let book = match peek(&self.book) {
-            Ok(book) => book,
-            Err(why) => {
-                out.push(Reading::new("bones.book", "clock.rs:Book", "event ring cap").skipped(why));
-                return out;
-            }
-        };
-        let ring_bytes = book.ring.iter().map(|e| bytes_of(&e.data) + (e.etype.capacity() + e.key.capacity() + e.source.capacity()) as u64).sum::<u64>()
-            + (book.ring.capacity() * std::mem::size_of::<Event>()) as u64;
-        out.push(Reading::new("bones.book.ring", "clock.rs:Book::ring", "event ring cap").entries(book.ring.len()).bytes(ring_bytes).bound(self.settings.ring_events));
-        out.push(
-            Reading::new("bones.book.jobs", "clock.rs:Book::jobs", "mounted jobs")
-                .entries(book.jobs.len() + book.inputs.len())
-                .bytes((shallow_tree(&book.jobs) + shallow_tree(&book.inputs)) as u64),
-        );
-        out
     }
 
     /// The body of a mounted job, once no run of it is in flight, waiting at most `wait`. None: it stayed busy.
@@ -976,9 +974,13 @@ impl Clock {
                 continue;
             }
             hold(&self.shared.book).wakeups += 1;
-            for c in commands {
+            let mut commands = commands.into_iter();
+            while let Some(c) = commands.next() {
                 match c {
                     Command::Stop => {
+                        // What was taken with the Stop ends unanswered too: a worker whose mount came just after it waited for this
+                        // thread, which joins that worker below, and neither ever ended.
+                        drop(commands);
                         {
                             let mut q = hold(&self.shared.commands);
                             self.shared.stopping.store(true, std::sync::atomic::Ordering::Release);
@@ -1126,7 +1128,7 @@ impl Clock {
         }
         self.inputs_of.insert(id.to_string(), inputs);
         if let Some(after) = due_in {
-            self.arm(id, after);
+            self.arm_wake(id, Wake::In(after));
         }
         let mut book = hold(&self.shared.book);
         let job = book
@@ -1338,23 +1340,25 @@ impl Clock {
         self.next_token
     }
 
-    fn arm(&mut self, job: &str, after: Duration) {
+    fn arm_wake(&mut self, job: &str, wake: Wake) {
         if self.looked.contains(job) {
             if let Some((tx, _)) = &self.look {
-                let _ = tx.send(Look::Arm(job.to_string(), after));
+                let _ = tx.send(Look::Arm(job.to_string(), wake));
             }
             return;
         }
         if let Some(old) = self.due.remove(job) {
             self.wheel.remove(&(old, job.to_string()));
         }
+        let now_wall = now_system_time();
+        let (after, period) = wake.resolve(now_wall);
         let at = add_instant(Instant::now(), after);
         self.wheel.insert((at, job.to_string()));
         self.due.insert(job.to_string(), at);
         if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
-            j.due = Some(add_system_time(now_system_time(), after));
-            if after > Duration::ZERO {
-                j.period = Some(after);
+            j.due = Some(add_system_time(now_wall, after));
+            if let Some(period) = period {
+                j.period = Some(period);
             }
         }
     }
@@ -1420,10 +1424,6 @@ impl Clock {
         let Some(path) = self.paths.get(input).cloned() else {
             return;
         };
-        if let Some(anc) = self.waiting.keys().find(|a| path.starts_with(a)) {
-            let (anc, name) = (anc.clone(), path.file_name().map(|n| n.to_os_string()));
-            self.retry(&anc, name.as_ref(), dirty);
-        }
         let now = stat_key(&path).ok().flatten();
         if self.keys.get(input) == Some(&now) {
             return;
@@ -1707,8 +1707,8 @@ impl Clock {
             said
         };
         self.shared.idle.notify_all();
-        if let Some(after) = done.wake {
-            self.arm(&done.job, after);
+        if let Some(wake) = done.wake {
+            self.arm_wake(&done.job, wake);
         } else if !matches!(done.outcome, Outcome::Failed(_)) {
             if let Some(j) = hold(&self.shared.book).jobs.get_mut(&done.job) {
                 j.period = None;
@@ -1770,8 +1770,8 @@ impl Clock {
                 j.offload = true;
             }
         }
-        if let Some(after) = ran.wake {
-            self.arm(job, after);
+        if let Some(wake) = ran.wake {
+            self.arm_wake(job, wake);
         } else if !matches!(ran.outcome, Outcome::Failed(_)) {
             if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
                 j.period = None;
@@ -1893,12 +1893,11 @@ impl Clock {
     }
 }
 
-
 /// What one run answered besides its outcome.
 struct Ran {
     outcome: Outcome,
     wall: Duration,
-    wake: Option<Duration>,
+    wake: Option<Wake>,
     retire: bool,
     more: bool,
     /// The run asked for the file inputs to be re-statted (`Ctx::revalidate`).
@@ -2319,7 +2318,7 @@ enum Look {
     /// Run this job now (an input it declared moved, or it was asked), its trigger named, with the events it was handed.
     Run(String, String, Vec<Event>),
     /// Hold this job's deadline.
-    Arm(String, Duration),
+    Arm(String, Wake),
     Stop,
 }
 
@@ -2357,7 +2356,7 @@ impl LookClock {
             for m in handed {
                 match m {
                     Look::Stop => return,
-                    Look::Arm(job, after) => self.arm(&job, after),
+                    Look::Arm(job, wake) => self.arm_wake(&job, wake),
                     Look::Run(job, trigger, heard) => runs.push((job, trigger, heard)),
                 }
             }
@@ -2387,17 +2386,19 @@ impl LookClock {
         }
     }
 
-    fn arm(&mut self, job: &str, after: Duration) {
+    fn arm_wake(&mut self, job: &str, wake: Wake) {
         if let Some(old) = self.due.remove(job) {
             self.wheel.remove(&(old, job.to_string()));
         }
+        let now_wall = now_system_time();
+        let (after, period) = wake.resolve(now_wall);
         let at = add_instant(Instant::now(), after);
         self.wheel.insert((at, job.to_string()));
         self.due.insert(job.to_string(), at);
         if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
-            j.due = Some(add_system_time(now_system_time(), after));
-            if after > Duration::ZERO {
-                j.period = Some(after);
+            j.due = Some(add_system_time(now_wall, after));
+            if let Some(period) = period {
+                j.period = Some(period);
             }
         }
     }
@@ -2411,8 +2412,8 @@ impl LookClock {
             heard,
             Before { failed: None, left: None, budget_until: None, tail_read: None },
         );
-        if let Some(after) = ran.wake {
-            self.arm(job, after);
+        if let Some(wake) = ran.wake {
+            self.arm_wake(job, wake);
         } else if !matches!(ran.outcome, Outcome::Failed(_)) {
             if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
                 j.period = None;
@@ -2709,6 +2710,11 @@ mod tests {
             now,
         ));
         assert!(!is_spurious_waker_turn(true, true, &[], Some(now), now));
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(Wake::On(Duration::from_secs(60)).resolve(at(3612)), (Duration::from_secs(48), Some(Duration::from_secs(60))));
+        assert_eq!(Wake::On(Duration::from_secs(60)).resolve(at(3640)), (Duration::from_secs(80), Some(Duration::from_secs(80))));
+        assert_eq!(Wake::On(Duration::from_secs(60)).resolve(at(3665)), (Duration::from_secs(55), Some(Duration::from_secs(60))));
+        assert_eq!(Wake::On(Duration::ZERO).resolve(at(3612)), (Duration::ZERO, None));
     }
 }
 
@@ -2773,7 +2779,7 @@ mod hardening_tests {
             start_pass_workers: None,
             deferred_workers: VecDeque::new(),
         };
-        clock.arm("job:huge", Duration::MAX);
+        clock.arm_wake("job:huge", Wake::In(Duration::MAX));
         assert!(clock.due.contains_key("job:huge"));
 
         let (_tx, rx) = mpsc::channel();
@@ -2784,7 +2790,7 @@ mod hardening_tests {
             due: HashMap::new(),
             again: Vec::new(),
         };
-        look.arm("job:look-huge", Duration::MAX);
+        look.arm_wake("job:look-huge", Wake::In(Duration::MAX));
         assert!(look.due.contains_key("job:look-huge"));
     }
 

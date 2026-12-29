@@ -124,9 +124,6 @@ impl Authority for HomeAuthority {
             if key == "seats.integrator_seat" && !self.integrator_seat.trim().is_empty() {
                 return Some(Value::String(self.integrator_seat.clone()));
             }
-            if key == "proxywatch.outbox_lead_project" {
-                return Some(Value::String("fleet".to_owned()));
-            }
             None
         };
         crate::lead::authority(&self.global, self.chat_dir.as_deref(), &record, &setting, self.now).into_iter().next()
@@ -461,7 +458,7 @@ fn query(state: &RestLiveState, _args: &[String], _now: f64) -> Vec<String> {
     state.query()
 }
 
-/// The clock mount of a watch folding into `state`: at start, then every `bones.seat_affects.look_s`.
+/// The clock mount of a watch folding into `state`: at start, then every 60 s.
 pub fn mount_of(watch: Watch, state: Arc<Mutex<RestLiveState>>) -> Mount {
     let setting = watch.seams.setting.clone();
     let fold = Box::new(move |_: &str, at: f64, data: &Value| hold(&state).apply(at, data));
@@ -470,7 +467,7 @@ pub fn mount_of(watch: Watch, state: Arc<Mutex<RestLiveState>>) -> Mount {
         due_in: None,
         at_start: true,
         doc: "seats a row names, rested until its go-live step".into(),
-        body: Box::new(Tick { pass: watch, setting, look_key: "bones.seat_affects.look_s", look_default: 60.0, fold }),
+        body: Box::new(Tick { pass: watch, setting, look_key: "", look_default: 60.0, fold }),
     }
 }
 

@@ -82,9 +82,9 @@ pub struct Board {
     /// `work.git_file_bytes`: the most of one repository file the board reads in process instead of asking git
     /// (crate::gitfiles); 0 turns the in-process reads off.
     pub git_file_bytes: usize,
-    /// `work.legacy_lock_skew_s`: how far an older runtime's granting move may sit from the room's lock file.
+    /// How far an older runtime's granting move may sit from the room's lock file (2s).
     pub legacy_lock_skew_s: f64,
-    /// `work.trunk_index_timeout_s`: the trunk's land-message walk.
+    /// Timeout for the trunk's land-message walk (120s).
     pub walk_timeout: Duration,
     /// `seats.home_branch_template`: a seat home's branch, which a room at a lane's path that carries it is not a lane.
     pub home_branch_template: String,
@@ -186,7 +186,7 @@ pub struct AutoMeld {
     pub triggers: Vec<String>,
     /// `meld.auto_open_prior_asks_timeout_s`: seconds one cv call for the `PRIOR ASKS` row may run.
     pub prior_asks_timeout_s: u64,
-    /// `meld.auto_open_prior_asks_budget_s`: seconds all cv calls for one `PRIOR ASKS` row may take together.
+    /// Seconds all cv calls for one `PRIOR ASKS` row may take together.
     pub prior_asks_budget_s: u64,
     /// `sessions.cv_exe`: the cv executable for `PRIOR ASKS` recall (default `"cv"`).
     pub cv_exe: String,
@@ -208,7 +208,7 @@ pub const CLOSE_HOLD_H: &str = "tasks.close_hold_h";
 pub const CLOSE_HOLD_H_DEFAULT: f64 = 24.0;
 
 /// The key and named default of [`Settings::stopped_seat_rows_h`] (the dead-seat sweep's stopped-seat half).
-pub const STOPPED_SEAT_ROWS_H: &str = "tasks.stopped_seat_rows_h";
+/// Named default of [`Settings::stopped_seat_rows_h`].
 pub const STOPPED_SEAT_ROWS_H_DEFAULT: f64 = 24.0;
 
 #[derive(Clone, Debug)]
@@ -229,7 +229,7 @@ pub struct Settings {
     /// `task_mirror.homes`: the config homes whose harness task lists `fab task mirror` settles, as glob patterns
     /// (`~` the user's home, `{fleet_home}` the fleet home; crate::taskmirror).
     pub task_mirror_homes: Vec<String>,
-    /// `task_mirror.write_cap`: the most closes one mirror pass writes.
+    /// The most closes one mirror pass writes (built-in 200).
     pub task_mirror_write_cap: u64,
     /// `follow.recheck_min_s`: the shortest `--recheck` a record takes.
     pub recheck_min_s: u64,
@@ -314,9 +314,13 @@ pub struct Settings {
     /// `work.unhanded_h`: hours a finished lane nobody handed in stands before its owner is told. 0: never.
     pub unhanded_h: f64,
     pub reap_kinds: Vec<String>,
+    /// Hours a kind-admitted room sits unmoved before the pass names or collects it (6h),
+    /// and a pushed lane-root room whose HEAD has a waiting land ticket. Any other lane-root
+    /// room keeps `work.gc_landed_idle_s` and `work.gc_idle_s`.
     pub reap_min_idle_h: u64,
     pub reap_max_per_pass: usize,
     pub trash_mount_dir: String,
+    /// Filesystem types whose victims keep the configured trash (`gcmounts`, `["tmpfs", "ramfs"]`).
     pub trash_copy_out_fstypes: Vec<String>,
     pub ledger: Bounds,
     /// Default lookback for `fab dispatch melds` when `--hours` is absent.
@@ -382,6 +386,8 @@ pub struct Settings {
     /// How many of the door's latest refusals `fleet q places` keeps.
     pub places_book_refusals: usize,
     pub task_refusal_ledger_file: String,
+    /// Stalled-claim unpushed-tip bound (7200 s) and repeated lane-capacity idle alert interval (3600 s):
+    /// how long a claimed row may sit with no pushed lane tip before paused work flags it, and how often a page repeats.
     pub lanecap_claim_tip_after_s: u64,
     pub lanecap_alert_repeat_s: u64,
     pub note_file: String,
@@ -406,6 +412,7 @@ pub struct Settings {
     pub stale_due_after_s: u64,
     pub stale_look_days: u64,
     pub measured_repo: String,
+    /// Alerts room where stale digests go (`alerts`).
     pub alerts_room: String,
     pub pause_registry_file: String,
     pub pause_default_due_h: u64,
@@ -432,10 +439,9 @@ const HOOK_HOMES: [&str; 4] = [
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 
-pub const WORK_GC_FAB_KEYS: [&str; 18] = [
+pub const WORK_GC_FAB_KEYS: [&str; 14] = [
     "work.gc_names_remotes",
     "work.gc_names_since",
-    "work.gc_names_any_age",
     "work.gc_pins_since",
     "work.gc_idle_s",
     "work.gc_landed_idle_s",
@@ -444,14 +450,22 @@ pub const WORK_GC_FAB_KEYS: [&str; 18] = [
     "work.gc_trash_dir",
     "work.gc_per_pass",
     "work.reap.enabled",
-    "work.reap.kinds",
-    "work.reap.min_idle_h",
     "work.reap.max_per_pass",
     "work.reap.abandon_days",
     "work.reap.alarm_rooms",
-    "work.reflog_only_cap",
     "work.trash_release_max_s",
 ];
+
+/// Combined stdout/stderr byte cap per work retirement observational git read.
+const WORK_PROPOSAL_OUTPUT_BYTES: u64 = 1 << 20;
+/// Maximum private HEAD reflog lines a room may carry before work-gc reads UNKNOWN.
+const WORK_REFLOG_ONLY_CAP: u64 = 4096;
+/// Milliseconds before work.list's deadline a read stops waiting for its own board walk.
+const WORK_BOARD_REPLY_MARGIN_MS: u64 = 500;
+/// Whether `fab work gc` retires trunk-held `lane/*` names regardless of age.
+const WORK_GC_NAMES_ANY_AGE: bool = true;
+/// Declared task labels, highest precedence first.
+const TASKS_LABELS: [&str; 3] = ["live-agents", QA_LABEL, ROADMAP_LABEL];
 
 /// Default lease TTL in seconds for `fab work claim` when `--ttl` is omitted.
 const WORK_LEASE_TTL_S: u64 = 14_400;
@@ -475,6 +489,7 @@ const LANES_RECENT_DAYS: u64 = 7;
 const GOAL_LEDGER_EXCEPTION_PRIORITIES: [&str; 1] = ["P3"];
 /// Hours a finished unhanded lane waits before notifying its owner.
 const WORK_UNHANDED_H: f64 = 2.0;
+const WORK_REAP_KINDS: [&str; 10] = ["lane/*", "detached", "pool/*", "xc/*", "review/*", "land/*", "inkling-step*/*", "inkling-single/*", "pi-autofold/*", "worktree-agent-*"];
 /// Filename of the placement refusal/outcome ledger beneath the state root.
 const PLACES_LEDGER_FILE: &str = "places.jsonl";
 /// Days of trunk git history scanned by the stale-row sweep.
@@ -618,16 +633,16 @@ impl Settings {
             custody_store_file: file_name(v, "custody.store_file", "custody.json")?,
             custody_trust: text(v, "custody.trust", "propose")?,
             actuators_enabled: switch(v, "actuators.enabled", true)?,
-            custody_status_limit: count(v, "custody.status_limit", 16, 1, 1000)?,
-            custody_status_stale_max_s: number(v, "custody.status_stale_max_s", 120.0, 1.0, 86_400.0)?,
-            custody_headroom_floor_pct: number(v, "custody.headroom_floor_pct", 5.0, 0.0, 100.0)?,
+            custody_status_limit: 16,
+            custody_status_stale_max_s: 120.0,
+            custody_headroom_floor_pct: 5.0,
             custody_any_project_seats: list(v, "custody.any_project_seats", &[])?,
             capacity_provider_families: list(
                 v,
                 "capacity.provider_families",
                 &["anthropic=claude", "codex=codex", "openai=codex", "devin=devin", "gemini-agy=antigravity"],
             )?,
-            custody_lease_grace_s: count(v, "custody.lease_grace_s", 300, 0, 86_400)?,
+            custody_lease_grace_s: 300,
             override_force_by: match v.get("override.force_by") {
                 Some(Value::Array(items)) if items.iter().all(Value::is_string) => items
                     .iter()
@@ -646,9 +661,9 @@ impl Settings {
             retire: Retire {
                 git_timeout: Duration::from_secs(WORK_PROPOSAL_GIT_TIMEOUT_S),
                 record_cap: count(v, "work.proposal_record_cap", 4096, 1, 65_536)?,
-                output_bytes: count(v, "work.proposal_output_bytes", 1 << 20, 1, 16 << 20)?,
+                output_bytes: WORK_PROPOSAL_OUTPUT_BYTES,
                 index_entry_cap: WORK_PROPOSAL_INDEX_ENTRY_CAP,
-                reflog_cap: count(v, "work.reflog_only_cap", 4096, 1, 200_000)?,
+                reflog_cap: WORK_REFLOG_ONLY_CAP,
                 regenerable: list(v, "work.regenerable_ignored", &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "node_modules", ".venv", ".fab-artifacts", ".land-likeliest-reds.jsonl", ".land-likeliest-reds.tsv", ".lint-ll.log"])?,
                 regenerable_suffixes: WORK_REGENERABLE_SUFFIXES.iter().map(|s| (*s).to_owned()).collect(),
                 rescue_namespace: "refs/rescue/worktree".to_owned(),
@@ -666,11 +681,11 @@ impl Settings {
                 kept_bytes: count(v, "work.git_kept_bytes", 64 << 20, 0, 1 << 34)? as usize,
                 inotify_buffer: fleetd_bones::settings::INOTIFY_BUFFER_BYTES,
                 git_file_bytes: count(v, "work.git_file_bytes", 64 << 20, 0, 1 << 34)? as usize,
-                legacy_lock_skew_s: number(v, "work.legacy_lock_skew_s", 2.0, 0.0, 3600.0)?,
-                walk_timeout: Duration::from_secs(count(v, "work.trunk_index_timeout_s", 120, 1, 3600)?),
+                legacy_lock_skew_s: 2.0,
+                walk_timeout: Duration::from_secs(120),
                 // Seat home branch template (prior default of seats.home_branch_template).
                 home_branch_template: "seat/{seat}".to_owned(),
-                reply_margin: Duration::from_millis(count(v, "work.board_reply_margin_ms", 100, 0, 600_000)?),
+                reply_margin: Duration::from_millis(WORK_BOARD_REPLY_MARGIN_MS),
                 fresh_for: Duration::from_secs(count(v, "work.board_kept_s", 900, 0, 86_400)?),
                 stale_for: Duration::from_secs(count(v, "work.board_kept_s", 900, 0, 86_400)? + count(v, "work.board_stale_max_s", 600, 0, 86_400)?),
                 answer_max: Duration::from_secs(count(v, "work.board_answer_max_s", 600, 0, 86_400)?),
@@ -684,20 +699,20 @@ impl Settings {
                 "task_mirror.homes",
                 &["{fleet_home}/_global/seats/*/claude", "{fleet_home}/_global/seats/*/instances/*/claude", "~/.claude"],
             )?,
-            task_mirror_write_cap: count(v, "task_mirror.write_cap", 200, 1, 5000)?,
-            recheck_min_s: count(v, "follow.recheck_min_s", 300, 1, 86_400)?,
+            task_mirror_write_cap: 200,
+            recheck_min_s: 300,
             page_retry_s: PAGE_RETRY_S,
             work_default: choice(v, "tasks.work_default", "probe", &INTENT_WORDS)?,
-            work_uses_threshold: count(v, "tasks.work_uses_threshold", 5, 1, 1_000_000)?,
-            work_days_threshold: count(v, "tasks.work_days_threshold", 3, 1, 1_000_000)?,
-            labels: list(v, "tasks.labels", &["live-agents", QA_LABEL, ROADMAP_LABEL])?,
+            work_uses_threshold: 5,
+            work_days_threshold: 3,
+            labels: TASKS_LABELS.iter().map(|s| (*s).to_owned()).collect(),
             lanes: Lanes {
                 git_timeout: Duration::from_secs(LANES_GIT_TIMEOUT_S),
                 recent_days: LANES_RECENT_DAYS,
                 order_lock_timeout: Duration::from_secs(LANES_ORDER_LOCK_TIMEOUT_S),
                 order_writers: list(v, "lanes.order_writers", &[])?,
-                share_min: count(v, "project_state.share_min", 0, 0, 100)?,
-                share_max: count(v, "project_state.share_max", 100, 0, 100)?,
+                share_min: 0,
+                share_max: 100,
                 team_roles: words(v, "project_state.team_roles", &["lead", "builder", "reviewer", "checker"])?,
             },
             strict_close: switch(v, "tasks.strict_close", true)?,
@@ -707,8 +722,8 @@ impl Settings {
             integrator_seat: text(v, "seats.integrator_seat", "")?,
             mood_lead_seat: text(v, "mood.lead_seat", "")?,
             rest_rows_to: text(v, fleetd_seats::duty::ROWS_TO_KEY, fleetd_seats::duty::ROWS_TO_DEFAULT)?,
-            stopped_seat_rows_h: number(v, STOPPED_SEAT_ROWS_H, STOPPED_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
-            seat_closes_own: switch(v, "tasks.seat_closes_own", true)?,
+            stopped_seat_rows_h: STOPPED_SEAT_ROWS_H_DEFAULT,
+            seat_closes_own: true,
             close_hold_h: number(v, CLOSE_HOLD_H, CLOSE_HOLD_H_DEFAULT, 0.0, 720.0)?,
             exception_priorities: GOAL_LEDGER_EXCEPTION_PRIORITIES.iter().map(|s| (*s).to_owned()).collect(),
             gc_trash_dir: text(v, "work.gc_trash_dir", &fleetd_infra::settings_read::fab_default_text("work.gc_trash_dir"))?,
@@ -720,7 +735,7 @@ impl Settings {
             gc_land_record: text(v, "work.gc_land_record", "~/.fleet/_global/land")?,
             land_record_first: choice(v, "tasks.land_record_first", "shadow", &["shadow", "on"])?,
             gc_names_since: text(v, "work.gc_names_since", "")?,
-            gc_names_any_age: switch(v, "work.gc_names_any_age", true)?,
+            gc_names_any_age: WORK_GC_NAMES_ANY_AGE,
             gc_pins_since: text(v, "work.gc_pins_since", "")?,
             gc_names_remotes: list(v, "work.gc_names_remotes", &[])?,
             gc_landed_idle_s: count(v, "work.gc_landed_idle_s", 3_600, 0, 30 * 86_400)? as i64,
@@ -732,33 +747,32 @@ impl Settings {
             claim_leave_out: list(v, "work.claim_leave_out", &[])?,
             old_lane_h: number(v, "work.old_lane_h", 2.0, 0.0, 720.0)?,
             unhanded_h: WORK_UNHANDED_H,
-            reap_kinds: list(v, "work.reap.kinds", &["lane/*", "detached", "pool/*", "xc/*", "review/*", "land/*",
-                "inkling-step*/*", "inkling-single/*", "pi-autofold/*", "worktree-agent-*"])?,
-            reap_min_idle_h: count(v, "work.reap.min_idle_h", 6, 1, 2160)?,
+            reap_kinds: WORK_REAP_KINDS.iter().map(|s| (*s).to_owned()).collect(),
+            reap_min_idle_h: 6,
             reap_max_per_pass: count(v, "work.reap.max_per_pass", 128, 1, 4096)? as usize,
             trash_mount_dir: text(v, "trash.mount_dir", ".fleet-trash")?,
-            trash_copy_out_fstypes: list(v, "trash.copy_out_fstypes", &["tmpfs", "ramfs"])?,
-            melds_window_h: count(v, "review.melds_window_h", 168, 1, 8760)?,
+            trash_copy_out_fstypes: fleetd_infra::TRASH_COPY_OUT_FSTYPES.iter().map(|s| (*s).to_owned()).collect(),
+            melds_window_h: 168,
             ledger: Bounds {
                 lock_wait: Duration::from_secs(count(v, "ledger.lock_wait_s", 30, 1, 600)?),
                 lock_poll: Duration::from_millis(count(v, "ledger.lock_poll_ms", 5, 1, 1000)?),
                 max_row_bytes: count(v, "ledger.max_row_bytes", 64 << 10, 4 << 10, 16 << 20)?
                     as usize,
-                stand_for: Duration::from_secs(count(v, "gcloop.ledger_full_verify_s", 86_400, 0, 604_800)?),
+                stand_for: Duration::from_secs(86_400),
             },
             asks_file: file_name(v, "owner.asks_file", "owner-asks.jsonl")?,
             decisions_file: file_name(v, "owner.decisions_file", "owner-decisions.jsonl")?,
             owner_names: list(v, "chat.owner_names", &[])?,
             refuse_pasted_command: switch(v, "asks.refuse_pasted_command", true)?,
             citations: switch(v, "owner_asks.enabled", true)?,
-            citation_due_h: count(v, "owner_asks.update_due_h", 24, 1, 8760)?,
+            citation_due_h: 24,
             max_options: count(v, "decide.max_options", 9, 2, 50)? as usize,
             push_retry_s: count(v, "decide.push_retry_s", 300, 1, 86_400)?,
             chat_dir,
             notice_file: file_name(v, "away.notice_file", "owner-notice")?,
             notice_max: NOTICE_MAX,
             notice_read_bytes: count(v, "away.notice_read_bytes", 8192, 1024, 1 << 20)? as usize,
-            prompt_door_prefix: text(v, "away.prompt_door_prefix", "owner-prompt:")?,
+            prompt_door_prefix: "owner-prompt:".to_owned(),
             whoami_dir: file_name(v, "owner.whoami_dir", "know-your-user")?,
             report_items: REPORT_ITEMS,
             quiet_roots: list(v, "follow.quiet_roots", &[])?,
@@ -788,13 +802,7 @@ impl Settings {
             places_ledger_file: PLACES_LEDGER_FILE.to_owned(),
             places_book_refusals: PLACES_BOOK_REFUSALS,
             task_refusal_ledger_file: "task-refusals.jsonl".to_owned(),
-            lanecap_claim_tip_after_s: count(
-                v,
-                "bones.lanecap.claim_tip_after_s",
-                7200,
-                600,
-                86_400,
-            )?,
+            lanecap_claim_tip_after_s: 7200,
             // Seconds between repeated lane-capacity idle alerts.
             lanecap_alert_repeat_s: 3600,
             note_file: file_name(v, "note.file", "fleet-notes.json")?,
@@ -813,39 +821,33 @@ impl Settings {
             union_routes: beneath(v, "tasks.union_routes", "_global/ledger-routes.json")?,
             stale_sweep: switch(v, "stale.sweep", true)?,
             stale_untouched_after_s: count(v, "stale.untouched_after_s", 259_200, 3600, 2_592_000)?,
-            stale_repropose_s: count(v, "stale.repropose_s", 86_400, 3600, 2_592_000)?,
+            stale_repropose_s: 86_400,
             stale_file: "{global}/.state/stale/sweep.json".to_owned(),
-            stale_due_after_s: count(v, "stale.due_after_s", 604_800, 3600, 2_592_000)?,
+            stale_due_after_s: 604_800,
             stale_look_days: STALE_LOOK_DAYS,
             measured_repo: ["land.meter.repo", "keeper_lag.repo"]
                 .iter()
                 .filter_map(|k| v.get(*k))
                 .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
                 .unwrap_or_default(),
-            alerts_room: text(v, "chat.alerts_room", "alerts")?,
-            pause_registry_file: file_name(v, "pause.registry_file", "pauses.jsonl")?,
+            alerts_room: "alerts".to_owned(),
+            pause_registry_file: "pauses.jsonl".to_owned(),
             pause_default_due_h: PAUSE_DEFAULT_DUE_H,
             pause_max_due_h: 336,
             health_read_max_bytes: HEALTH_READ_MAX_BYTES,
             commit_proof_lane_repos: list(v, "tasks.commit_proof.lane_repos", &[])?,
-            identity_scope_hold_budget_ms: count(v, "fleetd.identity_scope_hold_budget_ms", 1000, 100, 30_000)?,
+            identity_scope_hold_budget_ms: 1000,
             owner_first: true,
-            follow_fold_checkpoint_tail_bytes: count(
-                v,
-                "follow.fold_checkpoint_tail_bytes",
-                1_048_576,
-                0,
-                16 << 30,
-            )?,
-            follow_read_lock_wait_ms: count(v, "follow.read_lock_wait_ms", 1000, 0, 60_000)?,
+            follow_fold_checkpoint_tail_bytes: 1_048_576,
+            follow_read_lock_wait_ms: 1000,
             auto_meld: AutoMeld {
                 enabled: switch(v, "meld.auto_open", true)?,
                 peers: list(v, "meld.auto_open_peers", &[])?,
                 prior_asks: switch(v, "meld.auto_open_prior_asks", true)?,
                 alert_seat: text(v, "meld.auto_open_alert_seat", "")?,
-                triggers: list(v, "meld.auto_open_triggers", &["claim", "update"])?,
-                prior_asks_timeout_s: count(v, "meld.auto_open_prior_asks_timeout_s", 15, 1, 600)?,
-                prior_asks_budget_s: count(v, "meld.auto_open_prior_asks_budget_s", 20, 1, 600)?,
+                triggers: vec!["claim".to_owned(), "update".to_owned()],
+                prior_asks_timeout_s: 15,
+                prior_asks_budget_s: 20,
                 cv_exe: text(v, "sessions.cv_exe", "cv")?,
             },
             git_bin: None,

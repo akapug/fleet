@@ -52,7 +52,18 @@ document.addEventListener("click", async ev => {
   } else body = {id};
   // What he typed, and no button's words, is kept as his; the door drops what is no field of the press.
   if (act !== "ask") body.said = act !== "revise" && draft() || body.context;
-  busy = true; if (card) card.style.opacity = ".5"; say("…");
+  // The same request sent again keeps its `once`, as a room's message does, so it is filed one time.
+  const uk = (act === "file" || act === "ask") && "fleet.once.file";
+  let mine;
+  if (uk) {
+    const words = JSON.stringify(body);
+    let u;
+    try { u = JSON.parse(localStorage[uk]); } catch {}
+    body.once = sendKey(u?.[0] === words ? u[1] : null);
+    mine = JSON.stringify([words, body.once]);
+    try { localStorage[uk] = mine; } catch {}
+  }
+  busy = true; if (card) card.style.opacity = ".5"; say(["later", "withdraw", "revise"].includes(act) ? "…" : "Sending your answer…");
   let ok = false, again = false, bad = true, msg = "Not known whether it was saved. Look again.";
   try {
     const r = await fetch("/api/decisions/" + ({ask: "file", later: "dismiss"}[act] || act), {method:"POST",mode:"same-origin",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()}, body: JSON.stringify(body)});
@@ -68,6 +79,7 @@ document.addEventListener("click", async ev => {
     bad = !ok || !!a.delivery_error || !!a.warning;
     say(msg, bad);
   } catch (e) { again = !e.said; msg = e.said || msg; say(msg, true); }
+  if (ok && uk) try { if (localStorage[uk] === mine) localStorage.removeItem(uk); } catch {}
   if (ok && act !== "deliver" && act !== "later" && card) {
     store?.removeItem(slot(id));
     const box = card.querySelector("textarea[data-draft]");

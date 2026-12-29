@@ -1,38 +1,22 @@
-//! The heap census's shared parts: what one long-lived structure says it holds ([`Reading`]), how a structure measures the heap it owns ([`HeapSize`]), and the process's own memory as the kernel and glibc count it ([`ProcessMemory`], [`Malloc`]).
+//! What a cache measures itself by ([`HeapSize`]), the sweep that lets an idle one go ([`every_pass`]), and the process's
+//! own memory as the kernel and the allocator count it ([`ProcessMemory`], [`Malloc`]). Which call site holds what is
+//! read from the allocator's own profile (`crate::heapsites`), never reported by the structures.
 //!
 //! Bytes are an estimate of the heap a structure owns, never its stack size: a collection's capacity times its element
-//! size, plus what each element owns. A B-tree's nodes, a hash table's control bytes and an `Arc`'s counts are
-//! approximated, so a reading is within tens of percent of the allocator's count, enough to name the owner of a jump.
-//! A structure shared through `Arc` is counted by each holder that measures it: a reading says what that holder keeps
-//! alive, not what it alone allocated. Holders one reading reports together count a shared allocation once: the task
-//! union's rows, one `Arc<Row>` each across its member folds, published union and merged view, are counted by the
-//! members, the others adding only what no member holds ([`sampled`] walks them against the members).
+//! size, plus what each element owns, within tens of percent of the allocator's count. A structure shared through `Arc`
+//! is counted by each holder that measures it. A collection past [`SAMPLE`] entries is measured from that many entries
+//! spread evenly across it, scaled to its length.
 
-// FLEET_TEST_QUIET = a census reading of 100k entries is held to the shipped 200 ms budget
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 /// Entries a collection walks one by one. Past it, this many entries spread evenly across the collection stand for all of
-/// it (their mean heap times its length), and the reading built from it says `estimate`.
+/// it (their mean heap times its length).
 pub const SAMPLE: usize = 64;
-
-thread_local! {
-    /// Set when a walk on this thread sampled a collection; taken by the next [`Reading::bytes`].
-    static SAMPLED: Cell<bool> = const { Cell::new(false) };
-    /// The instant past which this thread's census pass takes no more locks ([`peek`]); None outside a pass.
-    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-/// Whether a walk on this thread sampled a collection since the last call, clearing it.
-pub fn take_sampled() -> bool {
-    SAMPLED.with(|s| s.replace(false))
-}
 
 /// The heap of `len` items, each measured by `each`: every item when `len` is at most [`SAMPLE`], else `SAMPLE` of
 /// them at an even stride, scaled to `len`. Stepping past an item costs an iterator step, never a walk of it.
@@ -40,18 +24,11 @@ fn items_heap<I: Iterator>(len: usize, items: I, each: impl Fn(I::Item) -> usize
     if len <= SAMPLE {
         return items.map(each).fold(0usize, usize::saturating_add);
     }
-    SAMPLED.with(|s| s.set(true));
     let (n, sum) = items
         .step_by(len / SAMPLE)
         .take(SAMPLE)
         .fold((0usize, 0usize), |(n, sum), item| (n + 1, sum.saturating_add(each(item))));
     scale(sum, n, len)
-}
-
-/// The heap of `len` items, each measured by `each`, walked or sampled as a collection's entries are ([`SAMPLE`]): for a
-/// holder whose entries are measured against another holder (an `Arc` shared with the fold that owns it reads 0 here).
-pub fn sampled<I: Iterator>(len: usize, items: I, each: impl Fn(I::Item) -> usize) -> usize {
-    items_heap(len, items, each)
 }
 
 /// As [`items_heap`] for a slice, indexing its samples directly.
@@ -60,7 +37,6 @@ fn slice_heap<T: HeapSize>(items: &[T]) -> usize {
     if len <= SAMPLE {
         return items.iter().map(HeapSize::heap_bytes).fold(0usize, usize::saturating_add);
     }
-    SAMPLED.with(|s| s.set(true));
     let sum = (0..SAMPLE)
         .map(|i| items[(i as u128 * len as u128 / SAMPLE as u128) as usize].heap_bytes())
         .fold(0usize, usize::saturating_add);
@@ -72,48 +48,6 @@ fn scale(sum: usize, n: usize, len: usize) -> usize {
         return 0;
     }
     usize::try_from(sum as u128 * len as u128 / n as u128).unwrap_or(usize::MAX)
-}
-
-/// Bound this thread's census pass: past `deadline`, [`peek`] takes no lock and answers [`Skip::OverBudget`]. None
-/// ends the pass (outside one, `peek` still never waits).
-pub fn set_pass_deadline(deadline: Option<Instant>) {
-    DEADLINE.with(|d| d.set(deadline));
-}
-
-/// Whether this thread's census pass is past its budget.
-pub fn over_budget() -> bool {
-    DEADLINE.with(|d| d.get()).is_some_and(|at| Instant::now() >= at)
-}
-
-/// Why a census did not read a structure this pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Skip {
-    /// Another thread held its lock: a census never waits on a lock a request or a run holds.
-    Busy,
-    /// The pass had spent its budget (`fleetd.heap_census_budget_ms`) before it reached the structure.
-    OverBudget,
-}
-
-impl Skip {
-    pub fn said(self) -> &'static str {
-        match self {
-            Skip::Busy => "skipped: busy",
-            Skip::OverBudget => "skipped: over budget",
-        }
-    }
-}
-
-/// Take `m` for a census reading without waiting: Busy when another thread holds it, OverBudget once the pass is past
-/// its deadline. A poisoned lock is read as it stands (a census never refuses for a panicked writer).
-pub fn peek<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, Skip> {
-    if over_budget() {
-        return Err(Skip::OverBudget);
-    }
-    match m.try_lock() {
-        Ok(held) => Ok(held),
-        Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
-        Err(TryLockError::WouldBlock) => Err(Skip::Busy),
-    }
 }
 
 /// The heap a value owns beyond its own `size_of`.
@@ -148,32 +82,17 @@ macro_rules! heap_opaque {
 }
 
 heap_opaque!(
-    (),
     bool,
-    char,
     u8,
     u16,
     u32,
     u64,
-    u128,
     usize,
-    i8,
-    i16,
-    i32,
     i64,
-    i128,
-    isize,
     f32,
     f64,
     std::time::Instant,
     std::time::SystemTime,
-    std::time::Duration,
-    std::sync::atomic::AtomicBool,
-    std::sync::atomic::AtomicU64,
-    std::sync::atomic::AtomicUsize,
-    std::sync::atomic::AtomicI64,
-    std::sync::Condvar,
-    std::fs::File,
 );
 
 impl HeapSize for String {
@@ -206,24 +125,9 @@ impl HeapSize for Path {
     }
 }
 
-impl HeapSize for std::ffi::OsString {
-    fn heap_bytes(&self) -> usize {
-        self.capacity()
-    }
-}
-
 impl<T: HeapSize> HeapSize for Option<T> {
     fn heap_bytes(&self) -> usize {
         self.as_ref().map_or(0, HeapSize::heap_bytes)
-    }
-}
-
-impl<T: HeapSize, E: HeapSize> HeapSize for Result<T, E> {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Ok(v) => v.heap_bytes(),
-            Err(e) => e.heap_bytes(),
-        }
     }
 }
 
@@ -234,12 +138,6 @@ impl<T: HeapSize + ?Sized> HeapSize for Box<T> {
 }
 
 impl<T: HeapSize> HeapSize for [T] {
-    fn heap_bytes(&self) -> usize {
-        slice_heap(self)
-    }
-}
-
-impl<T: HeapSize, const N: usize> HeapSize for [T; N] {
     fn heap_bytes(&self) -> usize {
         slice_heap(self)
     }
@@ -257,7 +155,6 @@ impl<T: HeapSize> HeapSize for VecDeque<T> {
         let items = if len <= SAMPLE {
             self.iter().map(HeapSize::heap_bytes).fold(0usize, usize::saturating_add)
         } else {
-            SAMPLED.with(|s| s.set(true));
             let sum = (0..SAMPLE)
                 .filter_map(|i| self.get((i as u128 * len as u128 / SAMPLE as u128) as usize))
                 .map(HeapSize::heap_bytes)
@@ -304,17 +201,16 @@ fn tree_bytes(len: usize, slot: usize) -> usize {
     nodes.saturating_mul(per_node)
 }
 
+/// The entries of a JSON object: one `Vec` up to 64 of them, a tree past that (rust/patched/serde_json/src/flat_map.rs).
+fn object_entries_bytes(len: usize) -> usize {
+    let slot = size_of::<(String, Value)>();
+    if len <= 64 { len * slot } else { tree_bytes(len, slot) }
+}
+
 impl<K: HeapSize, V: HeapSize> HeapSize for BTreeMap<K, V> {
     fn heap_bytes(&self) -> usize {
         tree_bytes(self.len(), size_of::<(K, V)>())
             .saturating_add(items_heap(self.len(), self.iter(), |(k, v)| k.heap_bytes().saturating_add(v.heap_bytes())))
-    }
-}
-
-impl<T: HeapSize> HeapSize for BTreeSet<T> {
-    fn heap_bytes(&self) -> usize {
-        tree_bytes(self.len(), size_of::<T>())
-            .saturating_add(items_heap(self.len(), self.iter(), HeapSize::heap_bytes))
     }
 }
 
@@ -324,40 +220,6 @@ impl<T: HeapSize + ?Sized> HeapSize for Arc<T> {
         (2 * size_of::<usize>())
             .saturating_add(std::mem::size_of_val::<T>(self))
             .saturating_add((**self).heap_bytes())
-    }
-}
-
-/// A lock inside a structure being measured is read only when free ([`peek`]): a walk never waits on a lock another
-/// thread holds (its holder may be waiting on one the walk holds), so a busy inner lock reads 0 for that walk.
-impl<T: HeapSize> HeapSize for Mutex<T> {
-    fn heap_bytes(&self) -> usize {
-        peek(self).map_or(0, |held| held.heap_bytes())
-    }
-}
-
-impl<T: HeapSize> HeapSize for RwLock<T> {
-    fn heap_bytes(&self) -> usize {
-        if over_budget() {
-            return 0;
-        }
-        match self.try_read() {
-            Ok(held) => held.heap_bytes(),
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().heap_bytes(),
-            Err(std::sync::TryLockError::WouldBlock) => 0,
-        }
-    }
-}
-
-/// A weak handle keeps nothing alive: the strong holders count the value.
-impl<T: ?Sized> HeapSize for std::sync::Weak<T> {
-    fn heap_bytes(&self) -> usize {
-        0
-    }
-}
-
-impl<T: HeapSize> HeapSize for std::sync::OnceLock<T> {
-    fn heap_bytes(&self) -> usize {
-        self.get().map_or(0, HeapSize::heap_bytes)
     }
 }
 
@@ -376,27 +238,6 @@ impl<A: HeapSize, B: HeapSize, C: HeapSize> HeapSize for (A, B, C) {
     }
 }
 
-impl<A: HeapSize, B: HeapSize, C: HeapSize, D: HeapSize> HeapSize for (A, B, C, D) {
-    fn heap_bytes(&self) -> usize {
-        self.0
-            .heap_bytes()
-            .saturating_add(self.1.heap_bytes())
-            .saturating_add(self.2.heap_bytes())
-            .saturating_add(self.3.heap_bytes())
-    }
-}
-
-impl<A: HeapSize, B: HeapSize, C: HeapSize, D: HeapSize, E: HeapSize> HeapSize for (A, B, C, D, E) {
-    fn heap_bytes(&self) -> usize {
-        self.0
-            .heap_bytes()
-            .saturating_add(self.1.heap_bytes())
-            .saturating_add(self.2.heap_bytes())
-            .saturating_add(self.3.heap_bytes())
-            .saturating_add(self.4.heap_bytes())
-    }
-}
-
 impl HeapSize for Value {
     fn heap_bytes(&self) -> usize {
         match self {
@@ -410,13 +251,13 @@ impl HeapSize for Value {
 
 impl HeapSize for serde_json::Map<String, Value> {
     fn heap_bytes(&self) -> usize {
-        tree_bytes(self.len(), size_of::<(String, Value)>())
+        object_entries_bytes(self.len())
             .saturating_add(items_heap(self.len(), self.iter(), |(k, v)| k.capacity().saturating_add(v.heap_bytes())))
     }
 }
 
 /// A parsed JSON object's heap for retention accounting, walking every key and value, including nested collections.
-/// It uses the same node-size model as the census but never scales from a sample or changes the sampling flag.
+/// It uses the same node-size model as [`HeapSize`] but never scales from a sample.
 pub fn json_object_bytes_unsampled(map: &serde_json::Map<String, Value>) -> u64 {
     fn value_bytes(value: &Value) -> usize {
         match value {
@@ -427,16 +268,11 @@ pub fn json_object_bytes_unsampled(map: &serde_json::Map<String, Value>) -> u64 
         }
     }
     fn object_bytes(map: &serde_json::Map<String, Value>) -> usize {
-        tree_bytes(map.len(), size_of::<(String, Value)>()).saturating_add(
+        object_entries_bytes(map.len()).saturating_add(
             map.iter().map(|(k, v)| k.capacity().saturating_add(value_bytes(v))).fold(0usize, usize::saturating_add),
         )
     }
     object_bytes(map) as u64
-}
-
-/// A B-tree map's nodes and keys, its values counted by their size alone (a floor for a value type not walked).
-pub fn shallow_tree<K: HeapSize, V>(map: &BTreeMap<K, V>) -> usize {
-    tree_bytes(map.len(), size_of::<(K, V)>()) + items_heap(map.len(), map.keys(), HeapSize::heap_bytes)
 }
 
 /// A hash map's slots and keys, its values counted by their size alone (a floor for a value type not walked).
@@ -444,135 +280,63 @@ pub fn shallow_hash<K: HeapSize, V, S>(map: &HashMap<K, V, S>) -> usize {
     table_bytes(map.capacity(), size_of::<(K, V)>()) + items_heap(map.len(), map.keys(), HeapSize::heap_bytes)
 }
 
-/// A vector's buffer, its items counted by their size alone (a floor for an item type not walked).
-pub fn shallow_vec<T>(items: &[T]) -> usize {
-    std::mem::size_of_val(items)
-}
-
-/// The heap `value` owns, as a `u64` for a [`Reading`].
+/// The heap `value` owns, as a `u64`.
 pub fn bytes_of<T: HeapSize + ?Sized>(value: &T) -> u64 {
     value.heap_bytes() as u64
 }
 
-/// What a structure's bound is when nothing bounds it: it grows with history, not with change. A census line that says
-/// so names a lead for the cure.
-pub const UNBOUNDED: &str = "unbounded";
+type Sweep = Arc<dyn Fn() -> Option<()> + Send + Sync>;
 
-/// One long-lived structure's live reading: who owns it, the source field it lives in (`file.rs:Type::field`), its
-/// entries and heap bytes, and the bound that holds it with the setting or constant that bound reads from
-/// (`bound_kind`), or [`UNBOUNDED`].
-///
-/// `estimate`: the bytes were scaled from a sample ([`SAMPLE`]). `skipped`: the census did not read the structure this
-/// pass and says why ([`Skip`]); its entries and bytes are then unknown, not zero.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct Reading {
-    pub owner: String,
-    pub source_field: String,
-    pub entries: usize,
-    pub bound: Option<usize>,
-    pub bytes: Option<u64>,
-    pub bound_bytes: Option<u64>,
-    pub bound_kind: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub estimate: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<String>,
+static SWEEPS: Mutex<Vec<Sweep>> = Mutex::new(Vec::new());
+
+/// Run `sweep` on every census pass: a cache that drops what nobody asked for lately, also when nobody asks it anything
+/// at all. Hold the cache through a `Weak`; None, once it is gone, ends the sweeping.
+pub fn every_pass(sweep: impl Fn() -> Option<()> + Send + Sync + 'static) {
+    locked(&SWEEPS).push(Arc::new(sweep));
 }
 
-impl Reading {
-    /// A reading of `owner` (`crate.thing`), at `source_field`, bounded as `bound_kind` says; no entries yet.
-    pub fn new(owner: &str, source_field: &str, bound_kind: &str) -> Reading {
-        Reading { owner: owner.to_owned(), source_field: source_field.to_owned(), bound_kind: bound_kind.to_owned(), ..Reading::default() }
-    }
-
-    pub fn entries(mut self, entries: usize) -> Reading {
-        self.entries = entries;
-        self
-    }
-
-    /// The structure's heap bytes; a reading whose bytes a sampled walk made since the last reading's says `estimate`.
-    pub fn bytes(mut self, bytes: u64) -> Reading {
-        self.bytes = Some(bytes);
-        self.estimate |= take_sampled();
-        self
-    }
-
-    /// Bytes its builder summed over several walks, one of which sampled (`take_sampled` read between them).
-    pub fn estimate(mut self) -> Reading {
-        self.estimate = true;
-        self
-    }
-
-    /// Not read this pass, saying why: its entries and bytes are unknown.
-    pub fn skipped(mut self, why: Skip) -> Reading {
-        self.skipped = Some(why.said().to_owned());
-        self
-    }
-
-    /// This reading of the structure behind `m`, made by `read` once the census may take it ([`peek`]), or skipped.
-    pub fn read<T>(self, m: &Mutex<T>, read: impl FnOnce(Reading, &T) -> Reading) -> Reading {
-        match peek(m) {
-            Ok(held) => read(self, &held),
-            Err(why) => self.skipped(why),
+/// [`every_pass`] for a process-wide cache: `sweep` runs when no other thread holds it.
+pub fn sweep_static<T: Send>(cache: fn() -> &'static Mutex<T>, sweep: fn(&mut T)) {
+    every_pass(move || {
+        if let Some(mut held) = free(cache()) {
+            sweep(&mut held);
         }
-    }
+        Some(())
+    });
+}
 
-    /// Mutable twin of [`Self::read`] so a census pass can prune idle entries before measuring.
-    pub fn read_mut<T>(self, m: &Mutex<T>, read: impl FnOnce(Reading, &mut T) -> Reading) -> Reading {
-        match peek(m) {
-            Ok(mut held) => read(self, &mut held),
-            Err(why) => self.skipped(why),
+/// [`every_pass`] for a cache its owner may drop.
+pub fn sweep_shared<T: Send + 'static>(cache: &Arc<Mutex<T>>, sweep: fn(&mut T)) {
+    let cache = Arc::downgrade(cache);
+    every_pass(move || {
+        if let Some(mut held) = free(&*cache.upgrade()?) {
+            sweep(&mut held);
         }
-    }
+        Some(())
+    });
+}
 
-    /// The entries and heap bytes of one collection (or any measured value) with `entries` items.
-    pub fn of<T: HeapSize + ?Sized>(self, entries: usize, value: &T) -> Reading {
-        self.entries(entries).bytes(bytes_of(value))
-    }
-
-    pub fn bound(mut self, bound: usize) -> Reading {
-        self.bound = Some(bound);
-        self
-    }
-
-    pub fn bound_bytes(mut self, bound_bytes: u64) -> Reading {
-        self.bound_bytes = Some(bound_bytes);
-        self
+/// `m` when no other thread holds it: a pass never waits for a request.
+pub fn free<T: ?Sized>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(held) => Some(held),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 
-type Registered = Arc<dyn Fn() -> Option<Vec<Reading>> + Send + Sync>;
-
-/// Structures no duty struct and no crate static reaches (a cache an HTTP server builds, a fold a clock closure
-/// keeps): each registers a probe holding a `Weak` handle, which answers None once its structure is gone.
-static REGISTERED: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
-
-/// Register a probe for a structure only its builder holds. Hold the structure through a `Weak` and answer None once it
-/// is gone: the probe is then dropped.
-pub fn register(probe: impl Fn() -> Option<Vec<Reading>> + Send + Sync + 'static) {
-    locked(&REGISTERED).push(Arc::new(probe));
-}
-
-/// Every registered probe's readings; a probe whose structure is gone is dropped. The probes run with the registry
-/// unlocked, so a probe may take its structure's lock while its builder registers another.
-pub fn registered() -> Vec<Reading> {
-    let probes: Vec<Registered> = locked(&REGISTERED).clone();
-    let mut out = Vec::new();
-    let mut gone: Vec<Registered> = Vec::new();
-    for probe in probes {
-        match probe() {
-            Some(readings) => out.extend(readings),
-            None => gone.push(probe),
-        }
-    }
+/// One pass over every cache that asked for one. The sweeps run with the list unlocked, so one may make a cache that
+/// asks for its own.
+pub fn sweep() {
+    let sweeps = locked(&SWEEPS).clone();
+    let gone: Vec<Sweep> = sweeps.into_iter().filter(|s| s().is_none()).collect();
     if !gone.is_empty() {
-        locked(&REGISTERED).retain(|p| !gone.iter().any(|g| Arc::ptr_eq(g, p)));
+        locked(&SWEEPS).retain(|s| !gone.iter().any(|g| Arc::ptr_eq(g, s)));
     }
-    out
 }
 
-/// Lock `m`, waiting, a poisoned lock read as it stands: only for a lock no request or run takes (the registry below, a
-/// census's own memo). A structure's lock goes through [`peek`], which never waits.
+/// Lock `m`, waiting, a poisoned lock read as it stands: only for a lock no request or run takes (the list of sweeps). A
+/// structure's lock goes through [`free`], which never waits.
 pub fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -651,8 +415,8 @@ pub struct Malloc {
 }
 
 /// A heap in three parts that add up to what the allocator holds resident (jemalloc `resident + muzzy`; glibc its
-/// arenas and mappings, trimmed pages included): `named_bytes` what the census readings hold, `unnamed_bytes` in use
-/// with no reading, `kept_bytes` resident and not in use (the allocator's own gap). Readings are estimates: when they
+/// arenas and mappings, trimmed pages included): `named_bytes` what the profile's call sites hold, `unnamed_bytes` in use
+/// with no site, `kept_bytes` resident and not in use (the allocator's own gap). The profile is a sample: when its sites
 /// name more than is in use, `unnamed_bytes` is 0 and the three add up to more than `resident_bytes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Parts {
@@ -714,39 +478,4 @@ pub fn mallinfo() -> Option<Malloc> {
 #[cfg(not(target_env = "gnu"))]
 pub fn mallinfo() -> Option<Malloc> {
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn peek_never_waits_and_a_spent_budget_skips() {
-        let held = Arc::new(Mutex::new(vec![1u8; 4096]));
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder = {
-            let held = Arc::clone(&held);
-            std::thread::spawn(move || {
-                let _g = held.lock().unwrap();
-                locked_tx.send(()).unwrap();
-                // Longer than HANG: a peek that waited for the lock is past the bound when it gets it.
-                let _ = release_rx.recv_timeout(crate::testwait::HOLD);
-            })
-        };
-        locked_rx.recv().unwrap();
-        let started = Instant::now();
-        let busy = Reading::new("test.held", "heap.rs:tests::held", UNBOUNDED).read(&held, |r, v| r.of(v.len(), v));
-        assert!(started.elapsed() < crate::testwait::HANG);
-        assert_eq!((busy.skipped.as_deref(), busy.bytes), (Some("skipped: busy"), None));
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
-        let free = Reading::new("test.held", "heap.rs:tests::held", UNBOUNDED).read(&held, |r, v| r.of(v.len(), v));
-        assert_eq!((free.skipped, free.entries), (None, 4096));
-        set_pass_deadline(Some(Instant::now()));
-        let late = Reading::new("test.held", "heap.rs:tests::held", UNBOUNDED).read(&held, |r, v| r.of(v.len(), v));
-        set_pass_deadline(None);
-        assert_eq!(late.skipped.as_deref(), Some("skipped: over budget"));
-    }
-
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabsettings"
 )
 
@@ -32,13 +33,13 @@ func TestCatalogScannerParityAndErrors(t *testing.T) {
 			"alpha.one": {"type": "int", "default": 1, "min": 0, "max": 10},
 			"alpha.one": {"type": "int", "default": 7, "min": 0, "max": 10},
 			"escaped\u002ekey": {"type": "text", "default": "ok", "empty_ok": false},
-			"fabd_route.unknown_exit": {"type": "int", "default": 90, "min": 1, "max": 255}
+			"sample.code": {"type": "int", "default": 90, "min": 1, "max": 255}
 		}
 	}`)
 	for key, wantSub := range map[string]string{
-		"alpha.one":               `"default": 7`,
-		"escaped.key":             `"default": "ok"`,
-		"fabd_route.unknown_exit": `"default": 90`,
+		"alpha.one":   `"default": 7`,
+		"escaped.key": `"default": "ok"`,
+		"sample.code": `"default": 90`,
 	} {
 		raw, err := fabsettings.CatalogEntry(single, key)
 		if err != nil {
@@ -166,7 +167,7 @@ func TestPathResolverMatchesRealPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resolver := newPathResolver()
+	resolver := fabd.NewPathResolver()
 	cases := []string{
 		leafA,
 		leafB,
@@ -179,10 +180,10 @@ func TestPathResolverMatchesRealPath(t *testing.T) {
 		dangling,
 	}
 	for _, p := range cases {
-		want := realPath(p)
-		got := resolver.real(p)
+		want := fabd.RealPath(p)
+		got := resolver.Real(p)
 		if got != want {
-			t.Errorf("pathResolver.real(%q) = %q, want %q", p, got, want)
+			t.Errorf("PathResolver.Real(%q) = %q, want %q", p, got, want)
 		}
 	}
 }

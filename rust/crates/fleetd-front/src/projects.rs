@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fleet projects [--all] | list | add | state | say | credhome | forget | restore | forgotten | repoint | remove-clone | onboard\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list [WORD] [--all]      the projects worked on: their name and folder, then one line for the rest; WORD keeps the names holding it\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects say [--json] | NAME SENTENCE [--stuck]                 how a project is, one plain sentence by its lead, read to the owner; --stuck: something is in its way\n  fleet projects credhome                 every merged project and the credential home its authored binding names (*), else -\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects remove-clone PATH [--apply [--losing CODE]]                                    delete a second copy of a repository whose commits its remote holds now; the preview names all else it would lose\n  fleet projects onboard NAME [--apply]  the first fab test of a registered project asks this: a member of its team adds it at the build machines\n  fleet projects rename OLD NEW --at-fab [--apply]                      a renamed project's new name at the build machines, asked with your own fab login\nLeaving off --apply is always a preview.";
+const USAGE: &str = "usage: fleet projects [--all] | list | add | state | say | credhome | forget | restore | forgotten | repoint | remove-clone | onboard\n  fleet projects [--all]                 the activity board, newest landing first: light, last land, agents, folder\n  fleet projects list [WORD] [--all]      the projects worked on: their name and folder, then one line for the rest; WORD keeps the names holding it\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects say [--json] | NAME SENTENCE [--stuck]                 how a project is, one plain sentence of at most 25 words by its lead, read to the owner; --stuck: something is in its way\n  fleet projects credhome                 every merged project and the credential home its authored binding names (*), else -\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects remove-clone PATH [--apply [--losing CODE]]                                    delete a second copy of a repository whose commits its remote holds now; the preview names all else it would lose\n  fleet projects onboard NAME [--apply]  the first fab test of a registered project asks this: a member of its team adds it at the build machines\n  fleet projects rename OLD NEW --at-fab [--apply]                      a renamed project's new name at the build machines, asked with your own fab login\nLeaving off --apply is always a preview.";
 
 /// The two registry layers `fleet projects list` reads.
 struct Layers {
@@ -198,9 +198,9 @@ fn board(layers: &Layers, state_root: &Path, global: &Path, args: &[String], now
         Ok(policy) => policy,
         Err(why) => return refuse(1, format!("fleet projects: team policy UNKNOWN: {why}")),
     };
-    // The shelf asks the seats of this home's own state root, as Home, Projects, the voice and the lead words do
-    // (fleetd-console `projects::Standing`); the launch tree beside the settings answers for nobody who works today.
-    let named = fleetd_seats::record::seat_projects_at(state_root, global);
+    let counts = fleetd_seats::record::seat_project_counts_at(state_root, global);
+    let named: Option<BTreeSet<String>> = counts.as_ref().map(|m| m.keys().cloned().collect());
+    let lands = fleetd_console::newest_land_by_repo(state_root, global);
     let (mut projects, mut malformed) = (Vec::new(), 0usize);
     for (key, rec) in records {
         if !matches!(rec, PyJson::Object(_)) {
@@ -214,13 +214,15 @@ fn board(layers: &Layers, state_root: &Path, global: &Path, args: &[String], now
         };
         let authored = said.and_then(|s| s.get("colour")).and_then(PyJson::as_str).filter(|c| STATE_COLOURS.contains(c));
         let colour = authored.unwrap_or("-");
+        let path = text("path").unwrap_or("").to_owned();
+        let repo = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("");
         projects.push(Row {
             name: text("name").unwrap_or(key).to_owned(),
             light: format!("{colour}{}", if authored.is_some() { "*" } else { "" }),
-            last_seen: number(rec.get("last_seen")),
-            sessions: rec.get("sessions"),
-            path: text("path").unwrap_or("").to_owned(),
-            shelf: shelved(teams.as_object(), &policy, &named, key, text("path").unwrap_or("")),
+            last_land: lands.get(repo).or_else(|| lands.get(key.as_str())).copied(),
+            agents: counts.as_ref().and_then(|m| m.get(key.as_str()).or_else(|| m.get(repo)).copied()).unwrap_or(0),
+            shelf: shelved(teams.as_object(), &policy, &named, key, &path),
+            path,
             retired: rec.get("retired").is_some_and(|r| !falsy(r)),
         });
     }
@@ -232,25 +234,27 @@ fn board(layers: &Layers, state_root: &Path, global: &Path, args: &[String], now
         return json!({"lines": ["fleet: no projects yet — run `fleet sync`"], "notes": [], "rc": 0});
     }
     let show_all = args.iter().any(|a| a == "--all");
-    projects.sort_by(|a, b| b.last_seen.unwrap_or(0.0).total_cmp(&a.last_seen.unwrap_or(0.0)));
+    projects.sort_by(|a, b| {
+        b.last_land.unwrap_or(i64::MIN).cmp(&a.last_land.unwrap_or(i64::MIN)).then_with(|| b.agents.cmp(&a.agents))
+    });
     let shelf = projects.iter().filter(|p| p.shelf && !p.retired).count();
-    let rows: Vec<[String; 6]> = projects
+    let rows: Vec<[String; 5]> = projects
         .iter()
         .filter(|p| show_all || !(p.retired || p.shelf))
         .map(|p| {
-            let (total, harnesses) = sessions(p.sessions);
-            [p.name.clone(), p.light.clone(), age(p.last_seen, now), total, harnesses, p.path.clone()]
+            let who = match p.agents { 0 => "-".to_owned(), 1 => "1 agent".to_owned(), n => format!("{n} agents") };
+            [p.name.clone(), p.light.clone(), land_age(p.last_land, now), who, p.path.clone()]
         })
         .collect();
     if rows.is_empty() {
         return json!({"lines": [format!("fleet: {shelf} shelf repos only — `fleet projects --all`")], "notes": [], "rc": 0});
     }
-    let width: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0)).collect();
+    let width: Vec<usize> = (0..4).map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0)).collect();
     let mut lines: Vec<String> = rows
         .iter()
         .map(|r| {
-            let cols: Vec<String> = (0..5).map(|i| format!("{:<w$}", r[i], w = width[i])).collect();
-            format!("{}  {}", cols.join("  "), r[5])
+            let cols: Vec<String> = (0..4).map(|i| format!("{:<w$}", r[i], w = width[i])).collect();
+            format!("{}  {}", cols.join("  "), r[4])
         })
         .collect();
     if rows.iter().any(|r| r[1].ends_with('*')) {
@@ -265,51 +269,20 @@ fn board(layers: &Layers, state_root: &Path, global: &Path, args: &[String], now
 
 const STATE_COLOURS: [&str; 4] = ["green", "yellow", "orange", "red"];
 
-struct Row<'a> {
+struct Row {
     name: String,
     light: String,
-    last_seen: Option<f64>,
-    sessions: Option<&'a PyJson>,
+    last_land: Option<i64>,
+    agents: usize,
     path: String,
     shelf: bool,
     retired: bool,
 }
 
-/// A JSON number as Python holds it, else None.
-fn number(v: Option<&PyJson>) -> Option<f64> {
-    match v? {
-        PyJson::Int(digits) => digits.parse().ok(),
-        PyJson::Float(f) => Some(*f),
-        _ => None,
-    }
-}
-
-fn age(epoch: Option<f64>, now: f64) -> String {
-    let Some(epoch) = epoch.filter(|e| *e != 0.0) else { return "never".to_owned() };
-    let days = (now - epoch) / 86400.0;
-    if days < 1.0 {
-        "today".to_owned()
-    } else if days < 2.0 {
-        "1d".to_owned()
-    } else {
-        format!("{}d", days.trunc() as i64)
-    }
-}
-
-fn sessions(sess: Option<&PyJson>) -> (String, String) {
-    let Some(PyJson::Object(pairs)) = sess else { return ("0".to_owned(), "-".to_owned()) };
-    let ints: Option<i128> = pairs.iter().try_fold(0i128, |sum, (_, v)| match v {
-        PyJson::Int(d) => d.parse::<i128>().ok().and_then(|n| sum.checked_add(n)),
-        PyJson::Bool(b) => sum.checked_add(i128::from(*b)),
-        _ => None,
-    });
-    let total = match ints {
-        Some(n) => n.to_string(),
-        None => pyjson::float_repr(pairs.iter().filter_map(|(_, v)| number(Some(v))).sum()),
-    };
-    let mut names: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-    names.sort_unstable();
-    (total, if names.is_empty() { "-".to_owned() } else { names.join("+") })
+fn land_age(epoch: Option<i64>, now: f64) -> String {
+    let Some(at) = epoch else { return "-".to_owned() };
+    let s = ((now as i64) - at).max(0);
+    if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else if s < 86400 { format!("{}h", s / 3600) } else { format!("{}d", s / 86400) }
 }
 
 
@@ -454,22 +427,8 @@ fn os_error(e: &std::io::Error, path: &Path) -> String {
 
 // ---------------------------------------------------------------- the writes
 
-fn lock_wait(global: &Path) -> std::time::Duration {
-    let [secs] = settings_numbers(global, [("projects.lock_wait_s", 10.0)]);
-    fleetd_infra::time::safe_duration_secs(secs)
-}
-
-/// These numbers of the fleet settings, each with the default it has where none reads.
-fn settings_numbers<const N: usize>(global: &Path, keys: [(&str, f64); N]) -> [f64; N] {
-    let settings = fleetd_store::SettingsDuty::new(global);
-    let fold = settings.fold();
-    keys.map(|(key, default)| {
-        fold.get("fleet")
-            .and_then(|p| p.lookup(key, None))
-            .and_then(|(v, _)| fleetd_store::settings::val::to_serde(&v).as_f64())
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .unwrap_or(default)
-    })
+fn lock_wait(_global: &Path) -> std::time::Duration {
+    std::time::Duration::from_secs(10)
 }
 
 /// The token after `flag` (the guard already refused a flag with no value).
@@ -1086,18 +1045,16 @@ fn authored_lights(layers: &Layers) -> Value {
     json!({"lines": lines, "notes": [], "rc": 0})
 }
 
-/// Maximum words allowed in a `fleet projects say` status sentence.
-const PROJECTS_SAID_MAX_WORDS: usize = 25;
 /// Hours a project lead's status sentence stays fresh.
 const PROJECTS_SAID_FRESH_H: f64 = 24.0;
 
-const SAY_USAGE: &str = "projects say [--json] | projects say NAME SENTENCE [--stuck]";
+const SAY_USAGE: &str = "projects say [--json] | projects say NAME SENTENCE [--stuck] (SENTENCE: at most 25 words)";
 
 fn say(layers: &Layers, state_root: &Path, global: &Path, args: &[String], by: &str, caller: Option<&Value>) -> Value {
     use fleetd_store::registry_write::{set_said, Refusal as RegRefusal};
     let refuse = |rc: i32, note: String| json!({"lines": [], "notes": [format!("fleet projects say: {note}")], "rc": rc});
     let (flags, words): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|w| w.starts_with("--"));
-    let (max_words, fresh_h) = (PROJECTS_SAID_MAX_WORDS, PROJECTS_SAID_FRESH_H);
+    let (max_words, fresh_h) = (fleetd_console::said::SAID_MAX_WORDS, PROJECTS_SAID_FRESH_H);
     let (name, text) = match words.split_first() {
         None if flags.iter().all(|f| *f == "--json") => return said_list(layers, state_root, global, fresh_h, !flags.is_empty()),
         Some((name, rest)) if !rest.is_empty() && flags.iter().all(|f| *f == "--stuck") => (*name, rest.join(" ")),
@@ -1120,13 +1077,30 @@ fn say(layers: &Layers, state_root: &Path, global: &Path, args: &[String], by: &
     let low = text.to_lowercase();
     let waits = !low.contains("nothing is in the way") && !low.contains("nothing in the way") && ["in the way", "waits for", "wait for", "waiting for"].iter().any(|w| low.contains(w));
     match set_said(&layers.projection, &layers.authored, name, &text, stuck, by, lock_wait(global)) {
-        Ok(()) => json!({"lines": [format!("fleet projects say: {name}: {text}"),
-            match (stuck, waits) {
-                (true, _) => "  read out first: something is in its way".to_owned(),
-                (false, true) => format!("  your sentence names something in its way, and he hears those first: say it once more with --stuck (fleet projects say {name} '...' --stuck)"),
-                (false, false) => "  nothing in its way (--stuck says that something is)".to_owned(),
-            }], "notes": [], "rc": 0}),
+        Ok(()) => {
+            end_said_ask(global, name, &lead);
+            json!({"lines": [format!("fleet projects say: {name}: {text}"),
+                match (stuck, waits) {
+                    (true, _) => "  read out first: something is in its way".to_owned(),
+                    (false, true) => format!("  your sentence names something in its way, and he hears those first: say it once more with --stuck (fleet projects say {name} '...' --stuck)"),
+                    (false, false) => "  nothing in its way (--stuck says that something is)".to_owned(),
+                }], "notes": [], "rc": 0})
+        }
         Err(RegRefusal::Unchanged(e) | RegRefusal::ValueError(e)) => refuse(1, e),
+    }
+}
+
+fn end_said_ask(global: &Path, project: &str, lead: &str) {
+    let store = fleetd_chat::store::resolve_chat_store(global, None);
+    let settings = store.settings();
+    let room = settings.foreign("console.voice_front_room").and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "main".to_owned());
+    let opening = format!("@{lead} [ACT] how is {project}?");
+    let note = format!("{project}'s lead said how it is; nothing left to answer (fleet, task/26455)");
+    let pending = fleetd_chat::pending::Pending { store: &store, settings: &settings };
+    // fail-open-allow: the sentence stands whether or not the ask reads; a failed withdraw leaves it owed, as before.
+    if let Err(why) = pending.withdraw_machine_asks(&room, "voice-front", lead, &[opening], &note) {
+        eprintln!("fleet projects say: voice-front's ask about {project} is still open ({why})");
     }
 }
 
@@ -1385,17 +1359,6 @@ mod hardening_tests {
         let shelved = board(&global);
         assert!(shelved.contains("1 shelf repos only") && !shelved.contains("worked"), "{shelved}");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn sessions_handles_i128_overflow_without_panic() {
-        let sess = PyJson::Object(vec![
-            ("a".into(), PyJson::Int(i128::MAX.to_string())),
-            ("b".into(), PyJson::int(1)),
-        ]);
-        let (total, harnesses) = sessions(Some(&sess));
-        assert!(!total.is_empty());
-        assert_eq!(harnesses, "a+b");
     }
 
     #[test]

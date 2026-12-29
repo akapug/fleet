@@ -300,7 +300,7 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
         }
         fn land_touch(&self, n: usize, path: &str, undoes: Option<ChangeId>) {
             let mut l = land(n, undoes);
-            l.touched.paths.insert(path.to_owned());
+            l.touched.paths = [path.to_owned()].into();
             self.log.append(self.now.load(Ordering::SeqCst), Event::Landed(l)).unwrap();
         }
     }

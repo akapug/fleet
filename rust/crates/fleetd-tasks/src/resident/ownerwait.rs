@@ -33,8 +33,6 @@ pub const PAGE_DEFAULT: bool = true;
 pub const GRACE_S_DEFAULT: f64 = 3600.0;
 /// Five-minute cadence between owner-wait passes (formerly `tasks.owner_wait.look_s`).
 pub const LOOK_S_DEFAULT: f64 = 300.0;
-/// The console key the page and this pass both read, so the two never disagree on what an owner's ask is.
-const LABEL: &str = "console.owner_ask_label";
 
 /// Whether the owner has answered the row since he was last asked (`crate::owner::answered`).
 pub type Answered = Arc<dyn Fn(&Map<String, Value>) -> Result<bool, String> + Send + Sync>;
@@ -66,7 +64,7 @@ impl Knobs {
             page: PAGE_DEFAULT,
             grace_s: GRACE_S_DEFAULT,
             look_s: LOOK_S_DEFAULT,
-            label: v.get(LABEL).and_then(Value::as_str).unwrap_or("owner-ask").trim().to_owned(),
+            label: fleetd_infra::owner_wait::OWNER_ASK_LABEL.to_owned(),
             owner: fleetd_infra::owner_wait::owner_name(v),
             phrases,
         }

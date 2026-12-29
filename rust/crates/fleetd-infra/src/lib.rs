@@ -7,6 +7,48 @@
 
 #![deny(unsafe_code)]
 
+/// Required browser viewport widths (CSS px) for the console walk gate (shared by console, fab, and front).
+pub const CONSOLE_WALK_WIDTHS: &[&str] = &["1440", "1024", "390"];
+
+/// Seconds after which the published vitals document counts as stale (shared by console and housekeeping).
+pub const VITALS_STALE_AFTER_S: u64 = 600;
+
+/// Said by a test that this computer cannot run, before its early return, with what it needs: libtest calls that return a pass and keeps a passed test's print to itself.
+#[macro_export]
+macro_rules! not_run_here {
+    ($needs:expr) => {{
+        fn here() {}
+        let at = std::any::type_name_of_val(&here).trim_end_matches("::here").trim_end_matches("::{{closure}}");
+        $crate::not_run_here!(at.split_once("::").map_or(at, |(_, test)| test), $needs)
+    }};
+    ($test:expr, $needs:expr) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "\nland-skip: {} {}", $test, $needs);
+    }};
+}
+
+/// Measured-mood refusal scoring and loop thresholds (shared by hooks and planner).
+pub const MOOD_MEASURED_REFUSAL_PTS: i64 = 6;
+pub const MOOD_MEASURED_REPEAT_PTS: i64 = 10;
+pub const MOOD_MEASURED_POINTS_CAP: i64 = 50;
+pub const MOOD_MEASURED_LOOP_AT: i64 = 4;
+pub const MOOD_MEASURED_LOOP_GAP_S: f64 = 120.0;
+
+/// Memory filesystem types whose trash victims are copied to the configured trash rather than renamed on-mount (shared by housekeeping and tasks).
+pub const TRASH_COPY_OUT_FSTYPES: &[&str] = &["tmpfs", "ramfs"];
+
+/// Leading text of an interrupted subagent's last user record (shared by planner, seats, and tasks).
+pub const SUBAGENT_INTERRUPT_MARKER: &str = "[Request interrupted by user";
+
+/// Width an uncapped seat's `-1` word declares when no pool meter reads (shared by planner and console).
+pub const DECLARED_UNCAPPED_WIDTH: i64 = 12;
+
+/// Relative path beneath the fleet global dir where `fleetc statusline` writes seat readings (shared by planner and seats).
+pub const STATUSLINE_DIR_REL: &str = ".state/statusline";
+
+/// Poll interval in seconds for the money-reader pass (shared by planner and seats).
+pub const MONEYREAD_INTERVAL_S: f64 = 1800.0;
+
 #[cfg(unix)]
 pub mod accept;
 pub mod alloc;
@@ -15,6 +57,8 @@ pub mod account;
 pub mod argv;
 pub mod attribution;
 pub mod breakglass;
+pub mod calmnet;
+pub mod chat_lead;
 #[cfg(unix)]
 pub mod checkpoint;
 pub mod child;
@@ -38,6 +82,8 @@ pub mod filecache;
 pub mod frame;
 pub mod friction;
 pub mod fs;
+#[cfg(unix)]
+pub mod gcmounts;
 pub mod glob;
 pub mod gitstore;
 #[cfg(unix)]
@@ -85,6 +131,10 @@ pub mod test_dial;
 #[path = "../tests/support/mtime.rs"]
 #[doc(hidden)]
 pub mod test_mtime;
+#[cfg(all(feature = "test-support", unix))]
+#[path = "../tests/support/built_once.rs"]
+#[doc(hidden)]
+pub mod test_built_once;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod managed_process;
 pub mod mask;

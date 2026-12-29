@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -178,5 +179,49 @@ func TestStoreWriteLostToTheBudgetIsAskedOnceMoreWithItsAttempt(t *testing.T) {
 	}
 	if attempts[0] == "" || attempts[0] != attempts[1] {
 		t.Fatalf("retry attempt %q != first %q (or empty): the front cannot join the run it started", attempts[1], attempts[0])
+	}
+}
+
+func TestStoreNeverReachesAHomeTheCallerDidNotName(t *testing.T) {
+	client := buildClient(t)
+	_, entry := plantPair(t, client, storeBudgetTable())
+	fleet := filepath.Join(filepath.Dir(entry), "fleet")
+	front := func(prefix string) (string, func() int) {
+		home, err := os.MkdirTemp("/tmp", prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(home) })
+		taken, stop := heldStoreFront(t, home, 0)
+		t.Cleanup(stop)
+		return home, taken
+	}
+	live, liveTaken := front("sl")
+	toy, toyTaken := front("st")
+	liveSock := "FLEETD_SOCK=" + filepath.Join(live, "_global", "fleetd-front", "run", "fleetd.sock")
+	liveState := "FLEET_STATE_ROOT=" + filepath.Join(live, "_global", "fleetd-front")
+	key := "FLEETD_KEY_FILE=" + writeSeatKey(t)
+	add := []string{"store", "add", "prior", "an-entry", "| a statement | kw"}
+
+	for _, c := range []struct {
+		name, home string
+		env        []string
+	}{
+		{"toy FLEET_HOME under the seat's socket", toy, []string{key, liveSock, liveState}},
+		{"toy FLEET_STATE_ROOT under the seat's socket", live, []string{key, liveSock, "FLEET_STATE_ROOT=" + toy}},
+	} {
+		out, stderr, code := runEntry(t, c.home, fleet, c.env, add...)
+		if code != 2 || !strings.Contains(stderr, "env -u FLEETD_SOCK -u FLEET_STATE_ROOT FLEET_HOME=TOY") {
+			t.Fatalf("%s: code %d out %q stderr %q; want the refusal that names the way", c.name, code, out, stderr)
+		}
+		if liveTaken() != 0 || toyTaken() != 0 {
+			t.Fatalf("%s: live took %d, toy took %d; want nothing sent", c.name, liveTaken(), toyTaken())
+		}
+	}
+	if _, stderr, code := runEntry(t, toy, fleet, []string{key}, add...); code != 0 || toyTaken() != 1 || liveTaken() != 0 {
+		t.Fatalf("toy home alone: code %d stderr %q live %d toy %d; want the write in the toy only", code, stderr, liveTaken(), toyTaken())
+	}
+	if _, stderr, code := runEntry(t, live, fleet, []string{key, liveSock, liveState}, add...); code != 0 || liveTaken() != 1 {
+		t.Fatalf("a seat's own call: code %d stderr %q live %d; want it served as before", code, stderr, liveTaken())
 	}
 }

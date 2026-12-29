@@ -118,7 +118,7 @@ fn supervising_one_seat_leaves_another_t3_seats_waiter_armed() {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         exe
     };
-    let env = Env::new("t3-waiters", "", true, false, json!({"seats.t3_send_timeout_s": 1.0, "seats.host_timeout_s": 1.0}));
+    let env = Env::new("t3-waiters", "", true, false, json!({"seats.host_timeout_s": 1.0}));
     let settings = env.root.join("_global/settings.json");
     let mut words: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     let exe = root_exe(&env);

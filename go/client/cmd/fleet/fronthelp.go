@@ -295,6 +295,9 @@ func movedNext(table *routeTable, release, product, verb, failed string) string 
 // else the one read it lists. The moved-domain refusal names that command. A catalog line does not.
 func readCommand(table *routeTable, product string, words []string) string {
 	_, domain := table.domainOf(product, words)
+	if domain.Prefix == product {
+		return ""
+	}
 	if domain.Bare != "" {
 		return domain.Bare
 	}
@@ -323,6 +326,32 @@ func readNext(table *routeTable, product string, words []string) string {
 		}
 	}
 	return ""
+}
+
+// A word under the group that is itself a verb is not a room (`fleet chat read --room R`), one lone word keeps the
+// nearest-spelling answer, and a word within the near-spelling distance of a served verb is a MISTYPED VERB, not a
+// room: `fleet chat raed 7` keeps its own answer rather than being told to post, which would write where a read was
+// meant (fleet-demowb-claude-32 on the first cut). Only a word no served verb is near is a room.
+func roomTextNext(table *routeTable, product string, words []string) string {
+	_, domain := table.domainOf(product, words)
+	if domain.Prefix == "" {
+		return ""
+	}
+	// The group's own words are not the caller's, as in readNext.
+	rest := words[max(len(strings.Fields(domain.Prefix))-1, 0):]
+	if _, post := table.Routes[domain.Prefix+" post"]; len(rest) < 2 || !post {
+		return ""
+	}
+	var verbs []string
+	for verb := range table.Routes {
+		if tail, ok := strings.CutPrefix(verb, domain.Prefix+" "); ok {
+			verbs = append(verbs, strings.SplitN(tail, " ", 2)[0])
+		}
+	}
+	if commandhelp.Nearest(rest[0], verbs) != "" {
+		return ""
+	}
+	return domain.Prefix + " post --room " + strings.Join(rest, " ")
 }
 
 // registeredLine is the refusal for a spelling the table names and this release does not serve.
@@ -572,7 +601,7 @@ func diagnose(table *routeTable, release, product string, args []string) {
 		answerNotYet(verb, words, table.NotYet[verb].Successor)
 	}
 	if route == routeRetired {
-		answerRetired(verb, words, table.Retired[verb].Successor)
+		answerRetired(verb, words, endRowPointer(verb, table.Retired[verb].Successor, words))
 	}
 	if group := groupHelpFor(table, release, product, words, verb); group != "" {
 		fmt.Print(group)
@@ -620,14 +649,26 @@ func diagnose(table *routeTable, release, product string, args []string) {
 			unknown = true
 		}
 	}
+	if unknown {
+		runFrontsClient() // the running front's release may serve the word (frontrelease.go)
+	}
 	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
 		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
+	} else if unknown && product == "fleet" && len(commandWords) > 2 && commandWords[0] == "config" && commandWords[1] == "get" && !strings.HasPrefix(commandWords[2], "-") {
+		// `fab config get` reads only fabd's own config and refuses a key, so it is not the way on to a setting.
+		fmt.Fprintf(os.Stderr, "fleet: a setting is read with `fleet settings get %s`. Nothing changed.\n", commandWords[2])
+	} else if unknown && len(commandWords) > 0 && (commandWords[0] == "room" || commandWords[0] == "post") {
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q: a room is read with `fleet chat read --room NAME` and posted in with `fleet chat post --room NAME --stdin`. Nothing changed.\n", product, strings.Join(words, " "))
+	} else if unknown && product == "fab" && len(commandWords) == 1 && groupHelp(table, release, "fleet "+commandWords[0]) != "" {
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a fleet command, so type `fleet %s`. Nothing changed.\n", product, strings.Join(words, " "), strings.Join(words, " "))
 	} else if theirs := otherProducts(table, product, commandWords); unknown && theirs != "" {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a %s command, so type `%s %s`. Nothing changed.\n", product, strings.Join(words, " "), theirs, theirs, theirWords(table, theirs, words))
 	} else if unknown {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(words, " "), product)
 		if read := readNext(table, product, commandWords); read != "" {
 			nearestHint(read)
+		} else if room := roomTextNext(table, product, commandWords); room != "" {
+			nearestHint(room)
 		} else {
 			nearestHint(next)
 		}
@@ -653,6 +694,25 @@ func otherProducts(table *routeTable, product string, words []string) string {
 		return ""
 	}
 	return other
+}
+
+// readElsewhere is the other program, for a read typed under this one (`fab chat read`): it runs there. Only a verb whose
+// last word reads is run; anything that may send, write or delete keeps the refusal that names the program.
+func (t *routeTable) readElsewhere(product string, args []string) string {
+	if verb, _ := t.route(product, args); verb != "" {
+		return ""
+	}
+	other := otherProducts(t, product, args)
+	if other == "" || theirWords(t, other, args) != strings.Join(args, " ") {
+		return ""
+	}
+	verb, _ := t.route(other, args)
+	words := strings.Fields(verb)
+	switch words[len(words)-1] {
+	case "show", "get", "list", "read", "status", "history", "search", "log", "logs":
+		return other
+	}
+	return ""
 }
 
 // theirWords is what to type in the other program: the words as they stand, or the verb's --help where the word after

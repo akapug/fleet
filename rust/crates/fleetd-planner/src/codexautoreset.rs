@@ -26,18 +26,18 @@ const LOCK_POLL: Duration = Duration::from_millis(20);
 pub type Transport = Arc<dyn Fn(&str, &str, Option<&str>, Option<&[u8]>) -> Result<(u16, Vec<u8>), String> + Send + Sync>;
 
 
-/// The explicit opt-in and bounded, finite guard settings, or None when disabled or invalid:
+const MIN_DAYS_LEFT: f64 = 3.0;
+const STAGGER_MIN_HOURS: f64 = 24.0;
+pub(crate) const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const USAGE_BASE: &str = "https://chatgpt.com/backend-api/wham";
+
+/// The explicit opt-in and guard thresholds, or None when disabled:
 /// `(reset_floor_s, stagger_s)`.
 pub fn settings(s: &Settings) -> Option<(f64, f64)> {
     if !s.flag("codex.autoreset.enabled") {
         return None;
     }
-    let floor = s.number("codex.autoreset.min_days_left").unwrap_or(3.0);
-    let stagger = s.number("codex.autoreset.stagger_min_hours").unwrap_or(24.0);
-    if !(0.0..=7.0).contains(&floor) || !(0.0..=168.0).contains(&stagger) {
-        return None;
-    }
-    Some((floor * 86400.0, stagger * 3600.0))
+    Some((MIN_DAYS_LEFT * 86400.0, STAGGER_MIN_HOURS * 3600.0))
 }
 
 /// One native pooled credential bound to a member digest: `(member, access_token, account_id, email, plan)`.
@@ -149,15 +149,9 @@ pub struct NativeAccount {
     pub plan: Option<String>,
 }
 
-/// The vendor base from `codexbudget.usage_url` (its `/usage` suffix dropped), or None when it is
-/// not an https origin + path ending in `/usage`.
-pub fn url_base(s: &Settings) -> Option<String> {
-    let url = s.text("codexbudget.usage_url");
-    let url = if url.is_empty() { "https://chatgpt.com/backend-api/wham/usage".to_owned() } else { url };
-    if !url.starts_with("https://") || url.contains(['?', '#']) || !url.ends_with("/usage") {
-        return None;
-    }
-    Some(url.trim_end_matches("/usage").trim_end_matches('/').to_owned())
+/// The vendor base for codex autoreset requests.
+pub fn url_base(_s: &Settings) -> Option<String> {
+    Some(USAGE_BASE.to_owned())
 }
 
 fn ledger_path(root: &Path) -> std::path::PathBuf {
@@ -330,7 +324,7 @@ pub fn evaluate(
     if let Some(why) = stated_why {
         rep.lines.push(format!("the stated-usage ledger did not fully read ({why}): a walled member may go unrefreshed this pass"));
     }
-    let walled: BTreeSet<String> = crate::stated::walls(&stated_rows, now, k.number("usagestated.wall_pct").unwrap_or(100.0), crate::stated::ttl_s(k))
+    let walled: BTreeSet<String> = crate::stated::walls(&stated_rows, now, 100.0, crate::stated::ttl_s(k))
         .into_iter()
         .filter(|w| w.window == "weekly" && crate::stated::meter_family(&w.family, k) == "codex")
         .map(|w| w.account.trim().to_lowercase())

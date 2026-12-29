@@ -33,8 +33,8 @@ pub fn land_doc_fixture(folder: &Path, lands: &[(&str, &str, &str)]) {
     for (branch, tip, author) in lands {
         doc.seats.insert(branch.to_string(), author.to_string());
         doc.lanes.entry(branch.to_string()).or_default().insert(tip.to_string());
-        doc.rows.insert(tip.to_string(), serde_json::json!({"project": "toy", "lane": branch, "seat": author,
-            "commit": "c".repeat(40), "at": "1970-01-01T00:00:00Z"}));
+        doc.rows.insert(tip.to_string(), serde_json::from_value(serde_json::json!({"project": "toy", "lane": branch, "seat": author,
+            "commit": "c".repeat(40), "at": "1970-01-01T00:00:00Z"})).unwrap());
     }
     land_doc_write(folder, &doc);
 }

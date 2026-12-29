@@ -42,10 +42,6 @@ fn words(setting: Setting<'_>, key: &str) -> Vec<String> {
     }
 }
 
-fn number(setting: Setting<'_>, key: &str) -> Option<f64> {
-    setting(key).and_then(|v| v.as_f64()).filter(|f| f.is_finite())
-}
-
 /// Python's `repr(float)` for the seconds a refusal names (`15.0`, `2.5`).
 fn py_float(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e16 { format!("{f:.1}") } else { format!("{f}") }
@@ -316,11 +312,12 @@ fn execstart_argvs(said: &str) -> Vec<Vec<String>> {
     out
 }
 
-/// `proxy.confirm(...)`: Ok once `unit` is active and the seat's port answers, within `seats.proxy_start_wait_s`; else the
+/// `proxy.confirm(...)`: Ok once `unit` is active and the seat's port answers, within 15s; else the
 /// unit is stopped and the error names its state. A failed, gone or auto-restarting unit is not waited on.
-pub fn confirm(record: &Map<String, Value>, unit: &str, setting: Setting<'_>, units: &dyn Units) -> Result<(), ProxyError> {
+pub fn confirm(record: &Map<String, Value>, unit: &str, _setting: Setting<'_>, units: &dyn Units) -> Result<(), ProxyError> {
     let port = proxy_port(record);
-    let wait_s = number(setting, "seats.proxy_start_wait_s").ok_or("seats.proxy_start_wait_s has no answer")?;
+    const PROXY_START_WAIT_S: f64 = 15.0;
+    let wait_s = PROXY_START_WAIT_S;
     let end = units.now() + wait_s;
     loop {
         let state = unit_state(unit, units);
@@ -445,14 +442,13 @@ pub fn dead(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path,
 const RESTART_SEC: u64 = 3;
 
 /// The restart lines of a transient proxy unit.
-fn restart_lines(setting: Setting<'_>) -> Vec<String> {
-    let whole = |key: &str, least: f64, unset: f64| number(setting, key).unwrap_or(unset).max(least).ceil() as u64;
+fn restart_lines() -> Vec<String> {
     vec![
         "Restart=on-failure".to_owned(),
         format!("RestartSec={RESTART_SEC}"),
-        format!("StartLimitIntervalSec={}", whole("proxyaddr.sweep_s", 1.0, 300.0)),
-        // The first start counts against the limit too.
-        format!("StartLimitBurst={}", whole("proxyaddr.retry_max", 1.0, 3.0) + 1),
+        "StartLimitIntervalSec=300".to_owned(),
+        // The first start counts against the limit too (3 retries + 1 initial start).
+        "StartLimitBurst=4".to_owned(),
     ]
 }
 
@@ -514,7 +510,7 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
     let slice = setting("servicetier.slice").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty())
         .ok_or("servicetier.slice has no answer: the transient proxy unit names no slice")?;
     let bare = unit.strip_suffix(".service").unwrap_or(&unit);
-    let (code, said) = units.run_transient(bare, &exe, &config, &slice, &restart_lines(setting));
+    let (code, said) = units.run_transient(bare, &exe, &config, &slice, &restart_lines());
     if code != 0 { return Err(format!("the user manager would not run {exe} for {seat}: {said}")); }
     confirm(record, &unit, setting, units)?;
     Ok(format!("started {bare} ({exe} -config {config})"))
@@ -572,10 +568,11 @@ pub fn start_brings_it(record: &Map<String, Value>) -> bool {
     own(record).is_none()
 }
 
-/// Start the external unit `unit` and wait, up to `seats.proxy_start_wait_s`, for `port` to answer. The unit is not
+/// Start the external unit `unit` and wait, up to 15s, for `port` to answer. The unit is not
 /// fleet's: one that does not come up is left as the user manager has it, never stopped.
-fn start_external(unit: &str, port: i64, setting: Setting<'_>, units: &dyn Units) -> Result<(), ProxyError> {
-    let wait_s = number(setting, "seats.proxy_start_wait_s").ok_or("seats.proxy_start_wait_s has no answer")?;
+fn start_external(unit: &str, port: i64, _setting: Setting<'_>, units: &dyn Units) -> Result<(), ProxyError> {
+    const PROXY_START_WAIT_S: f64 = 15.0;
+    let wait_s = PROXY_START_WAIT_S;
     let (code, said) = units.run(&argv(&["start", "--", unit]));
     if code != 0 { return Err(format!("the user manager would not start {unit}: {said}")); }
     let end = units.now() + wait_s;
@@ -589,9 +586,7 @@ fn start_external(unit: &str, port: i64, setting: Setting<'_>, units: &dyn Units
 
 pub fn ensure_for_start(seat: &str, record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path, units: &dyn Units) -> Option<String> {
     if text(record, "harness").as_deref() != Some(CLAUDE_PROXY) { return None; }
-    let Some(probe_s) = number(setting, "seats.proxy_probe_s") else {
-        return Some("seats.proxy_probe_s has no answer, so its proxy's port was not probed".to_owned());
-    };
+    let probe_s = 2.0;
     let mut record = record.clone();
     record.entry("seat".to_owned()).or_insert_with(|| Value::String(seat.to_owned()));
     if external(&record) {

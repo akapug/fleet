@@ -62,29 +62,9 @@ fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
     settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
 
-/// `str(v or "")` over a settings `Value`.
-fn py_str_or_empty(v: &Value) -> String {
-    if !crate::facts::truthy(v) {
-        return String::new();
-    }
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        Value::Number(n) => n
-            .as_i64()
-            .map(|i| i.to_string())
-            .or_else(|| n.as_f64().map(fleetd_infra::pyjson::float_repr))
-            .unwrap_or_default(),
-        other => pyjson::dumps(&PyJson::from(other)),
-    }
-}
-
-/// `away.prompt_door_prefix`: shipped default `"owner-prompt:"`; a falsy setting reads "".
-pub(crate) fn prompt_door_prefix(settings: &Settings) -> String {
-    match setting(settings, "away.prompt_door_prefix") {
-        Some(v) => py_str_or_empty(v),
-        None => "owner-prompt:".to_string(),
-    }
+/// The door prefix a typed `/away` is recorded under.
+pub(crate) fn prompt_door_prefix(_settings: &Settings) -> String {
+    "owner-prompt:".to_string()
 }
 
 /// `away.prompt_verbs`: the shipped tuple `("/away","/afk","/back")`; a list setting replaces it.
@@ -371,35 +351,12 @@ pub(crate) fn py_oserror(e: &std::io::Error) -> String {
 /// `IGNORED` why path, so the exact quoting matters only for the notice file's `door` field.
 fn py_repr_value(v: &Value) -> String {
     match v {
-        Value::String(s) => py_repr(s),
+        Value::String(s) => fleetd_infra::text::repr(s),
         Value::Null => "None".to_string(),
         Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         Value::Number(n) => n.to_string(),
         other => pyjson::dumps_utf8(&PyJson::from(other)),
     }
-}
-
-/// Python `repr(str)`: single quotes unless the body holds one and no double quote; `'`/`\`
-/// escaped; `\n`, `\t`, `\r` named. The shapes a notice `door` takes never need more.
-fn py_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut out = String::new();
-    out.push(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
 }
 
 /// `str.split()` collapsed to one space: the notice body's own normalisation.

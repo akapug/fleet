@@ -237,6 +237,7 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
         }
     };
     let v = Verifier::new(r.store);
+    let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
     let mut lines = Vec::new();
     if names.is_empty() {
         lines.push("fleet chat: no rooms yet \u{2014} fleet chat post <text> starts main".into());
@@ -250,10 +251,12 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
         let marker = r.store.chat_dir.join(format!("{}.owner-unread", slug(name)));
         let unread = if marker.exists() { " [owner-unread]" } else { "" };
         let tail = match &src.last {
+            Some(last) if show_last && for_move.as_ref().is_some_and(|kept| kept.keeps(last)) => "  last: a message that waits for your move".into(),
             Some(last) if show_last => format!("  last: {}", fmt(last, &v, None, None)),
             _ => String::new(),
         };
         let n = src.total;
+        let name = crate::roomname::shown(r.settings, name);
         lines.push(format!("  {name}  {n} msg{}{unread}{tail}", if n == 1 { "" } else { "s" }));
     }
     let mut notes = Vec::new();
@@ -289,7 +292,7 @@ fn room_of_inner(root: &Path, cwd: &str) -> Result<Option<String>, String> {
         let base = Path::new(&real).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         fingerprinted(&base, &real)
     });
-    Ok(room_from_project(&project))
+    Ok(room_from_project(&project).map(|room| crate::roomname::key_at(root, &room)))
 }
 
 /// parts/home.py room_of for callers that cannot carry a fault: Err folds to None, the old answer.
@@ -930,7 +933,7 @@ pub fn read_answer(
     if ref_id.is_some() && (flag(req, "short") || present(req, "since").is_some() || present(req, "limit").is_some()) {
         return Ok(refused("fleet chat read: --id prints whole rows, so it takes no --since, --limit, --follow or --short"));
     }
-    let mut label = room.clone();
+    let mut label = crate::roomname::shown(r.settings, &room);
     let mut own = true;
     let session = text(req, "session");
     let named = text(req, "positional");
@@ -1041,6 +1044,7 @@ pub fn read_answer(
             already_gated,
         );
     }
+    let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
     if let Some(spec) = text(req, "seq") {
         if ref_id.is_some() || flag(req, "short") || present(req, "since").is_some() || present(req, "limit").is_some()
             || present(req, "last").is_some() || present(req, "after").is_some() || present(req, "recent").is_some()
@@ -1069,24 +1073,31 @@ pub fn read_answer(
         let here = &src.rows[i];
         let refs = src.refs();
         let idx = Index::of(&refs);
-        let use_idx = own.then_some(&idx);
+        let use_idx = if own { idx.for_read(here, for_move.as_ref()) } else { None };
         let prefix = Prefix::of(&refs);
         let v = Verifier::new(r.store);
         let run = [(i, here)];
         let line = cut_line(&run, &prefix, use_idx, run_line(&run, &prefix, use_idx, &v), flag(req, "full"), r.settings, &v);
-        let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { room.clone() };
+        let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { crate::roomname::shown(r.settings, room.as_str()) };
         let mut out = format!("fleet chat [{shown}] {}", line.text);
         const FULL_WRAP_COLS: usize = 160;
         if flag(req, "full") && !line.partial {
             out = crate::render::wrap(&out, FULL_WRAP_COLS);
         }
         let printed = vec![(i, here, Some(Line { text: out.clone(), partial: line.partial }))];
-        let receipts = if own {
+        // Read by its number it is shown, but not handed over: after the move it comes as if never read.
+        let first = for_move.as_ref().filter(|kept| kept.keeps(here)).map(|kept| kept.said_first());
+        let receipts = if own && first.is_none() {
             vec![json!({"room": room, "receipt": receipt(&printed), "whole_ids": vec![here.get("id").cloned().unwrap_or(Value::Null)]})]
         } else {
             Vec::new()
         };
-        let mut a = answer(vec![out], Vec::new(), 0);
+        let (lines, notes) = if flag(req, "json") {
+            (vec![json_row(&room, here).to_string()], first.into_iter().collect())
+        } else {
+            (first.into_iter().chain([out]).collect(), Vec::new())
+        };
+        let mut a = answer(lines, notes, 0);
         a.insert("receipts".into(), Value::Array(receipts));
         return Ok(a);
     }
@@ -1248,6 +1259,12 @@ pub fn read_answer(
         idx = Index::of(&refs);
         prefix = Prefix::of(&refs);
     }
+    let mut selected = selected;
+    let in_page = selected.len();
+    if let Some(kept) = &for_move {
+        selected.retain(|(_, row)| !kept.keeps(row));
+    }
+    let waiting = in_page - selected.len();
     if let Some(f) = &cursor_fault {
         let said = format!("cursor-{}", f.reason);
         fault = Some(fault.map_or_else(|| said.clone(), |had| format!("{had}; {said}")));
@@ -1275,13 +1292,14 @@ pub fn read_answer(
     let owed = reads_short(r, req).then(|| Owed::of(r, &room, &room_path, session));
     let shortened = std::cell::RefCell::new(BTreeSet::new());
     let render = |run: &[(usize, &Row)]| {
-        if let Some(mut line) = owed.as_ref().filter(|o| !o.keeps(run[0].1)).and_then(|_| short_line(run, &prefix, Some(&idx), &v)) {
+        let use_idx = idx.for_read(run[0].1, for_move.as_ref());
+        if let Some(mut line) = owed.as_ref().filter(|o| !o.keeps(run[0].1)).and_then(|_| short_line(run, &prefix, use_idx, &v)) {
             shortened.borrow_mut().insert(run[0].0);
             if let [(_, row)] = run { tell(r, &told, &room, row, &mut line.text); }
             return line;
         }
-        let rendered = run_line(run, &prefix, Some(&idx), &v);
-        let mut line = cut_line(run, &prefix, Some(&idx), rendered, full, r.settings, &v);
+        let rendered = run_line(run, &prefix, use_idx, &v);
+        let mut line = cut_line(run, &prefix, use_idx, rendered, full, r.settings, &v);
         if let [(_, row)] = run { tell(r, &told, &room, row, &mut line.text); }
         line
     };
@@ -1330,23 +1348,30 @@ pub fn read_answer(
         let shown: std::collections::BTreeMap<String, Line> =
             printed.iter().filter_map(|(_, m, line)| line.clone().map(|l| (field(m, "id", ""), l))).collect();
         let view = crate::pending::Pending { store: r.store, settings: r.settings };
-        let (lines, mut whole) = view.inbox_shown(r.seat, &shown, full, asked, &spell);
+        let (mut lines, mut whole) = view.inbox_shown(r.seat, &shown, full, asked, &spell, for_move.as_ref());
+        let as_json = flag(req, "json");
+        if as_json {
+            lines = printed.iter().map(|(_, m, _)| json_row(&room, m).to_string()).collect();
+            notes.extend(for_move.as_ref().and_then(|kept| kept.said(waiting)));
+        }
         // Keep the cursor receipt separate from what the inbox actually displayed.
         let mut lane = receipt(&printed);
         lane["inbox"] = json!(true);
         let mut receipts = vec![json!({"room":room, "receipt":lane, "whole_ids":whole.remove(&room).unwrap_or_default()})];
-        receipts.extend(whole.into_iter().map(|(room, ids)| {
-            let mut receipt = crate::delivery::exact_receipt(true);
-            receipt.insert("inbox".into(), json!(true));
-            json!({"room":room, "receipt":receipt, "whole_ids":ids})
-        }));
+        if !as_json {
+            receipts.extend(whole.into_iter().map(|(room, ids)| {
+                let mut receipt = crate::delivery::exact_receipt(true);
+                receipt.insert("inbox".into(), json!(true));
+                json!({"room":room, "receipt":receipt, "whole_ids":ids})
+            }));
+        }
         let receipts = Value::Array(receipts);
         return Ok(with(
             answer(lines, notes, 0),
             &[("total", json!(total)), ("fault", json!(fault)), ("room", json!(room)), ("receipts", receipts)],
         ));
     }
-    if selected.is_empty() {
+    if selected.is_empty() && waiting == 0 {
         lines.push(empty_room_line(r.store, &room, &label, total > 0));
     }
     if stop < total {
@@ -1372,7 +1397,7 @@ pub fn read_answer(
         if let Some(spec) = &recent_spec {
             spell.extend(["--recent".into(), spec.clone()]);
         }
-        let left = selected_total.saturating_sub(printed.len());
+        let left = selected_total.saturating_sub(printed.len() + waiting);
         next_page = spell.join(" ");
         lines.push(page.more(left, "row", &next_page));
     }
@@ -1387,10 +1412,13 @@ pub fn read_answer(
     if flag(req, "json") {
         let mut rows: Vec<Value> = printed.iter().map(|(_, m, _)| json_row(&room, m)).collect();
         if stop < total {
-            let left = total - printed.len();
+            let left = total.saturating_sub(printed.len() + waiting);
             rows.push(json!({"unprinted": left, "next": next_page}));
         }
         lines = rows.into_iter().map(|o| o.to_string()).collect();
+    }
+    if let Some(said) = for_move.as_ref().and_then(|kept| kept.said(waiting)) {
+        if flag(req, "json") { notes.push(said) } else { lines.insert(0, said) }
     }
     let receipts = if own { json!([{"room": room, "receipt": receipt(&printed)}]) } else { json!([]) };
     Ok(with(
@@ -1502,7 +1530,7 @@ fn read_row(
     let (mut lines, mut notes, mut rc) = (Vec::new(), Vec::new(), 0);
     let mut full = full;
     if full && ids.len() > 1 {
-        notes.push(format!("fleet chat read: --full prints ONE row whole; a list of {} ids prints each row cut at chat.read_row_chars", ids.len()));
+        notes.push(format!("fleet chat read: --full prints ONE row whole; a list of {} ids prints each row cut at {} chars", ids.len(), crate::render::READ_ROW_CHARS));
         full = false;
     }
     let located = crate::locate::locate_rows_for_seat(r.store, &ids, "read --id", r.seat);
@@ -1584,6 +1612,7 @@ fn read_row(
         enforce_lane_gate(r.settings, r.root, !any_foreign, read_any_lane)?;
     }
     let v = Verifier::new(r.store);
+    let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
     let mut page = Budget::new(r.settings);
     let mut printed: Vec<(String, usize, Row, Line, bool)> = Vec::new();
     let mut left: Vec<String> = Vec::new();
@@ -1599,8 +1628,8 @@ fn read_row(
                 reply_counts.insert(id.clone(), view.reply_count);
             }
             let idx = Index::sparse(parent_refs, reply_counts);
-            let use_idx = own_room.then_some(&idx);
             let here = &view.row;
+            let use_idx = if *own_room { idx.for_read(here, for_move.as_ref()) } else { None };
             let i = view.index;
             let run = [(i, here)];
             let line = if let Some(offset) = offset {
@@ -1644,9 +1673,9 @@ fn read_row(
             }
             let refs = src.refs();
             let idx = Index::of(&refs);
-            let use_idx = own_room.then_some(&idx);
             let prefix = Prefix::of(&refs);
             let here = &src.rows[i];
+            let use_idx = if *own_room { idx.for_read(here, for_move.as_ref()) } else { None };
             let run = [(i, here)];
             let line = if let Some(offset) = offset {
                 let canonical = field(here, "text", "");
@@ -1677,7 +1706,7 @@ fn read_row(
                 a
             });
         }
-        let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { room.clone() };
+        let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { crate::roomname::shown(r.settings, room.as_str()) };
         let mut out = format!("fleet chat [{shown}] {}", line.text);
         tell(r, &crate::ownerread::Told::of(r.store), room, &here, &mut out);
         const FULL_WRAP_COLS: usize = 160;
@@ -1688,6 +1717,9 @@ fn read_row(
             left = resolved_items[k..].iter().map(|(id, _, _, _)| id.clone()).collect();
             break;
         }
+        // Shown for the asking, but not handed over: after the move it comes as if never read.
+        let kept = for_move.as_ref().filter(|kept| kept.keeps(&here));
+        lines.extend(kept.map(|kept| kept.said_first()));
         lines.push(out.clone());
         if let Some(proof) = offset.is_none().then(|| crate::ownerproof::shown(r.store, r.settings, &here, &may)).flatten() {
             let proof = if full { crate::render::wrap(&proof, FULL_WRAP_COLS) } else { proof };
@@ -1698,7 +1730,7 @@ fn read_row(
                 notes.push(format!("fleet chat: {id} quotes the owner; fleet chat read --id {id} prints the proof"));
             }
         }
-        printed.push((room.clone(), i, here.clone(), Line { text: out, partial: line.partial }, *own_room));
+        printed.push((room.clone(), i, here.clone(), Line { text: out, partial: line.partial }, *own_room && kept.is_none()));
     }
     if !left.is_empty() {
         lines.push(page.more(left.len(), "row", &format!("fleet chat read --id {}", left.join(","))));

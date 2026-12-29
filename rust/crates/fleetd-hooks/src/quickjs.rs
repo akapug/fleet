@@ -48,9 +48,6 @@ pub const STEP_BUDGET_KEY: &str = "hooks.rulehost.max_steps";
 /// The patterns a world keeps compiled (prelude.js `compiledOnce`): a rule's `new RegExp(text, flags)` compiles once per
 /// world, not once per call. 0 turns the cache off: the world keeps the built-in RegExp, unwrapped (the rollback).
 pub const REGEXP_CACHE_KEY: &str = "hooks.rulehost.regexp_cache_max";
-/// How long past a call's cap a lane keeps the rule thread it stopped waiting for before abandoning it
-/// ([`QuickJsLimits::cap_settle_ms`]); 0 is a value, the rollback.
-pub const CAP_SETTLE_KEY: &str = "hooks.rulehost.cap_settle_ms";
 /// Milliseconds of CPU one rule file may take to load when the server starts ([`QuickJsLimits::start_load_us`]).
 pub const START_LOAD_KEY: &str = "hooks.rulehost.start_load_cpu_ms";
 /// How the error of a load its CPU limit stopped begins: the host tries such a load once more, and no other failed load.
@@ -151,7 +148,7 @@ impl QuickJsLimits {
                 Some(value) => usize::try_from(value).unwrap_or(usize::MAX),
                 None => self.regexp_cache_max,
             },
-            cap_settle_ms: lookup(CAP_SETTLE_KEY).and_then(|value| value.as_u64()).unwrap_or(self.cap_settle_ms),
+            cap_settle_ms: self.cap_settle_ms,
             ..self
         }
     }
@@ -303,7 +300,7 @@ pub fn runtime_heap_census() -> QuickJsHeapCensus {
     }
 }
 
-/// Combined live heap census for `hook.stats` covering QuickJS runtimes/modules and disjoint hooks caches.
+/// What `hook.stats` says the QuickJS runtimes and modules hold.
 pub(crate) fn hooks_heap_census(engine: QuickJsHeapCensus) -> Value {
     let mut map = Map::new();
     map.insert(
@@ -328,14 +325,6 @@ pub(crate) fn hooks_heap_census(engine: QuickJsHeapCensus) -> Value {
         }),
     );
     map.insert("hooks.memory.duplicates".into(), crate::facts::memory::cache_stats());
-    let mut held = crate::settle::ownerask::census();
-    held.push(crate::facts::mood::seats_census_reading());
-    held.extend(crate::powercompact::fallback::stats_census());
-    held.extend(crate::facts::state_claim::census());
-    for r in held {
-        let row = serde_json::json!({"entries": r.entries, "bytes": r.bytes.unwrap_or(0), "bound": r.bound, "skipped": r.skipped.is_some()});
-        map.insert(r.owner, row);
-    }
     Value::Object(map)
 }
 
@@ -431,12 +420,6 @@ impl QuickJsEngine {
             id: NEXT_ENGINE.fetch_add(1, Ordering::Relaxed),
             counts: Counters::default(),
         }
-    }
-
-
-
-    pub fn with_defaults() -> Self {
-        Self::new(QuickJsConfig::default())
     }
 
     pub fn with_fact_provider(mut config: QuickJsConfig, provider: FactProvider) -> Self {
@@ -2460,7 +2443,7 @@ export function judge(_scalars: any, host: any) {
   return { kind: "note", text: "ok" };
 }
 "#;
-        let engine = QuickJsEngine::with_defaults();
+        let engine = QuickJsEngine::new(QuickJsConfig::default());
         let compiled = engine.compile("answer_bytes.ts", src).unwrap();
         let call_a = Call::decode(crate::Event::PreToolUse, br#"{"tool_name":"Bash","tool_input":{"command":"a"}}"#).unwrap();
         let call_b = Call::decode(crate::Event::PreToolUse, br#"{"tool_name":"Bash","tool_input":{"command":"b"}}"#).unwrap();
@@ -2483,7 +2466,7 @@ export function judge(_scalars: any, host: any) {
 
     #[test]
     fn engine_heap_census_tracks_live_growth_and_thread_drop() {
-        let engine = Arc::new(QuickJsEngine::with_defaults());
+        let engine = Arc::new(QuickJsEngine::new(QuickJsConfig::default()));
         let compiled = engine
             .compile(
                 "grow.ts",
@@ -2556,7 +2539,7 @@ export function judge(_scalars: any, host: any) {
 }
 "#;
         std::thread::spawn(move || {
-            let e1 = QuickJsEngine::with_defaults();
+            let e1 = QuickJsEngine::new(QuickJsConfig::default());
             let c1 = e1.compile("warm_iso.ts", src).unwrap();
 
             let e2 = QuickJsEngine::new(QuickJsConfig {

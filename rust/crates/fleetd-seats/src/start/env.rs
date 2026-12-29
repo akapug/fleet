@@ -437,12 +437,13 @@ pub fn lsp_env(seat: &str, global_dir: &Path, cap: Option<(Value, String)>, proc
 }
 
 
-const DESTINATIONS: [(&str, &str, &[&str]); 5] = [
-    ("npm_cache", "launch.workspace_npm_cache", &["npm_config_cache"]),
-    ("pnpm_store", "launch.workspace_pnpm_store", &["npm_config_store_dir", "pnpm_config_store_dir"]),
-    ("fab_cache", "launch.workspace_fab_cache", &["FAB_CACHE_DIR", "MELD_CACHE_DIR"]),
-    ("fab_scratch", "launch.workspace_fab_scratch", &["FAB_SCRATCH_DIR", "MELD_SCRATCH_DIR"]),
-    ("tmpdir", "launch.workspace_tmpdir", &["TMPDIR"]),
+const WORKSPACE_TMPDIR_TEMPLATE: &str = "{workspace}/{uid}/scratch/fab/small/tmpdir";
+const DESTINATIONS: [(&str, Option<&str>, &str, &[&str]); 5] = [
+    ("npm_cache", None, "{workspace}/{uid}/cache/npm", &["npm_config_cache"]),
+    ("pnpm_store", None, "{workspace}/{uid}/cache/pnpm", &["npm_config_store_dir", "pnpm_config_store_dir"]),
+    ("fab_cache", None, "{workspace}/{uid}/cache/fab", &["FAB_CACHE_DIR", "MELD_CACHE_DIR"]),
+    ("fab_scratch", Some("launch.workspace_fab_scratch"), "{workspace}/{uid}/scratch/fab", &["FAB_SCRATCH_DIR", "MELD_SCRATCH_DIR"]),
+    ("tmpdir", None, WORKSPACE_TMPDIR_TEMPLATE, &["TMPDIR"]),
 ];
 /// Setting-backed selection within the non-secret inputs the in-place workspace factory actually consumes.
 pub const CALLER_ENV_KEY: &str = "launch.caller_env";
@@ -462,7 +463,7 @@ fn destination_matches(aliases: &[&str], name: &str) -> bool {
 
 fn factory_input(name: &str) -> Option<&'static str> {
     FACTORY_INPUTS.iter().copied().find(|canonical| *canonical == name)
-        .or_else(|| DESTINATIONS.iter().flat_map(|(_, _, aliases)| aliases.iter().copied())
+        .or_else(|| DESTINATIONS.iter().flat_map(|(_, _, _, aliases)| aliases.iter().copied())
             .find(|canonical| destination_matches(&[canonical], name)))
 }
 
@@ -623,7 +624,7 @@ fn work_tmp(base: &BTreeMap<String, String>, r: &Reads<'_>, uid: u32) -> BTreeMa
     if TMP_NAMES.iter().all(|k| set(k)) { return BTreeMap::new(); }
     let where_ = if let Some(w) = base.get("FLEET_WORK_TMP").filter(|v| !v.is_empty()) { w.clone() }
         else if r.fleet.get("launch.workspace_enabled") == Some(&Value::Bool(true)) {
-            template(&fleet_text(r, "launch.workspace_tmpdir").unwrap_or_default(), &fleet_text(r, "launch.workspace_root").unwrap_or_default(), uid)
+            template(WORKSPACE_TMPDIR_TEMPLATE, &fleet_text(r, "launch.workspace_root").unwrap_or_default(), uid)
         } else { fleet_text(r, "ram.work_tmp").unwrap_or_default() };
     if where_.is_empty() || !writable_dir(&where_, uid) { return BTreeMap::new(); }
     TMP_NAMES.iter().copied().filter(|k| !set(k)).map(|k| (k.to_owned(), where_.clone())).collect()
@@ -644,12 +645,15 @@ fn placement(base: &BTreeMap<String, String>, r: &Reads<'_>, host: &Host<'_>) ->
         if base.get(key).is_some_and(|v| realpath(v) != realpath(&root)) { return Err(format!("workspace root conflicts with {key}")); }
     }
     let mut paths: Vec<String> = Vec::new();
-    for (name, setting_key, aliases) in DESTINATIONS {
+    for (name, setting_key, default_tpl, aliases) in DESTINATIONS {
         let keys: Vec<&String> = base.keys().filter(|k| destination_matches(aliases, k)).collect();
         // Conflicting explicit aliases stay byte for byte; Fab's canonical alias wins, else the last one named.
         let pick = aliases.iter().find(|a| keys.iter().any(|k| k.as_str() == **a)).map(|a| base[*a].clone())
             .or_else(|| keys.last().map(|k| base[*k].clone()));
-        let mut selected = pick.unwrap_or_else(|| template(&fleet_text(r, setting_key).unwrap_or_default(), &root, uid));
+        let mut selected = pick.unwrap_or_else(|| {
+            let tpl = setting_key.and_then(|k| fleet_text(r, k)).unwrap_or_else(|| default_tpl.to_owned());
+            template(&tpl, &root, uid)
+        });
         if name == "tmpdir" && keys.is_empty() {
             let pin = base.get("FAB_SCRATCH_TMPDIR").or_else(|| base.get("MELD_SCRATCH_TMPDIR")).cloned().unwrap_or_default();
             if OFF_WORDS.contains(&pin.to_lowercase().as_str()) && !pin.is_empty() { return Err("workspace launch needs explicit TMPDIR when Fab TMPDIR routing is off".into()); }
@@ -774,9 +778,7 @@ mod tests {
         std::fs::write(&mountinfo, format!("1 0 {major}:{minor} / / rw - ext4 {} rw\n", source.display())).unwrap();
         let root_s = root.to_string_lossy().into_owned();
         let fleet = json!({"launch.workspace_enabled": true, "launch.workspace_root": root_s,
-            "launch.workspace_npm_cache": "{workspace}/{uid}/cache/npm", "launch.workspace_pnpm_store": "{workspace}/{uid}/cache/pnpm",
-            "launch.workspace_fab_cache": "{workspace}/{uid}/cache/fab", "launch.workspace_fab_scratch": "{workspace}/{uid}/scratch/fab",
-            "launch.workspace_tmpdir": "{workspace}/{uid}/scratch/fab/small/tmpdir"});
+            "launch.workspace_fab_scratch": "{workspace}/{uid}/scratch/fab"});
         let fleet = fleet.as_object().unwrap().clone();
         let fab_ok = |k: &str| match k { "storage.work_mount_uuid" => Some(json!("U-1")), "storage.work_archive_template" => Some(json!("{workspace}/{uid}/scratch-evicted")), _ => None };
         let host = Host { mountinfo: &mountinfo, by_uuid: &by_uuid, uid };
@@ -805,7 +807,7 @@ mod tests {
         let root = t.join("work");
         let outside = t.join("outside-cache");
         let uid = fleetd_infra::peer::effective_uid();
-        for d in ["custom/npm", "custom/pnpm", "custom/fab-cache", "custom/fab-scratch", "custom/tmp", "archive"] {
+        for d in ["cache/npm", "cache/pnpm", "cache/fab", "custom/fab-scratch", "scratch/fab/small/tmpdir", "archive"] {
             std::fs::create_dir_all(root.join(uid.to_string()).join(d)).unwrap();
         }
         std::fs::create_dir_all(&outside).unwrap();
@@ -822,11 +824,7 @@ mod tests {
         let fleet = json!({
             "launch.workspace_enabled": true,
             "launch.workspace_root": root_s,
-            "launch.workspace_npm_cache": "{workspace}/{uid}/custom/npm",
-            "launch.workspace_pnpm_store": "{workspace}/{uid}/custom/pnpm",
-            "launch.workspace_fab_cache": "{workspace}/{uid}/custom/fab-cache",
-            "launch.workspace_fab_scratch": "{workspace}/{uid}/custom/fab-scratch",
-            "launch.workspace_tmpdir": "{workspace}/{uid}/custom/tmp"
+            "launch.workspace_fab_scratch": "{workspace}/{uid}/custom/fab-scratch"
         }).as_object().unwrap().clone();
         let fab = |k: &str| match k {
             "storage.work_mount_uuid" => Some(json!("U-CUSTOM")),
@@ -836,15 +834,15 @@ mod tests {
         let host = Host { mountinfo: &mountinfo, by_uuid: &by_uuid, uid };
         let added = workspace_env(&BTreeMap::new(), &Reads { fleet: &fleet, fab: &fab }, &host).expect("custom subpaths under workspace root");
         let want = |leaf: &str| format!("{root_s}/{uid}/{leaf}");
-        assert_eq!(added.get("npm_config_cache"), Some(&want("custom/npm")));
-        assert_eq!(added.get("npm_config_store_dir"), Some(&want("custom/pnpm")));
-        assert_eq!(added.get("pnpm_config_store_dir"), Some(&want("custom/pnpm")));
-        assert_eq!(added.get("FAB_CACHE_DIR"), Some(&want("custom/fab-cache")));
+        assert_eq!(added.get("npm_config_cache"), Some(&want("cache/npm")));
+        assert_eq!(added.get("npm_config_store_dir"), Some(&want("cache/pnpm")));
+        assert_eq!(added.get("pnpm_config_store_dir"), Some(&want("cache/pnpm")));
+        assert_eq!(added.get("FAB_CACHE_DIR"), Some(&want("cache/fab")));
         assert_eq!(added.get("FAB_SCRATCH_DIR"), Some(&want("custom/fab-scratch")));
 
         // An override pointing outside the declared workspace root is refused fail-closed.
         let mut escaped = fleet.clone();
-        escaped.insert("launch.workspace_fab_cache".into(), json!(outside.to_string_lossy()));
+        escaped.insert("launch.workspace_fab_scratch".into(), json!(outside.to_string_lossy()));
         let err = workspace_env(&BTreeMap::new(), &Reads { fleet: &escaped, fab: &fab }, &host).unwrap_err();
         assert!(err.contains("outside the declared"), "{err}");
     }

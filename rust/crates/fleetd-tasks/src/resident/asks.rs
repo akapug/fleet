@@ -5,13 +5,14 @@
 //!   tick `ask-lanes`          checks open asks' named branch/worktree reflogs for a commit after the ask.
 //!   tick `ask-landed`         checks open asks' named branches for ancestry of `origin/main`.
 //!   projection `asks`         `fleet q asks [--seat S] [--all]`.
-//!   sub `ask-first-commit`    opens `first-commit/<id>` on the asker due `bones.asks.first_commit_min` after
+//!   sub `ask-first-commit`    opens `first-commit/<id>` on the asker due 30 min after
 //!   the ask; breach runs remedy `ask-wake` (skipped on `late_read`).
 //!   sub `ask-decline-handback` opens `decline-handback/<id>` on the decliner when a decline names no
 //!   hand-back; breach runs remedy `decline-handback`.
 
 use super::{secs, values, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::health_passes::clock_hm;
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
 use fleetd_bones::outbound::LastRows;
 use fleetd_bones::{Bones, Opener};
@@ -38,8 +39,10 @@ const OPEN: &str = "open";
 const MET: &str = "met";
 const DECLINED: &str = "declined";
 const RETAIN_HORIZONS: f64 = 2.0;
+/// Default minutes after an open build ask before the first-commit obligation wakes the asker.
+const FIRST_COMMIT_MIN: f64 = 30.0;
 
-pub type SeatNames = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type SeatNames = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 pub type AsksReader = Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>;
 
 pub struct Binds {
@@ -47,6 +50,7 @@ pub struct Binds {
     pub repo: Option<PathBuf>,
     pub seats: Option<SeatNames>,
     pub tell: Tell,
+    pub first_commit_min: Option<f64>,
 }
 
 pub struct Handle {
@@ -94,11 +98,12 @@ impl Knobs {
         ];
         const HORIZON_HOURS: f64 = 12.0;
         const OUTBOUND_HORIZON_HOURS: f64 = 24.0;
+        const LOOK_S: f64 = 60.0;
         Self {
             horizon_s: HORIZON_HOURS * 3600.0,
             outbound_horizon_s: OUTBOUND_HORIZON_HOURS * 3600.0,
-            window_s: num("bones.asks.first_commit_min", 30.0).max(0.0) * 60.0,
-            look_s: num("bones.asks.look_s", 60.0).max(5.0),
+            window_s: FIRST_COMMIT_MIN * 60.0,
+            look_s: LOOK_S,
             scan_tail_bytes: crate::books::ASKS_SCAN_TAIL_BYTES,
             poll_s: num("bones.poll_s", 60.0).max(1.0),
             decline_words: DECLINE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
@@ -159,11 +164,6 @@ fn at_time(epoch: f64) -> SystemTime {
     super::safe_system_time(epoch)
 }
 
-fn clock_hm(epoch: f64) -> String {
-    let rem = (epoch.floor() as i64).rem_euclid(86_400);
-    format!("{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60)
-}
-
 fn clock_day_hm(epoch: f64) -> String {
     let s = epoch.floor() as i64;
     let (_, m, d) = civil_from_days(s.div_euclid(86_400));
@@ -178,11 +178,11 @@ fn is_seat_token(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-fn is_hex(s: &str) -> bool {
+pub(super) fn is_hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_sha_token(s: &str) -> bool {
+pub(super) fn is_sha_token(s: &str) -> bool {
     (7..=40).contains(&s.len()) && is_hex(s) && s.bytes().any(|b| b.is_ascii_digit()) && s.bytes().any(|b| b.is_ascii_lowercase())
 }
 
@@ -896,8 +896,12 @@ impl Body for ChatAsks {
                     }
                     if roster.is_none() {
                         drop(state);
-                        roster = Some(self.seats.as_ref().map(|f| f()).unwrap_or_default());
+                        let read = self.seats.as_ref().map_or_else(|| Ok(Vec::new()), |f| f());
                         state = hold(&self.state);
+                        roster = Some(read.unwrap_or_else(|why| {
+                            state.last_err = Some(format!("whom {rid} hands its ask to is UNKNOWN: {why}"));
+                            Vec::new()
+                        }));
                     }
                     if let Some(rec) = state.asks.get_mut(aid) {
                         if rec.state == OPEN && rec.to.iter().any(|t| t == frm) && at >= rec.at {
@@ -951,6 +955,9 @@ impl Body for ChatAsks {
         state.asks.retain(|_, r| r.at >= asks_cut);
         let outbound_cut = now - RETAIN_HORIZONS * knobs.outbound_horizon_s;
         state.outbound.retain(|_, r| r.at >= outbound_cut);
+        if let Some(why) = &state.last_err {
+            return Outcome::Failed(why.clone());
+        }
         if moved { Outcome::Changed } else { Outcome::Unchanged }
     }
 }
@@ -1139,12 +1146,14 @@ struct SubFirstCommit {
     state: Arc<Mutex<AsksState>>,
     opener: Opener,
     root: PathBuf,
+    first_commit_min: Option<f64>,
 }
 
 impl Body for SubFirstCommit {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
         let knobs = Knobs::of(&values(&self.root));
+        let window_s = self.first_commit_min.map_or(knobs.window_s, |m| m.max(0.0) * 60.0);
         let due: Vec<AskRecord> = {
             let guard = hold(&self.state);
             open_asks(&guard, now, knobs.horizon_s, None).into_iter().cloned().collect()
@@ -1153,7 +1162,7 @@ impl Body for SubFirstCommit {
         for r in due {
             let aid = r.id.clone();
             let state = Arc::clone(&self.state);
-            let deadline = r.at + knobs.window_s;
+            let deadline = r.at + window_s;
             let late_read = now - deadline > 2.0 * knobs.poll_s;
             let to_str = r.to.iter().map(|t| format!("@{t}")).collect::<Vec<_>>().join(",");
             let ob = Obligation {
@@ -1164,7 +1173,7 @@ impl Body for SubFirstCommit {
                 args: json!({
                     "seat": r.from, "ask": aid, "to": r.to,
                     "lanes": r.lanes.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "at": r.at, "late_read": late_read, "window_min": (knobs.window_s / 60.0) as i64,
+                    "at": r.at, "late_read": late_read, "window_min": (window_s / 60.0) as i64,
                 }),
                 why: format!("build ask {aid} to {to_str} at {}; met by a commit on its lane or a reply naming it with a sha", clock_hm(r.at)),
                 keep_breached: false,
@@ -1313,7 +1322,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<Handle, String> {
             due_in: None,
             at_start: false,
             doc: "each open build ask opens first-commit/<id> on its asker".into(),
-            body: Box::new(SubFirstCommit { state: Arc::clone(&state), opener: bones.opener(), root: root.clone() }),
+            body: Box::new(SubFirstCommit { state: Arc::clone(&state), opener: bones.opener(), root: root.clone(), first_commit_min: binds.first_commit_min }),
         },
     )?;
     bones.mount(
@@ -1390,22 +1399,18 @@ mod hardening_tests {
         let dir = std::env::temp_dir().join(format!("g5-asks-mount-harden-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("chat")).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            serde_json::to_vec(&json!({"bones.asks.look_s": 1e30})).unwrap(),
-        )
-        .unwrap();
         let bones = Bones::start(&dir).unwrap();
         let binds = Binds {
             chat_dir: dir.join("chat"),
             repo: None,
             seats: None,
             tell: Arc::new(|_, _, _| Ok(())),
+            first_commit_min: None,
         };
         let err = mount(&bones, binds).err();
         bones.stop();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(err.is_none(), "mount must not fail or panic on extreme look_s: {err:?}");
+        assert!(err.is_none(), "mount must not fail or panic: {err:?}");
     }
 
     #[test]
@@ -1448,6 +1453,7 @@ mod hardening_tests {
             repo: Some(repo),
             seats: None,
             tell: Arc::new(|_, _, _| Ok(())),
+            first_commit_min: None,
         };
         let _handle = mount(&bones, binds).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

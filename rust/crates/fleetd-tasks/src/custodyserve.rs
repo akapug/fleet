@@ -19,15 +19,13 @@ use fleetd_infra::json::truthy;
 /// Filename of the published common capacity snapshot under `<global>/.state/` (matches `fleetd_planner::publisher::SNAPSHOT_NAME`).
 const SNAPSHOT_NAME: &str = "even-pace.json";
 
-const POLICY_KEYS: [&str; 8] = [
+const POLICY_KEYS: [&str; 6] = [
     "actuators.enabled",
     "subagent_cap.default",
     "subagent_cap.by_family",
     "seats.native_family",
     "capacity.provider_families",
-    "vendorread.antigravity_model_groups",
     "stopguard.slots_memo_s",
-    "custody.headroom_floor_pct",
 ];
 
 const CLAIM_KEYS: [&str; 1] = ["custody.any_project_seats"];
@@ -119,6 +117,25 @@ fn map_bit_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     })
 }
 
+/// `row` as a custody reading carries it: every field, and of its comments only those that say something to the admission (`row_block::comment_events`, the one reader of them there).
+fn admission_body(row: &crate::ledger::Row) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (key, value) in row {
+        let kept = match value.as_array().filter(|_| key == "comments") {
+            Some(all) => {
+                let said: Vec<Value> = all.iter().filter(|c| !fleetd_bones::row_block::comment_events(c).is_empty()).cloned().collect();
+                if said.is_empty() {
+                    continue;
+                }
+                Value::Array(said)
+            }
+            None => value.clone(),
+        };
+        out.insert(key.clone(), kept);
+    }
+    out
+}
+
 impl Estate {
     fn new(root: &Path, domain: Domain, folds: Arc<crate::Folds>) -> Estate {
         Estate {
@@ -166,16 +183,14 @@ impl Estate {
 
     /// Project `view` into `task_reading` rows with `id`, `native_rev`, and `source_rev`, reusing cached
     /// `(native_rev, source_rev)` pairs for every unchanged row (`Arc::ptr_eq` O(1) fast path plus
-    /// bit-exact structural fallback across refolded or overlaid `Arc<Row>` allocations) and streaming
-    /// sorted JSON without cloning.
+    /// bit-exact structural fallback across refolded or overlaid `Arc<Row>` allocations): both revisions cover the whole
+    /// row, the body is [`admission_body`]'s.
     fn project_rows(&self, view: &Arc<union::View>) -> Map<String, Value> {
         let mut cache = self.rows_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut hash_buf = Vec::with_capacity(ROW_HASH_BUF_CAPACITY);
         let mut rows = Map::new();
         let mut next_revs = BTreeMap::new();
         for (rid, row) in view.iter() {
-            let mut value = (**row).clone();
-            value.insert("id".into(), Value::String(rid.clone()));
             let (native_rev, source_rev) = match cache.revs.get(rid) {
                 Some((cached_row, native, source))
                     if Arc::ptr_eq(cached_row, row) || map_bit_eq(cached_row, row) =>
@@ -185,6 +200,8 @@ impl Estate {
                 _ => {
                     #[cfg(test)]
                     ROW_REVS_HASHED.with(|n| n.set(n.get() + 1));
+                    let mut value = (**row).clone();
+                    value.insert("id".into(), Value::String(rid.clone()));
                     let native_rev = if value.get("state").is_some_and(|s| !s.is_null())
                         && value
                             .get("native_revision")
@@ -199,6 +216,8 @@ impl Estate {
                     (native_rev, source_rev)
                 }
             };
+            let mut value = admission_body(row);
+            value.insert("id".into(), Value::String(rid.clone()));
             value.insert("native_rev".into(), native_rev.clone());
             value.insert("source_rev".into(), source_rev.clone());
             next_revs.insert(rid.clone(), (Arc::clone(row), native_rev, source_rev));
@@ -339,12 +358,13 @@ impl Custody {
             }
         };
         let mut items: Vec<Value> = Vec::new();
+        let today = Today::of(&self.estate.root);
         for (rid, row) in view.iter() {
             if row.get("status").and_then(Value::as_str) != Some("open") {
                 continue;
             }
             if let Some(project) = project {
-                if row.get("project").and_then(Value::as_str) != Some(project) {
+                if row.get("project").and_then(Value::as_str).map(|p| today.name(p)) != Some(today.name(project)) {
                     continue;
                 }
             }
@@ -508,7 +528,6 @@ fn setting_value(st: &Settings, doc: &Map<String, Value>, key: &str) -> Value {
                 .map(|w| Value::String(w.clone()))
                 .collect(),
         )),
-        "custody.headroom_floor_pct" => Some(Value::from(st.custody_headroom_floor_pct)),
         "custody.any_project_seats" => Some(Value::Array(
             st.custody_any_project_seats
                 .iter()
@@ -963,7 +982,29 @@ pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
 /// Every `(old name, the project that leads it on)` pair the registry records; an old name two projects claim is none.
 pub(crate) fn led_on(root: &Path) -> Vec<(String, String)> {
     let Some(index) = project_index(root) else { return Vec::new() };
-    index.aliases.iter().filter_map(|(old, now)| Some((old.clone(), now.clone()?))).collect()
+    index.aliases.iter().filter(|(old, now)| index.resolve(old) == **now).filter_map(|(old, now)| Some((old.clone(), now.clone()?))).collect()
+}
+
+/// The projects' names of today ([`led_on`]). A task row keeps the word its project had when it was filed; whoever counts,
+/// lists or compares rows by project asks here, so that the rows of a renamed or merged project stay together. The registry
+/// is read at the first name asked for: a pass over no rows reads nothing.
+#[derive(Default)]
+pub(crate) struct Today { root: std::path::PathBuf, led: std::sync::OnceLock<BTreeMap<String, String>> }
+
+impl Today {
+    pub fn of(root: &Path) -> Self { Self { root: root.to_path_buf(), led: Default::default() } }
+
+    fn now(&self, said: &str) -> Option<&str> {
+        self.led.get_or_init(|| if self.root.as_os_str().is_empty() { BTreeMap::new() } else { led_on(&self.root).into_iter().collect() }).get(said).map(String::as_str)
+    }
+
+    pub fn name<'a>(&'a self, said: &'a str) -> &'a str { self.now(said).unwrap_or(said) }
+
+    pub fn row(&self, row: &mut Map<String, Value>) {
+        for key in ["about", "project"] {
+            if let Some(now) = row.get(key).and_then(Value::as_str).and_then(|p| self.now(p)) { row.insert(key.into(), now.into()); }
+        }
+    }
 }
 
 fn project_index(root: &Path) -> Option<std::sync::Arc<ProjectIndex>> {
@@ -1024,7 +1065,17 @@ pub fn slots_memo(
     now: f64,
     memo_s: f64,
 ) -> (Option<Value>, Option<String>, &'static str) {
-    let (doc, at) = match named_slots_memo(root, seat) {
+    slots_memo_in(root, None, seat, now, memo_s)
+}
+
+fn slots_memo_in(
+    root: &Path,
+    dir: Option<&Path>,
+    seat: &str,
+    now: f64,
+    memo_s: f64,
+) -> (Option<Value>, Option<String>, &'static str) {
+    let (doc, at) = match named_slots_memo(root, dir, seat) {
         Ok(read) => read,
         Err((why, state)) => return (None, Some(why), state),
     };
@@ -1042,18 +1093,21 @@ pub fn slots_memo(
 /// seat (fleetd-planner seatlive.rs drops a seat whose harness is gone, so its memo stops moving). None: no memo, one that
 /// does not read, names another seat or is not v1, so the moment is UNKNOWN.
 pub fn slots_memo_at(root: &Path, seat: &str) -> Option<f64> {
-    named_slots_memo(root, seat).ok().and_then(|(_, at)| at).filter(|at| at.is_finite() && *at >= 0.0)
+    named_slots_memo(root, None, seat).ok().and_then(|(_, at)| at).filter(|at| at.is_finite() && *at >= 0.0)
 }
 
 /// A slots memo doc that names its seat, with its `at` when the doc is v1.
 type NamedMemo = (std::sync::Arc<Value>, Option<f64>);
 
 /// The seat's slots memo doc when it reads as an object naming this seat, with its `at` when the doc is v1; Err: why it did not, and the memo state word (`missing` or `other`).
-fn named_slots_memo(root: &Path, seat: &str) -> Result<NamedMemo, (String, &'static str)> {
+fn named_slots_memo(root: &Path, dir: Option<&Path>, seat: &str) -> Result<NamedMemo, (String, &'static str)> {
     if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
         return Err((format!("the resident slots memo for {seat} did not read"), "other"));
     }
-    let path = crate::lane_census::slots_memo_file(&root.join(".state"), seat);
+    let path = match dir {
+        Some(dir) => crate::lane_census::slots_memo_file(dir, seat),
+        None => crate::lane_census::slots_memo_path(root, &crate::resident::values_arc(root), seat),
+    };
     let doc: Option<std::sync::Arc<Value>> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
         .ok()
         .and_then(|(bytes, _)| json::decode(&bytes).ok())
@@ -1275,6 +1329,7 @@ fn seat_reading(
     estate: &Estate,
     rest_dir: &Path,
     doc: &Map<String, Value>,
+    slots_dir: &Path,
     register: &Register,
     st: &Settings,
     name: &str,
@@ -1287,7 +1342,7 @@ fn seat_reading(
         .get("stopguard.slots_memo_s")
         .and_then(Value::as_f64)
         .unwrap_or(300.0);
-    let (memo, memo_why, _state) = slots_memo(root, name, now, memo_s);
+    let (memo, memo_why, _state) = slots_memo_in(root, Some(slots_dir), name, now, memo_s);
     let rest: lifecycle::RestReading = fleetd_seats::wake::read::rest_record_in(rest_dir, name).into();
     let held = rest.standing(now).cloned();
     let rest_why = match &rest {
@@ -1431,6 +1486,7 @@ fn reading(estate: &Estate) -> Result<Value, String> {
     // settings file for every seat. The individual rest records still need fresh reads.
     let setting = fleetd_infra::settings_until::over(&doc, lifecycle::REST_DIR_KEY, now);
     let rest_dir = lifecycle::rest_dir_at(&estate.root, setting.and_then(Value::as_str));
+    let slots_dir = crate::lane_census::slots_dir(&estate.root, &doc);
     let mut seats = Map::new();
     for name in names {
         let record_map = register
@@ -1442,6 +1498,7 @@ fn reading(estate: &Estate) -> Result<Value, String> {
             estate,
             &rest_dir,
             &doc,
+            &slots_dir,
             &register,
             &st,
             &name,
@@ -1526,7 +1583,8 @@ fn admit(estate: &Estate, body: &Value) -> Result<(), (String, String)> {
         };
         let row_project = row.get("project").and_then(Value::as_str).unwrap_or("");
         let seat_project = seat.get("project").and_then(Value::as_str).unwrap_or("");
-        if row_project.is_empty() || row_project != seat_project {
+        let today = Today::of(&estate.root);
+        if row_project.is_empty() || today.name(row_project) != today.name(seat_project) {
             return refuse("FAIL", "native project boundary changed".to_owned());
         }
         if truthy(&seat["parked"]) || truthy(&seat["walled"]) {
@@ -1892,6 +1950,16 @@ mod v1_tests {
             std::fs::write(root.join(".state/stopguard-slots-s1.json"), json!({"v": v, "seat": "s1", "at": 990.0}).to_string()).unwrap();
             assert_eq!(slots_memo(&root, "s1", 1000.0, 300.0).2, want, "v {v}");
         }
+        std::fs::write(root.join("settings.json"), json!({"planner.slots_dir": "slots"}).to_string()).unwrap();
+        std::fs::create_dir_all(root.join("slots")).unwrap();
+        std::fs::write(
+            root.join("slots/stopguard-slots-s1.json"),
+            json!({"v": 1, "seat": "s1", "at": 990.0, "free": 7}).to_string(),
+        )
+        .unwrap();
+        let (doc, _why, state_word) = slots_memo(&root, "s1", 1000.0, 300.0);
+        assert_eq!(state_word, "fresh", "a memo under planner.slots_dir must read fresh");
+        assert_eq!(doc.expect("slots_dir memo")["free"], json!(7), "the doc must come from planner.slots_dir");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2024,6 +2092,7 @@ mod hardening_w3_tests {
                 "title": format!("refill task {i}"),
                 "priority": "P1",
                 "refs": [],
+                "comments": [{"by": "seat-a", "at": 1.0, "text": if i == 1 { "BLOCKED: waits for a word" } else { "plain words" }}],
                 "ts": "2026-12-05T00:00:00Z"
             })
             .to_string();
@@ -2090,6 +2159,10 @@ mod hardening_w3_tests {
         assert_eq!(first["refill"]["state"].as_str(), Some("proposed"), "{first}");
 
         let store_doc: Value = serde_json::from_slice(&std::fs::read(global.join("custody.json")).unwrap()).unwrap();
+        // The kept body has the comment that blocks and no plain one; the blocked row is not the one offered.
+        let (blocked, plain) = (&store_doc["bodies"]["row"]["task/1"], &store_doc["bodies"]["row"]["task/2"]);
+        assert!(blocked["comments"][0]["text"] == "BLOCKED: waits for a word" && plain["title"].is_string() && plain.get("comments").is_none());
+        assert!(store_doc["receipts"].as_object().unwrap().values().all(|r| r["payload"]["row_id"] == "task/2"), "{first}");
         let bob_body = &store_doc["bodies"]["seat"]["bob"];
         assert_eq!(bob_body["parked"].as_bool(), Some(true), "bob must be held parked: {bob_body}");
         assert_eq!(bob_body["walled"].as_bool(), Some(false), "unreadable rest must not claim a proven wall: {bob_body}");
@@ -2179,7 +2252,7 @@ mod hardening_w3_tests {
         seed_claims_book(
             &global,
             &[
-                ("worktree:repo:helper-fleet-demonc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:repo:helper-fleet-demoqc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
                 ("worktree:other:someone-else", "bob", None, t + 600.0),
             ],
         );
@@ -2191,7 +2264,7 @@ mod hardening_w3_tests {
         let row = &rows[0];
         assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
         assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
-        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demonc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demoqc-qwen-2-task-15102"), "{row:#?}");
         assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
         assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
         let _ = std::fs::remove_dir_all(&dir);

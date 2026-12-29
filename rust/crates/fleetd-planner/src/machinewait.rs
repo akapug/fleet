@@ -14,7 +14,7 @@ pub(crate) fn texts(call: &Value, script: &str) -> Vec<String> {
         return vec![command.to_owned()];
     }
     match call["name"].as_str() {
-        Some(tool) if crate::codemode::REPL_TOOLS.contains(&tool) => templates(input["code"].as_str().unwrap_or_default()),
+        Some(tool) if fleetd_infra::transcript::REPL_TOOLS.contains(&tool) => templates(input["code"].as_str().unwrap_or_default()),
         Some("Poll") => templates(script),
         _ => Vec::new(),
     }

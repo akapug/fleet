@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::read_regular;
-use fleetd_infra::heap::Reading;
 use fleetd_infra::programtext::{fleet_nudge, UPKEEP_WIRES};
 pub(crate) use fleetd_infra::programtext::{machine_words, opens_a_machine_envelope, paste_inner, poster_mark};
 use fleetd_infra::pyjson::{self, PyJson};
@@ -207,7 +206,7 @@ pub(crate) enum HookPrompt {
     Unwritten,
 }
 
-/// The tail window of the hook's own transcript is read once, bounded by `punt.prompt_tail_bytes` (8 MiB shipped), and
+/// The tail window of the hook's own transcript is read once, bounded to 8 MiB, and
 /// searched for this hook's promptId; nothing else is read unless that record is found (then fleet's send ledgers).
 pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, settings: &Settings) -> HookPrompt {
     let field = |k: &str| hook.get(k).and_then(Value::as_str);
@@ -228,15 +227,8 @@ pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, setti
         return HookPrompt::Unwritten;
     };
     let Some(ident) = field("prompt_id").filter(|s| !s.is_empty()) else { return HookPrompt::Unwritten };
-    let limit = settings
-        .get("punt.prompt_tail_bytes")
-        .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)))
-        .unwrap_or(8 << 20);
-    if limit <= 0 {
-        return HookPrompt::Unwritten;
-    }
-    let record = match crate::transcript_tail::find_prompt_in_tail(Path::new(path), limit as u64, ident, settings) {
+    const PROMPT_TAIL_BYTES: u64 = 8 << 20;
+    let record = match crate::transcript_tail::find_prompt_in_tail(Path::new(path), PROMPT_TAIL_BYTES, ident, settings) {
         crate::transcript_tail::PromptLookup::Found { doc, .. } => {
             if doc.get("sessionId").and_then(Value::as_str) != Some(session) {
                 return HookPrompt::Other;
@@ -245,7 +237,7 @@ pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, setti
         }
         crate::transcript_tail::PromptLookup::NotFound { .. } => return HookPrompt::Unwritten,
         crate::transcript_tail::PromptLookup::Fallback => {
-            let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), limit as u64, settings) else {
+            let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), PROMPT_TAIL_BYTES, settings) else {
                 return HookPrompt::Unwritten;
             };
             let (raw, truncated) = (tail.as_slice(), tail.truncated);
@@ -321,7 +313,7 @@ fn carries_tool_result(d: &Object) -> bool {
             .is_some_and(|blocks| !blocks.is_empty() && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")))
 }
 
-/// The turn closing at `Stop`, read once from the hook's own transcript tail (bounded by `punt.prompt_tail_bytes`, through
+/// The turn closing at `Stop`, read once from the hook's own transcript tail (bounded to 8 MiB, through
 /// the shared tail cache): the session's last turn-opening prompt record and the session's records after it. The tail is
 /// parsed from its end back to that opening record, so a Stop pays for its own turn's records, never the whole window.
 pub(crate) struct StopTurn {
@@ -358,16 +350,8 @@ impl StopTurn {
         let field = |k: &str| hook.get(k).and_then(Value::as_str);
         let session = field("session_id").filter(|s| !s.is_empty())?;
         let path_str = field("transcript_path").filter(|p| !p.is_empty())?;
-        let limit = settings
-            .get("punt.prompt_tail_bytes")
-            .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)))
-            .unwrap_or(8 << 20);
-        if limit <= 0 {
-            return None;
-        }
         let path = Path::new(path_str);
-        let limit_u64 = limit as u64;
+        let limit_u64: u64 = 8 << 20;
         let mut tried = 0u64;
         if let Some(warm) = crate::transcript_tail::read_warm_suffix(path, settings) {
             let full = warm.as_slice();
@@ -449,11 +433,11 @@ impl StopTurn {
     /// Ending a turn requires positive machine evidence, not merely a lack of proof that the owner spoke.
     /// In particular a human delivery can be visible before it has the id and timestamp used for attribution.
     pub(crate) fn restartable(&self, global: &Path, settings: &Settings) -> bool {
-        let open = self.opener();
+        let (open, after) = self.current_turn();
         let machine = injected_prompt(open) || Ledgers::new(global, settings).fleet_typed(
             open.get("message").and_then(|m| m.get("content")), open.get("timestamp"), Some(&self.session),
         ) == Some(true);
-        machine && !self.after.iter().any(|row| {
+        machine && !after.iter().any(|row| {
             let Some(att) = row.get("attachment").and_then(Value::as_object) else { return false };
             text(att, "type") == Some("queued_command") && (att.get("humanTurn").is_some_and(truthy) || !injected_prompt(att))
         })
@@ -464,30 +448,32 @@ impl StopTurn {
     /// `open` ([`StopTurn::ends_the_turn`]) is the record the search passed over, and this turn's opener. A record that
     /// carries the turn's own promptId (a skill's body, a compaction's summary) opens nothing, and so does the harness's
     /// end mark, so his own turn keeps `open`.
-    fn opener(&self) -> &Object {
-        self.after
-            .iter()
-            .rev()
-            .find(|d| {
-                self.ends_the_turn(d)
-                    && d.get("type").and_then(Value::as_str) == Some("user")
-                    && d.get("message").and_then(Value::as_object).and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
-                    && !carries_tool_result(d)
-            })
-            .unwrap_or(&self.open)
+    /// Return its suffix with it: a queued delivery before that opener belongs to an earlier turn.
+    fn current_turn(&self) -> (&Object, &[Object]) {
+        let start = self.after.iter().rposition(|d| {
+            text(d, "sessionId") == Some(self.session.as_str())
+                && self.ends_the_turn(d)
+                && text(d, "type") == Some("user")
+                && d.get("message").and_then(Value::as_object).and_then(|m| text(m, "role")) == Some("user")
+        });
+        match start {
+            Some(i) => (&self.after[i], &self.after[i + 1..]),
+            None => (&self.open, &self.after),
+        }
     }
 
     /// Whether the turn is owner-present or machine-opened. When `admit_midturn` is true (`away.midturn_owner_present`),
     /// a proven owner `queued_command` attachment delivered inside the turn upgrades a machine-opened turn to `Owner`.
     pub(crate) fn provenance(&self, global: &Path, settings: &Settings, admit_midturn: bool) -> StopTurnProvenance {
         let ledgers = Ledgers::new(global, settings);
-        match ledgers.provenance(Some(self.opener())) {
+        let (open, after) = self.current_turn();
+        match ledgers.provenance(Some(open)) {
             Provenance::Owner => StopTurnProvenance::Owner,
             Provenance::Unknown => StopTurnProvenance::Unknown,
             Provenance::Machine => {
                 let session = Some(self.session.as_str());
                 if admit_midturn
-                    && self.after.iter().any(|rec| {
+                    && after.iter().any(|rec| {
                         rec.get("sessionId").and_then(Value::as_str) == session && ledgers.delivered_owner(rec).is_some()
                     })
                 {
@@ -705,9 +691,7 @@ impl ScratchRoots {
             }
             raw.push(expanded);
         }
-        if let Some(tpl) = setting_text(settings, "launch.workspace_tmpdir").filter(|s| !s.trim().is_empty()) {
-            raw.push(PathBuf::from(expand_workspace_template(&tpl, &workspace, uid)));
-        }
+        raw.push(PathBuf::from(expand_workspace_template("{workspace}/{uid}/scratch/fab/small/tmpdir", &workspace, uid)));
         if let Some(work_tmp) = setting_text(settings, "ram.work_tmp").filter(|s| !s.trim().is_empty()) {
             raw.push(PathBuf::from(work_tmp));
         }
@@ -894,34 +878,10 @@ impl Default for LedgerCache {
     }
 }
 
-impl LedgerCache {
-    fn entry_count(&self) -> usize {
-        self.injections.len() + self.relays.len() + self.sends.len()
-    }
-
-    fn approx_bytes(&self) -> u64 {
-        (self.injections.total_bytes() + self.relays.total_bytes() + self.sends.total_bytes()) as u64
-    }
-}
-
 static LEDGER_CACHE: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
 
 fn ledger_cache() -> &'static Mutex<LedgerCache> {
     LEDGER_CACHE.get_or_init(Default::default)
-}
-
-/// Non-blocking heap census reading for `owner_provenance`'s bounded stat-keyed ledger caches.
-pub(crate) fn census() -> Vec<Reading> {
-    let Some(cache) = LEDGER_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "hooks.owner_provenance.ledgers",
-        "settle/owner_provenance.rs:LEDGER_CACHE",
-        "LEDGER_CACHE_CAP (64) per-ledger stat-keyed LRU caches",
-    )
-    .bound(LEDGER_CACHE_CAP * 3)
-    .read(cache, |r, held| r.entries(held.entry_count()).bytes(held.approx_bytes()))]
 }
 
 fn empty_injections() -> Arc<BTreeSet<String>> {
@@ -2113,11 +2073,6 @@ mod ledger_cache_tests {
             warm_total_rchar * 15 < cold_rchar * 20 && warm_per_call < cold_rchar / 15,
             "expected >15x rchar reduction: cold={cold_rchar}B/call warm={warm_per_call}B/call (20-call total={warm_total_rchar}B)"
         );
-
-        // Heap census must register the bounded ledger cache with live entries and byte accounting.
-        let ledger_reading = crate::census_row::of("hooks.owner_provenance.ledgers", crate::heap_census);
-        assert!(ledger_reading.entries >= 3, "expected live ledger cache entries: {ledger_reading:?}");
-        assert!(ledger_reading.bytes.is_some_and(|b| b > 0) && ledger_reading.bound.is_some(), "expected bounded byte accounting: {ledger_reading:?}");
 
         drop(_clk); // Later writes must be fresh, not three seconds old.
         // Mutation 1: atomic replacement of resumeturn.json invalidates immediately.

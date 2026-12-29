@@ -8,12 +8,11 @@ autotests = false
 
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
-# Duty 5's clock: `fleet q code-mode` is a projection body this duty owns (codemode.rs).
+# Duty 5's clock: this duty's passes are its bodies (agentcost.rs, agymeter.rs).
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
 fleetd-tasks = { path = "../fleetd-tasks" }
-rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 
@@ -22,3 +21,4 @@ fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # No fleetd-front here: with it these tests are checked last at every change, after all the front stands on. A test that
 # starts a front stands in fleetd-front-tests tests/planner.
 fleetd-chat = { path = "../fleetd-chat" }
+rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }

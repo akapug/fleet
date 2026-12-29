@@ -1,7 +1,6 @@
 const doc=document,all=s=>doc.querySelectorAll(s);
 let win;
-const load=b=>import("/console_windows.js").then(m=>m.open(b)).catch(()=>{if(b)b.textContent="Retry"});
-doc.addEventListener("click",({target:b})=>b.dataset?.win!=null&&load(b));
+const load=()=>import("/console_windows.js").then(m=>m.open()).catch(()=>{});
 try{all("#hub-window")[0]&&{...localStorage,...sessionStorage}["fleet.approved.window"]&&load()}catch{}
 function settle(){
   const n="numeric",w=Date();
@@ -25,8 +24,8 @@ async function refresh(){
   if(win)return win.refresh();
   try{
     const p=new DOMParser().parseFromString(await(await fetch(location)).text(),"text/html");
-    win||swap(p);
-  }catch{}
+    win||window.off?.(p)||swap(p);
+  }catch{window.off?.()}
 }
 function swap(p){
   const $=(s,d=doc)=>d.querySelector(s),
@@ -37,11 +36,12 @@ function swap(p){
     sv=new Map([...F()]
     .filter(f=>f.value!==(f.options?(f.querySelector("[selected]")||f.options[0])?.value??"":f.defaultValue))
     .map(f=>[K(f),f.value])),
-    // A fold is found again by its words, and by its card where every card has one.
-    H=x=>cid(x)+x.firstChild.textContent,
-    o=new Set([...all("main details[open]>summary")].map(H));
+    // A fold is found again by its words, and by its card where every card has one. A count in the words changes with
+    // the press, so digits are left out. Only a details has a summary, so [open] names it.
+    H=x=>cid(x)+x.firstChild.textContent.replace(/\d/g,""),
+    o=new Set([...all("main [open]>summary")].map(H));
   for(const s of ["main",".asof"])if($(s))$(s).innerHTML=$(s,p).innerHTML;
-  for(const x of all("main details>summary"))if(o.has(H(x)))x.parentNode.open=1;
+  for(const x of all("main summary"))if(o.has(H(x)))x.parentNode.open=1;
   doc.title=p.title;
   const i="link[rel=icon]";$(i).href=$(i,p).href;
   const n=+next.mentions;

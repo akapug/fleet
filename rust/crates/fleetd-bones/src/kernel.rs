@@ -20,6 +20,9 @@ pub type Discharge = Box<dyn FnMut(SystemTime) -> Result<Option<String>, String>
 
 pub type Went = Box<dyn FnMut(SystemTime) -> Option<String> + Send>;
 
+/// Whether a wake by `file:<path>` can move the discharge's answer ([`Body::wants`]).
+pub type Wants = Box<dyn FnMut(&str) -> bool + Send>;
+
 /// A duty another seat or job owes, held to a deadline.
 pub struct Obligation {
     pub id: String,
@@ -195,20 +198,6 @@ impl OutcomesCache {
             self.rows.shrink_to_fit();
         }
     }
-
-    /// The cache's heap: its table, each key's and result's text, and the evicted keys' bloom words.
-    fn heap_bytes(&self) -> usize {
-        let table = self.rows.capacity()
-            * (std::mem::size_of::<((String, String), RecordedOutcome)>() + 1);
-        let inner: usize = self
-            .rows
-            .iter()
-            .map(|((id, rem), row)| {
-                id.capacity() + rem.capacity() + row.result.as_ref().map_or(0, String::capacity)
-            })
-            .sum();
-        table + inner + std::mem::size_of::<[u64; 4096]>()
-    }
 }
 
 /// The remedies, the outcome record and the obligations' public state, shared by every settle job.
@@ -263,11 +252,6 @@ impl Kernel {
     #[cfg(test)]
     fn outcomes_len(&self) -> usize {
         hold(&self.outcomes).rows.len()
-    }
-
-    #[cfg(test)]
-    fn outcomes_heap_bytes(&self) -> usize {
-        hold(&self.outcomes).heap_bytes()
     }
 
     pub fn remedy(&self, name: &str, idempotent: bool, f: RemedyFn) -> Result<(), String> {
@@ -377,6 +361,7 @@ pub struct Settle {
     pub revisable: Option<Went>,
     pub deadline: SystemTime,
     pub discharge: Discharge,
+    pub wants: Option<Wants>,
     /// Times this resident has run the remedy for this obligation (a `Retry` runs it again).
     pub tries: u32,
 }
@@ -494,6 +479,10 @@ impl Settle {
 }
 
 impl Body for Settle {
+    fn wants(&mut self, trigger: &str) -> bool {
+        self.wants.as_mut().is_none_or(|wants| wants(trigger))
+    }
+
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let before = self.state();
         let (ground, unreadable) = match (self.discharge)(ctx.now) {
@@ -685,23 +674,6 @@ pub fn is_open(k: &Kernel, id: &str) -> bool {
     hold(&k.held).contains_key(id)
 }
 
-fleetd_infra::heap_size!(Held; owner, remedy, why, result);
-
-impl Kernel {
-    /// The obligations held open (dropped as each settles) and the outcomes cached per (obligation, remedy): compact rows,
-    /// at most `MAX_CACHED_OUTCOMES` settled ones beside the open intents; an evicted key is looked up on disk.
-    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::Reading;
-        vec![
-            Reading::new("bones.kernel.held", "kernel.rs:Kernel::held", "open obligations").read(&self.held, |r, held| r.of(held.len(), held)),
-            Reading::new("bones.kernel.outcomes", "kernel.rs:Kernel::outcomes", "MAX_CACHED_OUTCOMES")
-                .bound(MAX_CACHED_OUTCOMES)
-                .read(&self.outcomes, |r, o| r.entries(o.rows.len()).bytes(o.heap_bytes() as u64)),
-            self.say.census(),
-        ]
-    }
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -753,11 +725,6 @@ mod tests {
             "Kernel::outcomes must stay bounded (<= {} done + 1 intent), got {held_outcomes}",
             MAX_CACHED_OUTCOMES
         );
-        assert!(
-            k.outcomes_heap_bytes() < 768 * 1024,
-            "compact bounded outcomes must stay < 768 KiB, got {} bytes",
-            k.outcomes_heap_bytes()
-        );
 
         // Un-completed intent stays resident in RAM.
         let intent = k.lookup_outcome("ob-intent", "rem").expect("intent retained");
@@ -806,6 +773,7 @@ mod tests {
             revisable: None,
             deadline: now,
             discharge: Box::new(|_| Ok(None)),
+            wants: None,
             tries: 0,
         };
         let mut ctx = Ctx::for_test(now);
@@ -892,6 +860,7 @@ mod hardening_w2_tests {
             revisable: None,
             deadline: now,
             discharge: Box::new(|_| Ok(None)),
+            wants: None,
             tries: 0,
         };
         let mut ctx = Ctx::for_test(now);

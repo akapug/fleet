@@ -59,13 +59,18 @@ fn a_paced_mode_lands_the_pool_within_its_margin_of_zero_at_every_reset() {
 
 #[test]
 fn a_family_with_no_landing_margin_keeps_the_tables_share_and_reserve() {
-    let s = Settings::from_doc([("capacity.mode.land_margin_pct".to_owned(), json!([]))].into_iter().collect());
-    let (p, even) = (pool(), pool().forecast.break_even.unwrap());
+    let s = Settings::empty();
+    let mut p = pool();
+    p.family = "claude".into();
+    let even = p.forecast.break_even.unwrap();
     let horizon = (p.forecast.through.unwrap() - NOW) / HOUR;
-    assert!((allowed(&s, "SIP") - 0.8 * (even - 25.0 / horizon)).abs() < 1e-9);
-    assert!((allowed(&s, "MIDDLE") - (even - 25.0 / horizon)).abs() < 1e-9);
+    let cx = Ctx { s: &s, rows: table(&s), now: NOW };
+    let sip = cx.allowed(&p, "SIP", None).0.expect("a pace");
+    let middle = cx.allowed(&p, "MIDDLE", None).0.expect("a pace");
+    assert!((sip - 0.8 * (even - 25.0 / horizon)).abs() < 1e-9);
+    assert!((middle - (even - 25.0 / horizon)).abs() < 1e-9);
     // The falsifier: at that SIP rate the base login A strands far past the margin at its own reset.
-    let (_, strand) = walk(allowed(&s, "SIP"));
+    let (_, strand) = walk(sip);
     assert!(strand["A"] > 10.0, "the table's SIP rate was expected to strand A's room at its reset: {strand:?}");
 }
 

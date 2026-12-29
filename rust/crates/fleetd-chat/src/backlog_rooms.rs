@@ -82,14 +82,12 @@ impl Rooms for ChatRooms {
             "mute": scope.mute,
             "project_only": scope.project_only,
             "tracked": scope.tracked,
-            "pair_room_addressed": s.flag("chat.pair_room_addressed"),
-            "broadcast_lead_only": s.flag("wake.broadcast_lead_only"),
+            "pair_room_addressed": crate::deliverable::PAIR_ROOM_ADDRESSED,
+            "broadcast_lead_only": true,
             "broadcast_any_room": true,
             "broadcast_act_crosses_projects": true,
             "owner_names": crate::needs_act::owner_names(&s),
             "lean": s.flag("chat.lean"),
-            "urgent_words": s.words("needs_act.urgent_words"),
-            "urgent_over_fyi_words": s.words("needs_act.urgent_over_fyi_words"),
         })
         .to_string()
     }

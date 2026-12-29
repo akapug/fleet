@@ -119,6 +119,7 @@ pub struct Builds {
     /// By part: the newest head where the check that named it failed, while none after it has passed.
     red: BTreeMap<String, usize>,
     passed: BTreeMap<String, usize>,
+    #[serde(serialize_with = "crate::log::ser_set")]
     good: HashSet<usize>,
     /// Heads that passed for what they touched, or touched nothing that is built, while something before them had not.
     waits: BTreeSet<usize>,

@@ -567,18 +567,6 @@ impl EndsCache {
 fn ends_cache() -> &'static Mutex<EndsCache> {
     static CACHE: OnceLock<Mutex<EndsCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "hooks.start_history.ends",
-                "history/search.rs:ENDS_CACHE",
-                "stat-keyed helper transcript head+tail extracts",
-            )
-            .bound(ENDS_CACHE_MAX)
-            .bound_bytes(ENDS_CACHE_MAX_BYTES as u64);
-            Some(vec![r.read(ends_cache(), |r, c| {
-                r.entries(c.entries.len()).bytes(c.total_bytes as u64)
-            })])
-        });
         Mutex::new(EndsCache::default())
     })
 }

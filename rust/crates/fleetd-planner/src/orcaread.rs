@@ -352,7 +352,10 @@ pub fn sign_in_ended(why: &str) -> bool {
     SIGN_IN_ENDED_WORDS.iter().any(|w| text.contains(w))
 }
 
-/// The reader's own staleness reason (the host reading carried no error, only aged past `orcaread.max_age_s`).
+/// Maximum age in seconds of a pane-host usage reading before it counts as stale.
+pub const MAX_AGE_S: f64 = 1200.0;
+
+/// The reader's own staleness reason (the host reading carried no error, only aged past [`MAX_AGE_S`]).
 pub fn reading_stale(why: Option<&Value>) -> bool {
     why.is_some_and(|w| words(Some(w)).starts_with("pane host reading stale"))
 }
@@ -531,21 +534,11 @@ pub(crate) fn load_versioned(path: &Path, v: u64, key: &str) -> Option<Value> {
     try_load_versioned(path, v, key).ok().flatten()
 }
 
-fn safe_state_name<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
-    if raw.is_empty() || raw.contains(['/', '\\', '\0']) {
-        return fallback;
-    }
-    let mut comps = Path::new(raw).components();
-    if matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
-        raw
-    } else {
-        fallback
-    }
-}
+/// File name of the longtail usage record under `<state root>/.state`.
+pub(crate) const RECORD_NAME: &str = "longtail-usage.json";
 
-pub fn record_path(root: &Path, s: &Settings) -> PathBuf {
-    let name = s.text("orcaread.record_name");
-    root.join(".state").join(safe_state_name(&name, "longtail-usage.json"))
+pub fn record_path(root: &Path, _s: &Settings) -> PathBuf {
+    root.join(".state").join(RECORD_NAME)
 }
 
 pub fn history_path(root: &Path, _s: &Settings) -> PathBuf {
@@ -630,7 +623,7 @@ pub(crate) fn pct_g(v: f64) -> String {
 /// {`<provider>:<masked address>`: reading} of each account, plus one per bucket group of a bucket provider. Pure.
 pub fn account_readings(rec: Option<&Value>, s: &Settings, now: f64) -> Map<String, Value> {
     let Some(rec) = rec else { return Map::new() };
-    let max_age = s.number("orcaread.max_age_s").unwrap_or(1200.0);
+    let max_age = MAX_AGE_S;
     let mut readings = rec["accounts"].as_object().cloned().unwrap_or_default();
     for (p, reading) in rec["families"].as_object().into_iter().flatten() {
         if !truthy(reading.get("buckets")) {
@@ -760,7 +753,7 @@ fn windows_of(reading: Option<&Value>) -> Vec<Value> {
 
 pub fn pools(rec: Option<&Value>, s: &Settings, now: f64) -> (Vec<Value>, Option<String>) {
     let Some(rec) = rec else { return (Vec::new(), Some("pane host usage record absent (the reader has not run)".into())) };
-    let max_age = s.number("orcaread.max_age_s").unwrap_or(1200.0);
+    let max_age = MAX_AGE_S;
     let merged = merged(&["grok=cursor".to_owned()]);
     let skip: Vec<String> = ["claude", "codex"]
         .into_iter()
@@ -826,14 +819,14 @@ pub fn pools(rec: Option<&Value>, s: &Settings, now: f64) -> (Vec<Value>, Option
     (out, rec.get("why").and_then(Value::as_str).map(str::to_owned))
 }
 
-pub fn spent_reset(rec: Option<&Value>, s: &Settings, provider: &str, window: &str, now: f64) -> Result<f64, String> {
+pub fn spent_reset(rec: Option<&Value>, _s: &Settings, provider: &str, window: &str, now: f64) -> Result<f64, String> {
     let rec = rec.ok_or("pane host usage record absent (the reader has not run)")?;
     const OTHERS: &[&str] = &["claude", "codex", "muse", "minimax", "zcode", "kimi"];
     if LONGTAIL_FAMILIES.contains(&provider) || OTHERS.contains(&provider) {
         return Err(format!("{provider} has no one login on this host, so its reading names no seat's pool"));
     }
     let label = match window { "daily" => "1d", "weekly" => "7d", "monthly" => "30d", other => other };
-    let max_age = s.number("orcaread.max_age_s").unwrap_or(1200.0);
+    let max_age = MAX_AGE_S;
     let read = |member: &str| -> Result<&Value, String> {
         let reading = rec["families"].get(member).ok_or_else(|| format!("pane host carries no reading for {member}"))?;
         match reading_why(Some(reading), reading_age(Some(reading), num(rec.get("at")), now), max_age, Some(now)) {
@@ -866,7 +859,7 @@ pub fn summary(s: &Settings, rec: Option<&Value>, now: f64) -> String {
     if let Some(key) = s.meter_off("orcaread.enabled") {
         return format!("pane host usage reader off ({key})");
     }
-    let Some(rec) = rec else { return format!("pane host usage reader has not run (no {})", s.text("orcaread.record_name")) };
+    let Some(rec) = rec else { return format!("pane host usage reader has not run (no {RECORD_NAME})") };
     let at = num(rec.get("at")).map_or_else(|| "never".into(), |at| age_hm(now - at));
     let mut said = format!("pane host usage reader: read {at} ago");
     if truthy(rec.get("why")) {

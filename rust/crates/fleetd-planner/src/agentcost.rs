@@ -1,5 +1,5 @@
 
-use crate::codemode::{self, Knobs};
+use crate::transcriptrow::{self, Knobs};
 use crate::helperresults;
 use crate::settings::Settings;
 use crate::tokencost;
@@ -271,7 +271,7 @@ impl Fold {
             };
             let mut off = match self.cursors.get(&key) {
                 Some(c) if c.0 == dev && c.1 == ino && size >= c.2 => c.2,
-                _ => codemode::seek(&mut file, size, floor, knobs).unwrap_or(0),
+                _ => transcriptrow::seek(&mut file, size, floor, knobs).unwrap_or(0),
             };
             let start_off = off;
             if file.seek(SeekFrom::Start(off)).is_err() { continue; }
@@ -281,9 +281,9 @@ impl Fold {
                 off += raw.len() as u64;
                 self.bytes_read += raw.len() as u64;
                 if agent != LEAD { self.seen.entry(agent.clone()).or_default().line(&raw); }
-                if codemode::find(&raw, b"\"usage\"").is_none() || codemode::find(&raw, b"\"assistant\"").is_none() { continue; }
+                if transcriptrow::find(&raw, b"\"usage\"").is_none() || transcriptrow::find(&raw, b"\"assistant\"").is_none() { continue; }
                 let Ok(rec) = fleetd_infra::json::decode::<Value>(&raw) else { continue };
-                let Some((mid, req)) = codemode::request_of(&rec) else { continue };
+                let Some((mid, req)) = transcriptrow::request_of(&rec) else { continue };
                 if req.at < floor || self.ids.contains_key(&mid) { continue; }
                 self.ids.insert(mid, req.at);
                 let total_in = req.unc.saturating_add(req.read).saturating_add(req.w5).saturating_add(req.w1);
@@ -844,20 +844,7 @@ pub(crate) fn fmt_k(n: f64) -> String {
     format!("{n:.0}")
 }
 
-
 impl Reading {
-    /// The agent-cost fold: its per-file cursors, the dedup ids and the hour buckets kept `retain_s`, the agents and
-    /// their meta (values by size alone where their type is not walked).
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{bytes_of, shallow_tree, Reading};
-        let Some(f) = &self.fold else {
-            return Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s");
-        };
-        let entries = f.cursors.len() + f.buckets.len() + f.ids.len() + f.agents.len() + f.meta.len();
-        let bytes = bytes_of(&f.cursors) + shallow_tree(&f.buckets) as u64 + bytes_of(&f.ids) + bytes_of(&f.failures) + shallow_tree(&f.agents) as u64 + bytes_of(&f.meta) + shallow_tree(&f.seen) as u64 + bytes_of(&f.slots)
-            + bytes_of(&self.session_seat) + bytes_of(&self.delivered);
-        Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s").entries(entries).bytes(bytes)
-    }
 }
 
 #[cfg(test)]

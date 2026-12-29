@@ -543,6 +543,7 @@ pub fn run_isolated_home_prep(plan: &IsolatedHomePrepPlan, euid: u32) -> Result<
             typed_turn: None,
             helpers: None,
             mode_said: None,
+            own_rules: false,
             antigravity_model: None,
             order_second: false,
         };
@@ -776,6 +777,7 @@ mod tests {
     fn seat_prepare_home_enforces_uid_containment_and_prepares_private_home() {
         let me = crate::home::effective_uid().expect("unix euid");
         if me == 0 {
+            fleetd_infra::not_run_here!("needs a user other than root");
             return;
         }
         let root = tmp_dir("prep");
@@ -818,7 +820,6 @@ mod tests {
                 "release.follow.estate_root": root.join("estate").to_string_lossy(),
                 "release.follow.hook_sock": root.join("hook.sock").to_string_lossy(),
                 "release.follow.artifact_root": root.join("artifacts").to_string_lossy(),
-                "fleetd.hook_restart_wait_ms": 2800,
             })
             .as_object()
             .unwrap()

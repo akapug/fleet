@@ -668,13 +668,45 @@ impl MapIndex {
     /// most every [`SAVE_EVERY`] (at once when this process has written none yet). A failed write is said once on
     /// stderr and costs the next restart a rebuild of that fold, nothing else.
     pub(super) fn keep_save(&self) {
-        let Some(dir) = self.keep_dir.as_deref() else {
-            return;
-        };
-        let mut ks = relock(&self.keep);
-        if ks.saved_at.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !relock(&self.keep).saved_at.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+            self.keep_write();
+        }
+    }
+
+    /// Let the whole index go (some 300 MB on a large estate) once nobody asked it anything for `idle`: every ask of a
+    /// stale index refreshes it, so an old refresh is an old ask. What moved since the last write is written first, and the
+    /// next ask reads the keep back as a new process does. An index that is kept nowhere, or was not written, stays.
+    pub fn rest(&self, idle: Duration) {
+        let Some(_refresh) = fleetd_infra::heap::free(&self.refresh_lock) else { return };
+        let idle_now = |st: &RefreshState| !st.refreshing && st.refreshed.is_some_and(|t| t.elapsed() >= idle);
+        if self.stop.load(Ordering::Relaxed) || !idle_now(&relock(&self.refresh_state)) || !self.keep_write() {
             return;
         }
+        {
+            let mut st = relock(&self.refresh_state);
+            if !idle_now(&st) {
+                return;
+            }
+            // From here an ask waits for a build, and that build for the refresh lock held here.
+            st.refreshed = None;
+            self.replaying.store(true, Ordering::Release);
+        }
+        self.journals.let_go();
+        self.docs.let_go();
+        self.rooms.let_go();
+        self.tasks.let_go();
+        self.commits.let_go();
+        let mut ks = relock(&self.keep);
+        ks.loaded = false;
+        ks.saved.clear();
+    }
+
+    /// Write each fold whose index moved since it was last written or read back; whether every fold now stands on disk.
+    fn keep_write(&self) -> bool {
+        let Some(dir) = self.keep_dir.as_deref() else {
+            return false;
+        };
+        let mut ks = relock(&self.keep);
         let folds: [(&'static str, &KeepWrite<'_>); 5] = [
             ("journals", &|p| self.journals.keep_into(p)),
             ("docs", &|p| self.docs.keep_into(p)),
@@ -682,7 +714,7 @@ impl MapIndex {
             ("tasks", &|p| self.tasks.keep_into(p)),
             ("commits", &|p| self.commits.keep_into(p)),
         ];
-        let mut wrote = false;
+        let (mut wrote, mut all) = (false, true);
         for (fold, into) in folds {
             let generation = self.fold_generation(fold);
             if ks.saved.get(fold) == Some(&generation) {
@@ -693,12 +725,16 @@ impl MapIndex {
                 Ok(()) => {
                     ks.saved.insert(fold, generation);
                 }
-                Err(why) => eprintln!("fleetd-rs: the map index's {fold} keep was not written: {why}"),
+                Err(why) => {
+                    all = false;
+                    eprintln!("fleetd-rs: the map index's {fold} keep was not written: {why}");
+                }
             }
         }
         if wrote {
             ks.saved_at = Some(Instant::now());
         }
+        all
     }
 
     fn fold_generation(&self, fold: &str) -> u64 {

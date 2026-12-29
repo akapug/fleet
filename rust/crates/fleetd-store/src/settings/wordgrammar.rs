@@ -99,7 +99,7 @@ fn form(grammar: &str) -> &'static str {
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
         "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
-        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demonc-qwen-2=1)",
+        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demoqc-qwen-2=1)",
         "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
         "launch_env" => "<family>:<NAME>=<VALUE> or @<seat>:<NAME>=<VALUE>",
         "launch_flags" => "<seat>=<flag> (e.g. flexy=--debug-file={seat_dir}/d-{start}.log)",

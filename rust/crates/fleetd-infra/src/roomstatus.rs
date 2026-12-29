@@ -15,7 +15,7 @@ use crate::fs::read_regular;
 /// The asks of one room come one to eight seconds apart, so ten seconds answers most of them.
 pub const CLEAN_HOLD: Duration = Duration::from_secs(10);
 
-/// The shipped `lane_ledger.dirty_max_age_s`.
+/// The shipped dirty-snapshot TTL (60 s).
 pub const DIRTY_HOLD: Duration = Duration::from_secs(60);
 
 /// The most rooms one keeper holds; past it the oldest goes.

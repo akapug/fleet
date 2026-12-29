@@ -87,7 +87,7 @@ func serveWorkOp(verb string, args []string, call routeCall) routeOutcome {
 		fmt.Fprintf(os.Stderr, "fab work %s: fleetd returned an %s\n", verb, err)
 		return routeOutcome{served: true, exit: 2}
 	}
-	return routeOutcome{served: true, exit: answer.Print(os.Stdout, os.Stderr)}
+	return routeOutcome{served: true, exit: answer.Print(os.Stdout, os.Stderr), answered: c.Answered()}
 }
 
 func takeWorkTimeout(args []string) ([]string, int, error) {

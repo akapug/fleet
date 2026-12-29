@@ -11,6 +11,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use fleetd_infra::time::epoch_ts_f64;
 use serde_json::{json, Map, Value};
 
 use crate::gc_retain::{listing, parse_cursor_path, read_json, room_key_path, seat_key, slug, Ctx, PutError, Trash, MELD_MARK, RETIRED_INDEX};
@@ -77,7 +78,7 @@ pub fn standing_kept(ctx: &Ctx, room: &str) -> bool {
         Some(_) => return true,
     };
     let got = rows(&room_key_path(&ctx.chat_dir, &key)).unwrap_or_default();
-    let pair = fleetd_chat::meld::standing_pair(&got, carried.as_deref());
+    let pair = fleetd_chat::meld::standing_pair(&got, carried.as_deref(), &fleetd_chat::roster::renamed(&ctx.global_dir, ctx.roster_rows().ok().as_ref()));
     if pair.len() != 2 {
         return true;
     }
@@ -147,10 +148,6 @@ pub fn retirable(ctx: &Ctx, idle_days: f64, closed_days: f64) -> (Vec<Retirable>
     (out, due)
 }
 
-fn epoch_ts(epoch: f64) -> String {
-    fleetd_infra::time::UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default()
-}
-
 fn through(path: &Path, mtime: f64) -> String {
     let mut best: Option<String> = None;
     for row in rows(path).unwrap_or_default() {
@@ -160,7 +157,7 @@ fn through(path: &Path, mtime: f64) -> String {
             }
         }
     }
-    best.unwrap_or_else(|| epoch_ts(mtime))
+    best.unwrap_or_else(|| epoch_ts_f64(mtime))
 }
 
 // writes: fleet's own
@@ -331,7 +328,7 @@ pub fn retire_room(ctx: &Ctx, room: &str, trash: &mut Trash, idle_days: f64, clo
         }
         fleetd_infra::fs::sync_dir(&dest).map_err(io_err)?;
         let rel = dest.strip_prefix(&journal).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| dest.to_string_lossy().into_owned());
-        record(&journal, room, json!({"through": thru, "retired_at": epoch_ts(ctx.now), "archive": rel, "bytes": md.len()})).map_err(io_err)?;
+        record(&journal, room, json!({"through": thru, "retired_at": epoch_ts_f64(ctx.now), "archive": rel, "bytes": md.len()})).map_err(io_err)?;
         let stream = "retire-rooms";
         let put = |trash: &mut Trash, p: &Path| -> Result<bool, String> {
             match trash.put(p, stream) {

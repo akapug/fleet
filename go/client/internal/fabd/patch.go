@@ -63,7 +63,14 @@ func Patched(repo, ref string, patch []byte) (tip, tree, base string, err error)
 	if _, err := git(repo, true, env, "read-tree", base); err != nil {
 		return "", "", "", err
 	}
-	if _, err := git(repo, true, env, "apply", "--cached", "-p1", path); err != nil {
+	_, err = git(repo, true, env, "apply", "--cached", "-p1", path)
+	if err != nil && strings.Contains(err.Error(), "corrupt patch") {
+		if _, again := git(repo, true, env, "apply", "--cached", "--recount", "-p1", path); again == nil {
+			fmt.Fprintln(os.Stderr, "fab: the --patch's hunk line counts were wrong; applied by its lines (git apply --recount)")
+			err = nil
+		}
+	}
+	if err != nil {
 		words := err.Error()
 		if _, after, found := strings.Cut(words, " failed: "); found {
 			words = after
@@ -102,7 +109,7 @@ func PatchConflict(words []string) string {
 		switch {
 		case name == "--patch":
 			patch = true
-		case conflict == "" && (name == "--control" || name == "--push-qualification-json"):
+		case conflict == "" && name == "--push-qualification-json":
 			conflict = name
 		}
 	}

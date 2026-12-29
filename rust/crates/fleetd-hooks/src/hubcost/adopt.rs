@@ -347,12 +347,7 @@ fn flag(settings: &BTreeMap<String, Value>, key: &str, default: bool) -> bool {
     setting(settings, key).and_then(Value::as_bool).unwrap_or(default)
 }
 
-fn num(settings: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
-    setting(settings, key)
-        .and_then(Value::as_f64)
-        .filter(|f| f.is_finite() && *f > 0.0)
-        .unwrap_or(default)
-}
+const SCOPE_ADOPT_WAIT_S: f64 = 0.5;
 
 pub fn spawn_tracked(
     state_root: PathBuf,
@@ -377,7 +372,7 @@ pub fn spawn_tracked(
     if !is_safe_path_str(fifo_str) || !folder.is_dir() {
         return Handle::idle();
     }
-    let timeout = fleetd_infra::time::safe_duration_secs(num(&settings, "hub_cost.scope_adopt_wait_s", 0.5).clamp(0.01, 30.0));
+    let timeout = fleetd_infra::time::safe_duration_secs(SCOPE_ADOPT_WAIT_S);
     let factory: Arc<dyn Fn() -> Arc<dyn ScopeMaker> + Send + Sync> =
         Arc::new(move || Arc::new(Manager::new(None, timeout)));
     spawn_with_maker(folder, PathBuf::from("/proc"), factory, active).unwrap_or_else(|_| Handle::idle())

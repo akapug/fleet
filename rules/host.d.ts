@@ -400,7 +400,6 @@ export interface FactTable {
    * only word a rule may decide "helper or main" by (fleetd-hooks helper.rs). */
   "payload": { args: [key: string]; answer: Json };
   /** The pane/seat facts the typing and custody rungs read. */
-  "pane.state": { args: [handle: string]; answer: { text: string; dead: boolean } | null };
   /** `_pane.target(program, words)`: the pane a send names, or why it names none (`pane_facts.rs`). A rule treats
    *  `{not_moved}` as a deferral; no reader sends it today. `text_at` comes only of a host whose sends carry their text
    *  as plain words (herdr): the places of those words in `words`, none for a send that presses keys. */
@@ -419,7 +418,6 @@ export interface FactTable {
   /** Whether the box holds exactly this seat's own unsent text, sent inside the 300 s custody window; never a paste placeholder,
    *  and never in a Claude Code pane, where the rule asks only once a person was seen typing. */
   "pane.custody": { args: [seat: string, handle: string, draft: string]; answer: boolean };
-  "seat.sessions": { args: []; answer: readonly string[] };
   /** Every seat the register holds a record for (`<state root>/seats/<seat>.json`, a valid seat name), sorted. */
   "seat.names": { args: []; answer: readonly string[] };
   /** The seat whose live record names pane `handle` (`<front state root>/seats/<seat>.json`'s `handle`), else null. The
@@ -626,8 +624,6 @@ export interface FactTable {
   /** `subagents.live(payload, enough=...)`: the session's live subagents (null when the census did not read), and the
    * `why` and `parts` it filled in. */
   "subagents.live": { args: [{ readonly enough: number | null }]; answer: LiveCensus };
-  /** `proxyanswers.qualified_width_bound()`: S5's reached-seat short window is bound in this resident. */
-  "proxy.qualified_width_bound": { args: []; answer: boolean };
   /** `subagent_cap.qualification_limit_and_source(seat)`: the S5 cap and its evidence, or the exception it raised. */
   "subagent_cap.qualification": { args: [seat: string]; answer: Qualification };
   /** The stack's verdict off the sensors' board (`stack.from_board(sensors.current(), now)`): null where it gives none. */
@@ -660,8 +656,6 @@ export interface FactTable {
   "capacity.line": { args: [reading: Json]; answer: string };
   /** `registry.record_for_cwd(cwd)`'s project key, or null. */
   "registry.cwd_project": { args: [cwd: Json]; answer: string | null };
-  /** capacity_note `_team_roles(project)`: each casefolded member seat's role in the project's authored team, or null. */
-  "team.roles": { args: [project: Json]; answer: { readonly [seat: string]: string } | null };
   /** `laneledger.spawn_lines(laneledger.current(), payload, seat)`: the lane ledger's spawn lines, [] on any fault. */
   "lane.spawn_lines": { args: [seat: string]; answer: readonly string[] };
   /** `subagents.resumes(payload)`: a SendMessage wakes a finished child of the session, so it adds a lane. */
@@ -761,9 +755,6 @@ export interface FactTable {
   /** `hubcost.on_the_hub(call.environ)`: whether this box is the hub the guard judges a call on, or `not_moved`
    * when `hub_compute.scope` or the node registry is absent/ambiguous. `as_typed`: the answer may not change the command. */
   "hubcost.env": { args: []; answer: ({ readonly on_the_hub: boolean } | { readonly not_moved: string }) & { readonly as_typed?: boolean } };
-  /** Whether `<state>/.state/hub-cost/<tool_use_id>` (or `.k`/`.stop`) exists on disk, read BEFORE the PostToolUse
-   * verdict so a live trap defers cleanly to Python rather than failing in the After-phase effect sink. */
-  "hubcost.live_trap": { args: [{ readonly tool_use_id: string | null }]; answer: { readonly live: boolean } | { readonly not_moved: string } };
   /** `_owner_lifted(call.environ)`: FAB_ALLOW_LOCAL_SUITE=1 AND a file no agent writes, BOTH halves. A read. */
   "hubcost.owner_lifted": { args: []; answer: boolean };
   /** `scan_reason(local, environ, cwd_unsettled)`: the reason the scan precheck refuses, a `not_moved` deferral
@@ -1050,6 +1041,8 @@ export interface RecordHit {
   readonly cite: string;
   readonly doubt?: string | null;
   readonly unnamed?: boolean;
+  /** What to say of words he said by phone and typed nowhere ("heard by phone, record X, not typed"), or null. */
+  readonly heard?: string | null;
 }
 
 /** What `ownerwords.find` answers: a hit, or no hit, and the `why` when the record could not be read at all (`index.why`). */
@@ -1097,7 +1090,7 @@ export interface LiveCensus {
 }
 
 /** What `subagent_cap.limit` answers: the limit (null for uncapped) and its source, or the type and text of what it raised. */
-export type CapLimit = { readonly limit: number | null; readonly source: string } | { readonly raised: string; readonly text: string };
+export type CapLimit = { readonly limit: number | null; readonly source: string; readonly login?: Json } | { readonly raised: string; readonly text: string };
 
 /** What a stack read answers, where it gives one: the lowest broken layer below the work (null for none), or the type of
  * what the read raised. */
@@ -1450,11 +1443,10 @@ export interface EffectTable {
   commit_skill_receipt: { readonly session: string; readonly identity: string; readonly skills: readonly string[] };
   /** `friction.record(guard, reason, session=, facts=)`: one friction ledger row; the host mints its id, stamp and seat. */
   friction_record: { readonly guard: string; readonly reason: string; readonly session: string | null; readonly facts: Json; readonly kind?: string };
-  /** `pkill_pattern._intent(text, session)`: one line appended to the fleet intent log (`home.intent_log_file` under the
+  /** `pkill_pattern._intent(text, session)`: one line appended to the fleet intent log (`intent-log.txt` under the
    *  fleet global dir), `<time in clock.zone> <seat>: <text>`; the host stamps the time and reads the seat as
    *  `friction_record` does. */
   intent_append: { readonly text: string; readonly session: string | null };
-  keeper_nag_mark: { readonly seat: string; readonly session: string; readonly count: number };
   /** `panecustody.record(seat, pane, text)`: a send typed `text` into `pane` and left the Enter to a later call. Written
    *  with the call's verdict, and only when the whole call is allowed; so is the spend. */
   panecustody_record: { readonly seat: string; readonly pane: string; readonly text: string };

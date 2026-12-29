@@ -4,7 +4,7 @@ use super::{
     append_jsonl, has_val, jbool, jf64, jstr, now_epoch_f64, read_json_or, sha256_hex,
     write_json_atomic, Cfg, BLOCK, CLI_NAMES, STEER, WHISPER,
 };
-use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::regex::{python as py_regex, Regex};
 use fleetd_infra::time::days_from_civil;
 use serde_json::{json, Map, Value};
@@ -43,10 +43,6 @@ const MISS_RULES_PER_CORRECTION: usize = 2;
 const CORRECTIONS_CENSUS: bool = true;
 /// Trailing seconds of a live transcript held open before finalising pending labels.
 const OPEN_WINDOW_S: f64 = 1800.0;
-/// Seconds scanned before a label's timestamp when relabelling block outcomes.
-const RELABEL_LEAD_S: f64 = 120.0;
-/// Seconds scanned after a label's timestamp when relabelling block outcomes.
-const RELABEL_TAIL_S: f64 = 1800.0;
 /// What this pass drops beyond the shared masker: any 32-character run, short keys, and a secret said in words.
 const SECRETISH_RE: &str = r#"(sk-[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{8,}|[A-Za-z0-9+/=_-]{32,}|(?i:password|passwd|passphrase|secret|token|api[ _-]?key|bearer)["'\\]*\s*(?:[:=]|(?:is|was)\b))"#;
 
@@ -967,88 +963,6 @@ pub(crate) fn scan(cfg: &Cfg, files: Option<&[PathBuf]>, days: Option<f64>, now:
     let _ = append_jsonl(&cfg.state_path("corrections.jsonl"), &corrections);
     let _ = write_json_atomic(&cfg.state_path("cursor.json"), &Value::Object(out_cursor));
     rows
-}
-
-pub(crate) fn relabel(cfg: &Cfg, days: Option<f64>, now: Option<f64>, files: Option<&[PathBuf]>, write: bool) -> Value {
-    let now = now.unwrap_or_else(now_epoch_f64);
-    let since = now - days.unwrap_or(super::DEFAULT_DAYS) * 86400.0;
-    let path = cfg.state_path("labels.jsonl");
-    let raw = match read_regular(&path) { Ok(b) => b, Err(_) => return json!({ "checked": 0, "moved": 0 }) };
-    let mut lines: Vec<Vec<u8>> = raw.split_inclusive(|&b| b == b'\n').map(|s| s.to_vec()).collect();
-    let targets: Vec<(usize, Value)> = lines.iter().enumerate().filter_map(|(i, l)| {
-        let r = serde_json::from_slice::<Value>(l).ok()?;
-        (jstr(&r, "force") == BLOCK && jstr(&r, "label") == "overridden-legitimately"
-            && jstr(&r, "why") == "same-words-ran-unrefused" && jf64(&r, "t").is_some_and(|t| t >= since))
-            .then_some((i, r))
-    }).collect();
-    let owned_files;
-    let list = match files { Some(f) => f, None => { owned_files = transcript_files(cfg); &owned_files } };
-    let mut by_session: HashMap<String, &PathBuf> = HashMap::new();
-    for f in list {
-        if let Some(stem) = f.file_name().and_then(|n| n.to_str()).and_then(fleetd_infra::transcript::stem) {
-            by_session.entry(stem.to_string()).or_insert(f);
-        }
-    }
-    let (lead, tail, lookback) = (RELABEL_LEAD_S, RELABEL_TAIL_S, MISS_LOOKBACK_TURNS);
-    let (mut moved, mut report) = (0usize, Map::new());
-    for (i, mut r) in targets.iter().cloned() {
-        let Some(&f) = by_session.get(jstr(&r, "session")) else { continue; };
-        let rt = jf64(&r, "t").unwrap_or(0.0);
-        let mut sc = Scanner::new(cfg, None);
-        let mut sess = Session::new(f, None, lookback, &sc.pat);
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let packed = fleetd_infra::transcript::is_packed(f) || fleetd_infra::transcript::partly_packed(f);
-        let mut fh = match if packed { fleetd_infra::transcript::open_own(f) } else { open_no_follow(f, &mut opts, false) } { Ok(file) => file, Err(_) => continue };
-        let off = first_offset(&mut fh, (rt - lead) as i64);
-        if fh.seek(SeekFrom::Start(off)).is_err() { continue; }
-        let (mut reader, mut lbuf) = (BufReader::new(fh), Vec::new());
-        let mut relabel_end = off;
-        while let Ok((n, _)) = read_line_bounded(&mut reader, &mut lbuf) {
-            if n == 0 || line_time(&lbuf).is_some_and(|at| (at as f64) > rt + tail) { break; }
-            relabel_end += n as u64;
-            if lbuf.len() == n {
-                sc.feed(&mut sess, &lbuf);
-            }
-        }
-        if reader.get_ref().metadata().is_ok_and(|m| m.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES) && relabel_end > off {
-            fleetd_infra::fs::fadvise_dontneed_range(reader.get_ref(), off, relabel_end - off);
-        }
-        drop(reader);
-        sc.finish(&mut sess, f64::INFINITY);
-        let Some(got) = sc.rows.iter().find(|x| x.get("rule") == r.get("rule") && x.get("t") == r.get("t")) else { continue; };
-        if got.get("label") == r.get("label") { continue; }
-        let (before, after) = (jstr(&r, "label").to_string(), jstr(got, "label").to_string());
-        if let Some(o) = r.as_object_mut() {
-            for k in ["label", "how", "why"] { o.insert(k.into(), got.get(k).cloned().unwrap_or(Value::Null)); }
-        }
-        if let Ok(enc) = serde_json::to_string(&r) {
-            let mut b = enc.into_bytes();
-            b.push(b'\n');
-            lines[i] = b;
-            moved += 1;
-            let rm = report.entry(jstr(&r, "rule").to_string()).or_insert_with(|| json!({}));
-            if let Some(o) = rm.as_object_mut() {
-                let edge = format!("{before}->{after}");
-                let prev = o.get(&edge).and_then(Value::as_u64).unwrap_or(0);
-                o.insert(edge, json!(prev + 1));
-            }
-        }
-    }
-    if write && moved > 0 {
-        let appended = match read_regular(&path) {
-            Ok(cur) if cur.len() > raw.len() => cur[raw.len()..].to_vec(),
-            Ok(_) | Err(_) => Vec::new(),
-        };
-        let mut out_bytes = Vec::with_capacity(raw.len() + appended.len());
-        for l in &lines { out_bytes.extend_from_slice(l); }
-        out_bytes.extend_from_slice(&appended);
-        let _ = std::fs::hard_link(&path, PathBuf::from(format!("{}.pre-relabel-{}", path.display(), now as i64)));
-        let _ = replace_atomic(&path, &out_bytes, ReplaceOptions { mode: 0o600 });
-    }
-    report.insert("checked".into(), json!(targets.len()));
-    report.insert("moved".into(), json!(moved));
-    Value::Object(report)
 }
 
 pub(crate) fn read_labels(cfg: &Cfg, since: f64) -> Vec<Value> {

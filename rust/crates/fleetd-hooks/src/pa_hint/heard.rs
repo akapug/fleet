@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fleetd_infra::heap::Reading;
 use fleetd_land::kinds::{Answer, Check, Landed, Proof};
 use fleetd_land::log::{Event, Tail};
 
@@ -329,10 +328,6 @@ impl Index {
         self.jobs.get(job).into_iter().flat_map(|(_, shas)| shas.iter()).map(|sha| self.shas.of(*sha))
     }
 
-    fn rows(&self) -> usize {
-        self.tests.values().map(Vec::len).sum()
-    }
-
     fn bytes(&self) -> usize {
         let names = self.parts.bytes() + self.shas.bytes();
         let tests_map = self.tests.capacity() * (std::mem::size_of::<(Box<str>, Vec<Row>)>() + 1);
@@ -409,16 +404,6 @@ pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
     }
 }
 
-pub(super) fn census() -> Reading {
-    Reading::new("hooks.pa_hint.heard", "pa_hint/heard.rs:LOGS", "MAX_LOGS / MAX_LOG_BYTES")
-        .bound(MAX_LOGS)
-        .bound_bytes((MAX_LOGS * MAX_LOG_BYTES) as u64)
-        .read(&LOGS, |r, logs| {
-            r.entries(logs.entries.values().map(|(_, _, i)| i.rows()).sum())
-                .bytes(logs.entries.values().map(|(_, _, i)| i.bytes() as u64).sum())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,7 +428,7 @@ mod tests {
 
     // danger: release: prevents unbounded hooks.pa_hint.heard growth past the box_fleetd_mb release gate
     #[test]
-    fn heard_index_bounds_green_history_drops_stale_keeps_reds_and_flakes_and_declares_census_bounds() {
+    fn heard_index_bounds_green_history_drops_stale_keeps_reds_and_flakes() {
         let now_s: u64 = 1_800_000_000;
         let mut idx = Index::default();
         // 20 days of green runs (every 30 min = 960 commits), plus 1 red & 1 flaky within 7 days.
@@ -476,7 +461,5 @@ mod tests {
             !rows.iter().any(|(_, s, _, _)| *s == stale_sha),
             "20-day-old green row must be pruned beyond retention window"
         );
-        let reading = census();
-        assert!(reading.bound.is_some() && reading.bound_bytes.is_some(), "heard census must declare bounds: {reading:?}");
     }
 }

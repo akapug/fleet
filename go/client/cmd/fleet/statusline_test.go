@@ -37,8 +37,30 @@ func statusKept(t *testing.T, dir string) statusReading {
 
 func TestStatuslineKeepsTheRecordedReading(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "statusline")
-	line := statusLine(dir, "", []byte(statusRecorded), statusEnv, 10000)
-	if !strings.HasPrefix(line, "opus-5-6 | ~/dev/private-name · 5h 34%, renews ") || !strings.HasSuffix(line, " · week 39%") {
+	// The whole pool's helpers, not the agent's own.
+	memos := t.TempDir()
+	pools := `{"at":9800,"seats":{"seat-a":"claude@g"},"pools":{"claude@g":{"working":28,"of":48}},"work":{"seat-a":{"open":6,"landed":20,"out":2}}}`
+	if err := os.WriteFile(filepath.Join(memos, "pool-helpers.json"), []byte(pools), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The pool forecast fleet keeps lands the account that renews when this window does.
+	forecast := `{"fresh_until":20000,"families":{"anthropic":{"reset_walk":{"accounts":[{"label":"a","reset_at":500000,"strand_pct":8}]}}},"codex":{}}`
+	if err := os.WriteFile(filepath.Join(memos, "even-pace.json"), []byte(forecast), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Before its first answer a Claude window gives no plan window: the pool's current account is not said to be its own.
+	other := `{"fresh_until":20000,"families":{"anthropic":{"account_details":[{"label":"b","current":true,"meters":[{"primary":true,"used_pct":30,"reset_at":500000}]}]}}}`
+	if err := os.WriteFile(filepath.Join(memos, "even-pace.json"), []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if line := statusLine("", memos, []byte(`{"model":{"id":"claude-opus-5-6"}}`), statusEnv, 10000); strings.Contains(line, "week") {
+		t.Fatalf("another account's week: %q", line)
+	}
+	if err := os.WriteFile(filepath.Join(memos, "even-pace.json"), []byte(forecast), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	line := statusLine(dir, memos, []byte(statusRecorded), statusEnv, 10000)
+	if !strings.HasPrefix(line, "\x1b[90mOpus 5.6 · claude 28 of 48 helpers · week 39%, on pace for 92% by ") || !strings.HasSuffix(line, "\n\x1b[90mcontext 12% · cache 93% · $1 at API prices · 6 open tasks · \x1b[33m20 landed today, 2 taken out\x1b[90m\x1b[0m") || !strings.Contains(line, " · 5h 34%, renews ") {
 		t.Fatalf("line: %q", line)
 	}
 	r := statusKept(t, dir)
@@ -72,7 +94,7 @@ func TestStatuslineWithoutRateLimits(t *testing.T) {
 	dir := t.TempDir()
 	in := `{"session_id":"s-2","cwd":"/srv","model":{"id":"qwen3"},"cost":{"total_cost_usd":0.1}}`
 	line := statusLine(dir, "", []byte(in), statusEnv, 10000)
-	if line != "qwen3 | /srv" {
+	if line != "\x1b[90mQwen\x1b[0m" {
 		t.Fatalf("line: %q", line)
 	}
 	if r := statusKept(t, dir); r.FiveHour != nil || r.SevenDay != nil {
@@ -99,18 +121,28 @@ func TestStatuslineOfALocalModel(t *testing.T) {
 		return map[string]string{"FLEET_CHAT_NAME": "seat-a", "ANTHROPIC_BASE_URL": gate.URL}[k]
 	}
 	memos := t.TempDir()
-	memo := filepath.Join(memos, "stopguard-slots-seat-a.json")
-	if err := os.WriteFile(memo, []byte(`{"at":9990,"working":31,"effective":35}`), 0o600); err != nil {
+	memo := filepath.Join(memos, "pool-helpers.json")
+	if err := os.WriteFile(memo, []byte(`{"at":9990,"seats":{"seat-a":"qwen4"},"pools":{"qwen4":{"working":20,"of":null}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	in := []byte(`{"session_id":"s-3","model":{"id":"qwen4-35b-a3b"},"context_window":{"used_percentage":48}}`)
-	want := "Qwen · 62 tok/s here · 831 tok/s both cards · 31 of 35 helpers · context 48%"
+	want := "Qwen · 62 tok/s here · 831 tok/s both cards · qwen 20 helpers · context 48%"
 	if line := statusLine("", memos, in, env, 10000); line != want {
 		t.Fatalf("line: %q", line)
 	}
 	// An old memo and a gate that no longer answers print nothing of their own.
 	gate.Close()
-	if line := statusLine("", memos, in, env, 10051); line != "Qwen · context 48%" {
+	// A Codex window has no plan windows: the week is the pool's current account, full before its reset.
+	forecast := `{"fresh_until":20000,"families":{"codex":{"account_details":[{"label":"c","current":true,"meters":[{"primary":true,"used_pct":5,"reset_at":500000}]}],
+"reset_walk":{"dry_at":200000,"dry_label":"c","accounts":[{"label":"c","reset_at":500000,"strand_pct":0}]}}}}`
+	if err := os.WriteFile(filepath.Join(memos, "even-pace.json"), []byte(forecast), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codex := []byte(`{"session_id":"s-4","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":58}}`)
+	if line := statusLine("", memos, codex, env, 10000); !strings.HasPrefix(line, "\x1b[90mCodex · qwen 20 helpers · \x1b[31mweek 5%, on pace to be full ") || !strings.HasSuffix(line, "context 58%\x1b[0m") {
+		t.Fatalf("codex: %q", line)
+	}
+	if line := statusLine("", memos, in, env, 10351); line != "Qwen · context 48%" {
 		t.Fatalf("an old reading was shown: %q", line)
 	}
 	if statusLoopback("https://api.example.com") != "" || statusLoopback("http://10.0.0.1:8") != "" {

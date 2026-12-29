@@ -8,7 +8,7 @@ use crate::time::civil_from_days;
 pub const NON_REFUSAL_KINDS: [&str; 7] = ["outcome", "rewrite", "slowed", "declared-unfit", "break", "notice", "fix"];
 pub const DECLARED: &str = "declared-unfit";
 
-/// Upper bound on `friction.retain_days` scanned per census so a malformed setting cannot trigger billions of `stat()` calls.
+/// Upper bound on retention days scanned per census so a malformed bound cannot trigger billions of `stat()` calls.
 pub const MAX_RETAIN_DAYS: i64 = 3650;
 
 pub fn token(v: &str) -> bool {
@@ -59,7 +59,7 @@ pub fn excluded(row: &Value, prefixes: &[String]) -> bool {
             .is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
 }
 
-/// The harness's own throwaway TMPDIR, as fleetd-seats lays it down (`launch.workspace_tmpdir`, start/env.rs):
+/// The harness's own throwaway TMPDIR, as fleetd-seats lays it down (start/env.rs):
 /// `<workspace>/<uid>/scratch/fab/small/tmpdir`. A seat's `mktemp -d` lands under it.
 const DISPOSABLE_TMPDIR: [&str; 4] = ["scratch", "fab", "small", "tmpdir"];
 

@@ -341,7 +341,6 @@ impl Pass<'_> {
     /// One keyed row to the seat and one to the lead its project's team names (without a team, each lead by the
     /// register's `role`), as the mode edges tell (crate::modetell): what was told, or why not.
     pub(super) fn notify(&self, word: &str, seat: &str, text: &str, kind: &str) -> String {
-        let room = self.s.text("autoswitch.chat_room");
         let project = |r: &Value| r["project"].as_str().filter(|x| !x.is_empty()).map(str::to_owned);
         let led = self.pass_records().and_then(|recs| {
             let Some(mine) = recs.iter().find(|(s, _)| s == seat).and_then(|(_, r)| r.as_object()) else { return Ok(Vec::new()) };
@@ -360,7 +359,7 @@ impl Pass<'_> {
             Err(e) => (Vec::new(), Some(format!("its lead UNKNOWN ({e})"))),
         };
         let key = format!("{word}-pace/{seat}/{kind}@{}", self.now as i64);
-        let said: Vec<String> = std::iter::once(seat.to_owned()).chain(leads).map(|to| match self.seams.say(&room, text, Some(&to), Some(&key)) {
+        let said: Vec<String> = std::iter::once(seat.to_owned()).chain(leads).map(|to| match self.seams.say(super::CHAT_ROOM, text, Some(&to), Some(&key)) {
             Ok(()) => format!("told {to}"),
             Err(e) => format!("{to} NOT told ({e})"),
         }).collect();

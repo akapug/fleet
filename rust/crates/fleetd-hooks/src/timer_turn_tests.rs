@@ -156,3 +156,30 @@ fn a_timer_turn_answers_as_a_machine_turn_not_as_his() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// danger: refusal: an earlier queued delivery must neither stop a timer restart nor make the timer owner-present.
+#[test]
+fn timer_turn_scopes_queued_deliveries_to_its_opener() {
+    use crate::settle::owner_provenance::{StopTurn, StopTurnProvenance};
+    let dir = scratch("timer-turn-scope");
+    let delivery = |minute: &str| json!({
+        "type": "attachment", "sessionId": SESSION, "uuid": "delivery-1", "isSidechain": false,
+        "timestamp": format!("2026-12-28T10:{minute}:00.000Z"),
+        "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true,
+            "origin": {"kind": "human"}, "prompt": "synthetic follow-up"}
+    });
+    let read = |rows: &[Value]| {
+        let path = transcript_rows(&dir, SESSION, rows);
+        let payload = json!({"session_id": SESSION, "transcript_path": path});
+        StopTurn::read(payload.as_object().unwrap(), &BTreeMap::new()).unwrap()
+    };
+    let settings = BTreeMap::new();
+    let current = read(&[his_typed(), assistant("done"), timer_prompt(false), delivery("31")]);
+    assert!(!current.restartable(&dir, &settings));
+    assert_eq!(current.provenance(&dir, &settings, true), StopTurnProvenance::Owner);
+    assert_eq!(current.provenance(&dir, &settings, false), StopTurnProvenance::Machine);
+    let past = read(&[his_typed(), delivery("01"), assistant("done"), timer_prompt(false), assistant("waiting")]);
+    assert_eq!(past.provenance(&dir, &settings, true), StopTurnProvenance::Machine);
+    assert!(past.restartable(&dir, &settings));
+    let _ = std::fs::remove_dir_all(&dir);
+}

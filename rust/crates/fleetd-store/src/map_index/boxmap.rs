@@ -16,7 +16,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use super::render::{RegionEntry, SourceRecord};
 
-/// The four `map.box_map.*` settings, read by the caller.
+/// The four `map.box_map.*` values read by the caller: one is a setting (`map.box_map.url`), three are constants
+/// (`timeout_s`, `max_bytes`, `stale_after_s`) fixed in `query.rs`.
 pub(super) struct Policy {
     pub url: String,
     pub timeout_s: f64,
@@ -45,8 +46,8 @@ impl Fault {
     }
 }
 
-const LATE: &str = "box map exceeded map.box_map.timeout_s";
-const OVERSIZE: &str = "box map exceeds map.box_map.max_bytes";
+const LATE: &str = "box map did not answer in time";
+const OVERSIZE: &str = "box map is larger than the map reads";
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// `boxmap.read`: the configured producer's boxes and metadata, or the reason its region shows.
@@ -794,12 +795,12 @@ mod tests {
         let old = UtcTimestamp::from_unix_parts(UtcTimestamp::now().unwrap().unix_parts().0 - 3600, 0).unwrap().format_utc_seconds();
         let body = box_doc(&old, json!({})).to_string();
         let (url, _rx) = serve(http("200 OK", body.as_bytes()), Duration::ZERO);
-        let home = Home::new("stale", settings(&url, json!({"map.box_map.stale_after_s": 60.0})));
+        let home = Home::new("stale", settings(&url, json!({})));
         let res = home.regions();
         let rec = boxes_source(&res);
         assert_eq!((rec["readable"].clone(), rec["degraded"].clone()), (json!(true), json!(true)), "{rec}");
         let text = res.render();
-        assert!(text.iter().any(|l| l.starts_with("boxes 1 (STALE: map 36") && l.contains("stale after 60s")), "{text:?}");
+        assert!(text.iter().any(|l| l.starts_with("boxes 1 (STALE: map 36") && l.contains("stale after 2100s")), "{text:?}");
     }
 
     #[test]
@@ -814,14 +815,14 @@ mod tests {
         let (url, _rx) = serve(http("200 OK", body.as_bytes()), Duration::ZERO);
         let policy = super::Policy { url, timeout_s: 5.0, max_bytes: 64, stale_after_s: 2100.0 };
         let why = super::read(&policy).err().expect("oversize refused");
-        assert_eq!(why, "ValueError: box map exceeds map.box_map.max_bytes");
+        assert_eq!(why, "ValueError: box map is larger than the map reads");
         // Without a Content-Length the cap holds on the bytes themselves.
         let mut raw = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
         raw.extend_from_slice(body.as_bytes());
         let (url2, _rx2) = serve(raw, Duration::ZERO);
         let policy2 = super::Policy { url: url2, timeout_s: 5.0, max_bytes: 64, stale_after_s: 2100.0 };
         let why = super::read(&policy2).err().expect("oversize refused");
-        assert_eq!(why, "ValueError: box map exceeds map.box_map.max_bytes");
+        assert_eq!(why, "ValueError: box map is larger than the map reads");
     }
 
     #[test]
@@ -838,11 +839,11 @@ mod tests {
         let body = box_doc(&now_stamp(), json!({})).to_string();
         // The answer comes 60 s late: a reader that waited for it would read a good map, not say its timeout ran out.
         let (url, _rx) = serve(http("200 OK", body.as_bytes()), Duration::from_secs(60));
-        let home = Home::new("late", settings(&url, json!({"map.box_map.timeout_s": 0.3})));
+        let home = Home::new("late", settings(&url, json!({})));
         let res = home.regions();
         let rec = boxes_source(&res);
         assert_eq!(rec["readable"], false);
-        assert_eq!(rec["reason"], "box map exceeded map.box_map.timeout_s");
+        assert_eq!(rec["reason"], "box map did not answer in time");
         assert!(box_rows(&res).is_empty());
     }
 
@@ -864,7 +865,7 @@ mod tests {
         let home = Home::new("creds", settings("http://u:p@127.0.0.1:1/x", json!({})));
         assert_eq!(boxes_source(&home.regions())["reason"],
                    "ValueError: map.box_map.url must be an HTTP(S) URL without credentials or fragment");
-        let home = Home::new("hostname", settings("http://localhost:1/box-map.json", json!({"map.box_map.timeout_s": 0.1})));
+        let home = Home::new("hostname", settings("http://localhost:1/box-map.json", json!({})));
         let res = home.regions();
         let source = boxes_source(&res);
         assert_eq!(source["readable"], false);

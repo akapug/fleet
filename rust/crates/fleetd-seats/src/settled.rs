@@ -6,16 +6,11 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 pub const FIELD: &str = "settled";
-/// The bytes the whole block may take; `add` and `set` refuse past it, so what is carried is whole. 0 carries nothing.
-pub const SETTING: &str = "compaction.settled_bytes";
+/// The bytes the whole block may take; `add` and `set` refuse past it, so what is carried is whole.
 pub const DEFAULT_BYTES: usize = 1800;
 pub const HEAD_PREFIX: &str = "SETTLED WITH THE OWNER";
 pub const HEAD: &str = "SETTLED WITH THE OWNER (your own list, fleet seat settled; what was agreed, change a line at once when he corrects it):";
 pub const UNKNOWN: &str = "SETTLED WITH THE OWNER: UNKNOWN, your seat record did not read; ask again: fleet seat settled";
-
-pub fn budget(setting: Option<&Value>) -> usize {
-    setting.and_then(Value::as_i64).map_or(DEFAULT_BYTES, |n| usize::try_from(n).unwrap_or(0))
-}
 
 pub fn entries(record: &Map<String, Value>) -> Vec<Value> {
     record.get(FIELD).and_then(Value::as_array).cloned().unwrap_or_default()
@@ -31,7 +26,7 @@ pub fn line(entry: &Value) -> String {
 /// counted and named, never cut.
 pub fn block(entries: &[Value], budget: usize) -> String {
     let lines: Vec<String> = entries.iter().map(line).collect();
-    crate::best::pack_block(HEAD, &lines, budget, SETTING, "fleet seat settled")
+    crate::best::pack_block(HEAD, &lines, budget, "fleet seat settled")
 }
 
 /// The one line that stands for a list with no room in an answer; "" when `block` holds no SETTLED section.
@@ -52,7 +47,7 @@ pub fn without_block(text: &str) -> &str {
 }
 
 /// What the block starts a line with when it holds less than the list, on purpose and said so.
-pub const SHORT: [&str; 2] = ["SETTLED: your settled list did not fit", "more past compaction.settled_bytes="];
+pub const SHORT: [&str; 2] = ["SETTLED: your settled list did not fit", "; all of them: fleet seat settled)"];
 
 /// `seat`'s list off its record; Err says why the record does not read.
 pub fn list(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Vec<Value>, String> {
@@ -60,13 +55,9 @@ pub fn list(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Vec<Valu
 }
 
 /// `seat`'s block off its record. A record that does not read says so: the seat must not take silence for an empty list.
-pub fn carried(global_dir: &Path, state_root: &Path, seat: &str, setting: Option<&Value>) -> String {
-    let budget = budget(setting);
-    if budget == 0 {
-        return String::new();
-    }
+pub fn carried(global_dir: &Path, state_root: &Path, seat: &str) -> String {
     match list(global_dir, state_root, seat) {
-        Ok(list) => block(&list, budget),
+        Ok(list) => block(&list, DEFAULT_BYTES),
         Err(_) => UNKNOWN.to_owned(),
     }
 }

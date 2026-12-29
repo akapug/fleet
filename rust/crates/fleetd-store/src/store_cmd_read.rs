@@ -170,7 +170,7 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
             "cap). This blocks once per unchanged missing state."
         ),
         "doorbell" => concat!(
-            "Under a Monitor (`--follow`) a ring brings every waiting row whole while the event has room, a long one over lines ",
+            "Under a Monitor (`--follow`) a ring brings every waiting row whole, in up to three events a second apart, a long one over lines ",
             "that open with `| `, and `(+N waiting — …)` names a read only for the rows left out: a row shown whole needs no read. ",
             "Any other ring ends with `+N waiting, M new` and the pull command. Pull exactly those rows with ",
             "`fleet chat read --id <id> …` (the ids the ring prints), or the room command it prints for a row with no id. The ",
@@ -221,7 +221,7 @@ pub(crate) fn cmd_get(
         if let Some(id) = eid.strip_prefix("chat:") {
             let _ = writeln!(out, "  it names a chat row, not a store entry: read it with fleet chat read --id {id}");
         }
-        if eid.len() == 12 && eid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if matches!(eid.len(), 8 | 12) && eid.bytes().all(|b| b.is_ascii_hexdigit()) {
             let _ = writeln!(out, "  that looks like a chat message: fleet chat read --id {eid} --full");
         }
         let rows = load_all_rows(state_root, project, now);
@@ -238,6 +238,10 @@ pub(crate) fn cmd_get(
                     let _ = writeln!(out, "    {truncated}");
                 }
             }
+        }
+        if out.lines().count() == 1 {
+            let words = eid.rsplit(':').next().unwrap_or(&eid).replace(['.', '_', '-', '\''], " ");
+            let _ = writeln!(out, "  find it by its words: fleet store search '{}'", words.trim());
         }
         return (out, String::new(), 1);
     };

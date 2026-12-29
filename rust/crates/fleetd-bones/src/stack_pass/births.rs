@@ -24,7 +24,7 @@ const PID_MAX: u64 = 4_194_304;
 /// One /proc/stat read is bounded at 1 MiB (its intr line grows with the interrupts); a task's own file at 4 KiB.
 const STAT_MAX: u64 = 1 << 20;
 const TASK_MAX: u64 = 4096;
-/// Minimum seconds between attribution slices triggered solely by `stack.hub.births_parent_bar_per_s`, so ticks under the hub and whole-seat bars run the per-parent census at most once a minute.
+/// Minimum seconds between attribution slices triggered solely by the per-parent bar, so ticks under the hub and whole-seat bars run the per-parent census at most once a minute.
 pub const PARENT_CENSUS_INTERVAL_S: f64 = 60.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,25 +39,24 @@ pub struct BirthsSettings {
     pub poll_ms: f64,
     pub slice_cpu_ms: f64,
     pub top: usize,
-    /// `stack.hub.births_seat_bar_per_s` (100): one seat cgroup's births/s bar; 0: no seat bar.
+    /// One seat cgroup's births/s bar (100/s; 0 disables in tests).
     pub seat_bar_per_s: f64,
-    /// `stack.hub.births_seat_window_s` (60): how long a seat run must hold before the seat is asked.
+    /// How long a seat run must hold before the seat is asked (60 s).
     pub seat_window_s: f64,
     /// `stack.hub.births_seat_stop` (true): whether a run past the stop line has its spawner's tree SIGSTOPped.
     pub seat_stop: bool,
-    /// `stack.hub.births_seat_stop_s` (180): how long a seat run must hold before the stop.
+    /// How long a seat run must hold before the stop (180 s).
     pub seat_stop_s: f64,
-    /// `stack.hub.births_seat_lead_s` (600): how long an ask may go unanswered before the seat's project lead is told.
+    /// How long an ask may go unanswered before the seat's project lead is told (600 s).
     pub seat_lead_s: f64,
     /// `stack.hub.births_seat_spare`: globs a process is never stopped for (comm, argv[0], `-m` module, an
     /// interpreter's script, the executable's program — never a later argument).
     pub seat_spare: Vec<String>,
     /// `stack.hub.births_seat_cure`: the cure line the ask carries.
     pub seat_cure: String,
-    /// `stack.hub.births_parent_bar_per_s` (12): one parent process's births/s bar inside a seat cgroup; 0: disabled.
+    /// One parent process's births/s bar inside a seat cgroup (12/s; 0 disables in tests).
     pub parent_bar_per_s: f64,
-    /// `stack.hub.births_parent_short_bar_per_s` (15): short-window per-parent births/s bar beside the 60 s long
-    /// window inside a seat cgroup; 0: disabled.
+    /// Short-window per-parent births/s bar beside the 60 s long window inside a seat cgroup (15/s; 0 disables in tests).
     pub parent_short_bar_per_s: f64,
     /// `stack.hub.births_parent_short_window_s` (20): seconds one non-main parent must hold
     /// `births_parent_short_bar_per_s` before the short-window arm asks (ask/tell only; never stops).
@@ -115,15 +114,15 @@ impl BirthsSettings {
             poll_ms: 10.0,
             slice_cpu_ms: 50.0,
             top: 3,
-            seat_bar_per_s: num("stack.hub.births_seat_bar_per_s")?,
-            seat_window_s: num("stack.hub.births_seat_window_s")?,
+            seat_bar_per_s: BIRTHS_SEAT_BAR_PER_S,
+            seat_window_s: BIRTHS_SEAT_WINDOW_S,
             seat_stop: value(values, "stack.hub.births_seat_stop")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.births_seat_stop")),
-            seat_stop_s: num("stack.hub.births_seat_stop_s")?,
-            seat_lead_s: num("stack.hub.births_seat_lead_s")?,
+            seat_stop_s: BIRTHS_SEAT_STOP_S,
+            seat_lead_s: BIRTHS_SEAT_LEAD_S,
             seat_spare: words("stack.hub.births_seat_spare")?,
             seat_cure: "batch it: one git cat-file --batch / one git log, or run it on fab".to_owned(),
-            parent_bar_per_s: num("stack.hub.births_parent_bar_per_s")?,
-            parent_short_bar_per_s: num("stack.hub.births_parent_short_bar_per_s")?,
+            parent_bar_per_s: BIRTHS_PARENT_BAR_PER_S,
+            parent_short_bar_per_s: BIRTHS_PARENT_SHORT_BAR_PER_S,
             parent_short_window_s: 20.0,
             rise: RiseSettings {
                 x: 2.0,
@@ -136,6 +135,18 @@ impl BirthsSettings {
 
 }
 
+/// One seat cgroup's births/s bar.
+const BIRTHS_SEAT_BAR_PER_S: f64 = 100.0;
+/// Seconds a seat run must hold over the bar before the seat is asked.
+const BIRTHS_SEAT_WINDOW_S: f64 = 60.0;
+/// Seconds a spawner must hold over the bar before SIGSTOP.
+const BIRTHS_SEAT_STOP_S: f64 = 180.0;
+/// Seconds an ask may go unanswered before the seat's project lead is told.
+const BIRTHS_SEAT_LEAD_S: f64 = 600.0;
+/// Per-parent births/s bar inside one seat's cgroup.
+const BIRTHS_PARENT_BAR_PER_S: f64 = 12.0;
+/// Short-window per-parent births/s bar inside one seat's cgroup.
+const BIRTHS_PARENT_SHORT_BAR_PER_S: f64 = 15.0;
 /// Consecutive minutes over trailing mean before rise trips (`stack.hub.births_rise_minutes`).
 const BIRTHS_RISE_MINUTES: usize = 2;
 /// Trailing baseline window in minutes for births rise (`stack.hub.births_rise_trailing_min`).
@@ -222,17 +233,17 @@ pub struct SeatRun {
     pub seat: Option<String>,
     pub span_s: f64,
     /// The first look of those in a row, this one included, whose top spawner was this same process with its own births
-    /// at or over `stack.hub.births_seat_bar_per_s`. None: it is under the seat bar itself, its start time did not
+    /// at or over `seat_bar_per_s`. None: it is under the seat bar itself, its start time did not
     /// read, or an earlier release wrote the row. `since` is the cgroup's and says nothing of any one process.
     #[serde(default)]
     pub spawner_since: Option<f64>,
     /// The first look of those in a row, this one included, whose top spawner was this same process with its own births
-    /// at or over `stack.hub.births_parent_bar_per_s`. None: it is under the parent bar itself, the parent bar is 0, or
+    /// at or over `parent_bar_per_s`. None: it is under the parent bar itself, the parent bar is 0, or
     /// its start time did not read.
     #[serde(default)]
     pub parent_since: Option<f64>,
     /// The first look of those in a row, this one included, whose top non-main spawner was this same process with its
-    /// own births at or over `stack.hub.births_parent_short_bar_per_s`. None: it is under the short parent bar itself,
+    /// own births at or over `parent_short_bar_per_s`. None: it is under the short parent bar itself,
     /// the short bar is 0, or its start time did not read.
     #[serde(default)]
     pub parent_short_since: Option<f64>,
@@ -1259,6 +1270,16 @@ fn seat_line(s: &BirthsSettings, b: &Births) -> String {
     out
 }
 
+/// Counts are by child kind, never by the one command line we managed to read.
+fn top_child(run: &SeatRun) -> String {
+    let row = &run.read;
+    let mut text = format!("top child kind `{}` x{} of {} in a {:.1}s slice", row.kid, row.kid_n, row.spawner_n, run.span_s);
+    if let Some(sample) = row.kid_argv.as_deref().filter(|a| *a != row.kid) {
+        text.push_str(&format!("; one example: `{sample}`"));
+    }
+    text
+}
+
 pub fn ask_text(s: &BirthsSettings, run: &SeatRun) -> String {
     let stop_s = s.seat_stop_s as i64;
     // Past the early parent-bar return below, every arm here is the seat bar's: whether it stops reads that key alone.
@@ -1288,7 +1309,7 @@ pub fn ask_text(s: &BirthsSettings, run: &SeatRun) -> String {
         };
         return format!(
             "@{} births {label}: pid {} `{}` in {} has spawned {:.0}/s itself ({label} {}, a lower bound; cgroup {:.0}/s) \
-             for {}s; its top child `{}` x{} of {} it spawned in a {:.1}s slice. {} {nxt} Still over it in {} min, your project lead is told.",
+             for {}s; its {}. {} {nxt} Still over it in {} min, your project lead is told.",
             run.seat.as_deref().unwrap_or("UNKNOWN"),
             run.read.spawner,
             run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
@@ -1297,10 +1318,7 @@ pub fn ask_text(s: &BirthsSettings, run: &SeatRun) -> String {
             fmt_g(bar),
             run.rate,
             held as i64,
-            run.read.kid_argv.as_deref().unwrap_or(&run.read.kid),
-            run.read.kid_n,
-            run.read.spawner_n,
-            run.span_s,
+            top_child(run),
             s.seat_cure,
             (s.seat_lead_s / 60.0) as i64,
         );
@@ -1329,15 +1347,12 @@ pub fn ask_text(s: &BirthsSettings, run: &SeatRun) -> String {
     let held = run.spawner_held().filter(|held| *held >= s.seat_window_s);
     let from = match held {
         Some(held) => format!(
-            "Spawner pid {}: `{}`, {:.0}/s itself for {}s; its top child `{}` x{} of {} it spawned in a {:.1}s slice.",
+            "Spawner pid {}: `{}`, {:.0}/s itself for {}s; its {}.",
             run.read.spawner,
             run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
             run.spawner_rate(),
             held as i64,
-            run.read.kid_argv.as_deref().unwrap_or(&run.read.kid),
-            run.read.kid_n,
-            run.read.spawner_n,
-            run.span_s,
+            top_child(run),
         ),
         None => format!(
             "No one process held the bar itself for {}s, so none is named: count all your calls.",
@@ -1448,39 +1463,36 @@ pub fn add_kinds(sum: &mut Kinds, read: &Kinds) {
     }
 }
 
-/// The kinds started most, as one argv of each (its kind when none was read) and its count.
+/// Report the key we counted. A sample argv can be from just one birth many slices ago.
 pub fn top_kinds(kinds: &Kinds, top: usize) -> Vec<(String, u64)> {
-    let mut rows: Vec<(&String, &(u64, Option<String>))> = kinds.iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
-    rows.into_iter()
-        .take(top)
-        .map(|(kind, (n, argv))| (argv.as_ref().unwrap_or(kind).chars().take(ARGV_MAX).collect(), *n))
-        .collect()
+    let mut rows: Vec<_> = kinds.iter().map(|(kind, (n, _))| (kind, *n)).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    rows.into_iter().take(top).map(|(kind, n)| (kind.clone(), n)).collect()
 }
 
 /// What the lead is told when a seat's ask went unanswered: the seat, its rate and what its cgroup started most since.
 pub fn lead_text(s: &BirthsSettings, run: &SeatRun, lead: &str, asked: f64, looks: u64, commands: &[(String, u64)]) -> String {
     let named: Vec<String> = commands.iter().map(|(what, n)| format!("`{what}` x{n}")).collect();
-    let (rate, bar) = if run.is_parent_bar(s) {
+    let (scope, rate, bar) = if run.is_parent_bar(s) {
         let bar = if run.parent_short_due(s) && run.parent_since.is_none() {
             s.parent_short_bar_per_s
         } else {
             s.parent_bar_per_s
         };
-        (run.spawner_rate(), bar)
+        ("one parent", run.spawner_rate(), bar)
     } else {
-        (run.rate, s.seat_bar_per_s)
+        ("whole seat", run.rate, s.seat_bar_per_s)
     };
     format!(
-        "@{lead} births bar: {} ({}) was asked {} min ago to batch its process starts and still spawns {:.0}/s (bar {}, a \
-         lower bound). What it started most, over {looks} slice(s) of {:.1}s since the ask: {}. Take it up with that seat: \
-         {}. This ask is reported once.",
+        "@{lead} births bar: {} ({}) was asked {} min ago. Latest {:.1}s slice: {scope} at {:.0}/s (bar {}). \
+         Whole-seat totals by child kind across {looks} sampled slices since the ask: {}. These are not counts of \
+         identical commands. Check for repeated calls before asking the seat to batch: {}. This ask is reported once.",
         run.seat.as_deref().unwrap_or("UNKNOWN"),
         run.unit,
         ((run.seen - asked) / 60.0) as i64,
+        run.span_s,
         rate,
         fmt_g(bar),
-        run.span_s,
         if named.is_empty() { "unread".to_owned() } else { named.join(", ") },
         s.seat_cure,
     )

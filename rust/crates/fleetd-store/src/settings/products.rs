@@ -1427,31 +1427,6 @@ fn doc_budget(doc: &Value) -> u64 {
         .unwrap_or(READ_ONCE_BUDGET_DEFAULT as u64)
 }
 
-/// The parsed settings files and deduped refusal keys held.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = Vec::new();
-    if let Some(memo) = MEMO.get() {
-        // The parsed documents (PyJson) are not walked: the entry count names the files held.
-        out.push(
-            fleetd_infra::heap::Reading::new("store.settings.files", "settings/products.rs:MEMO", "SETTINGS_MEMO_MAX")
-                .bound(SETTINGS_MEMO_MAX)
-                .read(memo, |r, held| r.entries(held.entries.len())),
-        );
-    }
-    if let Some(seen) = REFUSAL_SEEN.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "store.settings.refusals",
-                "settings/products.rs:REFUSAL_SEEN",
-                "REFUSAL_SEEN_MAX",
-            )
-            .bound(REFUSAL_SEEN_MAX)
-            .read(seen, |r, held| r.entries(held.entries.len())),
-        );
-    }
-    out
-}
-
 pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
     let memo = MEMO.get_or_init(Default::default);
     let sig = match stat_sig(path) {

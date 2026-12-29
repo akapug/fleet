@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 pub const TOPICS: [&str; 5] = ["design", "diagnosis", "land-review", "ops", "research"];
 pub const MARKER: &str = "DIAGNOSIS";
-/// The blind round's entry window, read once at the invite (`converge.setting_window`).
-pub const SETTING_WINDOW: &str = "meld.converge_entry_window_s";
+/// The blind round's default entry window in seconds (15 min).
+pub const DEFAULT_WINDOW_S: i64 = 900;
 pub const WINDOW_MIN_S: i64 = 60;
 pub const WINDOW_MAX_S: i64 = 86_400;
 pub const SENDER: &str = meeting::WAKE_SENDER;

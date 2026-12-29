@@ -91,7 +91,7 @@ fn grouped(n: u64) -> String {
     })
 }
 
-fn times(n: u64) -> String { format!("<b>{}</b> {} in 7 days", grouped(n), if n == 1 { "refusal" } else { "refusals" }) }
+fn times(n: u64) -> String { format!("<b>{}</b> {}", grouped(n), if n == 1 { "refusal" } else { "refusals" }) }
 
 /// What a press says he saw: the line's state, with the end its setting held then. Another state or another end is stale.
 pub(crate) fn seen(state: &str, end: Option<f64>) -> String { json!([state, end]).to_string() }
@@ -131,12 +131,13 @@ fn turn_holds(held: Option<&Value>, kind: &str) -> &'static str {
     if named { Mode::Note.word() } else { "on" }
 }
 
-/// "Everything below": on when no kind is named, note when all are, else how many are.
+/// The page and its stale-press check share this description. Two different sets can have the same count.
 fn turn_all(held: Option<&Value>) -> String {
-    match OWNER_TURN_PASS_KINDS.iter().filter(|k| turn_holds(held, k) != "on").count() {
+    let named: Vec<_> = OWNER_TURN_PASS_KINDS.into_iter().filter(|k| turn_holds(held, k) != "on").collect();
+    match named.len() {
         0 => "on".to_owned(),
         n if n == OWNER_TURN_PASS_KINDS.len() => Mode::Note.word().to_owned(),
-        n => format!("{n} of {} go on", OWNER_TURN_PASS_KINDS.len()),
+        n => format!("{n} of {} go on: {}", OWNER_TURN_PASS_KINDS.len(), named.join(", ")),
     }
 }
 
@@ -145,7 +146,7 @@ fn turn_section(held: Option<&Value>, end: Option<f64>, press: bool) -> String {
     kinds.sort_by_key(|k| OPENS.iter().position(|o| o.0 == *k));
     let mut out = r#"<h2>When you direct a turn yourself</h2><p class="sub">When you type the order yourself, a guard of a kind set here only writes a note and lets it through. Any other turn still stops.</p><div class="gds">"#.to_owned();
     let all = turn_all(held);
-    let part = if all.contains(' ') { format!(r#"<p class="gd-eg">{all}</p>"#) } else { String::new() };
+    let part = if all.contains(' ') { format!(r#"<p class="gd-eg">{}</p>"#, esc(&all)) } else { String::new() };
     let _ = write!(out, r#"<article class="gd" data-turn="all"><h3>Everything below</h3>{part}"#);
     if press {
         let ask = (Mode::Note.word(), "When you order it yourself, every guard only notes: money, logins, public posts and deletes too. Yes?".to_owned());
@@ -189,8 +190,121 @@ fn post_turn(store: &DecisionStore, kind: &str, mode: &str, expected: &str) -> W
     Ok(json!({"ok": true, "said": format!("{}: {now}.", if all { "Everything below" } else { kind })}))
 }
 
+/// Active store rules carrying a staged revision awaiting owner approval (e.g. guarded-loosening holds).
+pub(crate) fn read_store_edits(global_dir: &std::path::Path) -> Vec<Value> {
+    let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    let mut rows: Vec<_> = fleetd_store::store_model::load_all_rows_shared(global_dir, None, now)
+        .into_iter()
+        .filter(|e| {
+            matches!(e.status.as_str(), fleetd_store::store_model::STATUS_LIVE | fleetd_store::store_model::STATUS_PROVISIONAL)
+                && e.pending_revision().is_some()
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let a_ts = a.pending_revision().map_or("", |(_, ts, _)| ts);
+        let b_ts = b.pending_revision().map_or("", |(_, ts, _)| ts);
+        a_ts.cmp(b_ts).then_with(|| a.id.cmp(&b.id))
+    });
+    rows.into_iter().filter_map(|e| {
+        let (pending, ts, by) = e.pending_revision()?;
+        let hash = fleetd_infra::crypto::sha256_hex(pending.as_bytes())[..16].to_owned();
+        Some(json!({
+            "id": e.id,
+            "type": e.entry_type,
+            "statement": e.statement,
+            "pending": pending,
+            "by": by,
+            "ts": ts,
+            "hash": hash,
+        }))
+    }).collect()
+}
+
+/// One line per pending owner-gated store rule edit, beside the other lines on Guards (no card). Hidden when empty.
+fn store_edits_section(edits: Option<&Value>, press: bool) -> String {
+    if let Some(n) = edits.and_then(Value::as_u64) {
+        if n == 0 { return String::new(); }
+        let noun = if n == 1 { "rule edit waits" } else { "rule edits wait" };
+        return format!(r#"<h2>Rule edits waiting for you</h2><p class="sub">{n} {noun} for the owner.</p>"#);
+    }
+    let Some(rows) = edits.and_then(Value::as_array).filter(|r| !r.is_empty()) else {
+        return String::new();
+    };
+    let mut out = r#"<h2>Rule edits waiting for you</h2><p class="sub">An agent proposed a wording change on a guarded rule. The old wording serves until you put the new one live.</p><div class="gds">"#.to_owned();
+    for row in rows {
+        let id = row["id"].as_str().unwrap_or("");
+        let etype = row["type"].as_str().unwrap_or("prior");
+        let stmt = row["statement"].as_str().unwrap_or("");
+        let pending = row["pending"].as_str().unwrap_or("");
+        let by = row["by"].as_str().unwrap_or("");
+        let ts = row["ts"].as_str().unwrap_or("");
+        let hash = row["hash"].as_str().unwrap_or("");
+        let who = if by.is_empty() { "an agent" } else { by };
+        let when = fleetd_infra::time::parse_ts_epoch(ts).map_or_else(String::new, |t| format!(" · {}", crate::outward::pacific(t)));
+        let _ = write!(
+            out,
+            r#"<article class="gd" data-store-edit="{}"><h3>{}</h3><p class="gd-n">Staged by {}{when} <small>{}</small></p><p class="gd-eg"><b>Proposed:</b> {}</p><details><summary>Current wording</summary><p class="sub">{}</p></details>"#,
+            esc(id), esc(id), esc(who), esc(etype), esc(pending), esc(stmt)
+        );
+        if press {
+            let key = format!("store:{etype}:{id}");
+            let ask = ("confirm", format!("Put the new wording of {id} live now? The old wording stays kept for undo."));
+            presses(
+                &mut out,
+                ROUTE,
+                &key,
+                &json!({"id": key, "expected": hash}),
+                &[("confirm", "Put live"), ("drop", "Keep old wording")],
+                "",
+                Some(ask),
+            );
+        }
+        out.push_str("</article>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// One press on a pending owner-gated store rule edit (`store:<type>:<id>`): `confirm` puts it live (keeping
+/// `previous_statement` for `--undo`), `drop` clears the staged edit and leaves the live wording unchanged.
+fn post_store_edit(store: &DecisionStore, spec: &str, mode: &str, expected: &str) -> WriteRes {
+    let Some((etype, eid)) = spec.split_once(':').filter(|(t, i)| !t.is_empty() && !i.is_empty()) else {
+        return Err(e400("That is not a valid rule edit id; nothing was changed."));
+    };
+    if !matches!(mode, "confirm" | "drop") {
+        return Err(e400("mode is confirm or drop"));
+    }
+    let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    let rows = fleetd_store::store_model::load_all_rows_shared(store.global_dir(), None, now);
+    let Some(entry) = rows.into_iter().find(|e| e.id == eid && e.entry_type == etype) else {
+        return Err(e400("That rule is not in the store; nothing was changed."));
+    };
+    let Some((pending, _, _)) = entry.pending_revision() else {
+        return Err(e409("That edit is no longer waiting; nothing was changed.", "stale"));
+    };
+    let current_hash = fleetd_infra::crypto::sha256_hex(pending.as_bytes())[..16].to_owned();
+    if current_hash != expected {
+        return Err(e409("The staged wording changed since this page was read; nothing was changed.", "stale"));
+    }
+    let confirm = mode == "confirm";
+    fleetd_store::owner_settle_pending_revision(store.global_dir(), None, etype, eid, confirm, store.owner_name(), now)
+        .map_err(e503)?;
+    let said = if confirm {
+        format!("{eid}: new wording is live now (old wording kept for undo).")
+    } else {
+        format!("{eid}: kept old wording and dropped the staged edit.")
+    };
+    Ok(json!({"ok": true, "said": said}))
+}
+
 /// `press`: the reader is the owner, signed in, on a page that may write.
-pub(crate) fn draw(data: &PageData, press: bool) -> String {
+pub(crate) fn draw(data: &PageData, press: bool) -> String { drawn(data, press, false) }
+
+/// The guards of the closed fold alone (`?part=rest`): each one's words and presses weigh too much to send before he opens
+/// it. assets/console_parts.js puts them in their place; without script the fold's link shows them.
+pub(crate) fn rest_part(data: &PageData, press: bool) -> String { drawn(data, press, true) }
+
+fn drawn(data: &PageData, press: bool, rest_only: bool) -> String {
     let doc = data.facts.get("document").cloned().unwrap_or(Value::Null);
     let modes = doc.get("modes");
     let elsewhere: Vec<&str> = doc["elsewhere"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -236,12 +350,13 @@ pub(crate) fn draw(data: &PageData, press: bool) -> String {
             open.push_str(&line(l));
         } else {
             rest_refusals += l.refusals;
-            rest.push(line(l));
+            rest.push(l);
         }
     }
+    if rest_only { return rest.into_iter().map(line).collect(); }
     if !rest.is_empty() {
         let week = if counted { format!(", {}", times(rest_refusals)) } else { String::new() };
-        let _ = write!(open, r#"<details class="gd-run" data-run="rest"><summary>{} more guards{week}</summary>{}</details>"#, rest.len(), rest.concat());
+        let _ = write!(open, r#"<details class="gd-run" data-run="rest"><summary>{} more guards{week}</summary><div id="part-rest" data-opens><p data-part-wait><a href="/guards?part=rest">Show them</a></p></div></details>"#, rest.len());
     }
     let sum = if counted {
         let refused = all.iter().filter(|l| l.refusals > 0).count();
@@ -250,7 +365,9 @@ pub(crate) fn draw(data: &PageData, press: bool) -> String {
             1 => "1 of them was".to_owned(),
             n => format!("{n} of them were"),
         };
-        format!(r#"<p>In the last 7 days {refused} guards refused {} times; {turned} turned into a note or off by you.</p>"#, grouped(all.iter().map(|l| l.refusals).sum()))
+        // The census's count of calls, as /rainbow-compact says it: a call two checks stop is on both cards.
+        let total: u64 = doc["total"].as_u64().unwrap_or_else(|| all.iter().map(|l| l.refusals).sum());
+        format!(r#"<p>In the last 7 days {refused} guard{} refused {} call{}; {turned} turned into a note or off by you.</p>"#, if refused == 1 { "" } else { "s" }, grouped(total), if total == 1 { "" } else { "s" })
     } else {
         String::new()
     };
@@ -260,7 +377,8 @@ pub(crate) fn draw(data: &PageData, press: bool) -> String {
     };
     let how = if press { " On: it refuses. Only a note: it lets the act through and writes it down. Off: it does nothing." } else { "" };
     format!(
-        r#"<section class="panel" data-view="guards"><h1>Guards</h1>{sum}{}<h2>The guards</h2><p class="sub">A guard stops an agent from doing one thing. Most refusals first.{how} Wrong ones were counted by reading a sample on {}.</p>{unread}<div class="gds">{open}</div>{}</section>"#,
+        r#"<section class="panel" data-view="guards"><h1>Guards</h1>{sum}{}{}<h2>The guards</h2><p class="sub">A guard stops an agent from doing one thing. Most refusals first.{how} Wrong ones were counted by reading a sample on {}.</p>{unread}<div class="gds">{open}</div>{}</section>"#,
+        store_edits_section(doc.get("store_edits"), press),
         turn_section(doc.get("turn"), doc["ends"]["turn"].as_f64(), press), esc(&SHIPPED.sampled_on), crate::outward::draw(&doc["outward"], press),
     )
 }
@@ -270,6 +388,7 @@ pub(crate) fn post(store: &DecisionStore, payload: &Map<String, Value>) -> Write
     let word = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
     let (id, mode, expected) = (word("id"), word("mode"), word("expected"));
     if let Some(kind) = id.strip_prefix("turn:") { return post_turn(store, kind, mode, expected); }
+    if let Some(spec) = id.strip_prefix("store:") { return post_store_edit(store, spec, mode, expected); }
     let Some(guard) = SHIPPED.guards.iter().find(|g| g.id == id && !g.fixed) else { return Err(e400("That is not a guard in the list; nothing was set.")) };
     if !states().iter().any(|m| m.0 == mode) { return Err(e400("mode is on, note or off")); }
     // The version refuses a write another settings write came before.
@@ -302,7 +421,8 @@ mod tests {
     /// danger: refusal: a button on a guard the hook side does not ask would say off while it still refuses.
     #[test]
     fn a_guard_with_no_switch_draws_no_button() {
-        let page = draw(&PageData::ready(Vec::new(), Map::from_iter([("document".to_owned(), json!({"checks": {}}))])), true);
+        let data = PageData::ready(Vec::new(), Map::from_iter([("document".to_owned(), json!({"checks": {}}))]));
+        let page = draw(&data, true) + &rest_part(&data, true);
         for guard in SHIPPED.guards.iter().filter(|g| g.fixed) {
             let line = page.split("<article").find(|a| a.contains(&format!("data-guard=\"{}\"", guard.id))).unwrap();
             let line = line.split("</article>").next().unwrap();

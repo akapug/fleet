@@ -966,6 +966,8 @@ pub struct StoreChat {
     settings_root: Option<PathBuf>,
     /// What he typed for this one press, and the signed-in device he typed it on.
     said: Option<(fleetd_infra::ownerwords::Sender, String)>,
+    /// The card and option of a press with no word typed, and the signed-in device it was pressed on.
+    pressed: Option<(fleetd_infra::ownerwords::Sender, String)>,
     /// The record of those words, once the row to the seat has put them there, and for THIS chat only: `dm` clears it before
     /// it writes, so an act whose words did not reach the record names no record, never the last act's.
     kept: Mutex<Option<String>>,
@@ -973,7 +975,7 @@ pub struct StoreChat {
 
 impl StoreChat {
     pub fn new(chat_dir: &Path, state_root: &Path) -> StoreChat {
-        StoreChat { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), settings_root: None, said: None, kept: Mutex::default() }
+        StoreChat { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), settings_root: None, said: None, pressed: None, kept: Mutex::default() }
     }
 
     /// Bind the estate's `_global` settings root onto the underlying `ChatStore`.
@@ -985,8 +987,19 @@ impl StoreChat {
     /// The words he typed for this press, which the row to the seat then carries with their record. Only a signed-in device of
     /// his gives them; from anywhere else the row says what it always said.
     pub fn with_said(mut self, from: Option<&fleetd_infra::ownerwords::Sender>, words: &str) -> StoreChat {
-        self.said = from.filter(|f| f.from == fleetd_infra::ownerwords::SentFrom::Device && !words.is_empty()).map(|f| (f.clone(), words.to_owned()));
+        self.said = Self::on_his_device(from, words);
         self
+    }
+
+    /// The card and option of this press, when he typed no word with it: the row to the seat is then proven his by the record
+    /// of the press. Only a signed-in device of his gives it.
+    pub fn with_press(mut self, from: Option<&fleetd_infra::ownerwords::Sender>, what: &str) -> StoreChat {
+        self.pressed = Self::on_his_device(from, what);
+        self
+    }
+
+    fn on_his_device(from: Option<&fleetd_infra::ownerwords::Sender>, did: &str) -> Option<(fleetd_infra::ownerwords::Sender, String)> {
+        from.filter(|f| f.from == fleetd_infra::ownerwords::SentFrom::Device && !did.is_empty()).map(|f| (f.clone(), did.to_owned()))
     }
 
     fn store(&self) -> ChatStore {
@@ -1020,14 +1033,19 @@ impl Chat for StoreChat {
         // Whatever a previous DM on this chat kept is not this act's record, so it goes before this act writes; the record
         // is named only when this act's own words reached the record of his words.
         *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some((from, words)) = &self.said {
-            match crate::ownerproof::dm_with_said(&store, to, sender, text, from, words) {
+        use crate::ownerproof::Did;
+        let typed = self.said.as_ref().map(|(from, words)| (from, Did::Typed(words)));
+        if let Some((from, did)) = typed.or(self.pressed.as_ref().map(|(from, what)| (from, Did::Pressed(what)))) {
+            match crate::ownerproof::dm_with_did(&store, to, sender, text, from, did) {
                 Ok((id, record)) => {
-                    *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+                    // The card names the record of his words; a press alone left none there.
+                    if matches!(did, Did::Typed(_)) {
+                        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+                    }
                     return Ok(id);
                 }
                 // A record that does not write holds nothing back: the seat is told as before, and no record is named.
-                Err(why) => eprintln!("chat: his words on a card were not kept in the record of his words: {why}"),
+                Err(why) => eprintln!("chat: what he did on a card was not kept in its record: {why}"),
             }
         }
         let (_, row) = chat_dm(&store, to, sender, text, &PostOptions::default()).map_err(|e| e.to_string())?;
@@ -1134,19 +1152,6 @@ static DM_PRESENT_HOLD: OnceLock<Mutex<HashMap<DmPresentKey, bool>>> = OnceLock:
 
 fn dm_present_hold() -> &'static Mutex<HashMap<DmPresentKey, bool>> {
     DM_PRESENT_HOLD.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Bounded `StoreChat::dm_present` stat cache for the front's heap census.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{shallow_hash, Reading};
-    let Some(held) = DM_PRESENT_HOLD.get() else { return Vec::new() };
-    vec![Reading::new(
-        "chat.owner_cards.dm_present",
-        "owner_cards.rs:DM_PRESENT_HOLD",
-        "DM_PRESENT_CACHE_MAX",
-    )
-    .bound(DM_PRESENT_CACHE_MAX)
-    .read(held, |r, map| r.entries(map.len()).bytes(shallow_hash(map) as u64))]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1384,6 +1389,7 @@ impl Cards {
         to: &str,
         by: By<'_>,
         refs: Vec<String>,
+        once: &str,
     ) -> Result<(Row, Option<String>), String> {
         let _ = self.require_owner_door(by, "file a request card", "file a request card", &file_door())?;
         let title = check_title_context("request", title, context)?;
@@ -1401,6 +1407,14 @@ impl Cards {
         if options.iter().any(|o| o.get("authorize").is_some_and(Value::is_object)) {
             return Err("a request card the owner files to a seat carries no typed grant: a seat's answer mints nothing (typed grants on cards are owner-deferred)".into());
         }
+        // The page's `once`, as a room's message has it: the same request sent again under it finds the card the first send
+        // filed, and files and tells nothing.
+        if !once.is_empty() {
+            self.book.read()?;
+            if let Some(row) = self.book.rows.values().find(|r| s(r, "idem_key") == once && filed_by_owner(r)) {
+                return Ok((row.clone(), None));
+            }
+        }
         let ts = now_ts();
         let owner = self.owner_name();
         let mut row = obj(json!({
@@ -1409,17 +1423,15 @@ impl Cards {
             "status": "open", "verdict": null, "comments": [], "owner_pushed_ts": ts, CLAIM: null, "delivered_ref": null,
             "last_updated": ts, "rev": 1, "revisions": [], "rev_ts": ts, "answering_comment_ts": null,
         }));
+        if !once.is_empty() {
+            row.insert("idem_key".into(), Value::from(once));
+        }
         self.book.append_locked(&row)
             .map_err(|why| format!("ledger unwritable ({}) — card NOT recorded: {why}", self.book.path()))?;
-        let (problem, told) = match chat.on_roster(to) {
-            Some(false) => (Some(format!("recorded, but {to} is gone: no seat of that name is on the roster, so nothing was sent to it. The card stands on the ledger (fleet decide show {}); file it to a seat that is there", s(&row, "id"))), false),
-            _ => (chat.dm(to, &request_text(&row), &owner).err().map(|e| {
-                format!("the card is on the ledger, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {})", s(&row, "id"))
-            }), true),
-        };
-        if told {
-            self.name_record(chat, &mut row);
-        }
+        let problem = chat.dm(to, &request_text(&row), &owner).err().map(|e| {
+            format!("the card is on the ledger, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {})", s(&row, "id"))
+        });
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1438,7 +1450,7 @@ impl Cards {
             }
             if s(&r, "status") != "open" {
                 let v = sub(&r, "verdict");
-                return Err(Refused::No(format!("card {rid} already decided ({}) — the ruling stands; comment on it or file a new card", py(or(v.get("label"), v.get("choice"))))));
+                return Err(Refused::No(format!("You already answered this one: {}. That answer stands.", py(or(v.get("label"), v.get("choice"))))));
             }
             let Some(now_rev) = card_rev(&r) else {
                 return Err(Refused::No(format!("card {rid} carries an unreadable revision number ({}) — no verdict can say which text it approves, so none is recorded", pyrepr(r.get("rev")))));
@@ -1911,7 +1923,7 @@ impl Cards {
         };
         match (ledger, press) {
             (OwnerLedger::Asks, press) => self.press_ask(asks, chat, rid, press, &door),
-            (OwnerLedger::Decisions, Press::Done(words)) => self.dismiss(chat, rid, if words.trim().is_empty() { "pressed Done" } else { words }, by),
+            (OwnerLedger::Decisions, Press::Done(words)) => self.dismiss(chat, rid, if words.trim().is_empty() { "no answer needed" } else { words }, by),
             (OwnerLedger::Decisions, Press::NotNow { until, back }) => self.put_off(chat, rid, until, back, &door),
             (OwnerLedger::Decisions, Press::Answer(_)) => Err(Refused::No(format!("card {rid} takes his words as its verdict. Nothing was recorded"))),
         }
@@ -2163,7 +2175,6 @@ fn closed_ts(r: &Row) -> String {
     }
 }
 
-const DEFAULT_MAX_REPOS: usize = 40;
 const CITE_GIT_MAX_BYTES: usize = 16 << 20;
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -2222,34 +2233,6 @@ fn cite_project_root(global_dir: &Path, asker: &str) -> Option<PathBuf> {
     Some(expand_tilde(path))
 }
 
-fn cite_settings(global_dir: &Path) -> (Vec<String>, usize) {
-    const GLOBS: &str = "owner_asks.doc_globs";
-    let mut globs = fleetd_infra::settings_read::fleet_default_words(GLOBS);
-    let mut max_repos = DEFAULT_MAX_REPOS;
-    let file = effective_settings_root(global_dir).join("settings.json");
-    let Ok(bytes) = read_regular(&file) else {
-        return (globs, max_repos);
-    };
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return (globs, max_repos);
-    };
-    if let Some(n) = map.get("owner_asks.max_repos").and_then(Value::as_u64) {
-        if (1..=500).contains(&n) {
-            max_repos = n as usize;
-        }
-    }
-    let parsed: Vec<String> = fleetd_infra::settings_read::ShippedSettings::with(map)
-        .words(GLOBS)
-        .iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !parsed.is_empty() {
-        globs = parsed;
-    }
-    (globs, max_repos)
-}
-
 fn cite_clones(root: &Path, limit: usize) -> Vec<PathBuf> {
     if !root.is_dir() {
         return Vec::new();
@@ -2283,8 +2266,7 @@ fn cite_project_docs(global_dir: &Path, asker: &str, rid: &str) -> (Vec<String>,
     let Some(root) = cite_project_root(global_dir, asker) else {
         return (Vec::new(), Some(CITATIONS_NOT_BUILT.to_owned()));
     };
-    let (globs, max_repos) = cite_settings(global_dir);
-    let repos = cite_clones(&root, max_repos);
+    let repos = cite_clones(&root, fleetd_infra::owner_wait::OWNER_ASK_MAX_REPOS);
     if repos.is_empty() {
         return (Vec::new(), Some(format!("not scanned: no clone under {}", root.display())));
     }
@@ -2294,7 +2276,7 @@ fn cite_project_docs(global_dir: &Path, asker: &str, rid: &str) -> (Vec<String>,
     for repo in repos {
         let base = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| repo.display().to_string());
         let mut args = vec!["grep", "-n", "-I", "-F", "-e", needle.as_str(), "HEAD", "--"];
-        args.extend(globs.iter().map(String::as_str));
+        args.extend_from_slice(fleetd_infra::owner_wait::OWNER_ASK_DOC_GLOBS);
         match cite_git(&repo, &args) {
             Err(err) => failed.push(format!("{base} ({err})")),
             Ok((rc, _)) if rc != 0 && rc != 1 => failed.push(format!("{base} (git grep exited {rc})")),
@@ -2339,14 +2321,6 @@ mod tests {
     fn cites_reads_whole_card_ids_only() {
         assert_eq!(cites("see decide:0a1b2c3d, and decide:0a1b2c3dd or x-decide:11111111"), vec!["0a1b2c3d"]);
         assert!(cites("decide:0A1B2C3D").is_empty());
-    }
-
-    #[test]
-    fn doc_globs_kept_as_add_and_drop_are_read_over_the_shipped_list() {
-        let dir = temp_dir("globs");
-        std::fs::write(dir.join("settings.json"), r#"{"owner_asks.doc_globs":{"add":["*.adoc"],"drop":["*.txt"]}}"#).unwrap();
-        assert_eq!(cite_settings(&dir).0, ["*.md", "*.markdown", "*.rst", "*.adoc"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

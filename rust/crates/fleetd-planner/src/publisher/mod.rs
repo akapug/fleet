@@ -165,9 +165,12 @@ pub(crate) fn policy(root: &Path, s: &Settings) -> Result<Value, String> {
     policy_with_cache(root, s, None)
 }
 
+/// Minimum original-account window length in hours that earns a baseload capacity WALL alert.
+pub(crate) const WALL_MIN_HOURS: u64 = 168;
+
 fn policy_with_cache(root: &Path, s: &Settings, cache: Option<&std::sync::Mutex<FactsFileCache>>) -> Result<Value, String> {
     let base = json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
-                      "wall_min_hours": s.get("capacity_pool.wall_min_hours")});
+                      "wall_min_hours": WALL_MIN_HOURS});
     let path = s.path(root, "planner.accounts_file");
     let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
     let unknown = |why: String| format!("common cache pool authority UNKNOWN: the account inventory {why}");
@@ -303,7 +306,7 @@ impl Cfg {
             assume_zero_supply: ASSUME_ZERO_SUPPLY,
             dry_window: fold::named_window(&s.text("poolfold.dry_window")),
             account_classes: s.words("capacity_pool.account_classes"),
-            orca_max_age_s: num("orcaread.max_age_s"),
+            orca_max_age_s: crate::orcaread::MAX_AGE_S,
             devin_free_families: s.words("evenpace.devin_free_families"),
             bonus_calibration: if bonus > 0.0 { bonus } else { 0.0 },
             settings: s.clone(),
@@ -519,7 +522,8 @@ fn slim(row: &Value) -> Value {
         Value::Null if row.get("gauges").is_none() => {}
         other => { out.insert("gauges".into(), other.clone()); }
     }
-    Value::Object(out)
+    // Kept for the window's days: without the room the inserts grew.
+    Value::Object(out.into_iter().collect())
 }
 
 fn money_pick(row: &Value) -> Option<(f64, String)> {
@@ -632,9 +636,9 @@ impl Facts {
         let (policies, policy) = match policy_with_cache(root, s, Some(&held.file_cache)) {
             Ok(p) => (Ok(()), p),
             Err(why) => (Err(why), json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
-                                          "wall_min_hours": s.get("capacity_pool.wall_min_hours")})),
+                                          "wall_min_hours": WALL_MIN_HOURS})),
         };
-        let orca = r.doc(&s.text("orcaread.record_name")).ok().flatten().filter(|d| d["v"] == 1 && d["families"].is_object());
+        let orca = r.doc(crate::orcaread::RECORD_NAME).ok().flatten().filter(|d| d["v"] == 1 && d["families"].is_object());
         let money = r.at(&s.path(root, "planner.money_record")).ok().flatten();
         let money_ok = money.as_ref().is_some_and(|d| d["v"] == 1 && d["readings"].is_array());
         let devin_meters = crate::meters::catalog(root, s).map(|c| c.declared(Some("devin"), Some("money"), Some(adapters::DEVIN_READER))
@@ -1100,8 +1104,8 @@ pub const PASS_DOC: &str = "the common capacity record's producer (planner.pace_
 
 fn records(root: &Path, s: &Settings) -> Vec<PathBuf> {
     let (state, codex) = (root.join(".state"), root.join("codex"));
-    let mut out: Vec<PathBuf> = ["codex-runway.json".to_owned(), "codex-pool-budget.json".into(), s.text("orcaread.record_name"),
-                                 s.text("autoswitch.state_file"), "claude-pace5h.json".into(), "pace-horizon.json".into(),
+    let mut out: Vec<PathBuf> = ["codex-runway.json".to_owned(), "codex-pool-budget.json".into(), crate::orcaread::RECORD_NAME.into(),
+                                 crate::autoswitch::STATE_FILE.into(), "claude-pace5h.json".into(), "pace-horizon.json".into(),
                                  s.text("autoswitch.agy_usage_record")]
         .iter().filter(|n| !n.is_empty()).map(|n| state.join(n)).collect();
     out.extend([s.path(root, "planner.money_record"), codex.join(CODEX_POLICY), codex.join(CODEX_STATE),
@@ -1256,15 +1260,6 @@ impl Body for Pass {
         self.run_with_dedup_settings(ctx, Settings::load)
     }
 
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        self.histories
-            .as_ref()
-            .map(|h| {
-                let guard = h.identities.lock().unwrap_or_else(|e| e.into_inner());
-                vec![guard.census()]
-            })
-            .unwrap_or_default()
-    }
 }
 
 #[cfg(test)]

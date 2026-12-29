@@ -55,6 +55,41 @@ fn window_comes_up(env: &Env) {
     census.by_seat.insert("me".into(), vec![NEW_PID]);
 }
 
+// danger: refusal: after a prove-first restart the old window's waiter suppresses the new window's boot line.
+#[test]
+fn recovered_opening_only_its_own_waiter_covers_the_turn() {
+    for new_waiter in [false, true] {
+        let (env, intent) = cut_while_opening(&format!("opening-overlap-{new_waiter}"));
+        let mut doc: Value = serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+        doc["opening"]["before"] = json!([[OLD_PID, 50]]);
+        doc["opening"]["typed_turn"] = json!("boot");
+        fs::write(&intent, doc.to_string()).unwrap();
+        window_comes_up(&env);
+        let old = env.root.join("proc").join(OLD_PID.to_string());
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("stat"), format!("{OLD_PID} (devin) S 1 {}50 0 0", "0 ".repeat(17))).unwrap();
+        let mut census = env.census.lock().unwrap();
+        let mut prior = census.rows[0].clone();
+        prior.pid = OLD_PID;
+        prior.starttime = 50;
+        prior.pane = Some("pane-1".into());
+        prior.leader = Some(LEADER);
+        census.rows.push(prior);
+        census.by_seat.get_mut("me").unwrap().push(OLD_PID);
+        // The old main can re-arm after the new one starts. Only ancestry distinguishes them in this tick.
+        census.waiters.insert("me".into(), if new_waiter { vec![3001, 3002] } else { vec![3001] });
+        census.waiter_lineage.insert(3001, crate::census::WaiterLineage { starttime: 71, main: Some((OLD_PID, 50)) });
+        if new_waiter {
+            census.waiter_lineage.insert(3002, crate::census::WaiterLineage { starttime: 71, main: Some((NEW_PID, 70)) });
+        }
+        drop(census);
+        let said = look(&env);
+        let expected = if new_waiter { "first turn not typed into pane pane-new: not owed" } else { "first turn: typed into pane pane-new once" };
+        assert!(said.iter().any(|l| l.contains("ITS OLD WINDOW STILL STANDS") && l.contains(expected)), "{said:?}");
+        assert_eq!(starts(&env), 0);
+    }
+}
+
 // danger: stuck: two programs of one agent run on one conversation
 #[test]
 fn a_restart_cut_while_its_window_opens_never_opens_a_second_one() {
@@ -73,6 +108,21 @@ fn a_restart_cut_while_its_window_opens_never_opens_a_second_one() {
     assert!(!intent.exists() && !env.queued(), "nothing is left to start it again");
     look(&env);
     assert_eq!(starts(&env), 0);
+
+    for (armed, says) in [(false, "first turn: typed into pane pane-new once"), (true, "first turn not typed into pane pane-new: not owed")] {
+        let (env, intent) = cut_while_opening(&format!("opening-turn-{armed}"));
+        let mut doc: Value = serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+        doc["opening"]["typed_turn"] = json!("boot");
+        fs::write(&intent, doc.to_string()).unwrap();
+        window_comes_up(&env);
+        let now = doc["opening"]["at"].as_f64().unwrap();
+        let beacons = env.root.join("_global/.state/beacons");
+        fs::create_dir_all(&beacons).unwrap();
+        fs::write(beacons.join("me.3001.json"), json!({"ended": now, "ended_how": "once"}).to_string()).unwrap();
+        if armed { env.census.lock().unwrap().waiters.insert("me".into(), vec![3002]); }
+        let said = look(&env);
+        assert!(said.iter().any(|l| l.contains(says)), "a waiter armed: {armed}: {said:?}");
+    }
 
     // It never comes up: the seat is started once, after the bound.
     let (env, intent) = cut_while_opening("opening-lost");

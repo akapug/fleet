@@ -56,12 +56,12 @@ pub const CHECK_FACE: &str = "face";
 /// The settings this module reads, each with its shipped default in the fleet catalog.
 pub const KEY_ENDPOINT_FAMILIES: &str = "seats.node_endpoint_families";
 pub const KEY_RETURN_ORDER: &str = "seats.node_return_order";
-pub const KEY_RETURN_CHECKS: &str = "seats.node_return_checks";
-pub const KEY_RETURN_CHECK_S: &str = "seats.node_return_check_s";
-pub const KEY_RETURN_BATCH: &str = "seats.node_return_batch";
 pub const KEY_STALE_ROOTS: &str = "seats.node_return_stale_roots";
 pub const KEY_HOLD_DIR: &str = "seats.node_hold_dir";
-pub const KEY_HOLD_FOLLOW: &str = "seats.node_hold_follow";
+/// Shipped return checks, batch size, and check window (seconds).
+pub const RETURN_CHECKS_DEFAULT: [&str; 3] = [CHECK_WAITER, CHECK_CARRY, CHECK_FACE];
+pub const RETURN_CHECK_S_DEFAULT: f64 = 180.0;
+pub const RETURN_BATCH_DEFAULT: usize = 4;
 /// [`Manifest::opened`] of a drain the seat waker opened from the node's hold marker ([`follow_hold`]).
 pub const OPENED_BY_HOLD: &str = "hold";
 

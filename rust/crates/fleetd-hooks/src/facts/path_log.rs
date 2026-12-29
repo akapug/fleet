@@ -35,7 +35,6 @@ struct Commit {
     at: Option<i64>,
     subject: String,
 }
-fleetd_infra::heap_size!(Commit; sha, subject);
 
 /// (common dir, HEAD's commit, what can change a commit's history under it, path, how many).
 type Key = (PathBuf, String, String, String, String);
@@ -49,10 +48,6 @@ struct Kept {
 fn kept() -> &'static Mutex<Kept> {
     static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
     KEPT.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new("hooks.path_log.commits", "facts/path_log.rs:kept", "a path's last commits, kept under HEAD's commit");
-            Some(vec![r.bound(KEPT_MAX).read(kept(), |r, k| r.of(k.entries.len(), &k.entries))])
-        });
         Mutex::new(Kept::default())
     })
 }
@@ -318,8 +313,6 @@ mod tests {
         assert_eq!(asked(&dir, &room, "a"), (vec!["one".into()], 0), "and the worktree left behind keeps its own answer");
         git(&main, &["reset", "-q", "--hard", "HEAD~1"], None);
         assert_eq!(asked(&dir, &main, "a").0, ["one"], "a branch moved back reads as it stands");
-        let got = crate::census_row::of("hooks.path_log.commits", fleetd_infra::heap::registered);
-        assert!(got.bound == Some(KEPT_MAX) && got.entries >= 2, "{got:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

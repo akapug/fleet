@@ -24,7 +24,6 @@ fleetd-hooks = { path = "../fleetd-hooks" }
 fleetd-housekeeping = { path = "../fleetd-housekeeping" }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 fleetd-planner = { path = "../fleetd-planner" }
-fleetd-release = { path = "../fleetd-release" }
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
 fleetd-tasks = { path = "../fleetd-tasks" }

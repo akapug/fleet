@@ -99,8 +99,7 @@ pub fn drop_rooms(rooms: Vec<Value>, s: &Settings) -> (Vec<Value>, Vec<Dropped>)
 /// who draws: every row stays. A row the vendor or stated layer also
 /// states by name stays, those being fleet's own readings. Returns the rows that stay and the names set aside.
 pub fn drop_unused(rooms: Vec<Value>, register: Option<&BTreeMap<String, Seat>>, stated_names: &[String], s: &Settings) -> (Vec<Value>, Vec<String>) {
-    let on = s.flag("capacity.hide_unused_accounts");
-    let Some(register) = register.filter(|r| on && !r.is_empty() && r.values().all(|seat| seat.record.is_some() && seat.family.is_ok())) else { return (rooms, Vec::new()) };
+    let Some(register) = register.filter(|r| !r.is_empty() && r.values().all(|seat| seat.record.is_some() && seat.family.is_ok())) else { return (rooms, Vec::new()) };
     let mut drawn: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for seat in register.values() {
         drawn.insert(seat.name.to_lowercase());

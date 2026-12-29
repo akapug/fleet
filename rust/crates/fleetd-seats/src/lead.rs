@@ -24,14 +24,32 @@ fn order(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, se
     let text = |key: &str| setting(key).and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
     let room = record.get("room").and_then(Value::as_str).filter(|r| !r.is_empty());
     let room_project = room.and_then(|r| crate::duty::project_key_from_global(global, r).ok().flatten());
-    let project_leads = [room_project, text("proxywatch.outbox_lead_project")]
+    const OUTBOX_LEAD_PROJECT: &str = "fleet";
+    // Build the team policy lazily only when a registered project actually has an authored team to validate:
+    // use the caller's setting fold when it supplies `project_state.team_roles`, else fall back to `<global>/settings.json`.
+    let mut policy: Option<Result<crate::team::Policy, String>> = None;
+    let project_leads: Vec<String> = [room_project, Some(OUTBOX_LEAD_PROJECT.to_owned())]
         .into_iter()
         .flatten()
-        .filter_map(|project| crate::duty::project_lead(global, &project).ok().flatten().filter(|lead| !lead.is_empty()).map(|lead| of(&project, lead)))
-        .flatten();
+        .filter_map(|project| {
+            let lead = crate::team::lead_lazy(global, &project, || {
+                policy
+                    .get_or_insert_with(|| match setting("project_state.team_roles") {
+                        Some(v) => crate::team::Policy::of(|k| (k == "project_state.team_roles").then(|| v.clone())),
+                        None => crate::team::home_policy(global),
+                    })
+                    .clone()
+            })
+            .ok()
+            .flatten()
+            .filter(|lead| !lead.is_empty())?;
+            Some(of(&project, lead))
+        })
+        .flatten()
+        .collect();
     let roster = chat_dir.and_then(|dir| record::read_roster_view(dir, now as i64).ok());
     let mut out: Vec<String> = Vec::new();
-    for name in project_leads.chain(text("seats.integrator_seat")) {
+    for name in project_leads.into_iter().chain(text("seats.integrator_seat")) {
         if let Some(live) = standing_in(global, roster.as_ref(), &name, now, false) {
             if !out.iter().any(|o| o.eq_ignore_ascii_case(&live)) {
                 out.push(live);
@@ -43,6 +61,15 @@ fn order(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, se
 
 pub fn lead_for(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>, now: f64) -> Option<String> {
     candidates(global, chat_dir, record, setting, now).into_iter().next()
+}
+
+/// The lead of `room`'s own project, or who stands in for it; None where the room names no project or its team no lead. For
+/// what a person writes in a room: no other project's lead and no integrator is rung for it, as [`lead_for`] would.
+pub fn room_lead(global: &Path, chat_dir: Option<&Path>, room: &str, now: f64) -> Option<String> {
+    let project = crate::duty::project_key_from_global(global, room).ok().flatten()?;
+    let lead = crate::duty::project_lead(global, &project).ok().flatten().filter(|lead| !lead.is_empty())?;
+    let roster = chat_dir.and_then(|dir| record::read_roster_view(dir, now as i64).ok());
+    [crate::team::instead(global, &project, lead.clone(), now), lead].iter().find_map(|name| standing_in(global, roster.as_ref(), name, now, false))
 }
 
 /// What takes `name` out of answering now: a word for it, and the note its record carries. An unreadable record is no proof

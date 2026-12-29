@@ -39,12 +39,15 @@ const GIT_TIMEOUT_S: u64 = 900;
 /// Seven days a ref neither origin nor the record owns stays after its last ship; a push under way is never near it.
 const REF_MAX_AGE_S: f64 = 7.0 * 86_400.0;
 
+/// Plain branch names `fab src` accepts besides `lane/<name>` and commit SHAs.
+const READ_BRANCHES: &[&str] = &["main"];
+
 impl MirrorConfig {
     pub fn for_state_dir(state_dir: &Path) -> Self {
         Self {
             root: state_dir.join("store"),
             probe_ledger: state_dir.join("store-src-probe.jsonl"),
-            read_branches: vec!["main".into()],
+            read_branches: READ_BRANCHES.iter().map(|s| (*s).into()).collect(),
             git_timeout_s: GIT_TIMEOUT_S,
             refresh_timeout_s: 120,
             low_speed_limit_bytes: 1000,
@@ -82,13 +85,6 @@ impl MirrorConfig {
             fleetd_infra::fabhome::absolute(&replaced, home.as_deref(), cwd.as_deref())
         };
         if let Some(v) = obj.get("fab.store.root").and_then(Value::as_str) { cfg.root = expand(v); }
-        if let Some(raw) = obj.get("fab.store.read_branches") {
-            let resolved = fleetd_infra::settings_keyed::resolve_delta(&cfg.read_branches, raw)
-                .or_else(|| raw.as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect()));
-            if let Some(words) = resolved.filter(|w| !w.is_empty()) {
-                cfg.read_branches = words;
-            }
-        }
         if let Some(v) = obj.get("fab.store.refresh_timeout_s").and_then(Value::as_u64) { cfg.refresh_timeout_s = v; }
         if let Some(v) = obj.get("fab.store.low_speed_limit_bytes").and_then(Value::as_u64) { cfg.low_speed_limit_bytes = v; }
         if let Some(v) = obj.get("fab.store.low_speed_time_s").and_then(Value::as_u64) { cfg.low_speed_time_s = v; }
@@ -1854,22 +1850,6 @@ mod mirror_completeness_cure_teeth {
             "overflowed for-each-ref must report refs=null (UNKNOWN), got: {over_desc}"
         );
         assert_eq!(over_desc["refs_status"], json!("UNKNOWN"), "overflowed describe must flag UNKNOWN: {over_desc}");
-    }
-
-    #[test]
-    fn mirror_config_resolves_read_branches_delta() {
-        let root = std::env::temp_dir().join(format!("mirror-delta-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("_global");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::write(
-            global.join("settings.json"),
-            json!({"fab.store.read_branches": {"add": ["develop"], "drop": ["master"]}}).to_string(),
-        ).unwrap();
-        let cfg = MirrorConfig::from_fab_home_or(Some(root.clone()), &global).expect("from_fab_home_or");
-        assert!(cfg.read_branches.iter().any(|b| b == "main") && cfg.read_branches.iter().any(|b| b == "develop"), "read_branches: {:?}", cfg.read_branches);
-        assert!(!cfg.read_branches.iter().any(|b| b == "master"), "dropped branch must be omitted: {:?}", cfg.read_branches);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

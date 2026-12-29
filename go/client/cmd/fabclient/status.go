@@ -86,8 +86,17 @@ func cmdStatus(args []string) int {
 		return code
 	}
 	if passOvers {
-		if waits || host != "" || live || history || limitFound || untilFound {
-			fmt.Fprintln(os.Stderr, "fab status: --pass-overs takes only --job, --window-min, --project and --json")
+		var stray []string
+		for _, arg := range []struct {
+			given bool
+			word  string
+		}{{host != "", strconv.Quote(host)}, {waits, "--waits"}, {live, "--live"}, {history, "--history"}, {limitFound, "--limit"}, {untilFound, "--until"}} {
+			if arg.given {
+				stray = append(stray, arg.word)
+			}
+		}
+		if len(stray) > 0 {
+			fmt.Fprintf(os.Stderr, "fab status: --pass-overs takes only --job, --window-min, --project and --json, not %s\n", strings.Join(stray, ", "))
 			return 1
 		}
 		return cmdStatusPassOvers(clientRoot, project, job, windowMin, windowFound, asJSON)

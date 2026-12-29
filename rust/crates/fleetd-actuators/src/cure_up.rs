@@ -182,6 +182,8 @@ fn in_the_way(home: &FireHome, setting: &Setting, red: &LandRed, change: &str) -
 pub(crate) enum Offer {
     /// It is told as every patch was before.
     Told,
+    /// So too, and no patch is taken with one word any more: why.
+    Closed(String),
     /// Nobody hears of it, and why.
     Quiet(String),
     /// One word takes it.
@@ -205,11 +207,16 @@ pub(crate) fn offer(red: &LandRed, id: &str, home: &FireHome, setting: &Setting,
         return if why.ends_with("on its way out of main") { Offer::Quiet(why) } else { Offer::Told };
     }
     let door = patch.lines().filter_map(|l| l.strip_prefix("--- a/").or_else(|| l.strip_prefix("+++ b/"))).find(|p| crate::cure_rules::door(p));
-    let not = match may_take(home, setting, &paths(home, setting)) {
-        Err(why) => Some(why),
-        _ if patch.len() > SHOWN => Some("it is longer than a row shows".into()),
-        _ if reds_alone(red).is_none() => Some("no command runs that red alone".into()),
-        _ => door.map(|p| format!("it touches {p}, a file of the landing door")),
+    if let Err(why) = may_take(home, setting, &paths(home, setting)) {
+        note(&why);
+        return Offer::Closed(why);
+    }
+    let not = if patch.len() > SHOWN {
+        Some("it is longer than a row shows".into())
+    } else if reds_alone(red).is_none() {
+        Some("no command runs that red alone".into())
+    } else {
+        door.map(|p| format!("it touches {p}, a file of the landing door"))
     };
     let sha = fleetd_infra::crypto::sha256_hex(patch.as_bytes());
     if let Some(why) = not {

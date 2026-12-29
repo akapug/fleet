@@ -208,8 +208,11 @@ pub(crate) fn lanes_sheet(facts: &Value, ask: &Ask) -> String {
     let head = ask.head(&format!("lanes running, by {}, per {}", GROUPS[ask.group].1, if ask.hours() > 48 { "two hours" } else { "half hour" }));
     let lanes = sopt(facts, "record").and_then(activity_lanes::held);
     let Some(lanes) = lanes.filter(|l| !l.samples.is_empty()) else {
-        let why = sopt(facts, "why").unwrap_or("the lane ledger holds no sample yet");
-        return format!("{head}<p class=\"notice warn\">UNKNOWN: {}</p>", esc(why));
+        // With no reason it is not a fault, only empty: it fills in while helpers run.
+        return match sopt(facts, "why") {
+            Some(why) => format!("{head}<p class=\"notice warn\">Not read: {}</p>", esc(why)),
+            None => format!("{head}<p class=\"sub\">Nothing recorded yet. This fills in while helpers run.</p>"),
+        };
     };
     draw(&lanes, facts, ask, fleetd_infra::time::now_epoch(), &head)
 }
@@ -331,7 +334,7 @@ fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String
         let limit = if s.unknown { format!("<b>{}</b> lanes running; how many were allowed is not known", nice(s.running - s.free)) } else { format!("<b>{} of {}</b> allowed lanes running", nice(s.running - s.free), nice(s.allowed)) };
         let free: Vec<&str> = shown.iter().map(|a| a.name.as_str()).filter(|n| no_limit.contains(n)).collect();
         let beside = format!("<b>{}</b> by {}, which {} no limit", nice(s.free), esc(&free.join(", ")), if free.len() == 1 { "has" } else { "have" });
-        match (has_limit(&shown), free.is_empty()) { (true, true) => limit, (true, false) => format!("{limit}, and {beside}"), (false, _) => beside }
+        match (has_limit(&shown), free.is_empty()) { (true, true) => limit, (true, false) => format!("{limit}, and {beside}"), (false, true) => "No lanes running".to_owned(), (false, false) => beside }
     });
     let key = |(g, _): &&(String, f64)| Key {
         name: g.clone(), label: g.clone(), color: color(g).unwrap_or(activity_lanes::hue(AGENTS_NAMED)),

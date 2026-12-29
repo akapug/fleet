@@ -323,18 +323,12 @@ pub fn account(state: &mut Map<String, Value>, seen: &BTreeMap<String, (String, 
     (closed, open)
 }
 
-fn hhmmz(epoch: f64) -> String {
-    let s = epoch as i64;
-    let day = s.rem_euclid(86_400);
-    format!("{:02}:{:02}Z", day / 3600, (day % 3600) / 60)
-}
-
 fn page_text(nodes: &[Value], job_min: f64, open_jobs: usize, window_s: f64, now: f64) -> String {
     let mut lines = vec![format!(
         "FAB ROUTING (fleet utilization): {:.0} job-min of work ran on a secondary node while a build-primary node had room for it, in the {} h to {}.",
         job_min,
         ((window_s / 3600.0) as i64).max(1),
-        hhmmz(now)
+        fleetd_bones::health_passes::clock_hm(now)
     )];
     for node in nodes.iter().filter(|n| has_role(n, PRIMARY_ROLE)) {
         lines.push(format!(
@@ -429,7 +423,7 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
     if job_min < OVERFLOW_MIN_JOB_MIN {
         lines.push(format!("utilization: {job_min:.0} job-min of overflow, under the {} page bar", py(&threshold)));
     } else if posted_at.is_some_and(|p| now - p < REPEAT_MIN * 60.0) {
-        lines.push(format!("utilization: {job_min:.0} job-min of overflow, held (paged {}, inside {} min)", hhmmz(posted_at.unwrap_or(0.0)), py(&repeat)));
+        lines.push(format!("utilization: {job_min:.0} job-min of overflow, held (paged {}, inside {} min)", fleetd_bones::health_passes::clock_hm(posted_at.unwrap_or(0.0)), py(&repeat)));
     } else if room.is_empty() {
         lines.push(format!("utilization: {job_min:.0} job-min of overflow, but utilization.room names no room: nothing posted"));
     } else {

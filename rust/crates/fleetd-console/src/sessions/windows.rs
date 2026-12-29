@@ -23,10 +23,12 @@ pub(crate) const APPROVED_MAX: usize = 8;
 // grant for a disk-backed door, including after an End through another handle.
 static DISK: Mutex<()> = Mutex::new(());
 
+type CallOver = dyn Fn(&str) + Send + Sync;
+
 pub(crate) struct Windows {
     root: PathBuf,
     memory: Mutex<Value>,
-    call_over: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    call_over: OnceLock<Box<CallOver>>,
 }
 
 /// What a window may do. A `Call` is one phone's, for its calls: far less than a `Tab` (http/window.rs has the list).
@@ -212,21 +214,21 @@ impl Windows {
     }
 
     /// `over` is told of every end of a Call window: ended, signed out, off his list, out of time, or another in its place.
-    pub(crate) fn on_call_over(&self, over: impl Fn() + Send + Sync + 'static) {
+    pub(crate) fn on_call_over(&self, over: impl Fn(&str) + Send + Sync + 'static) {
         let _ = self.call_over.set(Box::new(over));
     }
 
     fn access<T>(&self, now: u64, op: impl FnOnce(&mut Value) -> io::Result<T>) -> io::Result<T> {
-        let mut over = false;
+        let mut over = None;
         let result = self.access_locked(now, op, &mut over);
         // No lock is held here: who is told may ask this store again.
-        if let Some(tell) = self.call_over.get().filter(|_| over) {
-            tell();
+        if let (Some(tell), Some(id)) = (self.call_over.get(), over) {
+            tell(&id);
         }
         result
     }
 
-    fn access_locked<T>(&self, now: u64, op: impl FnOnce(&mut Value) -> io::Result<T>, over: &mut bool) -> io::Result<T> {
+    fn access_locked<T>(&self, now: u64, op: impl FnOnce(&mut Value) -> io::Result<T>, over: &mut Option<String>) -> io::Result<T> {
         let disk = !self.root.as_os_str().is_empty();
         let _guard = disk.then(|| DISK.lock().unwrap_or_else(|e| e.into_inner()));
         let _file_lock = if disk {
@@ -246,7 +248,7 @@ impl Windows {
         // failed because its request had just expired.
         let result = op(&mut doc);
         let stood = call_id(&original);
-        *over = stood.is_some() && stood != call_id(&doc);
+        if stood != call_id(&doc) { *over = stood; }
         // Missing, truncated or mismatched pairs load empty and unsealed.
         // Seal that empty state even on a no-op End or sign-out: otherwise
         // restoring just the missing record could match the surviving anchor.

@@ -167,6 +167,7 @@ type hubPortFabd struct {
 	submits  []map[string]any
 	reached  []string
 	aliveAt  []bool
+	hosts    []string
 }
 
 func (h *hubPortFabd) start(t *testing.T, rootDir, tree string, ports []int, rig *hubPortRig) {
@@ -181,7 +182,11 @@ func (h *hubPortFabd) start(t *testing.T, rootDir, tree string, ports []int, rig
 			return map[string]any{"ok": true, "held": true, "tree": tree}, true
 		case "job.preview", "hub.port.preview":
 			h.previews = append(h.previews, req)
-			return map[string]any{"ok": true, "host": "node-a", "transport_host": "node-a", "hub_port_place_wait_s": 1800}, true
+			host := "node-a"
+			if i := len(h.previews) - 1; i >= 0 && i < len(h.hosts) {
+				host = h.hosts[i]
+			}
+			return map[string]any{"ok": true, "host": host, "transport_host": host, "hub_port_place_wait_s": 1800}, true
 		case "job.submit":
 			h.submits = append(h.submits, req)
 			h.aliveAt = append(h.aliveAt, rig.sshAlive())
@@ -384,5 +389,75 @@ func TestHubPortCarrierRefusalNamesTheNodeAndSSHsReason(t *testing.T) {
 	defer fabd.mu.Unlock()
 	if len(fabd.submits) != 0 {
 		t.Fatalf("a refused carrier submitted %d jobs, want 0", len(fabd.submits))
+	}
+}
+
+func TestHubPortCarrierRefusedForwardMovesToAnotherBox(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	sshSays := fmt.Sprintf("Error: remote port forwarding failed for listen port %d", port)
+	// ssh answers the first box by refusing the forward, every other by the ordinary proof script (the "node" is this
+	// host, so its loopback is the client's).
+	fwdRefusal := "#!/bin/sh\n" +
+		"d=\"$FAKE_SSH_DIR\"\n" +
+		"printf '%s\\n' \"$@\" > \"$d/argv\"\n" +
+		"echo $$ > \"$d/pid\"\n" +
+		"eval \"host=\\${$#}\" 2>/dev/null || true\n" +
+		"for a in \"$@\"; do case \"$a\" in node-a) host=\"$a\";; esac; done\n" +
+		"if [ \"$host\" = node-a ]; then echo '" + sshSays + "' >&2; exit 255; fi\n" +
+		"eval \"remote=\\${$#}\"\n" +
+		"sh -c \"$remote\"\n" +
+		"rc=$?\n" +
+		"echo \"$rc\" > \"$d/closed\"\n" +
+		"exit $rc\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(fwdRefusal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.mu.Lock()
+	fabd.hosts = []string{"node-a", "node-b"}
+	fabd.mu.Unlock()
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	if code != 0 {
+		t.Fatalf("fab test --hub-port exit = %d, want 0 (the second box took the carrier); stderr=%q", code, stderr)
+	}
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.previews) != 2 || len(fabd.submits) != 1 {
+		t.Fatalf("previews=%d submits=%d, want 2 and 1 (order %v)", len(fabd.previews), len(fabd.submits), fabd.order)
+	}
+	// The first preview carried no exclusion; the second carried the refused box's name.
+	firstPl, _ := fabd.previews[0]["placement"].(map[string]any)
+	if got := firstPl["exclude_hosts"]; got != nil {
+		t.Fatalf("first preview carried exclude_hosts=%#v, want none", got)
+	}
+	secondPl, _ := fabd.previews[1]["placement"].(map[string]any)
+	excluded, ok := secondPl["exclude_hosts"].([]any)
+	if !ok || len(excluded) != 1 || fmt.Sprint(excluded[0]) != "node-a" {
+		t.Fatalf("second preview exclude_hosts = %#v, want [node-a]", secondPl["exclude_hosts"])
+	}
+	// The submit is hard-pinned to the box that DID forward, and ran there.
+	subPl, _ := fabd.submits[0]["placement"].(map[string]any)
+	if subPl["host"] != "node-b" || fmt.Sprint(subPl["strict"]) == "" {
+		t.Fatalf("submit placement = %#v, want a strict pin to node-b", subPl)
+	}
+	if len(fabd.reached) != 1 || fabd.reached[0] != "hub-console" {
+		t.Fatalf("the job's dial of 127.0.0.1:%d read %q, want hub-console", port, fabd.reached)
+	}
+	argv, ok := rig.file("argv")
+	if !ok {
+		t.Fatal("no ssh carrier was started")
+	}
+	if !strings.Contains(argv, "node-b") {
+		t.Fatalf("the last ssh argv does not name node-b: %q", argv)
+	}
+	if _, started := rig.file("pid"); !started {
+		t.Fatal("the refusing ssh was never started: the test proves nothing")
 	}
 }

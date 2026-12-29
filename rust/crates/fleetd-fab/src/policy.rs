@@ -121,13 +121,15 @@ impl PolicyEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(p.name.as_str());
-                format!("@{name} (fab domain admin)")
+                // No ": " here: the front cuts the command at one.
+                format!("@{name} (fab domain admin, a fab login that may be no chat seat; if `fleet dm` finds none, post this refusal in your project's room)")
             })
             .unwrap_or_else(|| "the fab domain admin".to_owned())
     }
 
-    /// High-privilege / owner-only rights: name who decides without printing a ready grant command.
-    fn is_high_priv_right(cap: &str) -> bool {
+    /// High-privilege / owner-only rights: name who decides without printing a ready grant command
+    /// and without sending an `[ACT]` DM.
+    pub fn is_high_priv_right(cap: &str) -> bool {
         matches!(
             cap,
             "identity.add"

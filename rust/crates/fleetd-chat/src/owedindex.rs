@@ -6,7 +6,7 @@ use crate::address;
 use crate::names::{canonical, names_match, recipient_matches};
 use crate::pending::{fold, get as row_get, AckMap, Fault, Owe};
 use crate::render::{py_str, truthy, Row};
-use crate::{meld, tags};
+use crate::meld;
 use crate::store::{dm_room, ChatStore, DM_PREFIX, slug};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -124,40 +124,16 @@ struct CompactSaid {
     named: HashMap<(u32, u32), Vec<NamedPlace>>,
 }
 
-///  - an ack of `aid` always closes;
-///  - a `reply_to` of `aid` (a sealed verdict tag's `re=` reads as one);
-///  - a row naming `asker` at or after the ask (later in the room, or a later commit key when both carry one), when
-///    that row answers no other row;
-///  - its verdict (`AGREED`, `SPLIT` or `RESEARCH`) in the ask's own meld room, on a well-formed tip.
-///
-/// A row naming the asker before the ask, a row in another room, and a later row that answers no ask close nothing.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn row_closes_ask(aid: &str, at: Option<i128>, asker_fold: &str, asker_c: &str, room_c: &str,
-                          acks: &dyn Fn(&str) -> bool, who: &str, reply: Option<&str>, tagged: Option<&Value>,
-                          text: &str, room: &str, key: Option<i128>) -> bool {
-    if aid.is_empty() || who.is_empty() || who == asker_fold { return false; }
-    if acks(aid) { return true; }
-    if reply == Some(aid) || tags::answer_ids(tagged).iter().any(|id| id == aid) { return true; }
-    let after = match (key, at) {
-        (Some(k), Some(a)) => k > a,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
-    if room != room_c || !after { return false; }
-    let answers_other = reply.is_some() || !tags::answer_ids(tagged).is_empty();
-    if !answers_other && scan_text_mentions(text).answer_named.iter().any(|n| n == asker_c) { return true; }
-    let Some(out) = meld::block::reported_outcome(text) else { return false };
-    // The meld room IS the meld the ask was asked in, so the room check above is the "same meld" of the rule; the
-    // tip is kept only as evidence the block is well formed (`reported_outcome` rejects a malformed TIP outright).
-    matches!(out.get("outcome").map(String::as_str), Some("AGREED" | "SPLIT" | "RESEARCH"))
-}
-
 fn ack_map_covers(acks: &AckMap, aid: &str, asker: &str, names: &[String]) -> bool {
     acks.get(aid).is_some_and(|by| {
         !by.is_empty() && (by.contains_str(&format!("withdrawn:{}", fold(asker))) || names.iter().any(|n| by.contains_str(&canonical(n).unwrap_or_else(|| fold(n)))))
     })
 }
 
+/// Whether the seat's rows in `rows` (the room's held snapshot, [`crate::rows::held`]) end the ask `aid`, for the asker's
+/// side of it. What a row answers is [`crate::pending::answer_of`], the reading the index folds: its reply, ack or
+/// verdict ids, and — where it answers no id and bears no record of what its writer was shown — the names it says, in the
+/// ask's room after the ask. Its verdict in the ask's own meld room ends it too. `at` is the ask's commit key.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_answered(rows: &[Row], room: &str, seat: &str, names: &[String], asker: &str, aid: &str, at: Option<i128>,
                            acks: &AckMap) -> bool {
@@ -168,11 +144,14 @@ pub(crate) fn ask_answered(rows: &[Row], room: &str, seat: &str, names: &[String
     if ack_map_covers(acks, aid, asker, names) { return true; }
     rows.iter().filter(|row| row_get(row, "id") != aid).any(|row| {
         let who = fold(row_get(row, "from"));
-        (names_match(&who, names.iter()) || recipient_matches(&who, seat))
-            && row_closes_ask(aid, at, &asker_fold, &asker_c, &room_c,
-                              &|id| ack_map_covers(acks, id, asker, names),
-                              &who, row.get("reply_to").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                              row.get(tags::FIELD), row_get(row, "text"), room, crate::pending::commit_key(row))
+        if who.is_empty() || who == asker_fold || !(names_match(&who, names.iter()) || recipient_matches(&who, seat)) { return false; }
+        let (ids, named) = crate::pending::answer_of(row);
+        if ids.contains(aid) { return true; }
+        let key = crate::pending::commit_key(row);
+        if slug(room) != room_c || key.is_none() || key <= at { return false; }
+        named.contains(&asker_c)
+            || meld::block::reported_outcome(row_get(row, "text"))
+                .is_some_and(|out| matches!(out.get("outcome").map(String::as_str), Some("AGREED" | "SPLIT" | "RESEARCH")))
     })
 }
 
@@ -335,7 +314,7 @@ fn scan_text_mentions(text: &str) -> TextMentions {
     let declared_fyi = address::declared_fyi(text);
     let declared_fyi_only = declared_fyi && !declared_act;
     let mixed_act_fyi = declared_act && declared_fyi && !address::lead_act_fyi(text).1.is_empty();
-    let explicit_ask = declared_act || text.contains(crate::pending::INVITE_TAG);
+    let explicit_ask = declared_act || text.contains(crate::pending::INVITE_TAG) || address::has_tag(&address::lead_tokens(text), "ASK");
     let closed_meld_outcome = crate::reach::closed_meld_outcome(text);
     if !text.as_bytes().contains(&b'@') {
         return TextMentions {
@@ -1410,48 +1389,7 @@ struct StoreIndexes {
 /// idle store (never bulk-wiping warm sibling stores).
 static INDEXES: OnceLock<Mutex<StoreIndexes>> = OnceLock::new();
 
-impl fleetd_infra::heap::HeapSize for SmallIds {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            SmallIds::One(_) => 0,
-            SmallIds::Many(ids) => size_of_val::<[u32]>(ids),
-        }
-    }
-}
 
-fleetd_infra::heap_size!(Interner; by_str, strings);
-fleetd_infra::heap_opaque!(NamedPlace);
-fleetd_infra::heap_size!(CompactSaid; ids, named);
-fleetd_infra::heap_size!(RoomState; head_probe, tail_probe, inline_acks, slots, keys);
-fleetd_infra::heap_size!(OweSlot; rid, to);
-fleetd_infra::heap_size!(OwedIndex; strings, rooms, places, said, dm_lane_senders, slots, by_to, by_from, by_id, by_pair);
-
-/// The owed index: every owed row of the store (its slot and four lookups), folded once and then by what was appended.
-/// A slot that stops being owed is dead until a compaction drops it, so it is bounded by the rows owed now, not by
-/// history; it is the store's whole owed set held at once.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, peek, take_sampled, HeapSize, Reading};
-    let Some(all) = INDEXES.get() else { return Vec::new() };
-    let reading = Reading::new("chat.owedindex", "owedindex.rs:INDEXES", "the store's owed rows (dead slots compacted), MAX_STORES stores");
-    let stores: Vec<(PathBuf, Arc<Mutex<OwedIndex>>)> = match peek(all) {
-        Ok(all) => all.by_dir.iter().map(|(p, (_, i))| (p.clone(), Arc::clone(i))).collect(),
-        Err(why) => return vec![reading.skipped(why)],
-    };
-    let (mut slots, mut bytes, mut sampled) = (0usize, 0u64, false);
-    for (path, idx) in &stores {
-        // A store's index a call holds is not waited for: the reading says which were skipped.
-        match peek(idx) {
-            Ok(idx) => {
-                slots += idx.slots.len();
-                bytes += bytes_of(&*idx) + path.heap_bytes() as u64;
-                sampled |= take_sampled();
-            }
-            Err(why) => return vec![reading.entries(slots).skipped(why)],
-        }
-    }
-    let reading = reading.entries(slots).bytes(bytes);
-    vec![if sampled { reading.estimate() } else { reading }]
-}
 
 fn store_index(chat_dir: &Path) -> Arc<Mutex<OwedIndex>> {
     let mut g = INDEXES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -1593,6 +1531,11 @@ pub(crate) fn answered(store: &ChatStore, who: &str, rid: &str) -> bool {
         Some(group) => group.iter().any(|a| idx.said.answered_by(&idx.strings, a, rid)),
         None => idx.said.answered_by(&idx.strings, &folded, rid),
     }
+}
+
+/// Whether this process has folded the store's rooms once: after it a query reads what was appended, not the rooms.
+pub(crate) fn warmed(store: &ChatStore) -> bool {
+    store_index(&store.chat_dir).lock().unwrap_or_else(|e| e.into_inner()).has_alias_policy
 }
 
 /// Whether anyone but `sender` answered `rid`, as [`answered`] reads an answer, whoever it was from.
@@ -2148,7 +2091,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store.global_dir);
         let mut expect = all(); expect.retain(|id| !["aaaaaaaaaaaa", "bbbbbbbbbbbb", "gggggggggggg", "hhhhhhhhhhhh"].contains(&id.as_str()));
         let store = mk(3);
-        assert_eq!(both(&store, &[early.clone(), named]), expect, "a post naming the asker after the ask closes the asks in its room");
+        assert_eq!(both(&store, &[early.clone(), named]), all(), "a post naming the asker that was never shown the asks closes none");
         let _ = std::fs::remove_dir_all(&store.global_dir);
         let mut expect = all(); expect.retain(|id| id != "cccccccccccc");
         let store = mk(4);

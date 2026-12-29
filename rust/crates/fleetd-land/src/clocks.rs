@@ -90,6 +90,11 @@ impl Clock {
         self.old_words().or(self.last_green.as_ref())
     }
 
+    /// The head of its last green answer, and when that came: none where the test has never passed here.
+    pub fn green_head(&self) -> Option<&Mark> {
+        self.last_green.as_ref()
+    }
+
     /// The test says something else than it did on `until`: what was red up to there is over.
     fn cut(&mut self, until: Mark) {
         self.reds = self.reds.split_off(&(until.head + 1));
@@ -110,16 +115,19 @@ pub struct Clocks {
     heads: HashMap<Oid, u64>,
     line: Vec<(u64, LandedRef)>,
     #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
-    tests: BTreeMap<TestId, Clock>,
+    /// Each in a box of its own: tests come in no order, and the map then keeps room for nearly twice as many.
+    tests: BTreeMap<TestId, Box<Clock>>,
     /// Test answers whose commit has not yet landed on main, keyed by commit for O(1) drain on `Event::Landed`.
     early: HashMap<Oid, Vec<Proof>>,
     #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
     reads: HashMap<TestId, Option<Digest>>,
+    #[serde(serialize_with = "crate::log::ser_set")]
     guards: HashSet<TestId>,
     /// Head sequence at which a test disappeared from listings.
     #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
     gone: HashMap<TestId, u64>,
     /// Tests with at least one open red (`!clock.reds.is_empty()`), so `Event::Listed` checks them without scanning all tests.
+    #[serde(serialize_with = "crate::log::ser_set")]
     red_tests: HashSet<TestId>,
     /// Monotonic counter incremented on each valid in-order `Event::Listed`.
     listed_epoch: u64,
@@ -135,10 +143,10 @@ impl Clocks {
         self.read_to
     }
     pub fn of(&self, test: &TestId) -> Option<&Clock> {
-        self.tests.get(test)
+        self.tests.get(test).map(|c| &**c)
     }
     pub fn all(&self) -> impl Iterator<Item = (&TestId, &Clock)> {
-        self.tests.iter()
+        self.tests.iter().map(|(t, c)| (t, &**c))
     }
     /// Tests with at least one open red (`!clock.reds.is_empty()`).
     pub(crate) fn red_tests(&self) -> &HashSet<TestId> {
@@ -314,7 +322,7 @@ impl Clocks {
         if !self.reads.is_empty() {
             let (listed, tests) = (&self.reads, &mut self.tests);
             self.red_tests.retain(|t| {
-                let stays = listed.contains_key(t) || tests.get(t).and_then(Clock::first_red).is_none_or(|r| r.head > head);
+                let stays = listed.contains_key(t) || tests.get(t).and_then(|c| c.first_red()).is_none_or(|r| r.head > head);
                 if !stays {
                     tests.remove(t);
                 }

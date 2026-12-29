@@ -976,6 +976,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds (0 disables advance warnings)"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            crate::engine::booking_notice::FAR_PAST_FACTOR | crate::engine::booking_notice::FAR_PAST_CORES | crate::engine::booking_notice::FAR_PAST_WINDOW_S | crate::engine::booking_notice::SILENT_BUSY_TELL_S => {
+                v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(|| format!("policy.{k} must be a number >= 0 (0 turns job.far_past_grant_factor or job.silent_busy_tell_s off)"))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "bones.nativereplay.pack_max_bytes" => { cfg.pack_max_bytes = value_u64(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; }
             "auto_probe_on_serve" => { cfg.auto_probe_on_serve = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
             _ => {
@@ -2116,28 +2120,45 @@ fn cmd_serve(
         eprintln!("fabd: signals: {e}; draining");
     }
     let stop_s = svc.config().extra.get("service.stop_drain_s").and_then(Value::as_u64).unwrap_or(crate::DEFAULT_STOP_DRAIN_S);
-    svc.drain_listeners(Instant::now().checked_add(Duration::from_secs(stop_s)));
-    let joined = handle
-        .join()
-        .map_err(|_| "fabd: accept thread panicked during drain".to_owned())?;
-    let bridge_joined = match bridge_handle {
-        Some(bh) => bh
-            .join()
-            .map_err(|_| "fabd: bridge accept thread panicked during drain".to_owned())?,
-        None => Ok(()),
-    };
-    svc.stop_gateway();
+    let (store, data_dir) = (svc.store(), svc.config().data_dir.clone());
+    // The whole stop runs beside this thread, which waits a bounded time for it: a worker that waits for a local job's
+    // process, or a round or probe in its ssh, held the stop past systemd's TimeoutStopSec into SIGKILL, and no start
+    // happens while a fabd stops.
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        svc.drain_listeners(Instant::now().checked_add(Duration::from_secs(stop_s)));
+        let served = handle.join().map_err(|_| "fabd: accept thread panicked during drain".to_owned())
+            .and_then(|r| r.map_err(|e| format!("fabd: serve: {e}")));
+        let bridged = bridge_handle.map_or(Ok(()), |bh| bh.join().map_err(|_| "fabd: bridge accept thread panicked during drain".to_owned())
+            .and_then(|r| r.map_err(|e| format!("fabd: bridge serve: {e}"))));
+        let _ = done.send(served.and(bridged));
+        svc.stop_gateway();
+        // A thread that still holds the service keeps it open: it is not closed here, nor by that thread under the lock below.
+        if let Err(held) = Arc::try_unwrap(svc).map(drop) { std::mem::forget(held); }
+        let _ = done.send(Ok(()));
+    });
+    // The listeners get their own window (service.stop_drain_s); the service's threads then get STOP_CLOSE to leave.
+    let mut served = stopped.recv_timeout(Duration::from_secs(stop_s) + STOP_CLOSE);
+    if served.is_ok() {
+        served = stopped.recv_timeout(STOP_CLOSE).and_then(|closed| served.map(|s| s.and(closed)));
+    }
     let _ = std::io::stdout().flush();
-    end_the_rest(svc);
-    joined.map_err(|e| format!("fabd: serve: {e}"))?;
-    bridge_joined.map_err(|e| format!("fabd: bridge serve: {e}"))
+    end_the_rest(store, &data_dir);
+    match served {
+        Ok(served) => served,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("fabd: stop: threads still run {} s after the service's own window; their calls are ended", STOP_CLOSE.as_secs());
+            Ok(())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("fabd: the stop thread panicked".to_owned()),
+    }
 }
 
-/// The last of a stop: the service closed (its attempt workers joined), then what no worker waits for any more is ended: a probe, a source push or a node's clean-up still in its ssh or git, and the shared ssh masters that did not leave by themselves.
-fn end_the_rest(svc: Arc<FabService>) {
-    let (store, data_dir) = (svc.store(), svc.config().data_dir.clone());
-    // A thread that still holds the service keeps it open: it is not closed here, nor by that thread under the lock below.
-    if let Err(held) = Arc::try_unwrap(svc).map(drop) { std::mem::forget(held); }
+/// How long a stop waits for the service's threads once the listeners are done.
+const STOP_CLOSE: Duration = Duration::from_secs(2);
+
+/// The last of a stop: what no worker waits for any more, and what a worker still waits for past STOP_CLOSE, is ended: a direct local child (user scopes are handed off), a probe, a source push or a node's clean-up still in its ssh or git, and the shared ssh masters that did not leave by themselves.
+fn end_the_rest<S>(store: Arc<std::sync::Mutex<S>>, data_dir: &Path) {
     // From here on nothing is written, so no call ended below is recorded as its job's or its node's failure.
     let until = Instant::now() + fleetd_infra::proc::EXIT_TAIL;
     let closed = loop {
@@ -2153,8 +2174,9 @@ fn end_the_rest(svc: Arc<FabService>) {
         return;
     };
     std::mem::forget(closed);
-    let ended = fleetd_infra::proc::end_left_children("fabd", &[]);
-    let masters = crate::node_runner::end_ssh_masters(&data_dir);
+    let keep = crate::engine::local_scope::kept_children();
+    let ended = fleetd_infra::proc::end_left_children("fabd", &keep);
+    let masters = crate::node_runner::end_ssh_masters(data_dir);
     if !ended.is_empty() || masters > 0 { eprintln!("fabd: stop: ended {} calls still running and {masters} shared ssh masters; exiting", ended.len()); }
 }
 
@@ -2420,6 +2442,7 @@ pub fn run_argv(argv: &[String]) -> i32 {
 /// Entrypoint for the `fabd` binary.
 pub fn run() -> i32 {
     let args = fleetd_infra::argv::process_args();
+    if let Some(code) = crate::engine::local_scope::daemon_entry(&args) { return code; }
     run_argv(&args)
 }
 

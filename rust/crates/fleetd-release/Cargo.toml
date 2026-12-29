@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 autotests = false
-description = "Current Fleet release door, systemd units, follow/handover, canary, export, and pieces."
+description = "Fleet release door, systemd units, follow/handover, canary, export, and pieces."
 
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }

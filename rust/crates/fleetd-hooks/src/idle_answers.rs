@@ -14,9 +14,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
 
-/// Catalogued setting: consecutive no-tool-call answers to checks before warning once (0 = off).
-pub const KEY: &str = "hooks.idle_answers_max";
-const DEFAULT_MAX: usize = 3;
+/// Consecutive no-tool-call answers to checks before warning once (0 = off in test fixtures).
+pub(crate) const DEFAULT_MAX: usize = 3;
 const MAX_SESSIONS: usize = 4096;
 const STOP_TAIL_BYTES: u64 = 256 << 10;
 
@@ -30,7 +29,6 @@ struct SessionState {
     touched: u64,
 }
 
-fleetd_infra::heap_size!(SessionState;);
 
 #[derive(Default)]
 struct Inner {
@@ -71,16 +69,6 @@ struct StopScan {
 
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-pub(crate) fn max_answers(settings: &BTreeMap<String, Value>) -> usize {
-    let raw = settings
-        .get(KEY)
-        .filter(|v| !v.is_null())
-        .or_else(|| crate::facts::catalog_default(KEY))
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
-        .unwrap_or(DEFAULT_MAX as i64);
-    usize::try_from(raw.max(0)).unwrap_or(DEFAULT_MAX)
 }
 
 /// The one self-runnable command that ends a seat's running `/goal` and rests it cleanly:
@@ -345,11 +333,6 @@ fn notify_lead(
 }
 
 impl IdleAnswers {
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("hooks.idle_answers.sessions", "idle_answers.rs:IdleAnswers::inner", "MAX_SESSIONS (4096)")
-            .bound(MAX_SESSIONS)
-            .read(&self.inner, |r, s| r.of(s.sessions.len(), &s.sessions))
-    }
 
     fn touch<'a>(inner: &'a mut Inner, sid: &str) -> &'a mut SessionState {
         inner.tick = inner.tick.wrapping_add(1);
@@ -390,12 +373,12 @@ impl IdleAnswers {
         seat: Option<&str>,
         prompt: &str,
         now: f64,
+        max: usize,
     ) -> Option<String> {
         if crate::history::stamped_machine(payload) {
             return None;
         }
         let sid = session_id(payload)?;
-        let max = max_answers(settings);
         let kind = classify_prompt(payload, prompt, now);
         let warn = {
             let mut inner = hold(&self.inner);
@@ -444,12 +427,12 @@ impl IdleAnswers {
         seat: Option<&str>,
         now: f64,
         can_block: bool,
+        max: usize,
     ) -> StopAction {
         if crate::history::stamped_machine(payload) {
             return StopAction::None;
         }
         let Some(sid) = session_id(payload) else { return StopAction::None };
-        let max = max_answers(settings);
         let scan = inspect_stop_turn(payload, settings);
         enum Outcome { None, Warn(usize, u64), Halt(usize) }
         let outcome = {

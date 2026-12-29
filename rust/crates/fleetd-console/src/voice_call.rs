@@ -26,6 +26,8 @@ const MAX_CALL_FILE_BYTES: u64 = 512 * 1024;
 pub(crate) const RESUME_IDLE_MS: u64 = 30 * 60 * 1000;
 /// Verbatim recent turns passed to the model (Contract §0a & §0e: last 20 turns word for word).
 pub(crate) const PROMPT_VERBATIM_TURNS: usize = 20;
+/// So many of the oldest rows leave the model's text at once.
+const VERBATIM_STEP: usize = 12;
 /// Number of previous calls summarized under `EARLIER CALLS`.
 const EARLIER_CALLS_SHOWN: usize = 2;
 /// What `add_item` answers is the item's number plus this for every call before: no call has so many items.
@@ -110,6 +112,13 @@ pub(crate) struct CallTurn {
     /// take this row too, and "that" would mean both.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answers: String,
+}
+
+impl CallTurn {
+    /// Words he said to others while the line was open: of them the sheet keeps the time and the row, and no text.
+    pub(crate) fn not_to_her(&self) -> bool {
+        self.role == "user" && self.text.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,6 +232,8 @@ pub(crate) struct CallSheetStore {
     dir: PathBuf,
     current: Option<CallRecord>,
     cut_turns: HashSet<String>,
+    /// Sources on the shared sheet that hung up before the last one. None is the page.
+    closed_sources: HashSet<Option<String>>,
     /// Room row IDs posted and watched by THIS process (never double-watched by `resume_open_questions`).
     asked_here: HashSet<String>,
     /// In-flight `(call_id, item.num)` lookups started by THIS process (never failed as cut off by restart).
@@ -234,6 +245,8 @@ pub(crate) struct CallSheetStore {
     calls_before: usize,
     /// The turns of his that this process has ended: no more is said to them.
     turns_over: HashSet<String>,
+    /// When he last said something to her that she answers with silence ("hold on"): the page hears nothing of it.
+    said_ms: Option<u64>,
 }
 
 impl CallSheetStore {
@@ -244,12 +257,14 @@ impl CallSheetStore {
             dir,
             current: None,
             cut_turns: HashSet::new(),
+            closed_sources: HashSet::new(),
             asked_here: HashSet::new(),
             lookups_here: HashSet::new(),
             earlier_cache: String::new(),
             coming: Default::default(),
             calls_before: 0,
             turns_over: HashSet::new(),
+            said_ms: None,
         };
         store.restore_recent(now_ms);
         store
@@ -275,7 +290,7 @@ impl CallSheetStore {
             if let Some(mut rec) = read_call_file(newest) {
                 // The server stopped before these were posted: nothing is on its way.
                 rec.recent_orders.retain(|o| o.row_id.is_some());
-                if now_ms.saturating_sub(rec.updated_ms) <= if rec.ended { SAME_CALL_MS } else { RESUME_IDLE_MS } {
+                if now_ms.saturating_sub(rec.updated_ms) <= RESUME_IDLE_MS {
                     self.current = Some(rec);
                 }
             }
@@ -302,6 +317,7 @@ impl CallSheetStore {
             let rec = CallRecord::new(id_ms);
             self.calls_before += usize::from(self.current.is_some());
             self.current = Some(rec);
+            self.closed_sources.clear();
             self.cut_turns.clear();
             self.save();
             prune_old_call_files(&self.dir, MAX_CALL_FILES);
@@ -340,7 +356,7 @@ impl CallSheetStore {
     /// What he hung up on, as long as he has said nothing since (a "hold on" aside): what is read to him when he asks.
     pub(crate) fn unheard_answer(&self) -> String {
         let Some(rec) = self.to_hear() else { return String::new() };
-        let since = rec.turns.iter().rev().take_while(|t| t.role != "user" || crate::voice_stream::is_hold_phrase(&t.text));
+        let since = rec.turns.iter().rev().take_while(|t| t.role != "user" || t.not_to_her() || crate::voice_stream::is_hold_phrase(&t.text));
         let mut rows: Vec<&str> = since
             .filter(|t| (t.hung_up && t.heard == HeardState::Unheard || rec.ended && t.heard == HeardState::Pending) && !is_repeatable_phrase(&normalize_sentence(&t.text)))
             .map(|t| t.text.as_str())
@@ -358,12 +374,37 @@ impl CallSheetStore {
         untold.map(|t| t.row_id.clone()).collect()
     }
 
-    /// Where the voice's own words are written: an answer that lands after he hung up opens no new call.
+    /// Where the voice's own words are written: an answer that lands after he hung up opens no new call, however late:
+    /// an open sheet says he is on the line.
     fn own_sheet(&mut self) -> &mut CallRecord {
-        if self.just_ended() {
-            return self.current.as_mut().expect("the call just ended");
+        if self.current.as_ref().is_some_and(|rec| rec.ended) {
+            return self.current.as_mut().expect("the call that ended");
         }
         self.ensure_active(false)
+    }
+
+    /// The sheet can be shared. Closing one source must not hang up another source's line or end its sheet.
+    pub(crate) fn close_source(&mut self, window: Option<&str>) {
+        let Some(rec) = &self.current else { return };
+        let sources: HashSet<_> = rec.turns.iter().filter(|t| t.role == "user").map(|t| rec.by_call.get(&t.row_id).cloned()).collect();
+        self.closed_sources.insert(window.map(str::to_owned));
+        self.closed_sources.retain(|source| sources.contains(source));
+        if sources.is_subset(&self.closed_sources) && !rec.line.as_ref().is_some_and(|line| line.window.as_deref() != window) {
+            self.end_call();
+        } else {
+            self.reset_source_line(window);
+        }
+    }
+
+    pub(crate) fn open_source(&mut self, window: Option<&str>) {
+        self.closed_sources.remove(&window.map(str::to_owned));
+        self.reset_source_line(window);
+    }
+
+    fn reset_source_line(&mut self, window: Option<&str>) {
+        if self.current.as_ref().and_then(|rec| rec.line.as_ref()).is_some_and(|line| line.window.as_deref() == window) {
+            self.set_line(None);
+        }
     }
 
     pub(crate) fn end_call(&mut self) {
@@ -473,8 +514,11 @@ impl CallSheetStore {
         let now_ms = now_epoch_ms();
         self.go_on();
         let window = self.coming.remove(row_id);
+        self.closed_sources.remove(&window);
         let rec = self.ensure_active(false);
         rec.by_call.extend(window.map(|window| (row_id.to_owned(), window)));
+        // Words found not to be for her were, after all.
+        rec.quiet_turns.retain(|id| row_id.is_empty() || id != row_id);
         // Half a sentence that was nudged and is then answered stands once.
         rec.turns.retain(|t| t.role != "user" || row_id.is_empty() || t.row_id != row_id);
         rec.turns.push(CallTurn {
@@ -691,6 +735,11 @@ impl CallSheetStore {
         self.current.as_ref().map_or(0, |rec| rec.items.iter().filter(|i| i.state == ItemState::Out && now_ms.saturating_sub(i.when_ms) <= RESUME_IDLE_MS).count())
     }
 
+    /// How long ago he last said something to her that she left without an answer by his wish.
+    pub(crate) fn said_ago_ms(&self) -> Option<u64> {
+        self.said_ms.map(|at| now_epoch_ms().saturating_sub(at))
+    }
+
     /// After a start of the console: the questions that are still out, from the newest two sheets, for somebody has to wait
     /// for their answers. A look-up that was out ended with the old process and says so.
     #[cfg(test)]
@@ -789,17 +838,50 @@ impl CallSheetStore {
         Some(num)
     }
 
+    /// The words that changed this item were not said to her: it is still out.
+    pub(crate) fn reopen_item(&mut self, item: usize) {
+        if let Some(item) = self.item_mut(item).filter(|i| i.state == ItemState::Changed) {
+            (item.state, item.result) = (ItemState::Out, None);
+            self.touch();
+        }
+    }
+
     /// Mark an owner turn as intentionally quiet (e.g. `@quiet` or hold phrase) so a server restart
     /// does not treat it as an unanswered ask.
     pub(crate) fn mark_turn_quiet(&mut self, row_id: &str) {
         if row_id.is_empty() {
             return;
         }
+        self.said_ms = Some(now_epoch_ms());
         let rec = self.ensure_active(false);
         if !rec.quiet_turns.iter().any(|id| id == row_id) {
             rec.quiet_turns.push(row_id.to_owned());
             rec.updated_ms = now_epoch_ms();
             self.save();
+        }
+    }
+
+    /// The words of these rows of his were not said to her: each sheet that holds one keeps its id and time, and none of its words.
+    pub(crate) fn forget_turns(&mut self, rows: &[String]) {
+        let forget = |rec: &mut CallRecord| {
+            let held: Vec<&mut CallTurn> = rec.turns.iter_mut().filter(|t| t.role == "user" && rows.contains(&t.row_id)).collect();
+            let quiet: Vec<String> = held.iter().map(|t| t.row_id.clone()).filter(|id| !rec.quiet_turns.contains(id)).collect();
+            let any = !held.is_empty();
+            held.into_iter().for_each(|t| t.text.clear());
+            rec.quiet_turns.extend(quiet);
+            any
+        };
+        if self.current.as_mut().is_some_and(forget) {
+            self.save();
+        }
+        // He hung up and began another call before it was found.
+        let open = self.current.as_ref().map(|rec| rec.id.clone());
+        for path in list_call_files(&self.dir).iter().take(2) {
+            if let Some(mut rec) = read_call_file(path).filter(|rec| Some(&rec.id) != open.as_ref()) {
+                if forget(&mut rec) {
+                    self.write_sheet(&rec);
+                }
+            }
         }
     }
 
@@ -949,9 +1031,10 @@ impl CallSheetStore {
         let filtered: Vec<&CallTurn> = rec
             .turns
             .iter()
-            .filter(|t| exclude_row_id.is_none_or(|ex| ex.is_empty() || t.row_id != ex))
+            .filter(|t| !t.not_to_her() && exclude_row_id.is_none_or(|ex| ex.is_empty() || t.row_id != ex))
             .collect();
-        let start = filtered.len().saturating_sub(PROMPT_VERBATIM_TURNS * 2);
+        // The oldest go in steps: with one gone at every turn the text changes at its start, and the model reads all of it anew.
+        let start = filtered.len().saturating_sub(PROMPT_VERBATIM_TURNS * 2).next_multiple_of(VERBATIM_STEP);
         filtered[start..]
             .iter()
             .map(|t| {
@@ -970,16 +1053,32 @@ impl CallSheetStore {
     /// What he said before the turn `turn_id`, newest first, word for word.
     pub(crate) fn he_said_before(&self, turn_id: &str, via: TurnSource) -> Vec<String> {
         let turns = self.current.as_ref().map(|c| c.turns.as_slice()).unwrap_or_default();
-        turns.iter().rev().filter(|t| t.role == "user" && t.via == via && t.row_id != turn_id).take(6).map(|t| t.text.clone()).collect()
+        turns.iter().rev().filter(|t| t.role == "user" && !t.not_to_her() && t.via == via && t.row_id != turn_id).take(6).map(|t| t.text.clone()).collect()
     }
 
     /// What he wanted in the turn before this one, when an agent has it and he was asked back on it: that row, and his words.
     pub(crate) fn asked_back_on(&self, turn_id: &str, via: TurnSource) -> Option<(String, String)> {
         let call = self.current.as_ref()?;
-        let last = call.turns.iter().rfind(|t| t.role == "user" && t.row_id != turn_id).filter(|t| t.via == via)?;
+        let last = call.turns.iter().rfind(|t| t.role == "user" && !t.not_to_her() && t.row_id != turn_id).filter(|t| t.via == via)?;
         call.turns.iter().rfind(|t| t.role == "assistant" && t.turn_id == last.row_id).filter(|t| t.text.ends_with('?'))?;
         let row = call.items.iter().rev().filter(|i| i.turn_id == last.row_id).find_map(|i| i.row_id.clone().filter(|id| !id.is_empty()))?;
         Some((row, last.text.clone()))
+    }
+
+    /// The words of his that she asked about by `question`, when his turn `turn_id` is the first since then and nothing else was
+    /// asked of him. News of an agent between the two changes nothing.
+    pub(crate) fn asked_about(&self, question: &str, turn_id: &str) -> Option<String> {
+        let turns = &self.current.as_ref()?.turns;
+        let at = turns.iter().rposition(|t| t.role == "assistant" && t.text == question)?;
+        let over = |t: &CallTurn| if t.role == "user" { t.row_id != turn_id && !t.not_to_her() } else { t.text.ends_with('?') };
+        let about = turns.iter().find(|t| t.role == "user" && t.row_id == turns[at].turn_id && !t.not_to_her());
+        about.filter(|_| !turns[at + 1..].iter().any(over)).map(|t| t.text.clone())
+    }
+
+    /// All that was spoken to him in this call, but for what he cut off.
+    pub(crate) fn told_him(&self) -> String {
+        let turns = self.current.iter().flat_map(|c| &c.turns).filter(|t| t.role == "assistant" && t.heard != HeardState::Unheard);
+        turns.map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
     }
 
     /// The last answer that was spoken to him, all its rows: what "that" means when he says it next. What he cut off is not in it.
@@ -1113,9 +1212,12 @@ impl CallSheetStore {
     }
 
     fn save(&self) {
-        let Some(rec) = &self.current else {
-            return;
-        };
+        if let Some(rec) = &self.current {
+            self.write_sheet(rec);
+        }
+    }
+
+    fn write_sheet(&self, rec: &CallRecord) {
         if create_private_dirs(&self.dir).is_err() {
             return;
         }
@@ -1458,7 +1560,33 @@ mod tests {
         store.current.as_mut().unwrap().updated_ms -= 2 * SAME_CALL_MS;
         assert_eq!(store.untold_rows(), ["later"], "called again after two minutes");
         assert!(store.unheard_answer().ends_with("The one he had not heard yet."), "{}", store.unheard_answer());
+        store.record_front_row("minutes later", "u4", "The one that took its time.");
+        assert!(!store.is_open(), "nobody is on the line");
+        assert_eq!(store.untold_rows(), ["later", "minutes later"]);
         let _ = std::fs::remove_dir_all(&root);
+        // A restart minutes after he hung up keeps the closed sheet: unheard answers stay hearable and late answers open no new call.
+        let restart_root = temp_root("untold-restart");
+        let mut s = CallSheetStore::open(&restart_root);
+        s.record_front_row("later", "u4", "The one he had not heard yet.");
+        s.end_call();
+        s.current.as_mut().unwrap().updated_ms -= 2 * SAME_CALL_MS;
+        s.record_front_row("minutes later", "u4", "The one that took its time.");
+        s.current.as_mut().unwrap().updated_ms -= 2 * SAME_CALL_MS;
+        s.save();
+        let mut reopened = CallSheetStore::open(&restart_root);
+        assert!(!reopened.is_open(), "closed sheet stays closed after restart");
+        assert_eq!(reopened.untold_rows(), ["later", "minutes later"], "untold answers survive restart past SAME_CALL_MS");
+        assert!(reopened.unheard_answer().ends_with("The one that took its time."), "{}", reopened.unheard_answer());
+        reopened.record_front_row("after restart", "u4", "The one that landed after restart.");
+        assert!(!reopened.is_open(), "late answer after restart opens no new call");
+        assert_eq!(list_call_files(&restart_root.join("voice-calls")).len(), 1);
+        assert_eq!(reopened.untold_rows(), ["later", "minutes later", "after restart"]);
+        // Even past RESUME_IDLE_MS, a late answer on an ended sheet opens no new call.
+        reopened.current.as_mut().unwrap().updated_ms -= 2 * RESUME_IDLE_MS;
+        reopened.record_front_row("very late", "u4", "The one past the resume window.");
+        assert!(!reopened.is_open(), "answer past RESUME_IDLE_MS opens no new call");
+        assert_eq!(list_call_files(&restart_root.join("voice-calls")).len(), 1);
+        let _ = std::fs::remove_dir_all(&restart_root);
     }
 
     #[test]
@@ -1492,6 +1620,16 @@ mod tests {
             msgs.iter().any(|(_, t)| t.contains("Second sentence cut short.") && t.contains("[cut off")),
             "{msgs:?}"
         );
+        // A long call: the text begins with the same row for twelve rows on end, and never holds more than forty.
+        let mut starts: Vec<String> = Vec::new();
+        for n in 0..90 {
+            store.record_front_row(&format!("long{n}"), "u9", &format!("Row {n} of a long call."));
+            let msgs = store.recent_verbatim_messages(None);
+            assert!(msgs.len() <= PROMPT_VERBATIM_TURNS * 2, "{}", msgs.len());
+            starts.push(msgs[0].1.clone());
+        }
+        starts.dedup();
+        assert!(starts.len() <= 6, "the start moved {} times in 90 rows", starts.len());
         let _ = std::fs::remove_dir_all(&root);
     }
 

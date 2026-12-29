@@ -27,7 +27,7 @@ pub(super) fn parse_output(text: &str) -> (Vec<Finding>, Vec<Hint>) {
     // The checker's own fields say why nothing was judged; a `--cores 2:8:` in them is no file and line.
     let is_output = |line: &&str| !["reason:", "gap:"].iter().any(|field| line.trim_start().starts_with(field));
     for line in text.lines().filter(is_output) {
-        let Some((file, line_no, msg)) = parse_anchor_line(line) else {
+        let Some((file, line_no, msg)) = parse_json_finding(line).or_else(|| parse_anchor_line(line)) else {
             if let Some((file, line_no, msg)) = parse_paren_line(line) {
                 errors.push((file, line_no, msg));
             }
@@ -46,6 +46,40 @@ pub(super) fn parse_output(text: &str) -> (Vec<Finding>, Vec<Hint>) {
         errors.push((file, line_no, msg));
     }
     (errors, hints)
+}
+
+/// The checker's per-finding JSON, one object per line — `{"at":"file:line:col","code":"SC1073", "message":"…","severity":"warning"}`.
+fn parse_json_finding(line: &str) -> Option<(String, u64, String)> {
+    let t = line.trim_start();
+    if !t.starts_with("{\"at\":\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(t).ok()?;
+    let (path, line_no) = split_at_line(v.get("at")?.as_str()?)?;
+    let code = v.get("code").and_then(Value::as_str).unwrap_or("");
+    let message = v.get("message").and_then(Value::as_str)?;
+    let msg = if code.is_empty() { message.to_string() } else { format!("{code}: {message}") };
+    if msg.is_empty() {
+        return None;
+    }
+    Some((path.to_string(), line_no, msg))
+}
+
+/// `path:line[:col]` with the numbers taken off the right: a colon inside the path survives because
+/// only a numeric tail is stripped, twice at most.
+fn split_at_line(at: &str) -> Option<(&str, u64)> {
+    let (mut head, tail) = at.rsplit_once(':')?;
+    let mut line_no = tail.parse::<u64>().ok()?;
+    if let Some((h2, t2)) = head.rsplit_once(':') {
+        if let Ok(l) = t2.parse::<u64>() {
+            head = h2;
+            line_no = l;
+        }
+    }
+    if head.is_empty() || line_no == 0 {
+        return None;
+    }
+    Some((head, line_no))
 }
 
 /// `file(line,col): message` — tsc's diagnostic (`bad.ts(2,5): error TS2322: …`), tried only where the

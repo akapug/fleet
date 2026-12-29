@@ -210,7 +210,6 @@ pub struct Clear {
 
 impl Clear {
     pub fn of(root: &Path, s: &Settings) -> Result<Clear, String> {
-        let ask = s.text("owner_asks.ask_pattern");
         let mut owner_names: Vec<String> = s.words("chat.owner_names")
             .iter()
             .map(|n| n.trim().to_lowercase())
@@ -222,11 +221,11 @@ impl Clear {
         let seat_aliases = (*fleetd_seats::record::current_names(root)).clone();
         let values = fleetd_tasks::resident::values(root);
         Ok(Clear {
-            rules: offer::Rules::of(&values, Some(ask.as_str()).filter(|p| !p.is_empty()))?
+            rules: offer::Rules::of(&values, Some(offer::ASK_PATTERN_DEFAULT))?
                 .with_global(root)
                 .with_records_dir(s.path(root, "planner.front_seats_dir")),
             never: s.words("runnext.move_never_words").iter().map(|w| said(w)).filter(|w| !w.is_empty()).collect(),
-            owner_label: s.text("console.owner_ask_label").trim().to_lowercase(),
+            owner_label: fleetd_infra::owner_wait::OWNER_ASK_LABEL.to_owned(),
             owner_names,
             seat_aliases,
             suffixes: s.words("runnext.stale_target_suffixes"),
@@ -620,19 +619,23 @@ fn pass_over(every: bool, waited: &mut Vec<Waited>, name: &str, why: String) {
     }
 }
 
+/// Default maximum rows moved at one look.
+pub const MOVE_ROWS_DEFAULT: usize = 2;
+
 /// What the move reads and the door it uses.
 pub struct Doors<'a> {
     pub root: &'a Path,
     pub fill: &'a lanefill::Read,
     pub hand: &'a Hand,
+    pub move_rows: usize,
 }
 
-/// One look: at most `runnext.move_rows` rows to the first named seat that needs one. Returns the ids moved.
+/// One look: at most `d.move_rows` rows to the first named seat that needs one. Returns the ids moved.
 pub fn look(d: &Doors<'_>, s: &Settings, seats: &[SeatRoom], rows: &[Value], moves: &mut Moves, now: f64) -> Vec<String> {
     look_report(d, s, seats, rows, moves, now).moved
 }
 
-/// One look: at most `runnext.move_rows` rows to the first named seat that needs one, returning both the moved ids and
+/// One look: at most `d.move_rows` rows to the first named seat that needs one, returning both the moved ids and
 /// every donor row that waited on `runnext.move_settle_s` or a live lane of its number (each also logged by the pass).
 pub fn look_report(d: &Doors<'_>, s: &Settings, seats: &[SeatRoom], rows: &[Value], moves: &mut Moves, now: f64) -> Look {
     look_report_with(d, s, seats, rows, moves, now, None, None)
@@ -670,7 +673,7 @@ pub(crate) fn look_at(
     let mut every_moved: Vec<String> = Vec::new();
     let mut refused_rows: BTreeMap<String, String> = BTreeMap::new();
     let record_of = |name: &str| register.and_then(|r| r.get(name)).and_then(|x| x.record.as_ref());
-    let most = s.number("runnext.move_rows").unwrap_or_default().max(0.0) as usize;
+    let most = d.move_rows;
     let open: BTreeSet<&str> = rows.iter().map(row_id).collect();
     moves.retain(|id, m| now - m.at < REST_S || open.contains(id.as_str()));
     let key = |p: &str| fleetd_tasks::custodyserve::project_key(d.root, Some(p)).unwrap_or_else(|| p.trim().to_owned());
@@ -1109,7 +1112,6 @@ mod tests {
             dir.join(crate::settings::OVERRIDES),
             json!({
                 "runnext.move_seats": takers,
-                "runnext.move_rows": 2,
                 "runnext.move_settle_s": 0,
                 "runnext.keep_free_h": 0,
             }).to_string(),
@@ -1154,7 +1156,7 @@ mod tests {
             }
         });
         let hand: Hand = Arc::new(|_, _, _| Ok(()));
-        let doors = Doors { root: &dir, fill: &fill, hand: &hand };
+        let doors = Doors { root: &dir, fill: &fill, hand: &hand, move_rows: MOVE_ROWS_DEFAULT };
         let mut moves = Moves::new();
 
         // Warm process-wide shipped defaults once so rchar measures only this look_report pass.

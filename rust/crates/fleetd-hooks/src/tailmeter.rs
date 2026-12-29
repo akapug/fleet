@@ -9,15 +9,14 @@ const DEFAULT_KEEP_MINUTES: i64 = 120;
 const DEFAULT_BIN_MS: i64 = 10;
 /// Histogram censored top in ms.
 const DEFAULT_MAX_MS: i64 = 60000;
-/// `hook_tail.start_window_s` default: calls inside a front's own start window count as `startup`,
-/// never steady.
+/// Calls inside a front's own start window (420 s) count as `startup`, never steady.
 const DEFAULT_START_WINDOW_S: f64 = 420.0;
 const DEFAULT_START_BOUND_MS: f64 = 2000.0;
 const DEFAULT_STEADY_MINUTES: i64 = 3;
 const DEFAULT_HOOK_MIN_CALLS: i64 = 100;
-const DEFAULT_HOOK_P99_MS: f64 = 1000.0;
-const DEFAULT_WINDOW_S: f64 = 900.0;
-/// `stack.andon.lift_s` default: the short window ANDON lifts on, the `recent` group's span.
+const DEFAULT_HOOK_P99_MS: f64 = fleetd_bones::stack_pass::hook_bar::HOOK_P99_MS;
+const DEFAULT_WINDOW_S: f64 = fleetd_bones::stack_pass::hook_bar::HOOK_RECENT_WINDOW_S;
+/// The short window ANDON lifts on, the `recent` group's span (60 s).
 const DEFAULT_LIFT_S: f64 = 60.0;
 const RECENT_KEEP_S: f64 = 300.0;
 const RECENT_MAX_CALLS: usize = 65536;
@@ -30,20 +29,20 @@ pub struct TailSettings {
     pub bin_ms: i64,
     /// Histogram top in ms (floored at `bin_ms`).
     pub max_ms: i64,
-    /// `hook_tail.start_window_s`: a call younger than this engine age counts as `startup`.
+    /// A call younger than this engine age counts as `startup` (default [`DEFAULT_START_WINDOW_S`]).
     pub start_window_s: f64,
     pub start_bound_ms: f64,
     /// `hook_tail.steady_minutes`: consecutive complete steady minutes (`1..=60`) with at least
     /// `hook_min_calls` and steady p99 at `hook_p99_ms` before `steady_breached` is true.
     pub steady_minutes: i64,
-    /// `stack.hub.hook_min_calls`: minimum merged calls per closed steady minute (floored at 100).
+    /// Minimum merged calls per closed steady minute (floored at 100).
     pub hook_min_calls: i64,
     /// `stack.hub.hook_p99_ms`: steady minute p99 lower-bin-edge breach bar in ms.
     pub hook_p99_ms: f64,
     /// `stack.hook_recent_window_s`: the `window` group's span in seconds (clamped to
     /// `[60, keep_minutes * 60]` by [`FrontTail::window`], as `Meter._window`).
     pub recent_window_s: f64,
-    /// `stack.andon.lift_s`: the `recent` group's span in seconds (clamped to `1..=RECENT_KEEP_S`).
+    /// The `recent` group's span in seconds (60 s, clamped to `1..=RECENT_KEEP_S`).
     pub lift_s: f64,
 }
 
@@ -65,22 +64,9 @@ impl Default for TailSettings {
 }
 
 impl TailSettings {
-    pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
-        let d = Self::default();
-        let int = |key: &str, or: i64| settings.get(key).and_then(Value::as_i64).unwrap_or(or);
-        let num = |key: &str, or: f64| settings.get(key).and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(or);
-        Self {
-            keep_minutes: DEFAULT_KEEP_MINUTES,
-            bin_ms: DEFAULT_BIN_MS,
-            max_ms: DEFAULT_MAX_MS,
-            start_window_s: num("hook_tail.start_window_s", d.start_window_s),
-            start_bound_ms: DEFAULT_START_BOUND_MS,
-            steady_minutes: DEFAULT_STEADY_MINUTES,
-            hook_min_calls: int("stack.hub.hook_min_calls", d.hook_min_calls),
-            hook_p99_ms: num("stack.hub.hook_p99_ms", d.hook_p99_ms),
-            recent_window_s: num("stack.hook_recent_window_s", d.recent_window_s),
-            lift_s: num("stack.andon.lift_s", d.lift_s),
-        }
+    /// The estate's tail-meter defaults (constants; callers may override fields directly on [`TailSettings`]).
+    pub fn from_settings(_settings: &BTreeMap<String, Value>) -> Self {
+        Self::default()
     }
 }
 
@@ -116,7 +102,6 @@ struct EventRow {
     count: u64,
 }
 
-fleetd_infra::heap_size!(EventRow; hist);
 
 /// The calls a seat waited on at THIS front, by what became of them, over the retained minutes, steady state only: `answered` (the whole wall of every call this engine ended, from its arrival on the socket to its answer) and `handed_back` (the wall until this engine answered `not_moved`, which the client then runs again on the Python front).
 #[derive(Debug, Default, Clone)]
@@ -124,7 +109,7 @@ pub struct FrontTail {
     settings: TailSettings,
     /// minute -> [answered, handed back]
     minutes: BTreeMap<u64, [EventRow; 2]>,
-    /// Calls kept out as the engine's start (`hook_tail.start_window_s`): [answered, handed back].
+    /// Calls kept out as the engine's start window ([`DEFAULT_START_WINDOW_S`]): [answered, handed back].
     startup: [u64; 2],
     startup_hist: BTreeMap<u32, u64>,
     /// (at, bin index, handed back) of every call, startup or steady, in the last RECENT_KEEP_S: the
@@ -135,35 +120,6 @@ pub struct FrontTail {
 }
 
 impl FrontTail {
-    /// Non-blocking heap census readings for `FrontTail`'s recent-call ring and minute histograms.
-    pub(crate) fn census(tail: &std::sync::Mutex<Self>) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{bytes_of, peek, take_sampled, Reading};
-        let recent = Reading::new(
-            "hooks.tail.recent",
-            "tailmeter.rs:FrontTail::recent",
-            "RECENT_MAX_CALLS (65536) / RECENT_KEEP_S (300 s)",
-        )
-        .bound(RECENT_MAX_CALLS);
-        let minutes = Reading::new(
-            "hooks.tail.minutes",
-            "tailmeter.rs:FrontTail::minutes",
-            "DEFAULT_KEEP_MINUTES (120 min)",
-        );
-        match peek(tail) {
-            Ok(t) => {
-                let cfg = MeterCfg::of(&t.settings);
-                let recent_bytes = (t.recent.capacity() * std::mem::size_of::<(f64, u32, bool)>()) as u64;
-                let _ = take_sampled();
-                let recent = recent.entries(t.recent.len()).bytes(recent_bytes);
-                let minutes = minutes
-                    .bound(cfg.keep as usize + 1 + cfg.last_bin as usize + 1)
-                    .entries(t.minutes.len() + t.startup_hist.len())
-                    .bytes(bytes_of(&t.minutes).saturating_add(bytes_of(&t.startup_hist)));
-                vec![recent, minutes]
-            }
-            Err(why) => vec![recent.skipped(why), minutes.skipped(why)],
-        }
-    }
 
     /// A meter on the estate's resolved bounds.
     pub fn with_settings(settings: TailSettings) -> Self {

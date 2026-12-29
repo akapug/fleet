@@ -81,8 +81,6 @@ pub struct DesktopWakeSettings {
 
 impl DesktopWakeSettings {
     pub fn read(values: &Map<String, Value>) -> Result<Self, String> {
-        let num = |k: &str| value(values, k).map(|v| v.as_f64().unwrap_or_default());
-        let cnt = |k: &str| value(values, k).map(|v| v.as_u64().unwrap_or_default());
         let flag = |k: &str| value(values, k).map(|v| v.as_bool().unwrap_or_default());
         let text = |k: &str| value(values, k).map(|v| v.as_str().unwrap_or_default().to_owned());
         // The default comes from the SPEC, never a literal here: a hardcoded copy silently disagreed with the reader's
@@ -98,12 +96,12 @@ impl DesktopWakeSettings {
         Ok(Self {
             enabled: flag("bones.desktop_wake.enabled")?,
             every_s: 300.0,
-            sample_s: num("bones.desktop_wake.sample_s")?,
+            sample_s: 2.0,
             period_ms: 10.0,
-            echo_samples: cnt("bones.desktop_wake.echo_samples")? as usize,
-            echo_gap_ms: num("bones.desktop_wake.echo_gap_ms")?,
-            echo_timeout_s: num("bones.desktop_wake.echo_timeout_s")?,
-            echo_ready_s: num("bones.desktop_wake.echo_ready_s")?,
+            echo_samples: 100,
+            echo_gap_ms: 50.0,
+            echo_timeout_s: 2.0,
+            echo_ready_s: 60.0,
             orca_runtime_file: text("bones.desktop_wake.orca_runtime_file")?,
             orca_pane_folder: match text("bones.desktop_wake.pane_folder")? {
                 own if own.trim().is_empty() => fleetd_infra::settings_read::ShippedView::fleet(values).text("seats.orca_pane_folder"),
@@ -158,6 +156,19 @@ fn record_completion(held: &Held, mut res: ProbeResult) {
     guard.last = Some(res);
 }
 
+/// Expand a leading `~` or `~/` against `HOME`, strictly: a missing or empty `HOME` is an error, never the raw text.
+/// `trimmed` is the setting as written, named only in that error. Shared by every resolver of a configured path here.
+pub(crate) fn expand_home(expanded: &str, trimmed: &str) -> Result<PathBuf, String> {
+    if expanded == "~" || expanded.starts_with("~/") {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return Err(format!("cannot expand ~ in {trimmed}: HOME is not set"));
+        };
+        let rest = expanded.strip_prefix("~/").unwrap_or("");
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(PathBuf::from(expanded))
+}
+
 /// Expand `{global}`, `{fleet}`, and `~` in a configured path; relative paths resolve beneath `base_dir` else `state_root`.
 pub fn resolve_configured_path(raw: &str, state_root: &Path, base_dir: Option<&Path>) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
@@ -174,15 +185,7 @@ pub fn resolve_configured_path(raw: &str, state_root: &Path, base_dir: Option<&P
         };
         expanded = expanded.replace("{fleet}", &fleet.to_string_lossy());
     }
-    let path = if expanded == "~" || expanded.starts_with("~/") {
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-            return Err(format!("cannot expand ~ in {trimmed}: HOME is not set"));
-        };
-        let rest = expanded.strip_prefix("~/").unwrap_or("");
-        PathBuf::from(home).join(rest)
-    } else {
-        PathBuf::from(&expanded)
-    };
+    let path = expand_home(&expanded, trimmed)?;
     if path.is_absolute() {
         Ok(path)
     } else {
@@ -752,7 +755,7 @@ fn run_echo_trips(
     }
     if !ready {
         return Err(format!(
-            "pane start: the throwaway pane's program never printed ready inside {} s (bones.desktop_wake.echo_ready_s); no key was timed",
+            "pane start: the throwaway pane's program never printed ready inside {} s (echo_ready_s); no key was timed",
             ready_wait.as_secs_f64()
         ));
     }

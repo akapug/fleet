@@ -3,6 +3,7 @@
 
 use crate::capacity::Inputs;
 use crate::census::{Census, Knobs};
+use fleetd_seats::followers::Kept;
 use crate::facts;
 use crate::board::{HelpersReader, LiveReader};
 use crate::reading::{self, Room, MEMO_PREFIX};
@@ -126,6 +127,8 @@ struct Shared {
     rounds: AtomicU64,
     /// The live census's incremental memos (stop-envelope cursors, shell owners), kept across calls.
     census: Mutex<Census>,
+    /// What the census had read of the transcripts, on disk for the next start.
+    kept: Kept,
     /// Duty 2's process census, asked which seats are gone (the front's composition binds it; None: none proven gone).
     program: Option<LiveReader>,
     /// Duty 2's seat verdicts (the front's `live` reader): each spawn-reading row's liveness word.
@@ -260,6 +263,7 @@ impl Resident {
             stop: AtomicBool::new(false),
             rounds: AtomicU64::new(1),
             census: Mutex::new(Census::default().with_shared_walks()),
+            kept: Kept::resume(root.join("folds/transcript-followers.ckpt")),
             program,
             verdicts,
             helpers: OnceLock::new(),
@@ -304,6 +308,11 @@ impl Resident {
         let held = self.held();
         held.inputs.settings.as_ref().ok()
             .map(|s| crate::ceilings::parked_x(s, Some(seat), held.inputs.family_of(seat).ok().as_deref()))
+    }
+
+    /// Saves what the censuses have read of the transcripts, when a save is due.
+    pub(crate) fn keep_followers(&self) {
+        self.shared.kept.save();
     }
 
     /// How many rounds have run (round 0 included).
@@ -413,7 +422,7 @@ impl Resident {
         let parked_x = crate::ceilings::parked_x(s, Some(seat), held.inputs.family_of(seat).ok().as_deref());
         let cap = held.inputs.limit_today(seat).ok().and_then(|cap| cap.lanes()).map(|n| n as i64);
         // The hook chain keeps its book under its own state root, by `hooks_state_root` alone.
-        let ttl = s.number(fleetd_infra::spawnreserve::TTL_KEY).unwrap_or(120.0);
+        let ttl = fleetd_infra::spawnreserve::RESERVATION_TTL_S;
         let takes = fleetd_infra::spawnreserve::takes(&self.hooks_state_root(), ttl, at)?;
         let own = payload["tool_use_id"].as_str();
         let asked = takes.iter().find(|take| Some(take.id.as_str()) == own).map_or(at, |take| take.at);
@@ -830,12 +839,11 @@ mod tests {
     #[test]
     fn configured_pace_state_wakes_the_immediate_watch() {
         let root = Path::new("/planner");
-        let doc = json!({"autoswitch.state_file": "cuts.json"});
-        let settings = Settings::from_doc(doc.as_object().unwrap().clone());
+        let settings = Settings::empty();
         let (dirs, _) = watch_sets(root, &Ok(settings));
         let changed = |name: &str| Signal::Dir { dir: root.join(".state"), name: Some(name.into()), settled: true };
         assert!(!names(&dirs, &changed("unrelated.json")));
-        assert!(names(&dirs, &changed("cuts.json")));
+        assert!(names(&dirs, &changed(crate::autoswitch::STATE_FILE)));
     }
 
     /// Work per write is bounded: N free-slots memo writes inside `planner.memo_round_floor_s` of the last round are one round at the floor, never N.
@@ -991,8 +999,7 @@ mod tests {
         let parent = root.join(format!("projects/p/{session}.jsonl"));
         fs::create_dir_all(parent.with_extension("").join("subagents")).unwrap();
         let payload = json!({"session_id": session, "transcript_path": parent.to_string_lossy()});
-        // The shipped take life, so a slow walk never lets the take expire under the assertion.
-        fs::write(root.join("settings.json"), fleetd_infra::json::encode(&json!({"subagent_cap.reservation_ttl_s": 120})).unwrap()).unwrap();
+        // The shipped 120 s take life ensures a slow walk never lets the take expire under the assertion.
         let r = Resident::start(&root);
         assert_eq!(r.live_split(&payload).map(|n| n.live), Some(0), "nothing on disk, no take held");
         let path = fleetd_infra::spawnreserve::path(&root.join(".state/hooks"));

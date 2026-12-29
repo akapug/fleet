@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use fleetd_infra::gcmounts::realpath_text;
+
 use crate::settings::Settings;
 
 pub const DAY: f64 = 86400.0;
@@ -25,7 +27,7 @@ pub const PROXY_LEDGER: &str = "proxy-usage.jsonl";
 pub const TRIM_RECEIPT: &str = ".trim.json";
 pub const TRIM_GRAIN: u64 = 65536;
 pub const CHAIN_SUFFIX: &str = ".chain";
-pub const MOUNT_REGISTRY: &str = ".fleet-mount-trashes";
+pub use fleetd_infra::gcmounts::{create_dir_0700, register, trash_base, MOUNT_REGISTRY};
 
 /// A finder that could not prove what it needs; its row is an ERR row and nothing in it is touched.
 pub type Unprovable = String;
@@ -95,13 +97,6 @@ impl<'a> Ctx<'a> {
         self.cursors.borrow().clone().unwrap_or_default()
     }
 
-    pub fn expand(&self, raw: &str) -> PathBuf {
-        let s = raw.replace("{global}", &self.global_dir.to_string_lossy())
-            .replace("{fab_global}", &self.fab_global.to_string_lossy())
-            .replace("{home}", &self.home.to_string_lossy());
-        expand_user(&s)
-    }
-
     pub fn state(&self, parts: &[&str]) -> PathBuf {
         parts.iter().fold(self.global_dir.join(".state"), |p, x| p.join(x))
     }
@@ -111,7 +106,7 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn cache(&self, parts: &[&str]) -> PathBuf {
-        let base = self.expand(self.setting("gcloop.cache_dir").as_str().unwrap_or(""));
+        let base = self.home.join(".cache").join("fleet");
         parts.iter().fold(base, |p, x| p.join(x))
     }
 
@@ -276,11 +271,7 @@ fn regular(path: &Path) -> bool {
     fs::symlink_metadata(path).map(|m| m.file_type().is_file()).unwrap_or(false)
 }
 
-pub fn slug(s: &str) -> String {
-    let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
-    let out: String = out.trim_matches('-').to_lowercase().chars().take(60).collect();
-    if out.is_empty() { "default".into() } else { out }
-}
+pub use fleetd_infra::text::slug;
 
 // -- the chat finders ------------------------------------------------------------------------------------------------
 
@@ -716,28 +707,31 @@ pub(crate) const COUNT_BUDGETS: &[(&str, i64)] = &[
     ("gitfacts", 4096),
     ("drift-snapshots", 64),
 ];
+/// Shipped age budgets in days for retained streams.
+pub(crate) const AGE_BUDGETS: &[(&str, i64)] = &[
+    ("rotated-generations", 30),
+    ("inject-seen", 7),
+    ("reflex-state", 30),
+    ("store-cache", 30),
+    ("config-backups", 30),
+    ("skills-trash", 30),
+    ("drain-archives", 90),
+    ("proxy-usage", 30),
+];
+const PROXY_USAGE_AGE_DAYS: i64 = 30;
 
 /// The row's one budget. A count row whose value is 0 keeps none.
-fn budget(ctx: &Ctx, policy: &Policy) -> Result<(&'static str, i64), String> {
-    if policy.axis == "size" {
-        return SIZE_BUDGETS
-            .iter()
-            .find(|(s, _)| *s == policy.stream)
-            .map(|(_, v)| (policy.axis, *v))
-            .ok_or_else(|| format!("no size budget for {} in its table", policy.stream));
-    }
-    if policy.axis != "age" {
-        return COUNT_BUDGETS
-            .iter()
-            .find(|(s, _)| *s == policy.stream)
-            .map(|(_, v)| (policy.axis, *v))
-            .ok_or_else(|| format!("no {} budget for {} in its table", policy.axis, policy.stream));
-    }
-    let table = ctx.setting("gcloop.age_budgets");
-    match table.get(policy.stream).and_then(Value::as_i64) {
-        Some(v) if v >= 0 && !table.get(policy.stream).is_some_and(Value::is_boolean) => Ok((policy.axis, v)),
-        _ => Err(format!("no {} budget for {} in its settings map", policy.axis, policy.stream)),
-    }
+fn budget(_ctx: &Ctx, policy: &Policy) -> Result<(&'static str, i64), String> {
+    let table = match policy.axis {
+        "size" => SIZE_BUDGETS,
+        "age" => AGE_BUDGETS,
+        _ => COUNT_BUDGETS,
+    };
+    table
+        .iter()
+        .find(|(s, _)| *s == policy.stream)
+        .map(|(_, v)| (policy.axis, *v))
+        .ok_or_else(|| format!("no {} budget for {} in its table", policy.axis, policy.stream))
 }
 
 fn measure(ctx: &Ctx, policy: &Policy, found: &[PathBuf]) -> Result<(String, String, Vec<PathBuf>, u64), String> {
@@ -854,20 +848,21 @@ fn first_ts(path: &Path) -> Option<f64> {
 }
 
 
+const TRIM_MIN_PCT: f64 = 5.0;
+const TRIM_MAX_LATE_S: f64 = 172_800.0;
+
 /// Why this trim waits, or None to trim now.
-fn trim_waits(settings: &Settings, now: f64, path: &Path, cut: u64, days: i64) -> Option<String> {
-    let pct = settings.value("gcloop.trim_min_pct").as_f64()?;
-    let late = settings.value("gcloop.trim_max_late_s").as_f64()?;
+fn trim_waits(_settings: &Settings, now: f64, path: &Path, cut: u64, days: i64) -> Option<String> {
     let size = fs::metadata(path).ok()?.len();
-    if size == 0 || cut as f64 * 100.0 >= size as f64 * pct {
+    if size == 0 || cut as f64 * 100.0 >= size as f64 * TRIM_MIN_PCT {
         return None;
     }
     let oldest = first_ts(path)?;
-    if oldest <= now - days as f64 * DAY - late {
+    if oldest <= now - days as f64 * DAY - TRIM_MAX_LATE_S {
         return None;
     }
-    Some(format!("{} over {days}d is under gcloop.trim_min_pct {}% of {}; trimmed by then, or once its oldest row is gcloop.trim_max_late_s past the budget",
-                 human(cut), crate::py_g(pct), human(size)))
+    Some(format!("{} over {days}d is under {}% of {}; trimmed by then, or once its oldest row is {}s past the budget",
+                 human(cut), crate::py_g(TRIM_MIN_PCT), human(size), crate::py_g(TRIM_MAX_LATE_S)))
 }
 
 fn measure_trim(ctx: &Ctx, days: i64, found: &[PathBuf]) -> Result<(String, String, Vec<PathBuf>, u64), String> {
@@ -1044,7 +1039,7 @@ fn complete_lines_end(fd: &File, size: u64) -> Result<u64, String> {
     Ok(0)
 }
 
-/// Drop the ledger's rows older than `gcloop.age_budgets['proxy-usage']` days, owned solely by the release-gc timer.
+/// Drop the ledger's rows older than the `proxy-usage` age budget (30 days), owned solely by the release-gc timer.
 ///
 /// THE CLASS this moved: the trim ran in the resident gc loop inside the front (`retention` step) and held the ledger's
 /// lock across the whole multi-GB rewrite; the meter writer (`fleetd-front/src/proxyusage.rs`) gave up after a 5 s lock
@@ -1061,14 +1056,7 @@ pub fn trim_proxy_usage(settings: &Settings, global: &Path, now: f64, apply: boo
 pub fn trim_proxy_usage_hooked(settings: &Settings, global: &Path, now: f64, apply: bool, before_lock: &mut dyn FnMut(&Path)) -> TrimOut {
     let path = global.join(PROXY_LEDGER);
     let mut out = TrimOut::default();
-    let days = match settings.value("gcloop.age_budgets").get("proxy-usage").and_then(Value::as_i64) {
-        Some(v) if v >= 0 && !settings.value("gcloop.age_budgets").get("proxy-usage").is_some_and(Value::is_boolean) => v,
-        _ => {
-            out.error = Some("no age budget for proxy-usage in its settings map".into());
-            out.lines.push(format!("proxy-usage trim: {}", out.error.clone().unwrap()));
-            return out;
-        }
-    };
+    let days = PROXY_USAGE_AGE_DAYS;
     let segs = match fleetd_infra::ledger_resume::segments(&path) {
         Ok(s) => s,
         Err(e) => {
@@ -1317,8 +1305,8 @@ pub fn trim_proxy_usage_tick(global: &Path, state_root: &Path, now: f64, apply: 
         let mut bit = format!("proxy-usage-trim {}", out.acts.len());
         if let Some(e) = &out.error { bit.push_str(&format!(" (failed: {})", e.chars().take(160).collect::<String>())); }
         let body = format!("[FYI] gc pass: {bit} — `fleet gc --status` has each step");
-        let room = settings.text("gcloop.room");
-        if let Err(e) = crate::post_machine(&chat_dir, state_root, &room, "worktree-gc", &body, None) {
+        let room = crate::settings::GCLOOP_ROOM;
+        if let Err(e) = crate::post_machine(&chat_dir, state_root, room, "worktree-gc", &body, None) {
             out.lines.push(format!("summary post failed: {e}"));
         }
     }
@@ -1375,7 +1363,7 @@ fn keepalive_generations(ctx: &Ctx) -> Result<Vec<PathBuf>, Unprovable> {
 
 fn drains(ctx: &Ctx) -> Result<Vec<PathBuf>, Unprovable> {
     let slug = format!("-{}", ctx.home.to_string_lossy().trim_matches('/').replace('/', "-"));
-    let base = ctx.expand(ctx.setting("gcloop.claude_projects_dir").as_str().unwrap_or(""));
+    let base = ctx.home.join(".claude").join("projects");
     Ok(kids(&base.join(slug).join("memory").join("archive"), |n| n.starts_with("drain-")))
 }
 
@@ -1819,12 +1807,6 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn create_dir_0700(dir: &Path) -> io::Result<()> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
-}
-
-use std::os::unix::fs::DirBuilderExt;
-
 /// `%Y%m%dT%H%M%SZ` of `now` (UTC, whole seconds).
 pub fn stamp_of(now: f64) -> String {
     fleetd_infra::time::UtcTimestamp::from_unix_parts(now.floor() as i64, 0).map(|t| {
@@ -1838,110 +1820,15 @@ pub fn stamp_of(now: f64) -> String {
 /// (mount dir name, copy-out fstypes) from the settings; an unusable name turns per-mount trash off.
 pub fn mount_settings(settings: &Settings) -> (Option<String>, Vec<String>) {
     let name = settings.text("trash.mount_dir").trim().to_string();
-    let copy_out = settings.words("trash.copy_out_fstypes");
+    let copy_out: Vec<String> = fleetd_infra::TRASH_COPY_OUT_FSTYPES.iter().map(|s| (*s).to_owned()).collect();
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {
         return (None, copy_out);
     }
     (Some(name), copy_out)
 }
 
-fn under(path: &str, base: &str) -> bool {
-    path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
-}
-
-fn unescape(field: &str) -> String {
-    let b = field.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        if b[i] == b'\\' && i + 4 <= b.len() && b[i + 1..i + 4].iter().all(u8::is_ascii_digit) {
-            out.push(u8::from_str_radix(&field[i + 1..i + 4], 8).unwrap_or(b'?'));
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// [(mount point, fstype)] of this process's mount table, or None when it cannot be read.
-pub fn mounts() -> Option<Vec<(String, String)>> {
-    let bytes = fleetd_infra::fs::read_regular(Path::new("/proc/self/mountinfo")).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split(' ').collect();
-        if parts.len() < 5 {
-            continue;
-        }
-        let Some(sep) = parts.iter().skip(5).position(|p| *p == "-").map(|i| i + 5) else { continue };
-        let fstype = parts.get(sep + 1).copied().unwrap_or("");
-        out.push((unescape(parts[4]), fstype.to_string()));
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn realpath(p: &Path) -> String {
-    crate::prune::lenient_realpath(p).to_string_lossy().into_owned()
-}
-
-fn mount_of(path: &Path, table: &[(String, String)]) -> Option<(String, String)> {
-    let real = realpath(path);
-    let mut best: Option<(String, String)> = None;
-    for (point, fs) in table {
-        if under(&real, point) && best.as_ref().is_none_or(|b| point.len() > b.0.len()) {
-            best = Some((point.clone(), fs.clone()));
-        }
-    }
-    best
-}
-
-fn access_wx(path: &Path) -> bool {
-    fs::metadata(path).map(|m| {
-        let uid = fleetd_infra::peer::effective_uid();
-        let mode = m.mode();
-        if uid == 0 { true } else if m.uid() == uid { mode & 0o300 == 0o300 } else { mode & 0o003 == 0o003 }
-    }).unwrap_or(false)
-}
-
-/// The trash base a victim moves into: a per-mount trash on its own mount, else `configured`.
-pub fn trash_base(victim: &Path, configured: &Path, mount_dir: &str, copy_out: &[String], table: &[(String, String)]) -> PathBuf {
-    if table.is_empty() {
-        return configured.to_path_buf();
-    }
-    let parent = victim.parent().unwrap_or(victim);
-    let Some(holder) = mount_of(parent, table) else { return configured.to_path_buf() };
-    if copy_out.contains(&holder.1) {
-        return configured.to_path_buf();
-    }
-    if mount_of(configured, table).is_some_and(|h| h.0 == holder.0) {
-        return configured.to_path_buf();
-    }
-    let candidate = Path::new(&holder.0).join(mount_dir);
-    if table.iter().any(|(p, _)| Path::new(p) == candidate) {
-        return configured.to_path_buf();
-    }
-    match fs::symlink_metadata(&candidate) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if access_wx(Path::new(&holder.0)) { candidate } else { configured.to_path_buf() }
-        }
-        Err(_) => configured.to_path_buf(),
-        Ok(md) if md.is_dir() && md.uid() == fleetd_infra::peer::effective_uid() && access_wx(&candidate) => candidate,
-        Ok(_) => configured.to_path_buf(),
-    }
-}
-
-/// Record a per-mount trash in the configured trash's registry, so the reap finds it.
-// writes: fleet's own
-pub fn register(configured: &Path, trash: &Path) -> io::Result<()> {
-    create_dir_0700(configured)?;
-    let name = trash.to_string_lossy().into_owned();
-    if registered_names_checked(configured)?.contains(&name) {
-        return Ok(());
-    }
-    let mut f = fleetd_infra::fs::open_no_follow(&configured.join(MOUNT_REGISTRY), OpenOptions::new().append(true).create(true), false)?;
-    writeln!(f, "{name}")
-}
+pub fn mounts() -> Option<Vec<(String, String)>> { fleetd_infra::gcmounts::mounts_at(Path::new("/proc/self/mountinfo")) }
 
 fn registered_names_checked(configured: &Path) -> io::Result<Vec<String>> {
     let bytes = match fleetd_infra::fs::read_regular(&configured.join(MOUNT_REGISTRY)) {
@@ -1967,7 +1854,7 @@ pub fn registered(configured: &Path, mount_dir: Option<&str>, table: &[(String, 
             return None;
         }
         let md = fs::symlink_metadata(&p).ok()?;
-        (md.is_dir() && md.uid() == fleetd_infra::peer::effective_uid() && realpath(&p) == name).then_some(p)
+        (md.is_dir() && md.uid() == fleetd_infra::peer::effective_uid() && realpath_text(&p) == name).then_some(p)
     }).collect()
 }
 

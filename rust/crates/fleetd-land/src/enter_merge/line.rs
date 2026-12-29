@@ -2,11 +2,14 @@
 //! main. Whoever stands there while nobody pushes does it, for everybody. A push takes longer than a merge, so those that
 //! come meanwhile stand on what is on its way and go with the next one.
 
-use super::{held, Called, Merger, Said};
+use super::{held, Called, Merger, Said, AUTHORS};
 use crate::kinds::Oid;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+const SOON: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Sent {
@@ -19,6 +22,43 @@ pub(crate) enum Sent {
     /// The guard refuses the one change of this load: the answer is its author's.
     Refused(String),
     Unknown(String),
+}
+
+/// One push: when it began and ended, how many changes it took, and whether main has them.
+pub(crate) struct Push {
+    pub began: Instant,
+    pub ended: Instant,
+    pub changes: usize,
+    pub landed: Option<bool>,
+}
+
+impl Push {
+    fn record(began: Instant, changes: usize, end: &Said<(Sent, String, Option<Oid>)>) -> Self {
+        // A lost push reply followed by a failed head or ancestry read proves neither outcome.
+        let landed = match end {
+            Ok((Sent::In, ..)) => Some(true),
+            Ok((Sent::Again | Sent::Split | Sent::Refused(_), ..)) => Some(false),
+            Ok((Sent::Unknown(_), ..)) | Err(_) => None,
+        };
+        Self { began, ended: Instant::now(), changes, landed }
+    }
+}
+
+#[test]
+fn push_log_distinguishes_a_lost_answer_from_a_rejection() {
+    let line = |end| {
+        let p = Push::record(Instant::now(), 2, &end);
+        crate::words::say_pushed(10, 20, p.changes, p.landed)
+    };
+    let sent = |s| Ok((s, String::new(), None));
+    let base = "push: began 10, ended 20, changes 2";
+    assert_eq!(line(sent(Sent::In)), base);
+    for no in [Sent::Split, Sent::Again, Sent::Refused("guard".into())] {
+        assert_eq!(line(sent(no)), format!("{base}, main did not take it"));
+    }
+    for unknown in [Err("push answer lost; main did not read".into()), sent(Sent::Unknown("no answer".into()))] {
+        assert_eq!(line(unknown), format!("{base}, whether main took it is UNKNOWN"));
+    }
 }
 
 /// Those that one push takes, by the number each has on its way, and what became of it.
@@ -155,15 +195,27 @@ impl Merger {
         still
     }
 
+    /// [Merger::swap], noted for the log.
+    fn push(&self, main: &Oid, tip: &Oid, changes: usize) -> Said<(Sent, String, Option<Oid>)> {
+        let began = Instant::now();
+        let end = self.swap(main, tip);
+        held(&self.pushes).push(Push::record(began, changes, &end));
+        end
+    }
+
+    pub(crate) fn take_pushes(&self) -> Vec<Push> {
+        std::mem::take(&mut held(&self.pushes))
+    }
+
     /// One push of exactly this commit onto exactly that main, or nothing. A take-out that stands in the line goes first.
-    pub(crate) fn push_whole(&self, main: &Oid, tip: &Oid) -> Sent {
+    pub(crate) fn push_whole(&self, main: &Oid, tip: &Oid, changes: usize) -> Sent {
         let mut line = self.lines.moved.wait_while(held(&self.lines.line), |l| l.pushing).unwrap_or_else(PoisonError::into_inner);
         if line.last.as_ref().is_some_and(|(_, load)| load.sent.get().is_none()) {
             return Sent::Again;
         }
         line.pushing = true;
         drop(line);
-        let (sent, observed) = match self.swap(main, tip) {
+        let (sent, observed) = match self.push(main, tip, changes) {
             Ok((sent, _, observed)) => (sent, observed),
             Err(why) => (Sent::Unknown(why), None),
         };
@@ -233,6 +285,31 @@ impl Merger {
         (Coming(self, id), held(&self.lines.line))
     }
 
+    /// The same for one with a turn, which it had since then: a push that was due after that waits for it.
+    pub(super) fn comes_by(&self, turn: Option<u64>) -> (Coming<'_>, MutexGuard<'_, Line>) {
+        let Some(id) = turn else { return self.comes() };
+        let number = id.checked_sub(AUTHORS).unwrap_or(id);
+        held(&self.lines.coming).insert(number);
+        held(&self.turns).all.iter_mut().filter(|t| t.id == id).for_each(|t| t.ready = false);
+        (Coming(self, number), held(&self.lines.line))
+    }
+
+    /// What can keep a push waiting has changed.
+    pub(super) fn wake(&self) {
+        let _line = held(&self.lines.line);
+        self.lines.moved.notify_all();
+    }
+
+    /// Waits until what stands in the line now is on main, or is not.
+    pub(super) fn line_sent(&self) -> Said<()> {
+        let (me, line) = self.comes();
+        let (line, _, on_its_way) = self.end_of(line, &me)?;
+        if let Some(load) = on_its_way {
+            drop(self.settled(line, &me, &load));
+        }
+        Ok(())
+    }
+
     /// What the next commit stands on, and the push that has to go through before that is main. When nobody stands in the
     /// line, a known `line.main` (maintained by `head()`, `swap()`, `called()`, and `push_whole()`) is reused without polling
     /// the remote; only when `line.main` is unset is `self.head()` queried, with `self.lines.line` and `coming` released so
@@ -274,6 +351,14 @@ impl Merger {
         }
     }
 
+    /// Main as it is known, or what is on its way there.
+    pub(super) fn line_end(&self) -> Said<Oid> {
+        let (me, line) = self.comes();
+        let (line, end, _) = self.end_of(line, &me)?;
+        drop(line);
+        Ok(end)
+    }
+
     /// Puts a commit made on `end_of` at the end and answers when it is main, or is not.
     pub(super) fn stand<'a>(&'a self, mut line: MutexGuard<'a, Line>, me: &Coming, commit: &Oid) -> (MutexGuard<'a, Line>, Sent) {
         let load = line.next.clone();
@@ -291,15 +376,22 @@ impl Merger {
                 let sent = sent.clone();
                 return (line, sent);
             }
-            let late = |due: &mut Option<u64>| {
-                let due = *due.get_or_insert_with(|| self.temp.load(Ordering::Relaxed));
-                held(&self.lines.coming).first().is_some_and(|id| *id < due)
-            };
-            if line.pushing || late(&mut due) {
-                if line.pushing {
-                    due = None;
-                }
+            if line.pushing {
+                due = None;
                 line = self.lines.moved.wait(line).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let until = *due.get_or_insert_with(|| self.temp.load(Ordering::Relaxed));
+            // Asked before who is coming: it counts there before it stops being the next.
+            let next_comes = !line.full() && !held(&self.lines.gate).shut && self.next_comes(until);
+            if held(&self.lines.coming).first().is_some_and(|id| *id < until) {
+                line = self.lines.moved.wait(line).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            // One that waited for these alone goes with them. A take-out, the road or those that are checked together can come
+            // in its way, and none of them wakes the line: so it is asked again soon.
+            if next_comes {
+                line = self.lines.moved.wait_timeout(line, SOON).unwrap_or_else(PoisonError::into_inner).0;
                 continue;
             }
             let (Some(old), Some((new, _))) = (line.main.clone(), line.last.clone()) else {
@@ -311,7 +403,7 @@ impl Merger {
             let going = std::mem::take(&mut line.next);
             drop(line);
             let many = held(&going.who).len();
-            let (sent, observed) = match self.swap(&old, &new) {
+            let (sent, observed) = match self.push(&old, &new, many) {
                 // Main is as it was and answers. When the guard says no to it again, it is the change.
                 Ok((Sent::Split, why, _)) if many < 2 => (
                     match self.hook_says(&old, &new, &self.repo.store) {

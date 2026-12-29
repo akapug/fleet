@@ -3,8 +3,8 @@ use crate::pages_b2::{qenc, qv};
 use crate::render::esc;
 use serde_json::{Map, Value};
 
-/// What every form carries: the script that sends it is asked for at the press, so a page nobody presses pays nothing for it.
-const SEND: &str = "event.preventDefault();import('/console_press.js').then(m=>m.send(this,event.submitter),()=>this.querySelector('output').textContent='No answer from fleet. Try again.')";
+/// Never let the browser put his fields in a GET, even before the page's scripts arrive.
+const SEND: &str = "event.preventDefault();window.press?press(event,this,'/console_press.js'):this.lastElementChild.value='Try again.'";
 
 /// The look of the forms, added to a page that holds one (crate::http).
 pub(crate) const CSS: &str = include_str!("../assets/console_press.css");
@@ -14,7 +14,7 @@ pub(crate) fn form(route: &str, id: &str, fixed: &Value) -> String {
     format!(r#"<form class="press" data-press="{route}" data-write="{}" data-fixed="{}" onsubmit="{SEND}">"#, esc(id), esc(&fixed.to_string()))
 }
 
-/// Where the answer shows, and the form's end.
+/// SEND also uses this last child when console_push.js did not arrive.
 pub(crate) const END: &str = r#"<output role="status"></output></form>"#;
 
 /// The console page that holds the form an old door address asked for; None for signing out, which stays the door's own.

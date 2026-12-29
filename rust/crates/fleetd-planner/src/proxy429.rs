@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-
 pub const LEDGER: &str = "proxy-usage.jsonl";
 
 /// The shape `capacity::Activity` consumes: a seat's `(is it spending, why/what)` over one window.
@@ -21,6 +20,7 @@ pub type SeatActivity = BTreeMap<String, (Option<bool>, String)>;
 /// A reader over many seats in one pass: `capacity::gone_activity` takes this, so the ledger is read once per round.
 pub type ProxyReader = Arc<dyn Fn(&[String], f64) -> SeatActivity + Send + Sync>;
 
+/// The window a reading covers when the caller names none (3 minutes).
 pub const DEFAULT_WINDOW_MIN: i64 = 3;
 
 /// How far back the reader will look for rows before it gives up and says UNKNOWN rather than reading a whole huge file.
@@ -30,7 +30,6 @@ const SCAN_CACHE_MAX_EVENTS_PER_FILE: usize = 65_536;
 const SCAN_CACHE_MAX_BYTES: usize = 8 << 20;
 const FILE_LAST_CACHE_MAX: usize = 256;
 const PROXY429_PROBE_BYTES: usize = 64;
-
 
 #[derive(Clone)]
 enum CachedRow {
@@ -122,20 +121,6 @@ static SCAN_WINDOW_CACHE: OnceLock<Mutex<ScanWindowCache>> = OnceLock::new();
 
 fn scan_window_cache() -> &'static Mutex<ScanWindowCache> {
     SCAN_WINDOW_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "planner.proxy429.scan_window_cache",
-                "proxy429.rs:SCAN_WINDOW_CACHE",
-                "stat-keyed incremental proxy-usage window segment cache",
-            )
-            .bound(SCAN_CACHE_MAX_FILES)
-            .bound_bytes(SCAN_CACHE_MAX_BYTES as u64);
-            let Some(cache) = SCAN_WINDOW_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(cache, |r, c| r.entries(c.entries.len()).bytes(c.bytes as u64))])
-        });
         Mutex::new(ScanWindowCache::default())
     })
 }
@@ -179,19 +164,6 @@ static FILE_LAST_CACHE: OnceLock<Mutex<FileLastCache>> = OnceLock::new();
 
 fn file_last_cache() -> &'static Mutex<FileLastCache> {
     FILE_LAST_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "planner.proxy429.file_last_cache",
-                "proxy429.rs:FILE_LAST_CACHE",
-                "stat-keyed incremental proxy.log FINAL answer cache",
-            )
-            .bound(FILE_LAST_CACHE_MAX);
-            let Some(cache) = FILE_LAST_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(cache, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(FileLastCache::default())
     })
 }
@@ -749,7 +721,7 @@ pub fn read_many_and_widths(
     now: f64,
     window_min: i64,
 ) -> (BTreeMap<String, Value>, BTreeMap<String, Width>) {
-    let width_min = s.number("proxy429.window_min").unwrap_or(DEFAULT_WINDOW_MIN as f64).max(1.0) as i64;
+    let width_min = DEFAULT_WINDOW_MIN;
     let first = scan_window(state_root, now, window_min);
     let reached = match &first {
         Ok(scan) => project_read_many(scan, seats),
@@ -803,7 +775,6 @@ fn last_line_ts(file: &mut std::fs::File, flen: u64) -> Option<f64> {
     None
 }
 
-
 /// `activity` for a named seat list (the caller's), the form `gone_activity` hands in.
 pub fn activity_of(state_root: &Path, seats: &[String], now: f64, window_min: i64) -> SeatActivity {
     let scan = match scan_window(state_root, now, window_min) {
@@ -821,7 +792,6 @@ pub fn activity_of(state_root: &Path, seats: &[String], now: f64, window_min: i6
         (seat.clone(), act)
     }).collect()
 }
-
 
 
 /// What a seat's proxy last answered.
@@ -1105,7 +1075,7 @@ fn last_answers_with(
         };
         folders.insert(seat.clone(), folder);
     }
-    let window = s.number("proxy429.window_min").unwrap_or(DEFAULT_WINDOW_MIN as f64).max(1.0) * 60.0;
+    let window = (DEFAULT_WINDOW_MIN as f64) * 60.0;
     let journal: Option<Result<BTreeMap<std::path::PathBuf, Vec<String>>, String>> = s.flag("proxy429.journal").then(|| {
         let dirs: Vec<std::path::PathBuf> = folders.values().cloned().collect();
         proxylog::Units::new(run.clone(), proxylog::unit_patterns(&s.words("proxyaddr.units")), false).of(&dirs, now)
@@ -1137,7 +1107,7 @@ fn last_answers_with(
 }
 
 
-/// The proxy-log width follower's reading of one seat over `proxy429.window_min`: the window's own request and 429 counts.
+/// The proxy-log width follower's reading of one seat over [`DEFAULT_WINDOW_MIN`]: the window's own request and 429 counts.
 /// `measured` when the ledger read and holds the seat's rows, `no_traffic` when it read cleanly and holds none, `unread`
 /// (why) when it could not answer.
 #[derive(Clone, Debug, PartialEq)]
@@ -1148,8 +1118,8 @@ pub enum Width {
 }
 
 /// Every seat's width follower reading in one ledger pass over `proxy-usage.jsonl`.
-pub fn widths(root: &Path, s: &crate::settings::Settings, seats: &[String], now: f64) -> BTreeMap<String, Width> {
-    let window_min = s.number("proxy429.window_min").unwrap_or(DEFAULT_WINDOW_MIN as f64).max(1.0) as i64;
+pub fn widths(root: &Path, _s: &crate::settings::Settings, seats: &[String], now: f64) -> BTreeMap<String, Width> {
+    let window_min = DEFAULT_WINDOW_MIN;
     let scan = match scan_window(root, now, window_min) {
         Ok(s) => s,
         Err(why) => return seats.iter().map(|seat| (seat.clone(), Width::Unread(why.clone()))).collect(),
@@ -1468,15 +1438,10 @@ mod tests {
         assert_eq!(r_rot["seat-a"]["requests"], json!(1), "rotated daily file must reset: {r_rot:?}");
         assert_eq!(r_rot["seat-a"]["reached"], json!(1));
 
-        // Parity: read_many_and_widths agrees with separate read_many + widths, and cache is registered in heap census.
+        // Parity: read_many_and_widths agrees with separate read_many + widths.
         let (combo_r, combo_w) = read_many_and_widths(&dir, &s, &seats, cur_now, 3);
         assert_eq!(combo_r, r_rot);
         assert_eq!(combo_w, widths(&dir, &s, &seats, cur_now));
-        let reg = fleetd_infra::heap::registered();
-        assert!(
-            reg.iter().any(|r| r.owner == "planner.proxy429.scan_window_cache"),
-            "planner.proxy429.scan_window_cache must be registered in heap census"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1569,12 +1534,6 @@ mod tests {
         std::os::unix::fs::symlink(&secret, &idle2).unwrap();
         let after_sym = last_answers(&dir, &s, &recs, now + 30.0);
         assert!(matches!(after_sym.get("idle-2"), Some(Last::Unread(_))), "symlink must fail closed: {after_sym:?}");
-
-        let reg = fleetd_infra::heap::registered();
-        assert!(
-            reg.iter().any(|r| r.owner == "planner.proxy429.file_last_cache"),
-            "planner.proxy429.file_last_cache must be registered in heap census"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

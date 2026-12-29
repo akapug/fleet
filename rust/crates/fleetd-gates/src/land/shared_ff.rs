@@ -1,14 +1,11 @@
 
 use super::git::short;
-use super::shared::{now, over};
 use fleetd_infra::child::{capped, QUIET_GIT};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-pub(super) const DETACHED_KEY: &str = "shared_ff.follow_detached";
 
 const IN_FLIGHT: [&str; 7] = [
     "MERGE_HEAD",
@@ -45,12 +42,9 @@ pub(super) enum Verdict {
     Refused,
 }
 
-/// Read `shared_ff.follow_detached` from fleet settings (default `true`, matching `shipped_fleet.json`).
-pub(super) fn follow_detached(fleet_home: &Path) -> bool {
-    let doc = super::lead::cached_settings_doc(fleet_home);
-    over(&doc, DETACHED_KEY, now())
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true)
+/// A clean detached shared checkout always follows trunk.
+pub(super) fn follow_detached(_fleet_home: &Path) -> bool {
+    true
 }
 
 fn head_symbolic_short(root: &Path, timeout: Duration) -> (i32, String) {

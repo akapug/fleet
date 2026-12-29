@@ -9,6 +9,7 @@ use crate::owner_reads::mask_identity;
 use fleetd_infra::filecache::AppendProbe;
 use fleetd_infra::fs::{open_no_follow, read_no_follow};
 use fleetd_infra::time::UtcTimestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -75,7 +76,7 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn parse_epoch(v: Option<&Value>) -> Option<f64> {
+pub(crate) fn parse_epoch(v: Option<&Value>) -> Option<f64> {
     match v? {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => UtcTimestamp::parse_iso_utc(s).map(|t| { let (sec, ns) = t.unix_parts(); sec as f64 + ns as f64 / 1e9 }),
@@ -494,12 +495,64 @@ fn newest_said_at(bytes: &[u8], base_offset: u64, cut: bool, scope: &Scope) -> O
         cursor = line_start;
         if line.is_empty() || !may_hold_words(line) { continue; }
         let Some((text, at)) = words_of(line) else { continue };
-        let mut text = scope.screen(&text);
-        let over = text.len() > SAID_CAP;
-        if over { text.truncate((0..=SAID_CAP).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)); }
-        return Some((base_offset + line_start as u64, json!({"text": text, "at": at, "cut": over})));
+        return Some((base_offset + line_start as u64, said_words(&text, at, scope)));
     }
     None
+}
+
+fn said_words(text: &str, at: Option<f64>, scope: &Scope) -> Value {
+    let mut text = scope.screen(text);
+    let over = text.len() > SAID_CAP;
+    if over { text.truncate((0..=SAID_CAP).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)); }
+    json!({"text": text, "at": at, "cut": over})
+}
+
+/// How far past his words their answer is looked for, and what one step of the look reads.
+const ANSWER_WITHIN: u64 = 8 << 20;
+const ANSWER_STEP: usize = 512 << 10;
+
+/// For words at a place in a transcript, how far it was read and their answer (null until it is there).
+type Answers = HashMap<(PathBuf, u64, u64), (u64, Value)>;
+
+/// A transcript only grows, so each part of it is read once.
+static ANSWERS: Mutex<Option<Answers>> = Mutex::new(None);
+
+/// What each agent answered to the words he last typed at its pane, by its lane: the first words after them that ended a turn
+/// and say more than its status line. Its newest words are about whatever it did since. Only the transcript the agent has now is read.
+pub(crate) fn answers(wrote: &HashMap<String, crate::chat::Wrote>, days: f64, root: &Path, global: &Path, limits: &ReadLimits) -> HashMap<String, Value> {
+    let Ok((members, _)) = read_seat_records(root, limits) else { return HashMap::new() };
+    let scope = build_scope(root, global, limits, &members);
+    let (sfp, oldest) = (scope_fingerprint(&scope), UtcTimestamp::now().map_or(0.0, |n| n.as_unix_f64()) - days * 86_400.0);
+    let held = ANSWERS.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+    let (mut keep, mut out) = (Answers::new(), HashMap::new());
+    for entry in members.values() {
+        let lane = fleetd_chat::store::dm_room(&entry.seat).to_lowercase();
+        let Some(w) = wrote.get(&lane) else { continue };
+        let (Some((file, start)), Some(asked)) = (&w.place, fleetd_infra::time::parse_ts_epoch(&w.at).filter(|at| *at >= oldest)) else { continue };
+        let Some(path) = own_transcript(entry, "its program", &scope, known_transcript).ok().filter(|p| plain(p)) else { continue };
+        // The record names it through the home he typed in, the seat through its own: links to one folder.
+        if fs::canonicalize(&path).ok() != fs::canonicalize(file).ok() { continue; }
+        let key = (path, *start, sfp);
+        let (mut to, mut said) = held.get(&key).cloned().unwrap_or((*start, Value::Null));
+        let mut step = ANSWER_STEP;
+        while said.is_null() && to + step as u64 <= start + ANSWER_WITHIN {
+            let Some(bytes) = open_regular_no_follow(&key.0).and_then(|(mut file, _)| read_delta_bytes(&mut file, to, step)) else { break };
+            let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+            said = parse_jsonl_lines(&bytes[..whole], false).filter(|line| may_hold_words(line)).find_map(|line| {
+                let rec: Value = serde_json::from_slice(line).ok()?;
+                let (text, at) = words_in(&rec).filter(|(text, at)| rec["message"]["stop_reason"] == "end_turn" && at.is_some_and(|at| at > asked) && fleetd_infra::statusline::is_reply(text))?;
+                Some(said_words(&text, at, &scope))
+            }).unwrap_or(Value::Null);
+            to += whole as u64;
+            if bytes.len() < step { break; }
+            // One line longer than the step: a picture.
+            if whole == 0 { step *= 2; }
+        }
+        if !said.is_null() { out.insert(lane, said.clone()); }
+        keep.insert(key, (to, said));
+    }
+    *ANSWERS.lock().unwrap_or_else(|p| p.into_inner()) = Some(keep);
+    out
 }
 
 /// [`find_transcript`], or [`known_transcript`].
@@ -573,53 +626,39 @@ const SAID_TAIL_GROWTH: u64 = 4;
 const SAID_CACHE_MAX_ENTRIES: usize = 256;
 const STATUS_CACHE_MAX_ENTRIES: usize = 256;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SaidIncremental {
     probe: AppendProbe,
     said_line_start: Option<u64>,
 }
 
-#[derive(Clone)]
-struct SaidEntry {
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SaidEntry {
     tick: u64,
     stamp: FileStamp,
     val: Value,
     inc: Option<SaidIncremental>,
 }
 
+type SaidKey = (PathBuf, u64, u64);
+
 #[derive(Default)]
 struct SaidCache {
     tick: u64,
-    entries: HashMap<(PathBuf, u64, u64), SaidEntry>,
+    entries: HashMap<SaidKey, SaidEntry>,
+}
+
+/// The agents' newest words with the state of the file each was read in, for the next front (roster.rs rules_kept).
+pub(crate) fn said_kept() -> Value { said_cache().lock().map_or(Value::Null, |c| json!(c.entries.iter().collect::<Vec<_>>())) }
+
+pub(crate) fn hold_said(kept: Vec<(SaidKey, SaidEntry)>) {
+    if let Ok(mut c) = said_cache().lock() { c.entries.extend(kept.into_iter().take(SAID_CACHE_MAX_ENTRIES)); }
 }
 
 static SAID_CACHE: OnceLock<Mutex<SaidCache>> = OnceLock::new();
 
 fn said_cache() -> &'static Mutex<SaidCache> {
     SAID_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.sensors.said_cache",
-                "sensors.rs:SAID_CACHE",
-                "stat+AppendProbe newest-said summary cache for /seats",
-            )
-            .bound(SAID_CACHE_MAX_ENTRIES);
-            let Some(held) = SAID_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|((p, _, _), e)| {
-                        let txt = e.val.get("text").or_else(|| e.val.get("why")).and_then(Value::as_str).map_or(0, str::len);
-                        (p.as_os_str().len() + txt + 320) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(SaidCache::default())
     })
 }
@@ -651,30 +690,6 @@ static STATUS_CACHE: OnceLock<Mutex<StatusCache>> = OnceLock::new();
 
 fn status_cache() -> &'static Mutex<StatusCache> {
     STATUS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.sensors.status_cache",
-                "sensors.rs:STATUS_CACHE",
-                "stat+AppendProbe newest-status summary cache for /home and voice",
-            )
-            .bound(STATUS_CACHE_MAX_ENTRIES);
-            let Some(held) = STATUS_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|((p, _, face, _), e)| {
-                        let txt = e.val.get("status").or_else(|| e.val.get("text")).or_else(|| e.val.get("why"))
-                            .and_then(Value::as_str).map_or(0, str::len);
-                        (p.as_os_str().len() + face.len() + txt + 384) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
         Mutex::new(StatusCache::default())
     })
 }
@@ -1135,7 +1150,7 @@ pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, lim
         let unread = rec.get("said").is_none_or(|said| only.is_some() && said["why"].as_str().is_some_and(|why| why.ends_with(NO_TRANSCRIPT)));
         unread && match only {
             Some(seat) => rec.get("seat").and_then(Value::as_str) == Some(seat),
-            None => !matches!(state, "" | "Unknown" | "Archived" | "Gone" | "Retired"),
+            None => !matches!(state, "" | "Unknown" | "Archived" | "Gone" | "Retired" | fleetd_seats::state::NOT_STARTED),
         }
     };
     if !records.iter().any(wanted) { return; }
@@ -1336,10 +1351,6 @@ mod asked_speaker_tests {
         let z0 = proj.join("44444444-0000-4000-8000-000000000000.jsonl.zst");
         assert!(!crate::backing::file_cache_contains(&t0), "enrich_said must not pin plain transcript tails into FILE_CACHE");
         assert!(!crate::backing::file_cache_contains(&z0), "enrich_said must not pin raw .jsonl.zst blobs into FILE_CACHE");
-        assert!(
-            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.sensors.said_cache"),
-            "console.sensors.said_cache must be registered in fleetd_infra::heap::registered()"
-        );
 
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
         for _ in 0..16 {

@@ -69,7 +69,14 @@ pub fn fact(inputs: &Inputs, name: &str, seat: &str) -> Option<Value> {
             Err(raised) => raised.json(),
         },
         "subagent_cap.limit" => match inputs.spawn_limit(seat) {
-            Ok(cap) => json!({"limit": cap.limit.json(), "source": cap.source}),
+            Ok(cap) => {
+                let mut said = json!({"limit": cap.limit.json(), "source": cap.source});
+                let login = inputs.login_room(seat);
+                if !login.is_null() {
+                    said["login"] = login;
+                }
+                said
+            }
             Err(raised) => raised.json(),
         },
         "familylanes.share" => inputs
@@ -101,8 +108,8 @@ pub fn homed_waste_for(inputs: &Inputs, room: &crate::reading::Room, seat: &str,
             }
         }
     }
-    let share = s.number("capacity.mode.refill_waste_pct").unwrap_or(10.0);
-    let within_h = s.number("capacity.mode.refill_waste_within_h").unwrap_or(24.0).max(0.0);
+    let share = crate::modes::REFILL_WASTE_PCT;
+    let within_h = crate::modes::REFILL_WASTE_WITHIN_H;
     let max_age_s = 1800.0_f64;
     let short_wall_s = crate::modes::MODE_SHORT_WALL_H * 3600.0;
     let default_rate = crate::modes::DEFAULT_BURN_PCT_PER_LANE_H;

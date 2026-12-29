@@ -46,6 +46,9 @@ pub struct FrontGaugesSnapshot {
     /// The refused frames in the window, oldest first, each naming its peer and the wire's number.
     #[serde(default)]
     pub refused: Vec<UnansweredCall>,
+    /// The calls in the window whose caller left before their answer, oldest first: shown apart, never judged.
+    #[serde(default)]
+    pub left: Vec<UnansweredCall>,
 }
 
 /// Trait implemented by `fleetd-front` to expose live in-memory gauges to `fleetd-console`.
@@ -141,7 +144,7 @@ pub(crate) fn read_at(gauges: Option<&dyn FrontHealth>, metrics: &PageMetrics, s
         "pid": snap.pid, "uptime_s": snap.uptime_s, "window_s": window_s,
         "total_calls": snap.total_calls, "refused_calls": snap.refused_calls, "unanswered_calls": snap.unanswered_calls,
         "unanswered": snap.unanswered, "silent_dials": snap.silent_dials,
-        "refused_frames": snap.refused_frames, "refused": snap.refused,
+        "refused_frames": snap.refused_frames, "refused": snap.refused, "left": snap.left,
         "hook_calls": snap.hook_calls, "hook_samples": snap.hook_samples_ms.len(), "hook_p50_ms": hook_p50, "hook_p95_ms": hook_p95,
         "hook_newest_age_s": snap.hook_newest_age_s.map(round_s),
         "chat_page_samples": chat_samples.len(), "chat_page_p50_ms": chat_p50, "chat_page_p95_ms": chat_p95,

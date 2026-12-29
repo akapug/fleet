@@ -276,31 +276,6 @@ fn modes_cache() -> &'static Mutex<BTreeMap<PathBuf, ModesEntry>> {
     MODES_CACHE.get_or_init(Default::default)
 }
 
-/// Non-blocking heap census for `reservepark`'s bounded `capacity-modes.jsonl` follower cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = MODES_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![fleetd_infra::heap::Reading::new(
-        "seats.reservepark.modes_ledger",
-        "reservepark.rs:MODES_CACHE",
-        "MODES_CACHE_MAX_PATHS / MODES_CACHE_MAX_FAMILIES incremental modes ledger follower",
-    )
-    .bound(MODES_CACHE_MAX_PATHS)
-    .read(cache, |r, held| {
-        let bytes: usize = held
-            .iter()
-            .map(|(p, e)| {
-                p.as_os_str().len()
-                    + e.tail_bytes.len()
-                    + e.last_raw.len().saturating_mul(256)
-                    + 128
-            })
-            .sum();
-        r.entries(held.len()).bytes(bytes as u64)
-    })]
-}
-
 fn stat_ns(secs: i64, nsec: i64) -> Option<i64> {
     secs.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
@@ -782,15 +757,15 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<Cr
     bones.mount(TICK, mount_of(watch, seams.setting, state))
 }
 
-/// The clock mount of a watch folding into `state`: run at start, then every `bones.reserve_park.look_s`.
+/// The clock mount of a watch folding into `state`: run at start, then every 60 s.
 pub fn mount_of(watch: Watch, setting: Setting, state: Arc<Mutex<ReserveParkState>>) -> Mount {
     let fold = Box::new(move |_: &str, at: f64, data: &Value| hold(&state).apply(at, data));
     Mount {
         inputs: Vec::new(),
         due_in: None,
         at_start: true,
-        doc: "seats parked at a pool's hard reserve, each bones.reserve_park.look_s".into(),
-        body: Box::new(Tick { pass: watch, setting, look_key: "bones.reserve_park.look_s", look_default: 60.0, fold }),
+        doc: "seats parked at a pool's hard reserve, each 60 s".into(),
+        body: Box::new(Tick { pass: watch, setting, look_key: "", look_default: 60.0, fold }),
     }
 }
 
@@ -875,10 +850,6 @@ mod tests {
                 "10 reserve-park reads over {ledger_bytes} B ledger read {delta} B (expected < 256 KiB)"
             );
         }
-
-        // Heap census reports the bounded follower cache.
-        let entry = crate::census_row::of("seats.reservepark.modes_ledger", crate::heap_census);
-        assert!(entry.entries >= 1 && entry.bound == Some(MODES_CACHE_MAX_PATHS));
 
         // Truncation/rewrite must reset and reflect the new content.
         let fresh = json!({"family": "glm", "pool": "glm-main", "mode": "RESERVED", "why": "fresh"});

@@ -73,19 +73,20 @@ fn row(line: &str) -> Option<Row> {
 }
 
 /// The newest cut in `lines` that nobody answered and after which the agent does not work again.
-fn standing(lines: &[String]) -> Option<f64> {
-    if !lines.iter().any(|line| line.contains(MARK)) {
-        return None;
-    }
+#[cfg(test)]
+fn standing(lines: &[String]) -> Option<f64> { newest(lines).flatten() }
+
+/// What the newest line that decides says; `None`: none of these lines does.
+fn newest(lines: &[String]) -> Option<Option<f64>> {
     let mut calls = 0;
     for line in lines.iter().rev() {
         match row(line) {
-            Some(Row::Cut(at)) => return Some(at),
-            Some(Row::Answered) => return None,
+            Some(Row::Cut(at)) => return Some(Some(at)),
+            Some(Row::Answered) => return Some(None),
             Some(Row::Calls(made)) => {
                 calls += made;
                 if calls >= WORKS_AGAIN_CALLS {
-                    return None;
+                    return Some(None);
                 }
             }
             None => {}
@@ -107,10 +108,15 @@ pub(crate) fn cut_at_path(path: &Path, now: f64) -> Result<Option<f64>, ()> {
     if now - written >= NEWS_S {
         return Ok(None);
     }
-    let Some(lines) = crate::gather::tail_lines_if_contains(path, TAIL_BYTES, MARK.as_bytes()).ok_or(())? else {
-        return Ok(None);
-    };
-    Ok(standing(&lines).filter(|at| now - at < NEWS_S))
+    // Mostly the last tenth of the tail decides: each wider look reads only what the one before it did not.
+    let mut tail = crate::gather::TAIL_NEAR;
+    loop {
+        let said = newest(&crate::gather::tail_lines(path, tail).ok_or(())?);
+        if said.is_some() || tail >= TAIL_BYTES {
+            return Ok(said.flatten().filter(|at| now - at < NEWS_S));
+        }
+        tail = (tail * 2).min(TAIL_BYTES);
+    }
 }
 
 /// The standing cut of a Claude agent, and its conversation.

@@ -28,7 +28,6 @@ pub mod ownerask;
 pub(crate) mod ownerwords;
 pub mod owed;
 pub(crate) mod posture;
-pub mod stopreads;
 pub(crate) mod turn_door;
 mod workingset;
 
@@ -144,8 +143,6 @@ pub struct Settlement {
     pub after: Vec<ValidatedEffect>,
     /// What the friction ledger counts of the rules' answers, written with the answer ([`friction::committed`]).
     pub friction: friction::Tally,
-    /// What a live Stop read, kept for the Stop reads ledger ([`stopreads::record`]); none when the ledger is off.
-    pub reads: Option<std::sync::Arc<stopreads::ReadsRec>>,
     /// The seat the caller's own environment names (`home.chat_name`: FLEET_CHAT_NAME), for what settlement writes per seat.
     pub chat_name: Option<String>,
     /// The chat store this call's facts read (`crate::facts::call_chat_dir`), where its owed-ask ledger work lands
@@ -245,8 +242,7 @@ pub fn committed(env: &record::Env<'_>, s: &Settlement) {
 
 fn committed_inner(env: &record::Env<'_>, s: &Settlement, check_closed: bool) {
     let global_dir = env.global_dir;
-    let why_max = env.settings.get("friction.why_max_chars").and_then(Value::as_u64).unwrap_or(240) as usize;
-    friction::committed(global_dir, s, why_max);
+    friction::committed(global_dir, s, 240);
     intent::committed(env, s);
     let text = |key: &str| s.payload.get(key).and_then(Value::as_str).unwrap_or("");
     let session = text("session_id");
@@ -331,7 +327,6 @@ pub fn owns(effect: &ValidatedEffect) -> bool {
         || effect.op == crate::powercompact::PRECOMPACT
         || effect.op == crate::powercompact::CONSUME
         || effect.op == crate::powercompact::SCORE
-        || effect.op == crate::powercompact::INCIDENT
         || effect.op == crate::powercompact::RULES_FILE
         || effect.op == crate::answer_limit::HELD
         || effect.op == prompt::WHISPER_AFTER
@@ -350,6 +345,11 @@ pub fn owns(effect: &ValidatedEffect) -> bool {
 /// the answer reached the seat, released for the next start when it did not; and that fold's score, written as its one
 /// terminal row under the front's state root only when the answer reached the seat (crate::powercompact).
 pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wait: std::time::Duration) {
+    if matches!(s.event, Event::SessionStart) {
+        for effect in s.after.iter().filter(|e| e.op == "sessionstart_boundary") {
+            crate::sessionstart::settle_page(env.global_dir, &effect.args, delivered);
+        }
+    }
     if delivered && matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) && s.action.contains(crate::pa_hint::test_failure::NOTE) {
         prompt::record_test_hint(env, s);
     }
@@ -385,9 +385,6 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::SCORE && delivered) {
         crate::powercompact::settle_score(env.state_root, effect, fold_wait, env.settings);
     }
-    for effect in s.after.iter().filter(|e| e.op == crate::powercompact::INCIDENT && delivered) {
-        crate::powercompact::settle_incident(env.global_dir, effect);
-    }
 }
 
 fn fallback_bound(env: &record::Env<'_>) -> bool {
@@ -396,7 +393,6 @@ fn fallback_bound(env: &record::Env<'_>) -> bool {
 
 pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> Result<(), String> {
     if s.event == Event::Stop {
-        stopreads::record(env, s);
         // `edit_check.*`: the turn end runs every still-pending check for the session at once.
         crate::editcheck::settle_stop(env.global_dir, s);
         if fallback_bound(env) && !blocks(&s.action, s.exit) && !s.denied {
@@ -408,7 +404,15 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
         crate::editcheck::settle_stop(env.global_dir, s);
     }
     if s.event == Event::UserPromptSubmit {
-        let _ = rung_writes_prompt_observed(env, env.settings, s, None);
+        prompt::record(env, s);
+        if !blocks(&s.action, s.exit) && !s.denied {
+            ownerwords::record(env, s);
+            ownerask::publish(env, s, s.chat_name.as_deref());
+            directives::bind_prompt(env, s);
+            if fallback_bound(env) {
+                crate::powercompact::fallback::after_prompt(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
+            }
+        }
         return Ok(());
     }
     if s.event == Event::PreCompact {
@@ -505,31 +509,6 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     Ok(())
 }
 
-/// Prompt-event arm of [`rung_writes`], returning an optional slow-lane relevance observation ticket.
-pub(crate) fn rung_writes_prompt_observed(
-    env: &record::Env<'_>,
-    live_settings: &BTreeMap<String, Value>,
-    s: &Settlement,
-    observer: Option<&std::sync::Arc<crate::fireobserve::FireObserver>>,
-) -> Option<crate::fireobserve::Ticket> {
-    let ticket = match observer {
-        Some(obs) => prompt::record_observed(env, live_settings, s, Some(obs)),
-        None => {
-            prompt::record(env, s);
-            None
-        }
-    };
-    if !blocks(&s.action, s.exit) && !s.denied {
-        ownerwords::record(env, s);
-        ownerask::publish(env, s, s.chat_name.as_deref());
-        directives::bind_prompt(env, s);
-        if fallback_bound(env) {
-            crate::powercompact::fallback::after_prompt(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
-        }
-    }
-    ticket
-}
-
 /// `record.session_dir`: `<global>/.state/reflex-state/<session_key>`, the key [A-Za-z0-9_-] with every other char '_',
 /// at most 80.
 pub fn session_dir(global_dir: &Path, session: &str) -> PathBuf {
@@ -591,24 +570,6 @@ fn cache_written_counters(path: &Path, doc: &PyJson, serialized_len: usize) {
 pub(crate) fn invalidate_counters_cache(path: &Path) {
     if let Some(cache) = COUNTERS_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-    }
-}
-
-/// Process-wide heap census reading for the bounded stat-keyed session JSON cache.
-pub(crate) fn counters_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let base = Reading::new(
-        "hooks.settle.counters",
-        "settle/mod.rs:COUNTERS_CACHE",
-        "COUNTERS_CACHE_CAP (512) stat-keyed session JSON cache",
-    )
-    .bound(COUNTERS_CACHE_CAP);
-    match COUNTERS_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| {
-            let bytes = held.shallow_bytes().saturating_add(held.total_bytes());
-            r.entries(held.len()).bytes(bytes as u64)
-        })],
-        None => vec![base.entries(0).bytes(0)],
     }
 }
 
@@ -1014,7 +975,6 @@ mod session_cache_tests {
             at,
             after: vec![ValidatedEffect { op: "spawn_reservation".into(), args }],
             friction: Default::default(),
-            reads: None,
             chat_name: None,
             chat_dir: None,
             canonical: None,

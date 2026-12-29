@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fleetd_infra::argv::asks_help;
-use fleetd_infra::json::truthy_opt as is_truthy;
+use fleetd_infra::json::{decode_strict, truthy_opt as is_truthy, StrictDecodeError};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::seat_name::valid_registered_name as valid_name;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::settings::Settings;
 use crate::CommandOutput;
@@ -169,51 +169,12 @@ pub fn read_state(fleet_global: &Path) -> (Option<Value>, Option<String>) {
     if !target.is_file() { return read_fault("NotRegularFile"); }
     let bytes = match fs::read(&path) { Ok(b) => b, Err(e) => return read_fault(crate::doctor_estate::io_class(&e)) };
     let Ok(text) = String::from_utf8(bytes) else { return read_fault("UnicodeDecodeError"); };
-    match parse_json_no_dup_keys(&text) {
-        Err(JsonStrictErr::DuplicateKey) => read_fault("ValueError"),
-        Err(JsonStrictErr::Syntax) => read_fault("JSONDecodeError"),
+    match decode_strict(text.as_bytes()) {
+        Err(StrictDecodeError::DuplicateMember) => read_fault("ValueError"),
+        Err(StrictDecodeError::Json(_)) => read_fault("JSONDecodeError"),
         Ok(v) if !v.is_object() => (None, Some("the proxy-address record is not an object".into())),
         Ok(v) => (Some(v), None),
     }
-}
-
-enum JsonStrictErr { DuplicateKey, Syntax }
-
-fn parse_json_no_dup_keys(text: &str) -> Result<Value, JsonStrictErr> {
-    struct UniqueValue(Value);
-    impl<'de> serde::Deserialize<'de> for UniqueValue {
-        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> serde::de::Visitor<'de> for V {
-                type Value = UniqueValue;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("any valid JSON value with unique object keys") }
-                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(UniqueValue(Value::Bool(v))) }
-                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(UniqueValue(json!(v))) }
-                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(UniqueValue(json!(v))) }
-                fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> { Ok(UniqueValue(json!(v))) }
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(UniqueValue(Value::String(v.to_string()))) }
-                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(UniqueValue(Value::String(v))) }
-                fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(UniqueValue(Value::Null)) }
-                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(UniqueValue(Value::Null)) }
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut out = Vec::new();
-                    while let Some(el) = seq.next_element::<UniqueValue>()? { out.push(el.0); }
-                    Ok(UniqueValue(Value::Array(out)))
-                }
-                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = Map::new();
-                    while let Some((k, v)) = map.next_entry::<String, UniqueValue>()? {
-                        if out.contains_key(&k) { return Err(serde::de::Error::custom("DUPLICATE_KEY")); }
-                        out.insert(k, v.0);
-                    }
-                    Ok(UniqueValue(Value::Object(out)))
-                }
-            }
-            d.deserialize_any(V)
-        }
-    }
-    serde_json::from_str::<UniqueValue>(text).map(|u| u.0)
-        .map_err(|e| if e.to_string().contains("DUPLICATE_KEY") { JsonStrictErr::DuplicateKey } else { JsonStrictErr::Syntax })
 }
 
 fn format_hms_utc(epoch_s: i64) -> String {

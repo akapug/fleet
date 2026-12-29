@@ -1,6 +1,6 @@
 //! Resident friction autopilot pass (`timer:pass:friction`) mounted on duty 5's clock.
 //!
-//! Runs on `frictionpilot.pass_every_s` (default 900 s), with its first due counted from the
+//! Runs every 900 s, with its first due counted from the
 //! `last_pass` stamp in `<global>/.state/friction-autopilot.json` so frequent restarts neither
 //! starve the loop nor re-fire immediately after a completed pass.
 //!
@@ -15,8 +15,6 @@ use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
 use fleetd_hooks::friction::{
     autopilot_first_delay_s, run_autopilot_tick, FrictionSeams, DEFAULT_PASS_EVERY_S,
 };
-use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -24,19 +22,8 @@ use std::time::{Duration, UNIX_EPOCH};
 /// Registry job id in `ledger/duty5.jsonl`.
 pub const PASS: &str = "timer:pass:friction";
 
-fn pass_every_s(setting: &Setting) -> f64 {
-    setting
-        .num("frictionpilot.pass_every_s")
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(DEFAULT_PASS_EVERY_S)
-        .max(1.0)
-}
-
-fn keep_days(map: &BTreeMap<String, Value>) -> i64 {
-    map.get("friction.retain_days")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        .filter(|&n| n > 0)
-        .unwrap_or(fleetd_hooks::settle::friction::DEFAULT_RETAIN_DAYS)
+fn pass_every_s(_setting: &Setting) -> f64 {
+    DEFAULT_PASS_EVERY_S
 }
 
 fn run_rotation(global: &Path, now: f64, retain_days: i64) -> Vec<String> {
@@ -52,7 +39,7 @@ fn run_friction_pass_once(
     now: f64,
 ) -> Result<(), String> {
     let map = setting.fleet_map();
-    let rotated = run_rotation(global, now, keep_days(&map));
+    let rotated = run_rotation(global, now, fleetd_hooks::settle::friction::DEFAULT_RETAIN_DAYS);
     let rot_err = rotated.iter().find(|line| line.contains("FAILED")).cloned();
     let answer = run_autopilot_tick(global, &map, now, Some(tasks), Some(seams));
     if answer.rc != 0 {
@@ -94,13 +81,7 @@ impl Body for FrictionPass {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         if !enabled {
-            let retain = self
-                .setting
-                .num("friction.retain_days")
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .map(|n| n as i64)
-                .unwrap_or(fleetd_hooks::settle::friction::DEFAULT_RETAIN_DAYS);
-            let rotated = run_rotation(&self.global, now, retain);
+            let rotated = run_rotation(&self.global, now, fleetd_hooks::settle::friction::DEFAULT_RETAIN_DAYS);
             if let Some(err) = rotated.iter().find(|line| line.contains("FAILED")) {
                 return Outcome::Failed(err.clone());
             }
@@ -177,7 +158,7 @@ mod tests {
     use fleetd_infra::heap::locked as hold;
     use std::sync::Mutex;
     use fleetd_infra::time::epoch_ts_f64;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn scratch(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -228,8 +209,7 @@ mod tests {
         let setting = setting_for(
             &root,
             json!({
-                "frictionpilot.enabled": false,
-                "frictionpilot.pass_every_s": 900
+                "frictionpilot.enabled": false
             }),
         );
         // Write a row dated yesterday so rotation has a day to close even with autopilot disabled.
@@ -276,9 +256,6 @@ mod tests {
             &root,
             json!({
                 "frictionpilot.enabled": true,
-                "frictionpilot.pass_every_s": 900,
-                "frictionpilot.hits_bar": 3,
-                "frictionpilot.seats_bar": 2,
                 "frictionpilot.observe_only_guards": ["argv-guard", "stop-guard"]
             }),
         );

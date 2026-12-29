@@ -111,9 +111,10 @@ impl Snapshot {
 pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, owners: &[String], root: Option<&Path>) -> Snapshot {
     let mut all = Figures::default();
     let mut by_project: std::collections::BTreeMap<String, Figures> = std::collections::BTreeMap::new();
+    let today = root.map(crate::custodyserve::Today::of).unwrap_or_default();
     for row in rows {
         count(row, now, owners, root, &mut all);
-        let key = tagged_project(row).unwrap_or("(no project)").to_owned();
+        let key = today.name(tagged_project(row).unwrap_or("(no project)")).to_owned();
         count(row, now, owners, root, by_project.entry(key).or_default());
     }
     let mut ordered: Vec<(String, Figures)> = by_project.into_iter().collect();
@@ -250,7 +251,7 @@ const KEEP_S: f64 = 300.0;
 /// copy them (and one ended row of each project, so that a project with none open is still named): the judge reads lanes
 /// and helpers without it. `global` holds the settings, lanes and registry the judge reads.
 ///
-/// The resident makes this every `bones.reserve_park.look_s` whether or not anything moved. Judging every open row is
+/// The resident makes this every 60 s whether or not anything moved. Judging every open row is
 /// dear, so the last count stands while the record's own generation is the one it was made on and it is under
 /// [`KEEP_S`] old; a count that did not read never stands, so an unread source stays UNKNOWN.
 pub(crate) fn read_left(tasks: &crate::Tasks, global: &Path, now: f64) -> Result<std::sync::Arc<Reading>, String> {
@@ -291,7 +292,7 @@ impl Reading {
 
 /// The wall-clock time, on this machine's clock, by which the next count is due.
 fn next_count(tasks: &crate::Tasks, now: f64) -> String {
-    let every = crate::resident::values_arc(tasks.root()).get("bones.reserve_park.look_s").and_then(Value::as_f64).unwrap_or(60.0);
+    let every = 60.0;
     let due = if tasks.opened + every > now { tasks.opened + every } else { now + every } as i64;
     let at = (due + fleetd_infra::time::Zone::local().offset_at(due)).rem_euclid(86_400) / 60;
     format!("{}:{:02}", at / 60, at % 60)
@@ -395,7 +396,7 @@ pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union
     }
 
     let figures = match project {
-        Some(p) => snap.for_project(p),
+        Some(p) => snap.for_project(crate::custodyserve::Today::of(root).name(p)),
         None => snap.all,
     };
     let scope_name = project.unwrap_or("all projects");
@@ -540,21 +541,26 @@ fn json_figures(fig: &Figures) -> Value {
     })
 }
 
-fn look_owed_tail(fig: &Figures) -> String {
+/// The ended rows nobody else has looked at and those waiting for an event, each half left out at 0: the words Home,
+/// Work and Burndown all say.
+pub fn look_owed_parts(owed: u64, oldest_age_s: Option<u64>, waiting: u64) -> Vec<String> {
     let mut parts = Vec::new();
-    if fig.ends_look_owed > 0 {
-        parts.push(match fig.ends_look_owed_oldest_age_s {
-            Some(age) => format!("{} ended, look owed (oldest {})", fig.ends_look_owed, clock::span(age)),
-            None => format!("{} ended, look owed", fig.ends_look_owed),
-        });
+    if owed > 0 {
+        let oldest = oldest_age_s.map_or_else(String::new, |age| format!(" (oldest {})", clock::span(age)));
+        parts.push(format!("{owed} done, not yet checked by a second agent{oldest}"));
     }
-    if fig.ends_waiting_for_event > 0 {
-        parts.push(if fig.ends_waiting_for_event == 1 {
+    if waiting > 0 {
+        parts.push(if waiting == 1 {
             "1 waits for an event".to_owned()
         } else {
-            format!("{} wait for an event", fig.ends_waiting_for_event)
+            format!("{waiting} wait for an event")
         });
     }
+    parts
+}
+
+fn look_owed_tail(fig: &Figures) -> String {
+    let parts = look_owed_parts(fig.ends_look_owed, fig.ends_look_owed_oldest_age_s, fig.ends_waiting_for_event);
     if parts.is_empty() {
         String::new()
     } else {
@@ -582,7 +588,7 @@ fn trend(fig: &Figures) -> String {
 /// The block one scope answers: the open figure with its trend, the snapshot counts, then today and 7 days.
 pub fn block(scope: &str, fig: &Figures) -> String {
     let lf_part = if fig.closes_look_first_24h > 0 {
-        format!(" (look-first {})", fig.closes_look_first_24h)
+        format!(" and {} more that must be looked at first", fig.closes_look_first_24h)
     } else {
         String::new()
     };
@@ -690,7 +696,7 @@ mod tests {
         }
     }
 
-    // The resident makes the count every `bones.reserve_park.look_s` whether or not anything moved: while the record's
+    // The resident makes the count every 60 s whether or not anything moved: while the record's
     // generation stands and the count is under `KEEP_S`, the last one stands; past it, a new one is made.
     #[test]
     fn the_last_count_stands_while_the_record_stands_and_a_new_one_is_made_past_keep() {

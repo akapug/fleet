@@ -15,7 +15,7 @@ func TestJobListGetShowWaitCarryIDAndFailedListGivesLogCmd(t *testing.T) {
 	var mu sync.Mutex
 	var reqs []map[string]any
 	f1 := map[string]any{"job_id": "job_fail000000000000000001", "state": "FAILED", "terminal": true, "exit_code": 1,
-		"submitted_by": "laptop/laptop-box", "serves": map[string]any{"seat": "fleet-demonc-qwen-2", "lane": "lane/demo"}}
+		"submitted_by": "laptop/laptop-box", "serves": map[string]any{"seat": "fleet-demoqc-qwen-2", "lane": "lane/demo"}}
 	f2 := map[string]any{"job_id": "job_fail000000000000000002", "state": "FAILED", "terminal": true, "exit_code": 2,
 		"submitted_by": "prn_secret_login"}
 	ok := map[string]any{"job_id": "job_ok00000000000000000003", "state": "SUCCEEDED", "terminal": true, "exit_code": 0}
@@ -72,7 +72,7 @@ func TestJobListGetShowWaitCarryIDAndFailedListGivesLogCmd(t *testing.T) {
 		t.Fatalf("failed list: code=%d err=%q out=%q", code, errOut, out)
 	}
 	r0, r1 := failedDoc.Jobs[0], failedDoc.Jobs[1]
-	if r0["id"] != "job_fail000000000000000001" || r0["job_id"] != r0["id"] || r0["lane"] != "lane/demo" || r0["seat"] != "fleet-demonc-qwen-2" || r0["log_cmd"] != "fab job log job_fail000000000000000001" {
+	if r0["id"] != "job_fail000000000000000001" || r0["job_id"] != r0["id"] || r0["lane"] != "lane/demo" || r0["seat"] != "fleet-demoqc-qwen-2" || r0["log_cmd"] != "fab job log job_fail000000000000000001" {
 		t.Fatalf("failed row 0 = %v", r0)
 	}
 	if r1["seat"] != "" || r1["lane"] != "" || r1["log_cmd"] != "fab job log job_fail000000000000000002" {

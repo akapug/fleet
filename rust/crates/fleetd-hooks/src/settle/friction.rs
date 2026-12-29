@@ -607,7 +607,7 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
 }
 
 pub const FIRST_ROW_MAX: usize = 64 * 1024;
-/// Default retention window in days (`friction.retain_days`).
+/// Default retention window in days (29 days).
 pub const DEFAULT_RETAIN_DAYS: i64 = 29;
 const ROTATE_LOCK_WAIT: Duration = Duration::from_secs(5);
 const ROTATE_LOCK_STEP: Duration = Duration::from_millis(5);
@@ -842,7 +842,6 @@ mod hardening_tests {
                     prefix: "bypass:".into(),
                     ..Tally::default()
                 },
-                reads: None,
                 chat_name: Some(seat.into()),
                 chat_dir: None,
                 canonical: None,
@@ -866,12 +865,12 @@ mod hardening_tests {
         );
 
         // Real seat refusal still records as expected.
-        committed(&dir, &make("fleet-demojc", "real-session", "toolu_real_1"), 240);
+        committed(&dir, &make("fleet-demokc", "real-session", "toolu_real_1"), 240);
         let raw = fs::read_to_string(&ledger).expect("real seat refusal must write friction.jsonl");
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 1, "expected exactly 1 row for real seat: {raw}");
         let row: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(row["seat"], serde_json::json!("fleet-demojc"));
+        assert_eq!(row["seat"], serde_json::json!("fleet-demokc"));
         assert_eq!(row["facts"]["tool_use_id"], serde_json::json!("toolu_real_1"));
         let _ = fs::remove_dir_all(&dir);
     }

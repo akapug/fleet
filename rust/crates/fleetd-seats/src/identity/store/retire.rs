@@ -12,9 +12,9 @@ use super::StoreError;
 /// The most operations one retirement transaction removes (`RETIRE_BATCH`).
 pub const RETIRE_BATCH: usize = 256;
 
-pub const LAND_RETENTION: &[(&str, &str)] = &[
-    ("fleet.land-settlement/1", "fleetd.store_keep_land_settlements"),
-    ("fleet.land-admission/1", "fleetd.store_keep_land_admissions"),
+pub const LAND_RETENTION: &[(&str, u64)] = &[
+    ("fleet.land-settlement/1", 500),
+    ("fleet.land-admission/1", 1000),
 ];
 
 fn parse_keep(keep: &Value, limits: &Limits) -> Result<BTreeMap<String, i64>, StoreError> {

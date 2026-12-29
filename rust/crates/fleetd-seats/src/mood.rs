@@ -19,6 +19,12 @@ pub const HAPPY_WORDS_DEFAULT: &[&str] = &[
     "relieved", "productive", "content",
 ];
 
+/// Shipped unhappy mood words.
+pub const UNHAPPY_WORDS_DEFAULT: &[&str] = &[
+    "stuck", "blocked", "frustrated", "walled", "annoyed", "angry", "lost", "confused", "unhappy",
+    "sad", "tired", "chagrined",
+];
+
 /// level -> (word, face): the page's drawing, not policy (`mood.LEVELS`, `NO_READING`). The console's Home tile and Seats
 /// column draw the same faces (fleetd-console roster.rs `mood_rollup`).
 pub const LEVELS: [(i64, &str, &str); 5] = [
@@ -84,8 +90,8 @@ impl Knobs {
             lock_wait: Duration::from_millis(MOOD_LOCK_WAIT_MS),
             roll_bytes: 262_144_u64.min(ROLL_MAX),
             happy: HAPPY_WORDS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
-            unhappy: words("mood.unhappy_words", &["stuck", "blocked", "frustrated", "walled", "annoyed", "angry", "lost", "confused", "unhappy", "sad", "tired", "chagrined"]),
-            measured_levels: crate::moodsub::measured_levels(&words("mood.measured_levels", &["flowing=4", "grinding=2", "stuck=1", "idle=4", "walled=3", "blocked-on-owner=3"])),
+            unhappy: UNHAPPY_WORDS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
+            measured_levels: crate::moodsub::default_measured_levels(),
             axes: words("mood.axes", &["landing", "hooks", "guards", "delegation", "release", "test-speed", "owner-surface", "seat-health", "ledger-reads", "review", "agent-chat"]),
             stickers: words("mood.stickers", &["gold-star", "rocket", "fixed-the-door", "generalized"]),
         }
@@ -528,7 +534,6 @@ fn ts_epoch(text: &str) -> Option<i64> {
 
 type HistoryKey = [Option<FileStamp>; 2];
 
-
 struct CachedHistory {
     path: PathBuf,
     key: HistoryKey,
@@ -540,15 +545,6 @@ static HISTORY_CACHE: OnceLock<Mutex<Vec<CachedHistory>>> = OnceLock::new();
 
 fn history_cache() -> &'static Mutex<Vec<CachedHistory>> {
     HISTORY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("seats.mood.history_cache", "mood.rs:HISTORY_CACHE", "parsed mood history cache")
-                .bound(MOOD_HISTORY_CACHE_MAX);
-            let Some(held) = HISTORY_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -624,7 +620,6 @@ pub(crate) fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, O
     (rows, why)
 }
 
-
 type Checkins = BTreeMap<String, (Map<String, Value>, Value)>;
 
 /// `mood.checkins`: each seat key's last check-in row by append order, with its time. A kudos row is no check-in.
@@ -661,15 +656,6 @@ static SEAT_REPORT_CACHE: OnceLock<Mutex<Vec<CachedSeatReport>>> = OnceLock::new
 
 fn seat_report_cache() -> &'static Mutex<Vec<CachedSeatReport>> {
     SEAT_REPORT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("seats.mood.seat_report_cache", "mood.rs:SEAT_REPORT_CACHE", "parsed seat mood report cache")
-                .bound(MOOD_SEAT_CACHE_MAX);
-            let Some(held) = SEAT_REPORT_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -756,15 +742,6 @@ static FOLDED_SERIES_CACHE: OnceLock<Mutex<Vec<CachedFoldedSeries>>> = OnceLock:
 
 fn folded_series_cache() -> &'static Mutex<Vec<CachedFoldedSeries>> {
     FOLDED_SERIES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("seats.mood.folded_series_cache", "mood.rs:FOLDED_SERIES_CACHE", "folded mood series cache")
-                .bound(MOOD_HISTORY_CACHE_MAX);
-            let Some(held) = FOLDED_SERIES_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -1117,7 +1094,6 @@ pub fn day_series(state_dir: &Path, seats: &[String], knobs: &Knobs, now: f64) -
     out
 }
 
-
 fn pad(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
 }
@@ -1221,7 +1197,9 @@ fn pains_of(text: &str) -> BTreeSet<String> {
             None => i += 1,
         }
     }
-    out.remove("slug");
+    for word in crate::moodsub::NO_CAUSE_PAINS {
+        out.remove(*word);
+    }
     out
 }
 

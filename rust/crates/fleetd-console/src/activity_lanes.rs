@@ -177,7 +177,7 @@ pub(crate) fn held(record: &str) -> Option<Arc<Lanes>> {
 fn word_of(path: &Path) -> String { fleetd_infra::crypto::sha256_hex(path.as_os_str().as_encoded_bytes())[..16].to_owned() }
 
 fn read_lanes(state: &Path, now: f64, fixes: &[Fix]) -> Result<Arc<Lanes>, String> {
-    let why = |e: std::io::Error| format!("the lane ledger did not read: {e}");
+    let why = |e: std::io::Error| format!("the lane record did not read: {e}");
     let path = state.join(LEDGER);
     let mut file = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true).map_err(why)?;
     let meta = file.metadata().map_err(why)?;

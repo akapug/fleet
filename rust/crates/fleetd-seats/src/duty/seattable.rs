@@ -59,7 +59,6 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("mood", "[<seat>]|set <word> [--rating 1-5]|rank|kudos <seat> <sticker>", Answer(|d, c, r| Ok(seat_mood(d, c, r)))),
         verb("refresh", "[--dry-run]", Answer(|d, c, r| Ok(desk::seat_refresh(d, c, r)))),
         verb("rest", "<seat> --because TEXT [--until T] [--end]", Answer(|d, c, r| Ok(seat_rest(d, c, r)))),
-        verb("helper", "add <seat> <name> --brief FILE [--model M]", Answer(|d, c, r| Ok(helpers::seat_helper(d, c, r)))),
         verb("learn", "slice|undo RECEIPT", Answer(|d, c, r| Ok(match &d.learn {
             Some(learn) => learn(held(c).as_ref(), r),
             None => CliAnswer::refuse(1, "fleet seat learn: no actuator seam is bound to this front's duty 2".into()),
@@ -68,7 +67,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("type", "<seat> --text LINE", Answer(|d, c, r| Ok(seat_type(d, c, r)))),
         verb("silent-drop", "[--seat S] [--once] [--dry-run] [--json]", Answer(|d, c, r| Ok(silentdrop::seat_silent_drop(d, c, r)))),
     ]),
-    ("record", &[
+    ("names and settings", &[
         verb("add", "<seat> --harness H [--project P] [--family F] ...", Answer(|d, c, r| Ok(seat_add(d, c, r)))),
         verb("set", "<seat> --project NAME ...", Answer(|d, c, r| Ok(seatset::serve(d, c, r)))),
         verb("model", "[<seat> [<model>]] [--dry-run] [--json] [--because TEXT]", Answer(|d, c, r| Ok(model::serve(d, c, r)))),

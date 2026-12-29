@@ -34,7 +34,7 @@ pub fn hours_left(samples: &[(f64, u64)]) -> Result<Option<f64>, String> {
     }
     let half = last.0 - (last.0 - first.0) / 2.0;
     let later = &samples[samples.iter().position(|s| s.0 >= half).unwrap_or(0)..];
-    let rate = lost_per_h(samples).unwrap_or(0.0).min(lost_per_h(later).unwrap_or(0.0));
+    let rate = lost_per_h(samples).ok_or("no history span")?.min(lost_per_h(later).ok_or("no span in later half")?);
     Ok((rate > 0.0).then(|| last.1 as f64 / rate))
 }
 
@@ -99,7 +99,7 @@ pub fn item(read: &Option<Result<Vec<Runway>, String>>, min_h: f64) -> Option<St
         None => return None,
         Some(Err(why)) => return Some(StackItem::new("disk lasts", LayerState::Unmeasured, why.clone(), bar)),
         Some(Ok(disks)) if disks.is_empty() => {
-            return Some(StackItem::new("disk lasts", LayerState::Unmeasured, "under 6 h of history for every disk", bar));
+            return Some(StackItem::new("disk lasts", LayerState::Unmeasured, "no disk with 6 h of history and a rate in the later half", bar));
         }
         Some(Ok(disks)) => disks,
     };

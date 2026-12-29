@@ -680,34 +680,7 @@ fn or_q(v: &Value) -> String {
     Some(py_str(Some(v))).filter(|s| !s.is_empty()).unwrap_or_else(|| "?".into())
 }
 
-fleetd_infra::heap_size!(Owed; id, ts, from);
-fleetd_infra::heap_size!(Cand; row);
-fleetd_infra::heap_size!(Judged; spans, owed);
-fleetd_infra::heap_size!(Memo; cands, key, fault);
-fleetd_infra::heap_size!(SessionCache; fp, rooms, next);
 
-impl<K: fleetd_infra::heap::HeapSize, V: fleetd_infra::heap::HeapSize> fleetd_infra::heap::HeapSize for Lru<K, V> {
-    fn heap_bytes(&self) -> usize {
-        self.map.heap_bytes() + self.order.heap_bytes()
-    }
-}
 
 impl<R: Rooms> Backlog<R> {
-    /// The consumption census's memory under `owner`: the per-(seat, session) room memos and the per-seat judgements
-    /// (each an LRU bounded by its own count), and the interned candidates, pruned of the dead after each read.
-    pub fn census(&self, owner: &str) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{bytes_of, Reading};
-        let inner = match fleetd_infra::heap::peek(&self.inner) {
-            Ok(inner) => inner,
-            Err(why) => return vec![Reading::new(owner, "backlog.rs:Inner", "LRU").skipped(why)],
-        };
-        let cands = inner.interned.len();
-        vec![
-            Reading::new(&format!("{owner}.sessions"), "backlog.rs:Inner::seats", "LRU").of(inner.seats.map.len(), &inner.seats),
-            Reading::new(&format!("{owner}.judged"), "backlog.rs:Inner::judged", "LRU").of(inner.judged.map.len(), &inner.judged),
-            Reading::new(&format!("{owner}.interned"), "backlog.rs:Inner::interned", "live candidates (dead pruned each read)")
-                .entries(cands)
-                .bytes(bytes_of(&inner.interned)),
-        ]
-    }
 }

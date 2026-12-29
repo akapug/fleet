@@ -556,7 +556,7 @@ fn more(all: usize) -> String { if all > ROWS_MAX { format!("<p class=\"sub\">â€
 fn queue(doc: &Value, view: &View) -> String {
     let q = &doc["queue"];
     let mut out = format!("<h2>Queued <small>{}</small></h2>", esc(&crate::pages_b2::queue_count_words(q)));
-    if q["state"] != "ok" { let _ = write!(out, "<p class=\"notice warn\">UNKNOWN: {}</p>", esc(sopt(q, "why").unwrap_or("fab's queue was not read"))); }
+    if q["state"] != "ok" { let _ = write!(out, "<p class=\"notice warn\">Not read: {}</p>", esc(sopt(q, "why").unwrap_or("fab's queue was not read"))); }
     if q.get("unplaced").is_some() {
         let n = |k: &str| uopt(q, k).map_or_else(|| "not read".into(), |v| v.to_string());
         // fab's oldest wait counts only the jobs that wait for room.
@@ -601,7 +601,7 @@ fn holds(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
     out.push_str("<h2>Held in the range</h2>");
     out.push_str(&controls_range(view));
     match history {
-        Err(why) => { let _ = write!(out, "<p class=\"notice warn\">UNKNOWN: {}</p>", esc(why)); }
+        Err(why) => { let _ = write!(out, "<p class=\"notice warn\">Not read: {}</p>", esc(why)); }
         Ok(h) => {
             let w = view.window(h.generated, 1);
             let mut past: Vec<&Hold> = h.holds.iter().filter(|x| w.overlap(x.start, x.end) > 0.0).collect();
@@ -646,7 +646,7 @@ fn readings(data: &PageData, doc: &Value, history: &Result<std::sync::Arc<Histor
     if let Ok(h) = history {
         let shown: Vec<&str> = arr_field(doc, "nodes").iter().map(|n| sv(n, "host")).collect();
         let beyond: Vec<&str> = h.nodes.keys().map(String::as_str).filter(|n| !shown.contains(n)).collect();
-        if !beyond.is_empty() { let _ = write!(out, "<p class=\"sub\">The history also names {}, which fab does not under that name.</p>", esc(&beyond.join(", "))); }
+        if !beyond.is_empty() { let _ = write!(out, "<p class=\"sub\">The history also holds machines fab does not list now: {}.</p>", esc(&beyond.join(", "))); }
     }
     let idle = history.as_ref().ok().and_then(|h| h.idle_frac).map_or_else(|| "a set share".into(), |f| format!("{:.0}%", f * 100.0));
     let _ = write!(out, "<h2>How to read the charts</h2><p>Claimed cores are what fab held for each job, averaged over each column: the grant, or less once the job's kind is measured. \
@@ -670,7 +670,7 @@ pub(crate) fn draw(data: &PageData, settings: &ConsoleSettings, query: &Map<Stri
         "queue" if data.state != "unknown" => queue(doc, &view),
         "holds" => holds(doc, &view, &history),
         "readings" => readings(data, doc, &history, settings),
-        _ if data.state == "unknown" => format!("<p class=\"notice warn\">UNKNOWN: {}</p>", esc(&crate::pages_b1::unread_why(data))),
+        _ if data.state == "unknown" => format!("<p class=\"notice warn\">Not read: {}</p>", esc(&crate::pages_b1::unread_why(data))),
         _ => boxes(doc, &view, &history, settings, press),
     };
     format!("{}{}", crate::navplan::strip_on("nodes", crate::navplan::Here { route: ROUTE, on: Some(view.tab), keep: &view.keep() }, false), look::sheet(view.tab, &body))

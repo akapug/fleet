@@ -2,6 +2,75 @@
   "schema": 1,
   "version": "0.1",
   "aliases": {
+    "fab work show": [
+      "fab",
+      "work",
+      "list"
+    ],
+    "fab work status": [
+      "fab",
+      "work",
+      "list"
+    ],
+    "fleet work show": [
+      "fab",
+      "work",
+      "list"
+    ],
+    "fleet work status": [
+      "fab",
+      "work",
+      "list"
+    ],
+    "fleet chat show": [
+      "fleet",
+      "chat",
+      "read"
+    ],
+    "fleet chat list": [
+      "fleet",
+      "chat",
+      "read"
+    ],
+    "fleet chat get": [
+      "fleet",
+      "chat",
+      "read"
+    ],
+    "fleet chat tail": [
+      "fleet",
+      "chat",
+      "read"
+    ],
+    "fleet room list": [
+      "fleet",
+      "chat",
+      "rooms"
+    ],
+    "fab task comments": [
+      "fab",
+      "task",
+      "show",
+      "--json"
+    ],
+    "fab task get": [
+      "fab",
+      "task",
+      "show",
+      "--json"
+    ],
+    "fleet task comments": [
+      "fab",
+      "task",
+      "show",
+      "--json"
+    ],
+    "fleet task get": [
+      "fab",
+      "task",
+      "show",
+      "--json"
+    ],
     "fleet store search": [
       "fleet",
       "store",
@@ -39,10 +108,6 @@
       "fab",
       "dispatch"
     ],
-    "fleet owed": [
-      "fab",
-      "owed"
-    ],
     "fleet train": [
       "fab",
       "train"
@@ -50,10 +115,6 @@
     "fleet review": [
       "fab",
       "review"
-    ],
-    "fleet preread": [
-      "fab",
-      "preread"
     ],
     "fleet slice-limits": [
       "fab",
@@ -360,24 +421,6 @@
       ],
       "doc": "`fab review done <row> clean|concur|fix <evidence...>` records the recipient's verdict on a dispatch row: the same record and the same store as `fab dispatch verdict`, <fab home>/_global/dispatches.jsonl."
     },
-    "owed": {
-      "prefix": "fab owed",
-      "writer": "new",
-      "reads": [
-        "fab owed"
-      ],
-      "written_by": [],
-      "doc": "Native owner.run owed read: --seat, --rows and --json use the review owner's unanswered-FIX semantics over the accepted native dispatch-reference snapshot. Reuses the preread forward import and native Store receipt, never a second ledger, old lock, live old fold or fallback. The first import requires events.append; current session.open readers read the accepted snapshot without writing. Malformed argv reads nothing; unavailable or corrupt import is UNKNOWN, never an empty burn-down. One immutable snapshot is judged once per resident; warm calls read no source bytes. Delivery/delivery-history flags are not implemented by this read checkpoint and refuse locally; no chat effects or verdicts."
-    },
-    "preread": {
-      "prefix": "fab preread",
-      "writer": "new",
-      "reads": [],
-      "written_by": [
-        "fab preread"
-      ],
-      "doc": "fleet 0.1 native owner.run preread calculation. Content-addressed reports and configuration live under the resident state root; publication is recorded by the native Store, not an old-format ledger or lock. Legacy configuration, history and dispatch references are read-only inputs to one forward import; row-form prereads then read the native manifest, never a live old ledger. Native receipts use integer milliseconds and cost millionths. Signed current identity and events.append admit configured provider reads; repository provenance and authority are rechecked before publication and optional notification. Never writes a dispatch or verdict. Missing authority, configuration, repository or resident refuses locally."
-    },
     "fab-projections": {
       "prefix": "fab projections",
       "writer": "new",
@@ -567,7 +610,7 @@
     "precompute": {
       "prefix": "fleet precompute",
       "writer": "new",
-      "doc": "Precompute's flags (<global>/.state/precompute.json and each forced home's flag cache), kept by fleetd's kernel and read and run by `fleet precompute` through cli.run on the kernel's own refresher: status (the bare verb) reads, refresh runs one pass under the refresher's lock (--due fetches only when precompute.interval_s has passed; --dry-run writes nothing). watch and --install-timer are answered by name: the kernel ticks the refresher itself.",
+      "doc": "Precompute's flags (<global>/.state/precompute.json and each forced home's flag cache), kept by fleetd's kernel and read and run by `fleet precompute` through cli.run on the kernel's own refresher: status (the bare verb) reads, refresh runs one pass under the refresher's lock (--due fetches only when the 6h refresh interval has passed; --dry-run writes nothing). watch and --install-timer are answered by name: the kernel ticks the refresher itself.",
       "reads": [
         "fleet precompute"
       ],
@@ -1542,7 +1585,7 @@
     "memory": {
       "prefix": "fleet memory",
       "writer": "new",
-      "doc": "The report-only repo memory sweep, also the gc loop's scheduled memory-gc step: `gc` reads physical <claude home>/projects/<slug>/memory folders under memory.gc.claude_homes and the fleet's own config home. --dir D selects one such folder under those homes. It reports expired circumstances, MEMORY.md index debt, legacy entries, base rules to promote, and untils past memory.max_ttl_h. No files move, the index is not rewritten, and there are no expiry notices. Both `fleet memory gc --apply` and `fleet gc --step memory-gc --apply` refuse. The write classification is retained so transport never retries the former spelling. `check` is a report-only release script (routes.json scripts). It finds the caller's repo memory folder from its working directory and CLAUDE_CONFIG_DIR unless --dir is given. It lists unverified circumstances, expired files, and missing or legacy entries without executing or printing stored checks. A successful report does not verify a fact.",
+      "doc": "The report-only repo memory sweep, also the gc loop's scheduled memory-gc step: `gc` reads physical <claude home>/projects/<slug>/memory folders under memory.gc.claude_homes and the fleet's own config home. --dir D selects one such folder under those homes. It reports expired circumstances, MEMORY.md index debt, legacy entries, base rules to promote, and untils past the 720h max TTL. No files move, the index is not rewritten, and there are no expiry notices. Both `fleet memory gc --apply` and `fleet gc --step memory-gc --apply` refuse. The write classification is retained so transport never retries the former spelling. `check` is a report-only release script (routes.json scripts). It finds the caller's repo memory folder from its working directory and CLAUDE_CONFIG_DIR unless --dir is given. It lists unverified circumstances, expired files, and missing or legacy entries without executing or printing stored checks. A successful report does not verify a fact.",
       "reads": [
         "fleet memory check",
         "fleet memory gc"
@@ -1958,41 +2001,77 @@
   "timers": {
     "upstream_watch": {
       "unit": "fleet-upstream-watch",
-      "argv": "upstream_watch.argv",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "upstream_watch",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global",
+        "--scheduled"
+      ],
       "at": "upstream_watch.at",
-      "timeout_s": "upstream_watch.timeout_s",
+      "timeout_s": 900,
       "scheduled": true,
       "doc": "One daily oneshot for the Claude Code CHANGELOG watch. The service identifies itself independently of saved argv. It writes its own keyed row then its state. No model requests or resident loop; bounds come from the shipped settings. tracked issue cut the unsupported Ember repository stage."
     },
     "calibrate": {
       "unit": "fleet-calibrate",
-      "argv": "calibrate.argv",
-      "every": "calibrate.every",
-      "timeout_s": "calibrate.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "calibrate",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "every": "1h",
+      "timeout_s": 1800
     },
     "owner_words": {
       "unit": "fleet-owner-words",
-      "argv": "quote_check.argv",
-      "every": "quote_check.every",
-      "timeout_s": "quote_check.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "owner_words",
+        "backfill",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "every": "10min",
+      "timeout_s": 600
     },
     "burndown": {
       "unit": "fleet-burndown",
-      "argv": "burndown.argv",
-      "at": "burndown.at",
-      "timeout_s": "burndown.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "burndown",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "at": "23:50",
+      "timeout_s": 600
     },
     "corpus": {
       "unit": "fleet-corpus-backup",
-      "argv": "corpus.argv",
-      "at": "corpus.at",
-      "timeout_s": "corpus.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "corpus",
+        "backup",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "at": "00:08",
+      "timeout_s": 3600
     },
     "fabd_node": {
       "unit": "fleet-fabd-node",
       "argv": "fabd_node.argv",
-      "every": "fabd_node.every",
-      "timeout_s": "fabd_node.timeout_s"
+      "every": "10min",
+      "timeout_s": 600
     },
     "seat_keys": {
       "unit": "fleet-seat-keys",
@@ -2002,105 +2081,187 @@
     },
     "tmp_quota": {
       "unit": "fleet-tmp-quota",
-      "argv": "tmp_quota.argv",
-      "every": "tmp_quota.every",
-      "timeout_s": "tmp_quota.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "tmp_quota",
+        "run"
+      ],
+      "every": "10min",
+      "timeout_s": 300
     },
     "release_gc": {
       "unit": "fleet-release-gc",
-      "argv": "door.gc_argv",
-      "every": "door.gc_every",
-      "timeout_s": "door.gc_timeout_s",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "release",
+        "door",
+        "gc",
+        "--scheduled"
+      ],
+      "every": "1h",
+      "timeout_s": 600,
       "doc": "The door's release gc on a clock (scripts/deploy.py `gc --scheduled`): it keeps the current and front releases, the journal's previous one (the rollback target), pinned, seat-held, process-held and referenced releases and the newest door.gc_keep_n, and renames the rest into door.gc_trash with one moves-ledger row each (gc.moves_ledger). Before this row nothing ran it, so releases piled up until a person ran it by hand. door.gc_auto_apply off makes each pass report only."
     },
     "utilization": {
       "unit": "fab-utilization",
-      "argv": "utilization.argv",
-      "every": "utilization.every",
-      "timeout_s": "utilization.timeout_s",
+      "argv": [
+        "{release}/entry-points/fleet",
+        "utilization",
+        "run"
+      ],
+      "every": "1h",
+      "timeout_s": 300,
       "doc": ""
     },
     "stale": {
       "unit": "fleet-stale-bot",
-      "argv": "stale.argv",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "stale",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
       "every": "stale.every",
-      "timeout_s": "stale.timeout_s"
+      "timeout_s": 600
     },
     "tuning": {
       "unit": "fleet-tuning-watch",
-      "argv": "tuning.argv",
-      "every": "tuning.every",
-      "timeout_s": "tuning.timeout_s",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "tuning",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "every": "15min",
+      "timeout_s": 120,
       "success_exit": 3,
       "doc": ""
     },
     "offpeak": {
       "unit": "fleet-offpeak-gate",
-      "argv": "offpeak.argv",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "offpeak",
+        "--apply",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
       "every": "offpeak.every",
-      "timeout_s": "offpeak.timeout_s"
+      "timeout_s": 120
     },
     "autoswitch": {
       "unit": "fleet-autoswitch",
-      "argv": "autoswitch.argv",
+      "argv": [
+        "{release}/entry-points/fleet",
+        "autoswitch"
+      ],
       "every": "autoswitch.every",
-      "boot": "autoswitch.boot",
-      "spread": "autoswitch.spread",
-      "watch": "autoswitch.watch",
-      "timeout_s": "autoswitch.timeout_s"
+      "boot": "120s",
+      "spread": "0",
+      "watch": [
+        "~/.config/orca/claude-profiles/selected-host"
+      ],
+      "timeout_s": 900
     },
     "scoreboard": {
       "unit": "fleet-scoreboard",
-      "argv": "scoreboard.argv",
-      "every": "scoreboard.every",
-      "timeout_s": "scoreboard.timeout_s",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "scoreboard",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "every": "1h",
+      "timeout_s": 300,
       "success_exit": 3,
       "doc": ""
     },
     "console_follow": {
       "unit": "fab-console-follow",
-      "argv": "consolefollow.argv",
-      "every": "consolefollow.every",
-      "timeout_s": "consolefollow.timeout_s",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "console_follow",
+        "run",
+        "--timer"
+      ],
+      "every": "60s",
+      "timeout_s": 3600,
       "doc": "One oneshot every minute: fabd/consolefollow.py walks the live console when the site's console-pass receipt names any other release, after the door's own restart-complete row confirms the flip finished. The walk is a `fab test` job on a node, so this pass holds no browser and serves nothing."
     },
     "mirror_refresh": {
       "unit": "fab-mirror-refresh",
-      "argv": "mirror_refresh.argv",
-      "every": "mirror_refresh.every",
-      "boot": "mirror_refresh.boot",
-      "timeout_s": "mirror_refresh.timeout_s"
+      "argv": [
+        "{release}/entry-points/fab",
+        "mirror",
+        "ensure",
+        "--all"
+      ],
+      "every": "300s",
+      "boot": "300s",
+      "timeout_s": 1800
     },
     "release_proofs": {
       "unit": "fleet-release-proofs",
-      "argv": "releaseproofs.argv",
-      "every": "releaseproofs.every",
-      "timeout_s": "releaseproofs.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "release",
+        "proofs"
+      ],
+      "every": "900s",
+      "timeout_s": 600
     },
     "release_daily": {
       "unit": "fleet-release-daily",
-      "argv": "releasedaily.argv",
-      "at": "releasedaily.at",
-      "timeout_s": "releasedaily.timeout_s",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "release",
+        "daily"
+      ],
+      "at": "09:00",
+      "timeout_s": 3600,
       "doc": "Once a day the newest commit that may go out is made the candidate of the next public release (scripts/public-release candidate). It never publishes; a day with nothing that may go out ends red with the reason."
     },
     "registry_publish": {
       "unit": "fleet-registry-publish",
       "argv": "projects.publish_argv",
-      "every": "projects.publish_every",
-      "timeout_s": "projects.publish_timeout_s"
+      "every": "1h",
+      "timeout_s": 1800
     },
     "vitals_collect": {
       "unit": "fleet-vitals-collect",
-      "argv": "vitals.timer_argv",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "vitals",
+        "collect"
+      ],
       "every": "vitals.timer_every",
-      "timeout_s": "vitals.timer_timeout_s"
+      "timeout_s": 1800
     },
     "testsize": {
       "unit": "fleet-testsize",
-      "argv": "testsize.argv",
-      "every": "testsize.every",
-      "timeout_s": "testsize.timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "testsize",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global"
+      ],
+      "every": "20min",
+      "timeout_s": 900
     }
   },
   "old_timers_off": {
@@ -2384,8 +2545,6 @@
     "fab node return": "new",
     "fab node status": "new",
     "fab nodes": "new",
-    "fab owed": "new",
-    "fab preread": "new",
     "fab projections": "new",
     "fab release": "new",
     "fab release nightly run": "new",
@@ -2951,6 +3110,48 @@
       "successor": "use `fab task show task/N --json` for the row's comments and every other native task read; the bare legacy group remains unavailable",
       "provenance": "journal/2026-11-15-path-usage-census.md:70; ebdcc3352345:routes.json not_yet; routes.json domains.task.reads"
     },
+    "fab task abandon": {
+      "owner": "",
+      "why": "A word typed to end a row as no longer needed; explanation only, never execution.",
+      "successor": "to end a row as no longer needed run `fleet step ID --abandon \"WHY\"`",
+      "provenance": "tracked issue"
+    },
+    "fab task cancel": {
+      "owner": "",
+      "why": "A word typed to end a row as no longer needed; explanation only, never execution.",
+      "successor": "to end a row as no longer needed run `fleet step ID --abandon \"WHY\"`",
+      "provenance": "tracked issue"
+    },
+    "fab task delete": {
+      "owner": "",
+      "why": "A word typed to end a row as no longer needed; explanation only, never execution.",
+      "successor": "to end a row as no longer needed run `fleet step ID --abandon \"WHY\"`",
+      "provenance": "tracked issue"
+    },
+    "fab task drop": {
+      "owner": "",
+      "why": "A word typed to end a row as no longer needed; explanation only, never execution.",
+      "successor": "to end a row as no longer needed run `fleet step ID --abandon \"WHY\"`",
+      "provenance": "tracked issue"
+    },
+    "fab task reassign": {
+      "owner": "",
+      "why": "A word typed for a hand-over; explanation only, never execution.",
+      "successor": "to hand a row over run `fab task handoff ID SEAT`",
+      "provenance": "tracked issue"
+    },
+    "fab task remove": {
+      "owner": "",
+      "why": "A word typed to end a row as no longer needed; explanation only, never execution.",
+      "successor": "to end a row as no longer needed run `fleet step ID --abandon \"WHY\"`",
+      "provenance": "tracked issue"
+    },
+    "fab task withdraw": {
+      "owner": "",
+      "why": "A word typed to end a row as no longer needed; explanation only, never execution.",
+      "successor": "to end a row as no longer needed run `fleet step ID --abandon \"WHY\"`",
+      "provenance": "tracked issue"
+    },
     "fab work archive-refs": {
       "owner": "",
       "why": "Old no-owner spelling removed by pull 7; explanation only, never execution.",
@@ -3152,8 +3353,8 @@
     "fleet chat room": {
       "owner": "",
       "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
-      "provenance": "journal/2026-11-15-path-usage-census.md:256; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
+      "successor": "to post in a room run `fleet chat post --room NAME --stdin`",
+      "provenance": "journal/2026-11-15-path-usage-census.md:256; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; tracked issue names the post as the way a room row is posted"
     },
     "fleet chat seat": {
       "owner": "",
@@ -3672,6 +3873,34 @@
     "fleet store share": {
       "owner": "",
       "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fab owed": {
+      "owner": "",
+      "successor": ""
+    },
+    "fab preread": {
+      "owner": "",
+      "successor": ""
+    },
+    "fleet owed": {
+      "owner": "",
+      "successor": ""
+    },
+    "fleet preread": {
+      "owner": "",
+      "successor": ""
+    },
+    "fleet q cost-plan": {
+      "owner": "",
+      "successor": "`fleet q context-cost` says what context costs, account by account"
+    },
+    "fleet q overrides": {
+      "owner": "",
+      "successor": "`fleet q bnw` lists the rows marked with an override and whether each is live; no door of this generation forces a move, so the old record gets no more rows"
+    },
+    "fleet q code-mode": {
+      "owner": "",
+      "successor": "the seat's card in the console shows whether it runs in Code Mode"
     }
   }
 }

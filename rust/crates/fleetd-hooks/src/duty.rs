@@ -118,29 +118,8 @@ fn policy_seconds(settings: &BTreeMap<String, Value>) -> BTreeMap<String, f64> {
     })
     .collect()
 }
-/// The hook calls the duty admits at once (the shipped Fleet catalog, default 32): past it a call is shed, counted.
-pub const MAX_INFLIGHT_KEY: &str = "hooks.max_inflight";
-
-fn setting_usize_min(settings: &BTreeMap<String, Value>, key: &str, min: u64) -> Option<usize> {
-    let read = |v: &Value| v.as_u64().filter(|&n| n >= min);
-    settings.get(key).and_then(read)
-        .or_else(|| crate::facts::catalog_default(key).and_then(read))
-        .and_then(|n| usize::try_from(n).ok())
-}
-
-/// `hooks.max_inflight` as `settings` say, else its catalog default.
-fn max_inflight(settings: &BTreeMap<String, Value>) -> usize {
-    setting_usize_min(settings, MAX_INFLIGHT_KEY, 1).expect("the hooks' catalog carries hooks.max_inflight")
-}
-pub const POLICY_WORKERS_KEY: &str = "fleetd.hook_policy_workers";
-pub const DEFAULT_HOOK_QUEUE: usize = 32;
-
-fn hook_workers(settings: &BTreeMap<String, Value>) -> usize {
-    setting_usize_min(settings, POLICY_WORKERS_KEY, 1).expect("the hooks' catalog carries fleetd.hook_policy_workers")
-}
-
-fn default_hook_workers() -> usize { hook_workers(&BTreeMap::new()) }
-fn default_hook_queue() -> usize { DEFAULT_HOOK_QUEUE }
+/// The hook calls the duty admits at once: past it a call is shed, counted.
+pub const DEFAULT_MAX_INFLIGHT: usize = 32;
 /// Default bounded `call_id` dedup ring capacity for `hook.after`.
 pub const DEFAULT_AFTER_SEEN_CAP: usize = 4096;
 /// Default bound on answers staged and not yet settled: one the front never wrote (past its deadline) is never settled,
@@ -184,10 +163,6 @@ pub struct HooksDutyConfig {
     pub answer_margin_ms: u64,
     pub served_events: BTreeSet<String>,
     pub max_inflight: usize,
-    #[serde(default = "default_hook_workers")]
-    pub hook_workers: usize,
-    #[serde(default = "default_hook_queue")]
-    pub hook_queue: usize,
     pub after_seen_cap: usize,
     #[serde(default = "default_settle_held_cap")]
     pub settle_held_cap: usize,
@@ -203,6 +178,9 @@ pub struct HooksDutyConfig {
     /// Retry-scan backoff policy for persistent failing rows in `after-effects.jsonl`.
     #[serde(skip)]
     pub afterfx_retry: crate::settle::afterfx::RetryBackoffPolicy,
+    /// Optional startup-window override for the front tail meter (shipped constant in production; configurable in tests).
+    #[serde(skip)]
+    pub tail_start_window_s: Option<f64>,
 }
 
 impl Default for HooksDutyConfig {
@@ -216,9 +194,7 @@ impl Default for HooksDutyConfig {
             event_deadlines_s: BTreeMap::new(),
             answer_margin_ms: DEFAULT_ANSWER_MARGIN_MS,
             served_events,
-            max_inflight: max_inflight(&BTreeMap::new()),
-            hook_workers: hook_workers(&BTreeMap::new()),
-            hook_queue: DEFAULT_HOOK_QUEUE,
+            max_inflight: DEFAULT_MAX_INFLIGHT,
             after_seen_cap: DEFAULT_AFTER_SEEN_CAP,
             settle_held_cap: DEFAULT_SETTLE_HELD_CAP,
             fold_wait: crate::powercompact::FOLD_WAIT,
@@ -226,18 +202,15 @@ impl Default for HooksDutyConfig {
             adapter: AdapterConfig::default(),
             afterfx_compact: crate::settle::afterfx::CompactPolicy::default(),
             afterfx_retry: crate::settle::afterfx::RetryBackoffPolicy::default(),
+            tail_start_window_s: None,
         }
     }
 }
 
 impl HooksDutyConfig {
-    /// The defaults, with what the fleet's settings say of them: `hooks.max_inflight`, `fleetd.hook_policy_workers`,
-    /// and `fleetd.hook_policy_seconds`.
+    /// The defaults, with what the fleet's settings say of them: `fleetd.hook_policy_seconds`.
     pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
         Self {
-            max_inflight: max_inflight(settings),
-            hook_workers: hook_workers(settings),
-            hook_queue: DEFAULT_HOOK_QUEUE,
             event_deadlines_s: policy_seconds(settings),
             ..Self::default()
         }
@@ -316,6 +289,7 @@ pub struct HooksDuty {
     /// Devin sessions with a call no agent was found for since the main agent's last placed one: when that spell began, and
     /// whether its end was said.
     devin_spells: Mutex<BTreeMap<String, (Instant, bool)>>,
+    devin_unplaced_max_s: AtomicU64,
     friction_wake: Option<FrictionWake>,
     /// Duty 8's shared Follow fold, never a second reader over its ledger.
     friction_tasks: Option<Arc<fleetd_tasks::Tasks>>,
@@ -356,8 +330,6 @@ pub struct HooksDuty {
     afterfx_compacts: AtomicU64,
     /// Coalesced fsync coordinator for `after-effects.jsonl` appends (moves `sync_all` off the hook reply path).
     afterfx_syncer: Arc<crate::settle::afterfx::Syncer>,
-    /// Bounded slow-lane observer for delivered contextual (JIT/reflex) notes (`relevance.observe_fires`).
-    fire_observer: Arc<crate::fireobserve::FireObserver>,
 }
 
 impl HooksDuty {
@@ -1053,20 +1025,20 @@ impl HooksDuty {
             host.config().global_dir.clone(),
             host.config().state_root.clone(),
             host.live_settings_handle(),
+            host.config().snapshot_publish_s,
         );
         let after_pool = AfterPool::new(AfterPoolConfig::from_settings(&host.config().settings));
         let mut usage = fleetd_seats::mcpuse::Usage::new(&host.config().global_dir);
         usage.gap();
-        let tail = crate::tailmeter::FrontTail::with_settings(crate::tailmeter::TailSettings::from_settings(&host.config().settings));
+        let mut tail_settings = crate::tailmeter::TailSettings::from_settings(&host.config().settings);
+        if let Some(window_s) = duty_cfg.tail_start_window_s {
+            tail_settings.start_window_s = window_s;
+        }
+        let tail = crate::tailmeter::FrontTail::with_settings(tail_settings);
         let afterfx_syncer = Arc::new(match host.config().afterfx_sync_hook.clone() {
             Some(hook) => crate::settle::afterfx::Syncer::with_sync_hook(hook),
             None => crate::settle::afterfx::Syncer::new(),
         });
-        let fire_observer = Arc::new(crate::fireobserve::FireObserver::from_settings(
-            &host.config().global_dir,
-            &host.config().settings,
-            inject_config.clone(),
-        ));
         Self {
             host,
             adapters,
@@ -1092,6 +1064,7 @@ impl HooksDuty {
             alignment_judge: None,
             aftlog_flight: Arc::new(Mutex::new(BTreeSet::new())),
             devin_spells: Mutex::new(BTreeMap::new()),
+            devin_unplaced_max_s: AtomicU64::new(600),
             friction_wake: None,
             friction_tasks: None,
             friction_seams: None,
@@ -1108,7 +1081,6 @@ impl HooksDuty {
             afterfx_scans: AtomicU64::new(0),
             afterfx_compacts: AtomicU64::new(0),
             afterfx_syncer,
-            fire_observer,
         }
     }
 
@@ -1120,11 +1092,7 @@ impl HooksDuty {
     /// Run the resident friction ledger rotation tick at `now`, keeping the report lines for `hook.stats`.
     pub fn friction_tick(&self, now: f64) -> Vec<String> {
         let cfg = self.host.config();
-        let keep_days = cfg
-            .settings
-            .get("friction.retain_days")
-            .and_then(Value::as_i64)
-            .unwrap_or(crate::settle::friction::DEFAULT_RETAIN_DAYS);
+        let keep_days = crate::settle::friction::DEFAULT_RETAIN_DAYS;
         let base = cfg.global_dir.join(".state").join("friction.jsonl");
         let lines = crate::settle::friction::tick_rotate(&base, now, keep_days);
         let _gens = crate::settle::friction::generations(&base, None, now, keep_days);

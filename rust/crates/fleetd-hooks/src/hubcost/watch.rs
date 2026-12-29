@@ -25,6 +25,13 @@ const MAX_CGROUP_PROCS_BYTES: u64 = 256 * 1024;
 const MAX_STOP_GRACE_S: f64 = 3600.0;
 const DEFAULT_PENDING_MAX: usize = 4096;
 const MIN_PENDING_MAX: usize = 16;
+const HUB_ONLY_CPU_S: f64 = 120.0;
+const TOOL_STALL_STOP_S: f64 = 900.0;
+const RATE_WINDOW_S: f64 = 300.0;
+const SEAT_RATE_CORES: f64 = 4.0;
+const RUNAWAY_CORES: f64 = 0.8;
+const RUNAWAY_QUIET_S: f64 = 180.0;
+const WATCH_S: f64 = 2.0;
 
 /// Default `/proc` root for quiet-spin I/O reads; tests pass a fake root via [`pass_with_state`].
 pub const PROC_ROOT: &str = "/proc";
@@ -169,6 +176,9 @@ pub struct WatchCache {
     open: BoundedMap<String, OpenCall>,
     /// Rows no process stands behind (the shell never started, or was killed and left its files), by when each is looked at next.
     resting: BoundedMap<PathBuf, f64>,
+    pub pending_max: Option<usize>,
+    pub seat_rate_cores: Option<f64>,
+    pub runaway_quiet_s: Option<f64>,
 }
 
 impl WatchCache {
@@ -235,17 +245,6 @@ fn num(settings: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
 
 fn flag(settings: &BTreeMap<String, Value>, key: &str, default: bool) -> bool {
     setting(settings, key).and_then(Value::as_bool).unwrap_or(default)
-}
-
-fn int_min(settings: &BTreeMap<String, Value>, key: &str, default: usize, min: usize) -> usize {
-    setting(settings, key)
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
-        })
-        .map(|n| (n as usize).max(min))
-        .unwrap_or(default)
 }
 
 /// What one [`pass`] did.
@@ -462,25 +461,28 @@ fn walk_stop_note(cpu: f64, bound: f64) -> String {
 
 fn rate_stop_note(rate: f64, rate_window_s: f64, rate_cores: f64) -> String {
     format!(
-        "[fleet] stopped: this call averaged {rate:.2} CPU cores over an observed window of at least {rate_window_s:.0} s, over hub_cost.rate_cores ({rate_cores:.2}).\n"
+        "[fleet] stopped: this call averaged {rate:.2} CPU cores over an observed window of at least {rate_window_s:.0} s, over the limit of {rate_cores:.2} cores.\n"
     )
 }
 
 fn stuck_stop_note(cores: f64, span: f64, head: &str, cpu: f64, runaway_cores: f64, runaway_quiet_s: f64) -> String {
     format!(
-        "[fleet] stopped as stuck: this call ran {cores:.2} CPU cores for {span:.0} s while nothing in it read or wrote a byte or faulted a page ({head}, {cpu:.0} CPU s), at least hub_cost.runaway_cores ({runaway_cores:.2}) for hub_cost.runaway_quiet_s ({runaway_quiet_s:.0}). It used {cpu:.0} CPU s on the machine every seat shares without reading or writing: it may have been spinning, or it may have been computing. Over a minute of computing goes to a build machine, not to the hub: `fab run -- CMD`.\n"
+        "[fleet] stopped as stuck: this call ran {cores:.2} CPU cores for {span:.0} s while nothing in it read or wrote a byte or faulted a page ({head}, {cpu:.0} CPU s), at least {runaway_cores:.2} cores for {runaway_quiet_s:.0} s. It used {cpu:.0} CPU s on the machine every seat shares without reading or writing: it may have been spinning, or it may have been computing. Over a minute of computing goes to a build machine, not to the hub: `fab run -- CMD`.\n"
     )
 }
+
+/// Percent of memory.pressure full time a tool call must stand at memory.high before it is stopped.
+const TOOL_STALL_PCT: f64 = 20.0;
 
 fn stall_stop_note(mb: u64, pct: f64, span: f64, head: &str) -> String {
     let gb = mb as f64 / 1024.0;
     format!(
         "[fleet] stopped: this call stood at its memory limit of {mb} MB for {:.0} minutes and was ended ({head}): its \
          processes hold {AT_LINE_PCT} percent or more of memory.high while memory.pressure full stands at {pct:.0} % of \
-         the time, over box_weight.tool_stall_pct ({pct:.0}), for box_weight.tool_stall_stop_s. memory.high never kills \
+         the time, over the {TOOL_STALL_PCT:.0}% stall threshold, for {:.0} minutes. memory.high never kills \
          a call, so it only crawls. Read by lines (`head -c`, `sed -n`, a line range), or run it as a fab job: \
          `fab run --memory-gb {gb:.0} -- CMD`.\n",
-        span / 60.0
+        span / 60.0, TOOL_STALL_STOP_S / 60.0
     )
 }
 
@@ -493,7 +495,7 @@ fn seat_stop_note(
     cpu: f64,
 ) -> String {
     format!(
-        "[fleet] stopped: this seat's calls together averaged {total_cores:.2} CPU cores over the last {rate_window_s:.0} s, over hub_cost.seat_rate_cores ({seat_rate_cores:.2}); this call was its heaviest at {call_cores:.2} ({head}, {cpu:.0} CPU s).\n"
+        "[fleet] stopped: this seat's calls together averaged {total_cores:.2} CPU cores over the last {rate_window_s:.0} s, over the limit of {seat_rate_cores:.2} cores for one seat; this call was its heaviest at {call_cores:.2} ({head}, {cpu:.0} CPU s).\n"
     )
 }
 
@@ -694,13 +696,18 @@ struct LiveSeatCall {
 
 fn host_note(cpu: f64, heavy_cpu_s: f64) -> String {
     format!(
-        "[fleet] this call spent {:.0} s of CPU on the machine every seat shares, over hub_cost.heavy_cpu_s ({heavy_cpu_s:.0}), and was not stopped: it runs `fab` transport (hub_cost.transport_shapes); recursively sending that client through Fab would not move its payload.\n",
+        "[fleet] this call spent {:.0} s of CPU on the machine every seat shares, over hub_cost.heavy_cpu_s ({heavy_cpu_s:.0}), and was not stopped: it runs `fab` transport; recursively sending that client through Fab would not move its payload.\n",
         cpu
     )
 }
 
-/// The anti-recursion exception's enforceable slice: the whole command is ONE simple `fab <transport shape>` invocation — no shell metacharacter, no quote the word-split would misread, first word `fab` (any path), and its verb chain opens one of `hub_cost.transport_shapes`.
-fn is_fab_transport(command: &str, settings: &BTreeMap<String, Value>) -> bool {
+const TRANSPORT_SHAPES: &[&str] = &[
+    "fab test", "fab build", "fab run", "fab jest", "fab vitest", "fab js", "fab gate",
+    "fab job", "fab tail", "fab capacity", "fab nodes", "fab status", "fab artifacts", "fab input",
+];
+
+/// The anti-recursion exception's enforceable slice: the whole command is ONE simple `fab <transport shape>` invocation — no shell metacharacter, no quote the word-split would misread, first word `fab` (any path), and its verb chain opens one of `TRANSPORT_SHAPES`.
+fn is_fab_transport(command: &str) -> bool {
     let text = command.trim();
     if text.is_empty()
         || text.contains(['\n', '|', '&', ';', '<', '>', '`', '$', '"', '\''])
@@ -713,8 +720,7 @@ fn is_fab_transport(command: &str, settings: &BTreeMap<String, Value>) -> bool {
     if program != "fab" {
         return false;
     }
-    let Some(shapes) = setting(settings, "hub_cost.transport_shapes").and_then(Value::as_array) else { return false };
-    shapes.iter().filter_map(Value::as_str).any(|shape| {
+    TRANSPORT_SHAPES.iter().any(|shape| {
         let shape_words: Vec<&str> = shape.split_whitespace().collect();
         shape_words.len() >= 2
             && words.len() >= shape_words.len()
@@ -780,7 +786,7 @@ pub fn pass_with_state(
     mut cache: Option<&mut WatchCache>,
 ) -> WatchReport {
     let mut report = WatchReport::default();
-    let pending_max = int_min(settings, "hub_cost.pending_max", DEFAULT_PENDING_MAX, MIN_PENDING_MAX);
+    let pending_max = cache.as_deref().and_then(|c| c.pending_max).map_or(DEFAULT_PENDING_MAX, |n| n.max(MIN_PENDING_MAX));
     if let Some(c) = cache.as_deref_mut() {
         c.trim(pending_max);
     }
@@ -811,19 +817,19 @@ pub fn pass_with_state(
     let traps = state_root.join(".state/hub-cost");
     let cap = flag(settings, "hub_cost.cap", true);
     let heavy_cpu_s = num(settings, "hub_cost.heavy_cpu_s", 180.0);
-    let hub_only_cpu_s = num(settings, "hub_cost.hub_only_cpu_s", 120.0);
+    let hub_only_cpu_s = HUB_ONLY_CPU_S;
     let walk_cpu_s = num(settings, "hub_cost.walk_cpu_s", 20.0);
-    let background_wall_s = num(settings, "hub_cost.background_wall_s", 30.0);
-    let rate_cores = num(settings, "hub_cost.rate_cores", 1.0).clamp(0.01, 1024.0);
-    let rate_window_s = num(settings, "hub_cost.rate_window_s", 300.0).clamp(1.0, 86400.0);
-    let seat_rate_cores = num(settings, "hub_cost.seat_rate_cores", 4.0).clamp(0.0, 1024.0);
-    let runaway_cores = num(settings, "hub_cost.runaway_cores", 0.8).clamp(0.0, 1024.0);
-    let runaway_quiet_s = num(settings, "hub_cost.runaway_quiet_s", 180.0).clamp(0.0, 86400.0);
-    let watch_s = num(settings, "hub_cost.watch_s", 2.0).clamp(0.1, 3600.0);
+    let background_wall_s = super::BACKGROUND_WALL_S;
+    let rate_cores = super::RATE_CORES;
+    let rate_window_s = RATE_WINDOW_S;
+    let seat_rate_cores = cache.as_deref().and_then(|c| c.seat_rate_cores).unwrap_or(SEAT_RATE_CORES).clamp(0.0, 1024.0);
+    let runaway_cores = RUNAWAY_CORES;
+    let runaway_quiet_s = cache.as_deref().and_then(|c| c.runaway_quiet_s).unwrap_or(RUNAWAY_QUIET_S).clamp(0.0, 86400.0);
+    let watch_s = WATCH_S;
     let stop_grace_s = num(settings, "hub_cost.stop_grace_s", 3.0);
-    let stall_pct = num(settings, "box_weight.tool_stall_pct", 20.0).clamp(0.0, 100.0);
-    let stall_stop_s = num(settings, "box_weight.tool_stall_stop_s", 900.0).clamp(0.0, 86_400.0);
-    let call_file_age_s = num(settings, "hub_cost.call_file_age_s", 172800.0);
+    let stall_pct = TOOL_STALL_PCT;
+    let stall_stop_s = TOOL_STALL_STOP_S;
+    let call_file_age_s = super::CALL_FILE_AGE_S;
     let sweep_s = num(settings, "hub_cost.sweep_s", 30.0).clamp(1.0, 3600.0);
     let mut seen_pending: HashSet<PathBuf> = HashSet::new();
     let mut seen_traps: HashSet<PathBuf> = HashSet::new();
@@ -935,7 +941,7 @@ pub fn pass_with_state(
         let last_rate = if short { None } else { rate };
         let walked = parsed_pend.walk && cpu >= walk_cpu_s;
         over |= walked;
-        let transport = !walked && is_fab_transport(command, settings);
+        let transport = !walked && is_fab_transport(command);
         let mut stuck_info: Option<(f64, f64)> = None;
         let mut stall: Option<(u64, f64, f64)> = None;
         if !over && !transport {
@@ -1021,7 +1027,7 @@ pub fn pass_with_state(
                 if rest < seat_rate_cores || call.cores <= 0.0 {
                     break;
                 }
-                if is_fab_transport(&call.command, settings) {
+                if is_fab_transport(&call.command) {
                     continue;
                 }
                 let head = call_head(&call.command, &call.pids);
@@ -1085,7 +1091,11 @@ impl Drop for Handle {
 }
 
 pub fn spawn(state_root: PathBuf, settings: BTreeMap<String, Value>) -> Handle {
-    spawn_tracked(state_root, settings, None)
+    spawn_with_period(state_root, settings, WATCH_S)
+}
+
+pub fn spawn_with_period(state_root: PathBuf, settings: BTreeMap<String, Value>, period_s: f64) -> Handle {
+    spawn_tracked_with_period(state_root, settings, None, period_s)
 }
 
 pub(crate) fn spawn_tracked(
@@ -1093,10 +1103,19 @@ pub(crate) fn spawn_tracked(
     settings: BTreeMap<String, Value>,
     active: Option<std::sync::mpsc::Sender<()>>,
 ) -> Handle {
+    spawn_tracked_with_period(state_root, settings, active, WATCH_S)
+}
+
+fn spawn_tracked_with_period(
+    state_root: PathBuf,
+    settings: BTreeMap<String, Value>,
+    active: Option<std::sync::mpsc::Sender<()>>,
+    period_s: f64,
+) -> Handle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let root = state_root.clone();
-    let period = num(&settings, "hub_cost.watch_s", 2.0).clamp(0.1, 3600.0);
+    let period = period_s.clamp(0.1, 3600.0);
     let sweep_s = num(&settings, "hub_cost.sweep_s", 30.0).clamp(1.0, 3600.0);
     let cgroup_root = PathBuf::from(CGROUP_ROOT);
     let thread = thread::Builder::new()
@@ -1168,11 +1187,7 @@ mod hardening_tests {
 
     #[test]
     fn a_call_that_stands_at_its_memory_line_is_ended_after_tool_stall_stop_s() {
-        let settings = BTreeMap::from([
-            ("box_weight.tool_stall_pct".into(), serde_json::json!(20)),
-            ("box_weight.tool_stall_stop_s".into(), serde_json::json!(900)),
-            ("hub_cost.transport_shapes".into(), serde_json::json!(["fab job"])),
-        ]);
+        let settings = BTreeMap::new();
         let now = 1_797_200_100.0;
         // The stand anchor lives in the watch cache: one pass without it sees a call anew and never ages it.
         let mut cache = WatchCache::default();
@@ -1370,18 +1385,18 @@ mod hardening_tests {
             fs::write(sdir.join("cgroup.procs"), format!("{}\n", 2_000_000_001 + i)).unwrap();
         }
 
-        let mut settings = BTreeMap::from([("hub_cost.pending_max".into(), serde_json::json!(16))]);
-        let mut cache = WatchCache::default();
+        let settings = BTreeMap::new();
+        let mut cache = WatchCache { pending_max: Some(16), ..WatchCache::default() };
         let rep = pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache));
         assert_eq!(rep.examined, 16);
         assert!(cache.pending.len() <= 16 && cache.traps.len() <= 16 && cache.open.len() <= 16);
 
-        settings.insert("hub_cost.pending_max".into(), serde_json::json!(20));
+        cache.pending_max = Some(20);
         let rep2 = pass_with_state(&root, &settings, now + 2.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
         assert_eq!(rep2.examined, 20);
         assert!(cache.pending.len() <= 20 && cache.pending.len() > 16);
 
-        settings.insert("hub_cost.pending_max".into(), serde_json::json!(16));
+        cache.pending_max = Some(16);
         let rep3 = pass_with_state(&root, &settings, now + 4.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
         assert_eq!(rep3.examined, 16);
         assert!(cache.pending.len() <= 16 && cache.traps.len() <= 16 && cache.open.len() <= 16);

@@ -39,7 +39,6 @@ pub mod proxyaddr;
 pub mod proxyanswers;
 pub mod proxyfork;
 pub mod prune;
-pub mod resident_growth;
 pub mod seat_archive;
 pub mod seat_health;
 pub mod settings;
@@ -147,7 +146,6 @@ pub(crate) fn py_os_error(e: &std::io::Error, path: Option<&str>) -> String {
     }
 }
 
-
 /// CLI dispatch result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {
@@ -176,7 +174,6 @@ impl CommandOutput {
         }
     }
 }
-
 
 /// One machine row from `sender` into `room` through duty 9's writer over its store (the chat dir under the front's state
 /// root, where its machine key lives), signed when the resident has a machine key. -> the row's id.
@@ -496,7 +493,7 @@ impl HousekeepingDuty {
 
     /// The seat-exemption review over this estate (fleetd_seats::exemptions): every per-seat off-word in the settings,
     /// each with the ledger row that wrote it, read RED when its seat, or what its reason rests on, is gone, or when it
-    /// has no end and is past seats.exemption_review_days. `units` is the user manager's census, read only if a reason
+    /// has no end and is older than 14 days. `units` is the user manager's census, read only if a reason
     /// names a unit or a mechanism.
     fn exemptions(&self, settings: &settings::Settings, units: &dyn Fn() -> doctor_estate::Units, now_s: f64) -> Exemptions {
         let recorded = self.register().names().map_err(|e| format!("the seat register did not read ({e})"))?;
@@ -563,17 +560,14 @@ impl HousekeepingDuty {
                 )
             }
             "incidents" if rest.first() == Some(&"dark") => {
-                let dark_path = incidents_dark::dark_file_path(&self.global, Some(&settings.text("incidents.dark_file")));
+                let dark_path = incidents_dark::dark_file_path(&self.global, None);
                 let by = caller_name.unwrap_or("");
-                const INCIDENTS_DARK_MAX_S: i64 = 172_800;
-                incidents_dark::serve_dark(&rest[1..], &dark_path, INCIDENTS_DARK_MAX_S, by, unix_now_f64())
+                incidents_dark::serve_dark(&rest[1..], &dark_path, incidents_dark::DEFAULT_DARK_MAX_S, by, unix_now_f64())
             }
             "upgrades" => {
-                let room = Some(settings.text("chat.alerts_room")).filter(|r| !r.is_empty());
                 let (get, download) = (upstream_watch::curl_http_get, upgrade_engine::curl_download);
-                upgrade_engine::serve(&self.global, &settings, rest, now_s, &get, &download, |text, key| match room.as_deref() {
-                    Some(room) => self.post_machine_row(room, upstream_watch::SENDER, text, key),
-                    None => Ok(None),
+                upgrade_engine::serve(&self.global, &settings, rest, now_s, &get, &download, |text, key| {
+                    self.post_machine_row("alerts", upstream_watch::SENDER, text, key)
                 })
             }
             "upstream-watch" => {
@@ -655,7 +649,7 @@ impl HousekeepingDuty {
                 if agy_homes.verdict != doctor::NA {
                     checks.push(agy_homes);
                 }
-                let stale_lock_s = settings.int(shared_ff::STALE_LOCK_KEY).max(0) as f64;
+                let stale_lock_s = shared_ff::DEFAULT_STALE_LOCK_S as f64;
                 let shared_checkout = self.shared_checkout.as_ref().filter(|_| stale_lock_s > 0.0).and_then(|named| named());
                 // A young lock is a git write under way, no fault.
                 if let Some((shared_ff::Lock::Kept | shared_ff::Lock::Stale, evidence)) = shared_checkout
@@ -664,7 +658,6 @@ impl HousekeepingDuty {
                     checks.push(doctor::Check::new("shared-ff-lock", doctor::FAULT, evidence, "fleet shared-ff --apply --unlock", None));
                 }
                 let (names, unread) = self.expected_seats();
-                checks.extend(resident_growth::doctor_checks_live(&settings, &self.state_root, &[], now_f));
                 let exemptions = self.exemptions(&settings, &|| ctx.units.clone(), now_f);
                 let rows: Vec<(String, Vec<doctor::Check>)> = Self::with_exempted(names, &exemptions)
                     .into_iter()
@@ -706,9 +699,9 @@ impl HousekeepingDuty {
                     Ok(exe) => exe,
                     Err(answer) => return answer,
                 };
-                let timeout_s = settings.number("sessions.cv_timeout_s");
-                doctor::serve_session_doctor(&rest[1..], timeout_s, |args| {
-                    doctor::run_cv(&exe, args, fleetd_infra::time::safe_duration_secs(timeout_s.max(0.0)))
+                const CV_TIMEOUT_S: f64 = 30.0;
+                doctor::serve_session_doctor(&rest[1..], CV_TIMEOUT_S, |args| {
+                    doctor::run_cv(&exe, args, fleetd_infra::time::safe_duration_secs(CV_TIMEOUT_S))
                 })
             }
             "store" if rest.first() == Some(&"doctor") => self.store_doctor_output(&rest[1..]),
@@ -776,18 +769,9 @@ fn writes_request(request: &Map<String, Value>) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tierguard_tick_tests {
     use super::*;
-    use fleetd_store::settings::val::Value as SettingVal;
 
     fn test_settings() -> tierguard::SettingsRef {
-        Arc::new(|key: &str| match key {
-            "tierguard.from_slice" => Some(SettingVal::Str("app.slice".into())),
-            "tierguard.to_slice" => Some(SettingVal::Str("agents.slice".into())),
-            "tierguard.prefixes" => Some(SettingVal::Array(vec![SettingVal::Str("run-r".into())])),
-            "tierguard.agent_env" => Some(SettingVal::Array(vec![SettingVal::Str("FLEET_AGENT".into())])),
-            "tierguard.unit_prefix" => Some(SettingVal::Str("tg-".into())),
-            "tierguard.sweep_s" => Some(SettingVal::Float(5.0)),
-            _ => None,
-        })
+        Arc::new(|_key: &str| None)
     }
 
     /// danger: stuck: tierguard_tick constructed a brand-new Guard on every 5s tick, discarding Guard::clean and re-reading /proc/<pid>/environ for every scope every 5s
@@ -870,13 +854,13 @@ mod tierguard_tick_tests {
             "departed scope must be pruned from Guard::clean"
         );
 
-        // A newly added scope carrying FLEET_AGENT must still be detected and adopted immediately.
+        // A newly added scope carrying FLEET_CHAT_NAME must still be detected and adopted immediately.
         let agent_scope = app_slice.join("app-agent.scope");
         std::fs::create_dir_all(&agent_scope).unwrap();
         let agent_pid = 99_999u32;
         let agent_pdir = proc_root.join(agent_pid.to_string());
         std::fs::create_dir_all(&agent_pdir).unwrap();
-        std::fs::write(agent_pdir.join("environ"), "FLEET_AGENT=1\0HOME=/mock\0").unwrap();
+        std::fs::write(agent_pdir.join("environ"), "FLEET_CHAT_NAME=1\0HOME=/mock\0").unwrap();
         std::fs::write(agent_scope.join("cgroup.procs"), format!("{agent_pid}\n")).unwrap();
         let mut calls = 0usize;
         let mut run_adopt = |_argv: &[String]| {

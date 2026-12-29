@@ -36,6 +36,8 @@ pub const COMPACT_ENV: &[&str] = &[
 ];
 pub const STATE: &str = "precompute.json";
 pub const GUARD_KEY: &str = "guard_named";
+/// Seconds between two fresh-flag fetches when telemetry is enabled.
+const PRECOMPUTE_INTERVAL_S: i64 = 21_600;
 pub const BYPASS_KEY: &str = "bypass_named";
 pub const SCRATCH_PREFIX: &str = "precompute-fetch-";
 pub const WRITE_ATTEMPTS: usize = 3;
@@ -62,16 +64,17 @@ const MAX_SMALL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PROC_BYTES: u64 = 1024 * 1024;
 const DEFAULT_TAIL_BYTES: usize = 67_108_864;
 
-pub const USAGE: &str = "usage: fleet precompute [status] [--json]\n       fleet precompute refresh [--due] [--dry-run] [--json]\n  status reads each account home's precompute flags and each opted-in seat; refresh runs one pass of fleetd's\n  refresher now (--due: fetch only when precompute.interval_s has passed; --dry-run: write nothing). the served front\n  runs the same pass on its own thread every bones.precompute.watch_s, so no timer or watch is needed.";
+pub const USAGE: &str = "usage: fleet precompute [status] [--json]\n       fleet precompute refresh [--due] [--dry-run] [--json]\n  status reads each account home's precompute flags and each opted-in seat; refresh runs one pass of fleetd's\n  refresher now (--due: fetch only when the 6h refresh interval has passed; --dry-run: write nothing). the served front\n  runs the same pass on its own thread every bones.precompute.watch_s, so no timer or watch is needed.";
 
 pub fn no_timer_line(arg: &str) -> String {
     format!(
-        "fleet precompute {arg}: the served front keeps precompute's flags itself (fleetd_bones::precompute, composed by fleetd_front::precompute): it fetches every precompute.interval_s, guards forced homes every precompute.guard_interval_s and within bones.precompute.watch_s of a write to one; there is no timer or watch process to run. `fleet precompute refresh` runs one pass now."
+        "fleet precompute {arg}: the served front keeps precompute's flags itself (fleetd_bones::precompute, composed by fleetd_front::precompute): it fetches every 6h, guards forced homes every precompute.guard_interval_s and within bones.precompute.watch_s of a write to one; there is no timer or watch process to run. `fleet precompute refresh` runs one pass now."
     )
 }
 
 pub type SettingsFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
-pub type SeatNamesFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// Every seat of the register; Err when it does not read, which is never "no seats".
+pub type SeatNamesFn = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 pub type SeatRecordFn = Arc<dyn Fn(&str) -> Option<JsonMap> + Send + Sync>;
 /// The head starts a seat's memory profile and words give it and its runners (fleetd_seats::profiles::arms), from its name and its record.
 pub type ArmFn = Arc<dyn Fn(&str, &JsonMap) -> Option<(f64, f64)> + Send + Sync>;
@@ -2026,17 +2029,18 @@ impl PrecomputeRefresher {
         state: &mut RefresherState,
         st: &JsonMap,
         force: &[String],
+        names: &[String],
     ) -> Vec<JsonMap> {
         let mut out = Vec::new();
         let mut live: Option<BTreeMap<String, i64>> = None;
         let accounts = st.get("accounts").and_then(Value::as_object);
-        for seat in (self.seat_names)() {
-            let rec = (self.seat_record)(&seat).unwrap_or_default();
+        for seat in names {
+            let rec = (self.seat_record)(seat).unwrap_or_default();
             let harness = rec.get("harness").and_then(Value::as_str);
             let proxy = harness == Some("claude-proxy");
             let is_claude = matches!(harness, None | Some("claude-native") | Some("claude-proxy"));
             let family = rec.get("family").and_then(Value::as_str);
-            if !is_claude || !self.opted_in(Some(&seat), family, proxy) {
+            if !is_claude || !self.opted_in(Some(seat), family, proxy) {
                 continue;
             }
             let mut row = Map::new();
@@ -2059,7 +2063,7 @@ impl PrecomputeRefresher {
                 rec_pid
             } else {
                 let map = live.get_or_insert_with(|| self.live_seats(state));
-                map.get(&seat).copied()
+                map.get(seat).copied()
             };
             let Some(pid) = pid else {
                 out.push(row);
@@ -2140,7 +2144,7 @@ impl PrecomputeRefresher {
         out
     }
 
-    fn coverage(&self) -> BTreeMap<String, bool> {
+    fn coverage(&self, names: &[String]) -> BTreeMap<String, bool> {
         let mine = realpath_lossy(&self.user_home.join(".claude"))
             .to_string_lossy()
             .into_owned();
@@ -2149,8 +2153,8 @@ impl PrecomputeRefresher {
             let real = realpath_lossy(&path).to_string_lossy().into_owned();
             out.entry(real).or_insert(false);
         }
-        for seat in (self.seat_names)() {
-            let rec = (self.seat_record)(&seat).unwrap_or_default();
+        for seat in names {
+            let rec = (self.seat_record)(seat).unwrap_or_default();
             let harness = rec.get("harness").and_then(Value::as_str);
             if !matches!(harness, Some("claude-native") | Some("claude-proxy")) {
                 continue;
@@ -2164,7 +2168,7 @@ impl PrecomputeRefresher {
             };
             let proxy = harness == Some("claude-proxy");
             let family = rec.get("family").and_then(Value::as_str);
-            if !self.opted_in(Some(&seat), family, proxy) {
+            if !self.opted_in(Some(seat), family, proxy) {
                 continue;
             }
             let real_path = realpath_lossy(&expand_tilde(cfg_home, &self.user_home));
@@ -2191,9 +2195,6 @@ impl PrecomputeRefresher {
             }
         }
         if self.setting_bool("precompute.force_all_homes") {
-            if state.covered.is_none() {
-                state.covered = Some(self.coverage());
-            }
             if let Some(cov) = &state.covered {
                 for h in cov.keys() {
                     held.insert(h.clone());
@@ -2204,8 +2205,7 @@ impl PrecomputeRefresher {
     }
 
     /// The `words` whose name is no seat in the register, no family of one, and not `*`.
-    fn unheard(&self, words: &[String]) -> Vec<String> {
-        let seats = (self.seat_names)();
+    fn unheard(&self, words: &[String], seats: &[String]) -> Vec<String> {
         let mut families: BTreeSet<String> = seats.iter().filter_map(|s| Some((self.seat_record)(s)?.get("family")?.as_str()?.to_owned())).collect();
         families.insert(self.setting_str("seats.native_family"));
         words.iter().filter(|word| {
@@ -2218,12 +2218,12 @@ impl PrecomputeRefresher {
     }
 
     /// Each seat home's head start by `precompute.arm_fractions` and the seats' memory profiles; a home no word names is not in it.
-    fn arms(&self) -> BTreeMap<String, (f64, f64)> {
+    fn arms(&self, names: &[String]) -> BTreeMap<String, (f64, f64)> {
         let words = self.words("precompute.arm_fractions");
         let profiled = self.arm.as_ref().filter(|_| !self.words("compaction.profile_of").is_empty());
         let mut out = BTreeMap::new();
-        for seat in if words.is_empty() && profiled.is_none() { Vec::new() } else { (self.seat_names)() } {
-            let rec = (self.seat_record)(&seat).unwrap_or_default();
+        for seat in if words.is_empty() && profiled.is_none() { &[] } else { names } {
+            let rec = (self.seat_record)(seat).unwrap_or_default();
             let text = |key: &str| rec.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
             let proxy = match text("harness") {
                 Some("claude-proxy") => true,
@@ -2232,10 +2232,10 @@ impl PrecomputeRefresher {
             };
             let native = (!proxy).then(|| self.setting_str("seats.native_family"));
             let family = text("family").map(str::to_owned).or(native);
-            let Some(home) = text("config_home").filter(|_| self.opted_in(Some(&seat), family.as_deref(), proxy)) else { continue };
-            let who = fleetd_infra::scoped_words::Who { seat: Some(&seat), family: family.as_deref(), tier: None };
+            let Some(home) = text("config_home").filter(|_| self.opted_in(Some(seat), family.as_deref(), proxy)) else { continue };
+            let who = fleetd_infra::scoped_words::Who { seat: Some(seat), family: family.as_deref(), tier: None };
             let arm = match profiled {
-                Some(ask) => ask(&seat, &rec),
+                Some(ask) => ask(seat, &rec),
                 None => fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction).map(|f| (f, f)),
             };
             if let Some(arm) = arm {
@@ -2529,7 +2529,7 @@ impl PrecomputeRefresher {
         let Some(last) = last else {
             return true;
         };
-        let interval = self.setting_i64("precompute.interval_s");
+        let interval = PRECOMPUTE_INTERVAL_S;
         let guard = self.setting_i64("precompute.guard_interval_s");
         now - last >= (interval - guard).max(0) as f64
     }
@@ -2567,18 +2567,19 @@ impl PrecomputeRefresher {
         marks
     }
 
-    fn run_pass_inner(&self, state: &mut RefresherState, now: f64, fetching: bool) -> JsonMap {
+    fn run_pass_inner(&self, state: &mut RefresherState, now: f64, fetching: bool) -> Result<JsonMap, String> {
+        let names = (self.seat_names)()?;
         let fetching = fetching && !self.telemetry_off();
         state.stamps.clear();
         self.sweep_scratch(now);
         let force = self.words("precompute.force_flags");
         let mut st = self.read_state_cached(state);
         state.covered = if self.setting_bool("precompute.force_all_homes") {
-            Some(self.coverage())
+            Some(self.coverage(&names))
         } else {
             Some(BTreeMap::new())
         };
-        let seated = self.seat_rows(state, &st, &force);
+        let seated = self.seat_rows(state, &st, &force, &names);
         let unknown = seated
             .iter()
             .any(|r| r.get("state").and_then(Value::as_str) == Some("UNKNOWN"));
@@ -2895,7 +2896,7 @@ impl PrecomputeRefresher {
         }
 
         // After every other write of this pass, so a fetch's fresh flags take the word too.
-        let words = self.arms();
+        let words = self.arms(&names);
         let mut armed: Vec<Value> = Vec::new();
         for home in &targets {
             let want = words.get(home).copied();
@@ -3138,7 +3139,7 @@ impl PrecomputeRefresher {
         state.watched = Some(self.watch_mark(state, &st));
         state.last_guard = Some(now);
         state.last_report = Some(report.clone());
-        report
+        Ok(report)
     }
 
     /// The outcome sensor's page: each opted-in live seat whose newest auto compaction was not precomputed, named once
@@ -3168,7 +3169,7 @@ impl PrecomputeRefresher {
     fn name_lost(&self, guards: &[JsonMap], now: f64) -> Option<bool> {
         let st = self.read_state();
         let named = st.get(GUARD_KEY).and_then(Value::as_object);
-        let interval = self.setting_i64("precompute.interval_s") as f64;
+        let interval = PRECOMPUTE_INTERVAL_S as f64;
         let due: Vec<&JsonMap> = guards
             .iter()
             .filter(|g| {
@@ -3331,17 +3332,18 @@ impl PrecomputeRefresher {
         if !self.setting_bool("bones.precompute.enabled") {
             return None;
         }
+        let said = |pass: Result<JsonMap, String>| pass.map_err(|why| eprintln!("fleetd: precompute: no pass: {why}")).ok();
         state.stamps.clear();
         let st = self.read_state_cached(&mut state);
         if self.fetch_due(&st, now) {
-            return Some(self.run_pass_inner(&mut state, now, true));
+            return said(self.run_pass_inner(&mut state, now, true));
         }
         let guard_interval = self.setting_i64("precompute.guard_interval_s") as f64;
         if state
             .last_guard
             .is_none_or(|lg| now - lg >= guard_interval)
         {
-            return Some(self.run_pass_inner(&mut state, now, false));
+            return said(self.run_pass_inner(&mut state, now, false));
         }
         if let Some(prev) = state.watched.clone() {
             let held = self.watch_mark(&mut state, &st);
@@ -3366,7 +3368,7 @@ impl PrecomputeRefresher {
                         WatchMark::SeatDir(_, _) => false,
                     });
                 if seat_moved || home_lost {
-                    return Some(self.run_pass_inner(&mut state, now, false));
+                    return said(self.run_pass_inner(&mut state, now, false));
                 }
                 state.watched = Some(held);
             }
@@ -3541,10 +3543,11 @@ impl PrecomputeRefresher {
         out
     }
 
-    pub fn dry_run(&self, now: f64) -> JsonMap {
+    pub fn dry_run(&self, now: f64) -> Result<JsonMap, String> {
+        let names = (self.seat_names)()?;
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.covered = if self.setting_bool("precompute.force_all_homes") {
-            Some(self.coverage())
+            Some(self.coverage(&names))
         } else {
             Some(BTreeMap::new())
         };
@@ -3590,10 +3593,10 @@ impl PrecomputeRefresher {
             "forced".into(),
             Value::Array(targets.into_iter().map(Value::String).collect()),
         );
-        report
+        Ok(report)
     }
 
-    fn render_status(&self, st: &JsonMap, rows: &[JsonMap], seats: &[JsonMap]) -> Vec<String> {
+    fn render_status(&self, st: &JsonMap, rows: &[JsonMap], seats: &[JsonMap], names: &[String]) -> Vec<String> {
         let join_or_none = |key: &str| {
             let w = self.words(key);
             if w.is_empty() {
@@ -3615,7 +3618,7 @@ impl PrecomputeRefresher {
             },
         )];
         let words = self.words("precompute.arm_fractions");
-        let unheard = if words.is_empty() { Vec::new() } else { self.unheard(&words) };
+        let unheard = if words.is_empty() { Vec::new() } else { self.unheard(&words, names) };
         if !unheard.is_empty() {
             out.push(format!("  precompute.arm_fractions: {} names no seat and no family of a seat fleet knows, so it sets nothing (`fleet seat list` has both names)", unheard.join(", ")));
         }
@@ -3740,16 +3743,20 @@ impl PrecomputeRefresher {
         let now = now.unwrap_or_else(now_epoch_s);
         match parsed {
             ParsedCmd::Status { as_json } => {
+                let names = match (self.seat_names)() {
+                    Ok(names) => names,
+                    Err(why) => return seats_unread(&why),
+                };
                 let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.stamps.clear();
                 state.covered = if self.setting_bool("precompute.force_all_homes") {
-                    Some(self.coverage())
+                    Some(self.coverage(&names))
                 } else {
                     Some(BTreeMap::new())
                 };
                 let st = self.read_state_cached(&mut state);
                 let force = self.words("precompute.force_flags");
-                let mut seats = self.seat_rows(&mut state, &st, &force);
+                let mut seats = self.seat_rows(&mut state, &st, &force, &names);
                 self.add_outcomes(&mut state, &mut seats, now);
                 let rows = self.status_rows(&mut state, &st, &seats);
                 if as_json {
@@ -3777,7 +3784,7 @@ impl PrecomputeRefresher {
                     };
                 }
                 PrecomputeAnswer {
-                    lines: self.render_status(&st, &rows, &seats),
+                    lines: self.render_status(&st, &rows, &seats, &names),
                     notes: Vec::new(),
                     rc: 0,
                 }
@@ -3794,6 +3801,10 @@ impl PrecomputeRefresher {
                     let st = self.read_state_cached(&mut state);
                     let fetching = !due || self.fetch_due(&st, now);
                     self.run_pass_inner(&mut state, now, fetching)
+                };
+                let report = match report {
+                    Ok(report) => report,
+                    Err(why) => return seats_unread(&why),
                 };
                 let lines = if as_json {
                     vec![format_json_pretty(&Value::Object(report.clone()), 1, true)]
@@ -3870,6 +3881,11 @@ impl PrecomputeRefresher {
             join: Some(join),
         })
     }
+}
+
+/// `fleet precompute` when the register does not read: no word on any seat.
+fn seats_unread(why: &str) -> PrecomputeAnswer {
+    PrecomputeAnswer { lines: Vec::new(), notes: vec![format!("fleet precompute: the seats are UNKNOWN: {why}")], rc: 1 }
 }
 
 /// Shutdown handle for the resident precompute background thread.
@@ -4334,10 +4350,11 @@ impl Detector {
         })
     }
 
-    pub fn detect(&self) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
+    #[allow(clippy::type_complexity)]
+    pub fn detect(&self) -> Result<(BTreeMap<String, u32>, BTreeMap<String, String>), String> {
         let (mut latched, mut why) = (BTreeMap::new(), BTreeMap::new());
         let mut seen_pids: BTreeSet<(i64, i64)> = BTreeSet::new();
-        let names: BTreeSet<String> = (self.seat_names)().into_iter().collect();
+        let names: BTreeSet<String> = (self.seat_names)()?.into_iter().collect();
         for seat in &names {
             let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.seat_tracked(seat, Some(&mut seen_pids))
@@ -4365,12 +4382,11 @@ impl Detector {
             o.save_if_dirty();
         }
         *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = why.clone();
-        (latched, why)
+        Ok((latched, why))
     }
 
     pub fn detect_seam(&self) -> Result<BTreeMap<String, u32>, String> {
-        let (latched, _) = self.detect();
-        Ok(latched)
+        Ok(self.detect()?.0)
     }
 }
 
@@ -4841,7 +4857,6 @@ mod tests {
             "precompute.exclude_seats" => Some(Value::Array(vec![Value::String("none".into())])),
             "precompute.force_flags" => Some(Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
             "precompute.force_all_homes" => Some(Value::Bool(true)),
-            "precompute.interval_s" => Some(Value::from(21_600)),
             "precompute.guard_interval_s" => Some(Value::from(600)),
             "bones.precompute.enabled" => Some(Value::Bool(true)),
             "bones.precompute.claude" => Some(Value::String("/bin/sh".into())),
@@ -4863,7 +4878,7 @@ mod tests {
             dir.clone(),
             dir.join("proc"),
             settings,
-            Arc::new(Vec::new),
+            Arc::new(|| Ok(Vec::new())),
             Arc::new(|_| None),
             Arc::new(|_, _| true),
             fake_run,
@@ -4954,7 +4969,7 @@ mod tests {
             PrecomputeRefresher::with_overrides(
                 global.clone(), dir.clone(), proc.clone(),
                 Arc::new(|key: &str| (key == "precompute.force_all_homes").then_some(Value::Bool(true))),
-                Arc::new(|| vec!["late".to_string()]),
+                Arc::new(|| Ok(vec!["late".to_string()])),
                 Arc::new(move |_: &str| Some(read.lock().unwrap().clone())),
                 Arc::new(|_, _| true),
                 Arc::new(|_, _, _, _| panic!("no fetch is due")),
@@ -4974,6 +4989,12 @@ mod tests {
         runs(78, 10_100);
         let said = status();
         assert!(said.contains("CARRIED") && !said.contains("NEEDS-START"), "{said}");
+        let mut blind = made();
+        blind.seat_names = Arc::new(|| Err("the register did not read".into()));
+        for words in [&["status"][..], &["status", "--json"], &["refresh"], &["refresh", "--dry-run"]] {
+            let said = blind.serve(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), Some(now + 90.0));
+            assert!(said.rc == 1 && said.lines.is_empty() && said.notes.join("").contains("UNKNOWN: the register did not read"), "{words:?}: {:?}", said.lines);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5072,7 +5093,6 @@ mod tests {
             "seats.orca_user_data" => Some(Value::String(orca_dir.clone())),
             "precompute.force_all_homes" => Some(Value::Bool(true)),
             "precompute.guard_interval_s" => Some(Value::from(60)),
-            "precompute.interval_s" => Some(Value::from(86_400)),
             _ => None,
         });
         let refresher = PrecomputeRefresher::with_overrides(
@@ -5080,7 +5100,7 @@ mod tests {
             user_home.clone(),
             dir.join("proc"),
             setting,
-            Arc::new(Vec::new),
+            Arc::new(|| Ok(Vec::new())),
             Arc::new(|_| None),
             Arc::new(|_, _| true),
             Arc::new(|_, _, _, _| Ok(0)),
@@ -5560,7 +5580,7 @@ mod tests {
                 "precompute.seats" => Some(Value::Array(vec![Value::String("all".into())])),
                 _ => None,
             });
-            let seat_names: SeatNamesFn = Arc::new(|| vec!["seat-a".into()]);
+            let seat_names: SeatNamesFn = Arc::new(|| Ok(vec!["seat-a".into()]));
             let seat_record: SeatRecordFn = Arc::new(|s: &str| {
                 if s != "seat-a" {
                     return None;
@@ -5725,7 +5745,7 @@ mod detector_tests {
             };
             let seat_names: SeatNamesFn = {
                 let slot = names_map.clone();
-                Arc::new(move || slot.lock().unwrap().keys().cloned().collect())
+                Arc::new(move || Ok(slot.lock().unwrap().keys().cloned().collect()))
             };
             let seat_record: SeatRecordFn = {
                 let slot = records_map.clone();
@@ -5817,7 +5837,7 @@ mod detector_tests {
         }
 
         fn latched(&self) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
-            self.det.detect()
+            self.det.detect().unwrap()
         }
 
         /// The register as it stands now, read past whatever the detector was built over.
@@ -5977,13 +5997,13 @@ mod detector_tests {
             let (names, records, settings) = (Arc::clone(&names), Arc::clone(&records), Arc::clone(&settings));
             Detector::new(
                 Arc::new(move |k: &str| settings.lock().unwrap().get(k).cloned()),
-                Arc::new(move || names.lock().unwrap().keys().cloned().collect()),
+                Arc::new(move || Ok(names.lock().unwrap().keys().cloned().collect())),
                 Arc::new(move |s: &str| records.lock().unwrap().get(s).and_then(Value::as_object).cloned()),
                 f.root.join("proc"),
             )
             .with_checkpoints(f.root.join("state"))
         };
-        assert!(start().detect().1["s"].starts_with("0 of its last 5"));
+        assert!(start().detect().unwrap().1["s"].starts_with("0 of its last 5"));
         let text = fs::read_to_string(&transcript).unwrap();
         let (miss, hit) = ("\"precomputed\":false", "\"precomputed\":true ");
         let at = text.find(miss).expect("a miss written as Claude Code writes one");
@@ -5991,11 +6011,11 @@ mod detector_tests {
         grow(format!("{}\n", serde_json::json!({"type": "system", "subtype": "compact_boundary", "timestamp": iso(BTIME + 4000),
             "compactMetadata": {"trigger": "auto", "preTokens": FULL, "precomputed": false}})));
         let det = start();
-        assert_eq!(det.detect().0.get("s"), Some(&501), "the held rows alone convict it");
+        assert_eq!(det.detect().unwrap().0.get("s"), Some(&501), "the held rows alone convict it");
         let why = det.confirm("s", 501, f.fresh_record()).expect_err("the transcript does not");
         assert!(why.starts_with("1 of its last 6"), "{why}");
-        assert!(det.detect().0.is_empty(), "and the next poll reads what the look read");
-        assert!(start().detect().0.is_empty(), "so does the next start");
+        assert!(det.detect().unwrap().0.is_empty(), "and the next poll reads what the look read");
+        assert!(start().detect().unwrap().0.is_empty(), "so does the next start");
     }
 
     #[test]
@@ -6053,7 +6073,7 @@ mod detector_tests {
             let settings = Arc::clone(&f.settings);
             Detector::new(
                 Arc::new(move |k: &str| settings.lock().unwrap().get(k).cloned()),
-                Arc::new(move || names.lock().unwrap().keys().cloned().collect()),
+                Arc::new(move || Ok(names.lock().unwrap().keys().cloned().collect())),
                 Arc::new(move |s: &str| records.lock().unwrap().get(s).and_then(Value::as_object).cloned()),
                 f.root.join("proc"),
             )
@@ -6061,7 +6081,7 @@ mod detector_tests {
         };
         let read = |det: &Detector| {
             let (a, _) = super::tests::thread_io();
-            let said = det.detect();
+            let said = det.detect().unwrap();
             (super::tests::thread_io().0 - a, said)
         };
         let (cold, said) = read(&start());
@@ -6203,7 +6223,7 @@ mod detector_tests {
                     "precompute.notify_seat" => Some(Value::String("lead".into())),
                     _ => None,
                 }),
-                Arc::new(Vec::new),
+                Arc::new(|| Ok(Vec::new())),
                 Arc::new(|_| None),
                 Arc::new(move |text, _| {
                     sink.lock().unwrap().push(text.to_owned());
@@ -6225,7 +6245,7 @@ mod detector_tests {
 
         // Known 0 helpers: advises restart / relaunch.
         let (r0, p0) = make(Some(0));
-        let st0 = r0.render_status(&Map::new(), &[], &[needs_start.clone(), bypassed.clone()]).join("\n");
+        let st0 = r0.render_status(&Map::new(), &[], &[needs_start.clone(), bypassed.clone()], &[]).join("\n");
         assert!(st0.contains("restart it with `fleet seat relaunch s1`") && st0.contains("relaunch it with `fleet seat relaunch s1`"), "{st0}");
         r0.name_lost(std::slice::from_ref(&guard), 1_800_000_000.0);
         let lost0 = p0.lock().unwrap().join("\n");
@@ -6233,7 +6253,7 @@ mod detector_tests {
 
         // Live helpers (2): uses keep_up, never advises restart/relaunch.
         let (r2, p2) = make(Some(2));
-        let st2 = r2.render_status(&Map::new(), &[], &[needs_start.clone(), bypassed.clone()]).join("\n");
+        let st2 = r2.render_status(&Map::new(), &[], &[needs_start.clone(), bypassed.clone()], &[]).join("\n");
         assert!(!st2.contains("restart it with") && !st2.contains("relaunch") && st2.contains("2 helper(s) of it run"), "{st2}");
         r2.name_lost(std::slice::from_ref(&guard), 1_800_000_000.0);
         let lost2 = p2.lock().unwrap().join("\n");
@@ -6241,7 +6261,7 @@ mod detector_tests {
 
         // Unknown helper count (None): says unknown, uses keep_up, never advises restart/relaunch.
         let (ru, pu) = make(None);
-        let stu = ru.render_status(&Map::new(), &[], &[needs_start, bypassed]).join("\n");
+        let stu = ru.render_status(&Map::new(), &[], &[needs_start, bypassed], &[]).join("\n");
         assert!(!stu.contains("restart it with") && !stu.contains("relaunch") && stu.contains("unknown") && stu.contains("ask it or look at its pane first"), "{stu}");
         ru.name_lost(std::slice::from_ref(&guard), 1_800_000_000.0);
         let lostu = pu.lock().unwrap().join("\n");
@@ -6297,11 +6317,10 @@ mod detector_tests {
             Arc::new(|key: &str| match key {
                 "precompute.force_flags" => Some(Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
                 "precompute.seats" => Some(Value::Array(vec![Value::String("all".into())])),
-                "precompute.interval_s" => Some(Value::from(3600)),
                 "precompute.guard_interval_s" => Some(Value::from(3600)),
                 _ => None,
             }),
-            Arc::new(Vec::new),
+            Arc::new(|| Ok(Vec::new())),
             Arc::new(|_| None),
             Arc::new(|_, _| true),
             Arc::new(|_, _, _, _| panic!("no fetch")),

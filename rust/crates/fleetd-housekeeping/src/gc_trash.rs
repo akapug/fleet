@@ -56,6 +56,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use fleetd_infra::fs::{DirStack, EntryStat, HeldDirectory};
+use fleetd_infra::gcmounts::{realpath_text as real, under};
 use serde_json::{json, Map, Value};
 
 use crate::gc_retain::{create_dir_0700, expand_user, mount_settings, mounts, parse_compact, registered, stamp_of, MOUNT_REGISTRY};
@@ -80,8 +81,6 @@ impl std::fmt::Display for Why {
 /// Top-level trash names another owner holds in custody: the release gc (door.gc_trash) moves each release it collects to <trash>/door-gc/<releases dir>/<name>.<ns>, and only its own custody check may empty it.
 pub const RELEASE_OWNED: [&str; 1] = ["door-gc"];
 
-fn under(path: &str, base: &str) -> bool { path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/'))) }
-fn real(p: &Path) -> String { crate::prune::lenient_realpath(p).to_string_lossy().into_owned() }
 fn abspath(p: &Path) -> PathBuf { if p.is_absolute() { normalize(p) } else { normalize(&std::env::current_dir().unwrap_or_default().join(p)) } }
 
 /// os.path.normpath of an absolute path.
@@ -975,7 +974,7 @@ pub struct Opts {
     /// The fill history (`crate::disk_fill`) this pass samples each root's filesystem into and measures the alarm bar
     /// from; None judges by `trash.alarm_free_pct` alone. The gc loop's own step sets `disk-fill.json` in [`manifest_dir`].
     pub fill_state: Option<PathBuf>,
-    /// When true (the rare audit walk behind `trash.size_audit_every_s`), dry passes walk every candidate tree on disk
+    /// When true (the rare periodic trash-size audit walk), dry passes walk every candidate tree on disk
     /// instead of reading move-time manifest sizes.
     pub audit: bool,
     /// The thread CPU time (s) past which an apply deletes no further entry: it stops before the next one, says so in its

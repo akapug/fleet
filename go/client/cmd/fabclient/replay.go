@@ -13,25 +13,20 @@ import (
 
 // laneC holds what a fab test line asked of lane C's words.
 type laneC struct {
-	again        string // --again JOB: rerun JOB's commit and tree on the node that ran it
-	againNamed   bool
-	jobID        string // --job-id: the runner's name for a run, the key when --key is not named
-	control      string // --control main: observe the configured trunk, not the snapshot
-	controlNamed bool
-	cacheResults bool   // --cache-results: record native observations
-	rerunSince   string // --rerun-since REF
-	rerunNamed   bool
-	state        string // --state NAME: a state home
+	again      string // --again JOB: rerun JOB's commit and tree on the node that ran it
+	againNamed bool
+	jobID      string // --job-id: the runner's name for a run, the key when --key is not named
+	state      string // --state NAME: a state home
 }
 
 // againConflictWords are the options --again refuses (client.py AGAIN_CONFLICTS), each changing what is rerun or where;
 // any --gate-* counts too.
-var againConflictWords = []string{"--patch", "--ref", "--tree", "--host", "--strict", "--fallback", "--control",
+var againConflictWords = []string{"--patch", "--ref", "--tree", "--host", "--strict", "--fallback",
 	"--push-qualification-json"}
 
 // take reads a lane C word at args[i] (flagName its name, needVal its value reader) into c; false when the word is not
 // lane C's, and ok false when its value is missing.
-func (c *laneC) take(flagName string, needVal func(string) (string, bool), needBool func() bool) (taken, ok bool) {
+func (c *laneC) take(flagName string, needVal func(string) (string, bool)) (taken, ok bool) {
 	val := func(set func(string)) (bool, bool) {
 		v, ok := needVal(flagName)
 		if ok {
@@ -44,18 +39,8 @@ func (c *laneC) take(flagName string, needVal func(string) (string, bool), needB
 		return val(func(v string) { c.again, c.againNamed = v, true })
 	case "--job-id":
 		return val(func(v string) { c.jobID = v })
-	case "--control":
-		return val(func(v string) { c.control, c.controlNamed = v, true })
-	case "--rerun-since":
-		return val(func(v string) { c.rerunSince, c.rerunNamed = v, true })
 	case "--state":
 		return val(func(v string) { c.state = v })
-	case "--cache-results":
-		if !needBool() {
-			return true, false
-		}
-		c.cacheResults = true
-		return true, true
 	}
 	return false, true
 }
@@ -69,15 +54,7 @@ func (c *laneC) argRefusal(named []string) string {
 			}
 		}
 	}
-	if c.controlNamed && c.control != "main" {
-		return "fab: control must be main (the configured land target, not a guessed branch)"
-	}
 	return ""
-}
-
-// observes is true when the line asks native observations of the snapshot (client.py: a clean committed checkout).
-func (c *laneC) observes() bool {
-	return (c.cacheResults || c.rerunNamed) && c.control == ""
 }
 
 // rerun is what --again JOB reruns (client.py again_source): JOB's node, commit, tree, argv, kind, suite, placement asks,

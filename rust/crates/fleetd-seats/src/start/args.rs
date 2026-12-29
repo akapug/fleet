@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 pub const PERMISSION_FLAG: &str = "--permission-mode";
 pub const PERMISSION_KEY: &str = "seat.launch_permission_mode";
 /// Claude Code's flag for the tool rules it does not ask about, in both its spellings.
-const ALLOW_FLAGS: [&str; 2] = ["--allowedTools", "--allowed-tools"];
+pub(crate) const ALLOW_FLAGS: [&str; 2] = ["--allowedTools", "--allowed-tools"];
 /// The effort launch flag (`claude --effort <level>`): sets the session's initial effort level without writing
 /// `settings.json` and without blocking interactive `/effort` (unlike `CLAUDE_CODE_EFFORT_LEVEL`).
 pub const EFFORT_FLAG: &str = "--effort";
@@ -59,6 +59,13 @@ pub struct Args {
     pub extra: Vec<String>,
 }
 
+/// Whether [`claude_args`] writes the rule list itself: the line and the caller name no mode and no list of their own.
+pub fn own_rules(adopted: &[String], extra: &[String]) -> bool {
+    !adopted.iter().take_while(|w| *w != "--").chain(extra).any(|w| {
+        w == PERMISSION_FLAG || w == "--dangerously-skip-permissions" || ALLOW_FLAGS.iter().any(|f| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('=')))
+    })
+}
+
 pub fn claude_args(args: Args) -> Vec<String> {
     let Args { exe, adopted, permission, allowed, chosen, effort, replace_effort, name, resume, extra } = args;
     let mut adopted = adopted;
@@ -103,7 +110,7 @@ pub fn claude_args(args: Args) -> Vec<String> {
     let mut said: Vec<String> = adopted.iter().cloned().chain(extra.iter().cloned()).collect();
     if !said.iter().any(|w| w == PERMISSION_FLAG || w == "--dangerously-skip-permissions") {
         // It takes every word up to the next flag, so the mode follows it, never the first message. A line's own list stands.
-        if !allowed.is_empty() && !said.iter().any(|w| ALLOW_FLAGS.iter().any(|f| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('=')))) {
+        if !allowed.is_empty() && own_rules(&adopted, &extra) {
             words.push(ALLOW_FLAGS[0].to_owned());
             words.extend(allowed);
         }

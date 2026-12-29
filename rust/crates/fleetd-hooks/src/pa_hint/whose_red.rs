@@ -103,19 +103,6 @@ impl SourcesCache {
 
 static SOURCES_CACHE: LazyLock<Mutex<SourcesCache>> = LazyLock::new(|| Mutex::new(SourcesCache::default()));
 
-pub(super) fn census() -> fleetd_infra::heap::Reading {
-    fleetd_infra::heap::Reading::new(
-        "hooks.pa_hint.whose_red_sources",
-        "pa_hint/whose_red.rs:SOURCES_CACHE",
-        "MAX_SOURCE_ENTRIES / MAX_SOURCE_BYTES",
-    )
-    .bound(MAX_SOURCE_ENTRIES)
-    .bound_bytes(MAX_SOURCE_BYTES as u64)
-    .read(&SOURCES_CACHE, |r, cache| {
-        r.entries(cache.entries.len()).bytes(cache.bytes as u64)
-    })
-}
-
 /// What the records say, and whether they say that main holds the cure of the one test the note tells of.
 pub(super) struct Whose {
     pub(super) line: String,
@@ -612,16 +599,16 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap
                 .filter(|h| h.green == Some(false) && held.contains_key(&h.sha))
                 .filter_map(|h| Some((*mainline.get(&h.sha)?, h.sha.clone(), h.at, h.job.clone())))
                 .max_by(|a, b| a.2.total_cmp(&b.2))?;
+            let local = local_failures
+                .get(*test)
+                .map(|l| fleetd_land::blank_failure_line(l))
+                .filter(|l| !l.is_empty());
+            let main = main_job
+                .as_deref()
+                .and_then(|j| records.main_failure_line(j, test, git.until))
+                .map(|l| fleetd_land::blank_failure_line(&l))
+                .filter(|l| !l.is_empty());
             let Some((green, _)) = said(true).find(|(sha, _)| mainline.get(sha).is_some_and(|p| *p <= at)) else {
-                let local = local_failures
-                    .get(*test)
-                    .map(|l| fleetd_land::blank_failure_line(l))
-                    .filter(|l| !l.is_empty());
-                let main = main_job
-                    .as_deref()
-                    .and_then(|j| records.main_failure_line(j, test, git.until))
-                    .map(|l| fleetd_land::blank_failure_line(&l))
-                    .filter(|l| !l.is_empty());
                 // Who landed since its last green: heads.rs Reds::open's suspects, from the last green up to the first red.
                 let green = said(true).filter_map(|(s, _)| mainline.get(&s).copied()).filter(|p| *p > at).min();
                 let since: Vec<(usize, String, String, u32)> = green.map_or_else(Vec::new, |green| {
@@ -646,7 +633,14 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap
                 };
                 return Some(Fact::RedOnMain(line));
             };
-            (!held.contains_key(&green)).then(|| Fact::CuredOnMain(format!("red on main too where you left it: at {} ({}), and green since at {}, which you lack", short(&sha), ago(when), short(&green))))
+            (!held.contains_key(&green)).then(|| {
+                let cured = |words: &str| format!("red on main too where you left it{words}: at {} ({}), and green since at {}, which you lack", short(&sha), ago(when), short(&green));
+                // Main's cured red with other words is another fault: the lane's own print stays beside it.
+                match (&local, &main) {
+                    (Some(local), Some(main)) if local != main => Fact::RedOnMain(cured(", but it said something else there: look")),
+                    _ => Fact::CuredOnMain(cured("")),
+                }
+            })
         };
         let on_main = |one: &str, many: &str, found: Vec<&Commit>| {
             let newest = found.first()?;
@@ -973,13 +967,6 @@ mod tests {
         assert_eq!(head1_spawns, 1, "first HEAD call must query git");
         assert_eq!(head2_spawns, 1, "second HEAD call must NOT be cached");
         assert_eq!(head1, head2);
-
-        // 6. Heap census reports hooks.pa_hint.whose_red_sources with finite bounds and live entries/bytes.
-        let reading = crate::census_row::of("hooks.pa_hint.whose_red_sources", crate::heap_census);
-        assert_eq!(reading.bound, Some(MAX_SOURCE_ENTRIES));
-        assert_eq!(reading.bound_bytes, Some(MAX_SOURCE_BYTES as u64));
-        assert!(reading.entries >= 5, "expected cached entries in census: {reading:?}");
-        assert!(reading.bytes.is_some_and(|b| b > 0), "expected non-zero cached bytes: {reading:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

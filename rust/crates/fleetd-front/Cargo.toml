@@ -39,6 +39,5 @@ regex-lite = { version = "=0.1.9" }
 fleetd-fab = { path = "../fleetd-fab", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 fleetd-console = { path = "../fleetd-console", features = ["test-support"] }
-fleetd-judge = { path = "../fleetd-judge" }
 # Client for the composed web-listener lifecycle test; use Console's already pinned rustls.
 rustls = { version = "=0.23.41", default-features = false, features = ["std", "ring"] }

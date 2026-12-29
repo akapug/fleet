@@ -54,6 +54,10 @@ func cmdInput(args []string) int {
 	repo := vals["--repo"]
 	if repo == "" {
 		repo = b.Repo
+		// Outside a checkout a named project's binding carries the project id where the repo belongs: send none.
+		if strings.HasPrefix(repo, "prj_") {
+			repo = ""
+		}
 	}
 	host := vals["--host"]
 	if host == "" {
@@ -61,7 +65,11 @@ func cmdInput(args []string) int {
 	}
 	reply, err := fabd.InputDrop(b, b.Project, repo, sha, host, vals["--key"], dryRun)
 	if err != nil {
-		return maintAnswerErr(err)
+		code := maintAnswerErr(err)
+		if repo == "" {
+			fmt.Fprintln(os.Stderr, "fab input drop: this call named no repo (no checkout to read it from): add --repo ID, as `fab job get JOB` shows it for a job that used the input")
+		}
+		return code
 	}
 	if dryRun {
 		if asJSON {

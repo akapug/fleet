@@ -1,4 +1,6 @@
 use super::*;
+use crate::agyledger;
+use crate::followers::*;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -547,7 +549,6 @@ fn living_caches_settled_helper_metas_and_tails_across_calls() {
     drop(f);
     let after = living(std::slice::from_ref(&sub), since, Some(&census));
     assert!(after.unread.iter().any(|u| u.contains("old00")), "cache must invalidate on append: {:?}", after.unread);
-    assert!(fleetd_infra::heap::registered().iter().any(|r| r.owner == "seats.helperdoor.digest"), "digest cache must register in heap census");
 }
 
 // THE CENSUS (`every_place_that_ends_an_agents_process_is_named_with_how_it_meets_the_door`) moved to
@@ -1023,6 +1024,87 @@ fn a_seat_that_was_stopped_holds_no_restart_and_one_stopped_by_a_restart_does() 
     write("b-ended", "the end of its process");
     let ahead = || lead_ahead(&s.root, "me", &|_| true, 1800.0, T0 + 60.0).unwrap();
     assert_eq!(ahead(), None);
-    write("c-relaunched", "fleet-lead");
+    write("c-relaunched", "fleet-demojc");
     assert_eq!(ahead().as_deref(), Some("c-relaunched"));
+}
+
+// danger: reached-people: every release (one every 20 to 60 minutes) read up to 64 MiB of each live parent and
+// whole helper transcripts again, 480 MB in four minutes, and every seat read the hub as red for it. A start goes
+// on from what the last one read, with the same answers; a transcript written anew is read anew.
+#[test]
+fn a_restarted_front_reads_only_what_each_transcript_gained() {
+    use std::io::Write as _;
+    let ts = |off: f64| crate::record::epoch_ts(T0 + off).unwrap();
+    let pad = "x".repeat(4000);
+    let filler = |from: f64, n: usize| -> String { (0..n).map(|i| format!("{}\n", json!({"type": "assistant", "timestamp": ts(from + i as f64 * 0.1), "pad": pad}))).collect() };
+    let stop = |id: &str, at: f64| format!("{}\n", json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": format!("<task-notification><task-id>{id}</task-id><status>killed</status></task-notification>")}}));
+    let start = |id: &str, at: f64| format!("{}\n", json!({"type": "user", "timestamp": ts(at), "toolUseResult": {"backgroundTaskId": id}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "ok"}]}}));
+    let s = Seat::new();
+    let (parent, helper) = (s.root.join("sess.jsonl"), s.dir.join("agent-h1.jsonl"));
+    std::fs::write(&parent, stop("h0", -900.0) + &filler(-800.0, 1200)).unwrap();
+    std::fs::write(&helper, start("sh1", -900.0) + &filler(-800.0, 1200)).unwrap();
+    let statuses: Vec<String> = DEFAULT_STOP_STATUSES.iter().map(|w| (*w).to_owned()).collect();
+    let stopped = |stops: &mut ParentStopStore, id: &str| matches!(stops.lookup_stop(&parent, id, StopSince::Epoch(T0 - 1000.0), &statuses, DEFAULT_WAITING_MARKER, 64 << 20, None), StopLookup::Stopped(..));
+    let begins = |shells: &mut BgStartStore, id: &str| shells.shell_started(&helper, u64::MAX, id, Some(T0 - 1000.0), 5.0, 16, None);
+    let ask = |stops: &mut ParentStopStore, starts: &mut BgStartStore, shells: &mut BgStartStore| {
+        let from = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let said = (["h0", "h1"].map(|id| stopped(stops, id)), starts.open_bg_shells(&helper, None), ["sh1", "sh2"].map(|id| begins(shells, id)));
+        (fleetd_infra::proc::thread_read_bytes().expect("rchar") - from, said)
+    };
+    let stores = || (ParentStopStore::new(16), BgStartStore::new(16), BgStartStore::new(16));
+    // An agy conversation's transcript, whose follower every reader of the process shares: eight ask at once, one reads.
+    let agy = s.root.join("brain/me/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    let spawned = |id: &str| format!("{}\n", json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": id}))}));
+    std::fs::write(&agy, spawned("kid-1") + &filler(-800.0, 5000)).unwrap();
+    let eight = |ids: &[&str]| -> u64 {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                assert_eq!(agyledger::read(&agy, None).unwrap().ids, ids);
+                fleetd_infra::proc::thread_read_bytes().expect("rchar")
+            })).collect();
+            asked.into_iter().map(|t| t.join().unwrap()).sum()
+        })
+    };
+    let whole = eight(&["kid-1"]);
+    assert!(whole > 20_000_000 && whole < 30_000_000, "eight readers of a 20 MB transcript read {whole} bytes");
+
+    let (mut stops, mut starts, mut shells) = stores();
+    let (cold, said) = ask(&mut stops, &mut starts, &mut shells);
+    let of = |yes: [bool; 2]| yes.map(BgStartLookup::Found);
+    assert_eq!(said, ([true, false], OpenBgLookup::Open(vec!["sh1".into()]), of([true, false])));
+    assert!(cold > 12_000_000, "the first start reads both transcripts: {cold}");
+    let kept = s.root.join("folds/kept.ckpt");
+    let save = |a: &ParentStopStore, b: &BgStartStore, c: &BgStartStore| fleetd_infra::checkpoint::save(&kept, kept_stamp(), &[], &kept_out(a, b, c, &agyledger::store()).unwrap()).unwrap();
+    save(&stops, &starts, &shells);
+
+    // The front goes; both transcripts grow meanwhile.
+    let grow = |at: &Path, text: String| std::fs::OpenOptions::new().append(true).open(at).unwrap().write_all(text.as_bytes()).unwrap();
+    grow(&parent, stop("h1", -10.0));
+    grow(&helper, start("sh2", -10.0));
+    grow(&agy, spawned("kid-2"));
+    let (mut stops, mut starts, mut shells) = stores();
+    agyledger::store().entries.remove(&agy);
+    kept_in(&kept, &mut stops, &mut starts, &mut shells, &mut agyledger::store()).unwrap();
+    let more = eight(&["kid-1", "kid-2"]);
+    assert!(more < 65_536, "after a restart eight readers read {more} bytes of the agy transcript, {whole} before it");
+    let (warm, said) = ask(&mut stops, &mut starts, &mut shells);
+    assert_eq!(said, ([true, true], OpenBgLookup::Open(vec!["sh1".into(), "sh2".into()]), of([true, true])), "the kept answers and the new ones");
+    assert!(warm < 65_536, "a restart read {warm} bytes, the first start {cold}");
+
+    // Written anew under the same name: what was kept of it is not believed.
+    save(&stops, &starts, &shells);
+    std::fs::write(&parent, stop("h2", -5.0) + &filler(-800.0, 1300)).unwrap();
+    std::fs::write(&helper, start("sh3", -5.0) + &filler(-800.0, 1300)).unwrap();
+    std::fs::write(&agy, spawned("kid-3") + &filler(-800.0, 5100)).unwrap();
+    let (mut stops, mut starts, mut shells) = stores();
+    agyledger::store().entries.remove(&agy);
+    kept_in(&kept, &mut stops, &mut starts, &mut shells, &mut agyledger::store()).unwrap();
+    eight(&["kid-3"]);
+    let (_, said) = ask(&mut stops, &mut starts, &mut shells);
+    assert_eq!(said, ([false, false], OpenBgLookup::Open(vec!["sh3".into()]), of([false, false])));
+
+    // Of a program whose rules are other ones: refused.
+    fleetd_infra::checkpoint::save(&kept, "transcript-followers 0", &[], &kept_out(&stops, &starts, &shells, &agyledger::store()).unwrap()).unwrap();
+    assert!(kept_in(&kept, &mut stops, &mut starts, &mut shells, &mut agyledger::store()).is_err());
 }

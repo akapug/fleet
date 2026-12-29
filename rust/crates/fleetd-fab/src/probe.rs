@@ -308,7 +308,7 @@ fn is_user_instance_slice(name: &str) -> bool {
     !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn detect_self_cgroup_path(paths: &SensorPaths) -> Option<PathBuf> {
+pub(crate) fn detect_self_cgroup_path(paths: &SensorPaths) -> Option<PathBuf> {
     let text = read_sensor_text(&paths.proc_root.join("self").join("cgroup")).ok()?;
     for line in text.lines() {
         if let Some(rel) = line.strip_prefix("0::") {
@@ -451,6 +451,8 @@ pub struct RemoteAnswer {
     /// `outside_mem BYTES PATH`: what each cgroup outside fab's slices holds that the kernel cannot drop, from a GiB up.
     pub outside_mem: BTreeMap<String, u64>,
     pub load_1m: Option<f64>,
+    /// `clock S`: how many seconds the node's clock stands outside the time this probe took on the hub's; `None` unread.
+    pub clock_off_s: Option<i64>,
     pub mem_avail_bytes: Option<u64>,
     /// A probe tried to read usable memory and failed, unlike a legacy reply without the tag.
     pub memory_unread: bool,
@@ -586,6 +588,14 @@ fn io_stamp(device: &str, boot: &str, ms: &str) -> Option<(String, String, u64)>
     if !(1..4096).contains(&io_counter(major)?) || io_counter(minor)? >= 1 << 20
         || !valid_counter_boot(boot) { return None; }
     Some((device.to_owned(), boot.to_owned(), io_counter(ms)?))
+}
+
+/// How far `clock S` lies outside the hub's own start and end of the probe that read it, in seconds: 0 within it.
+fn clock_off(lines: &[&str], start_ms: u64, end_ms: u64) -> Option<i64> {
+    let [clock] = tagged(lines, "clock")?[..] else { return None };
+    let clock = clock.parse::<i64>().ok()?;
+    let (start, end) = (i64::try_from(start_ms / 1000).ok()?, i64::try_from(end_ms / 1000).ok()?);
+    Some(clock - clock.clamp(start.min(end), end))
 }
 
 fn hot_io(lines: &[&str], boot: &str) -> Option<crate::write_rate::DeviceSample> {
@@ -751,7 +761,7 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 .and_then(|w| w.get(3..)).map(|m| m.join(" ")).filter(|m| m.starts_with('/'));
             let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, host_io_bar);
             ProbeOutcome::Answered(RemoteAnswer {
-                boot_id: boot.to_owned(), load_1m, mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
+                boot_id: boot.to_owned(), load_1m, clock_off_s: clock_off(&tags, start, now_ms()), mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
                 hot_disk_bytes, hot_disk_mount, io_next_job_pct: next_job_stall(&tags), work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
                 book_holds: tags.iter().filter_map(|l| l.strip_prefix("book_hold ")?.split_once(' ')).map(|(k, c)| (k.to_owned(), c.to_owned())).collect(),
@@ -1026,6 +1036,9 @@ pub(crate) fn compute_cpu_sample(node: &NodeRecord) -> Option<Value> {
     Some(json!({"cpu_usec": cpu_usec, "sampled_at_ms": sampled_at_ms, "fence": fence}))
 }
 
+/// A node record's clock against the hub's, in seconds, as its last answered probe read it (node_drain::refuse_return).
+pub(crate) const CLOCK_OFF_KEY: &str = "clock_off_s";
+
 pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
     if !matches!(outcome, ProbeOutcome::Skipped) {
         node.extra.remove(COMPUTE_STAMP_KEY);
@@ -1071,6 +1084,10 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
                 node.extra.insert(k.to_owned(), v);
             }
             node.extra.remove("reason");
+            match answer.clock_off_s {
+                Some(off) => { node.extra.insert(CLOCK_OFF_KEY.to_owned(), json!(off)); }
+                None => { node.extra.remove(CLOCK_OFF_KEY); }
+            }
             match answer.load_1m.filter(|l1| l1.is_finite() && *l1 >= 0.0) {
                 Some(l1) => { node.extra.insert(REMOTE_PROBE_LOAD_KEY.to_owned(), json!(l1)); }
                 None => { node.extra.remove(REMOTE_PROBE_LOAD_KEY); }
@@ -3569,7 +3586,7 @@ mod remote_probe_tests {
         let cfg = crate::node_runner::NodeRunnerConfig::from_fab_config(&FabConfig::for_dir(dir.join("state")));
         let says = |held: &str| {
             let out = run_login_probe(&crate::node_runner::placement_probe_script(&cfg, 0.0, Duration::from_secs(20), held).0, &dir, &dir);
-            assert!(out.contains("\nhot_disk_kb ") && out.contains("\nbrowsers -"), "{out}");
+            assert!(out.contains("\nclock 1") && out.contains("\nhot_disk_kb ") && out.contains("\nbrowsers -"), "{out}");
             (out.contains("\nos linux\n"), out.contains("\nrust") || out.contains("\nprobe "))
         };
         fs::create_dir_all(&dir).unwrap();

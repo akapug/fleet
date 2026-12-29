@@ -48,7 +48,7 @@ impl SamePane {
             reuse: settings.text("seats.orca_seat_pane").map_or(true, |w| w != "new"),
             // A setting that does not read closes nothing.
             close_dead_tabs: settings.text("seats.orca_dead_tabs").is_ok_and(|w| w == "close"),
-            poll_s: settings.number("seats.start_confirm_poll_s").ok().filter(|s| *s > 0.0).unwrap_or(POLL_S_DEFAULT),
+            poll_s: POLL_S_DEFAULT,
             typed: SHELL_PROMPTS.iter().filter_map(|p| python(&format!("^(?:{p}) {{1,2}}\\S")).ok()).collect(),
         }
     }

@@ -476,7 +476,7 @@ fn home_settings_at(home: Option<&str>, global: &Path) -> Result<Map<String, Val
 
 /// The seat-exemption check (`fleetd_seats::exemptions`): the off-words naming `seat`, each with the ledger row that
 /// wrote it. FAULT when one reads RED (its seat or what its reason rests on is gone, or it has no end and is past
-/// seats.exemption_review_days), ok listing them otherwise, n/a when no off-word names the seat, UNKNOWN when the
+/// the 14-day review bound), ok listing them otherwise, n/a when no off-word names the seat, UNKNOWN when the
 /// review did not read. The doctor writes no setting: the cure is the operator's.
 pub fn exemption_check(seat: &str, read: &Result<fleetd_seats::exemptions::Reading, String>) -> Check {
     const NAME: &str = "exemptions";

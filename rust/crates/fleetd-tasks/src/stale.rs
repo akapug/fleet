@@ -296,7 +296,7 @@ fn proposals<R: std::borrow::Borrow<Map<String, Value>>>(
             who: named.unwrap_or_else(|| project.unwrap_or("<no project>").to_owned()),
             proposed_by: proposal.get("by").and_then(Value::as_str).unwrap_or_default().to_owned(),
             held_s: (now - at).max(0.0) as i64,
-            command: crate::verbs::close::way_out(row, project, &team, proposal),
+            command: crate::verbs::close::way_out(root, row, project, &team, proposal),
         });
     }
     out.sort_by(|a, b| a.held_s.cmp(&b.held_s).then_with(|| a.id.cmp(&b.id)));

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::filecache::{hold_newest, touch, AppendLogCache, AppendProbe, FileStamp, StatCache};
+use fleetd_infra::filecache::{hold_newest, touch, AppendLogCache, AppendProbe, FileStamp};
 use fleetd_infra::fs::{
     fadvise_dontneed_range, open_no_follow, read_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions,
     COLD_FADVISE_BYTES,
@@ -44,7 +44,6 @@ pub fn active(settings: &BTreeMap<String, Value>) -> bool {
 const AFTLOG_TAIL_BYTES: u64 = 48_000;
 /// The model the `router` route names when it names none: the one superfan's judge calls already name.
 const ROUTE_MODEL_KEY: &str = "superfan.model";
-
 
 /// The head of the line a seat reads.
 pub const TAG: &str = "[fleet aftlog]";
@@ -578,6 +577,8 @@ pub fn open_asks(
 const ROW_SCAN_BYTES: u64 = 8 << 20;
 /// How much of one chat lane one reading scans for a meld that cites an ask.
 const MELD_SCAN_BYTES: u64 = 1 << 20;
+/// How far before the last look a repeated one starts: more than the longest run of words an ask is matched on.
+const MELD_OVERLAP: u64 = 1 << 10;
 /// How far back `git log` on the seat's repo looks for a landing that cites an ask.
 const MAIN_LOG: u32 = 400;
 /// The most runs one ask puts to the sources, the most distinctive first.
@@ -589,10 +590,6 @@ const FOLLOW_CACHE_CAP: usize = 4;
 /// Bounded resident cache of per-ask meld-lane checks (bounded asks x bounded lanes per ask).
 const MELD_CACHE_MAX_ASKS: usize = 64;
 const MELD_CACHE_MAX_LANES_PER_ASK: usize = 1024;
-/// Bounded resident cache of shared per-lane normalized 1 MiB tails across asks (10-min idle TTL).
-const MELD_LANE_CACHE_MAX_LANES: usize = 1024;
-const MELD_LANE_CACHE_MAX_BYTES: usize = 48 << 20;
-const MELD_LANE_COMPACT_DEAD: usize = 64 << 10;
 const MELD_IDLE_TTL: Duration = fleetd_infra::filecache::DEFAULT_IDLE_TTL;
 
 /// What already answers an ask: a row of the ledger, a landing on main, or a meld, citing the ask's record id or its
@@ -874,263 +871,27 @@ struct MeldAskEntry {
 
 fn meld_ask_cache() -> &'static Mutex<Vec<MeldAskEntry>> {
     static CACHE: OnceLock<Mutex<Vec<MeldAskEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::sweep_static(meld_ask_cache, |held| prune_meld_asks(held, Instant::now()));
+        Mutex::new(Vec::new())
+    })
 }
 
 fn prune_meld_asks(held: &mut Vec<MeldAskEntry>, now: Instant) {
     held.retain(|e| now.saturating_duration_since(e.last_access) < MELD_IDLE_TTL);
 }
 
-/// Shared per-lane normalized 1 MiB tail held across asks (bounded LRU by lane count and byte budget).
-#[derive(Clone)]
-struct MeldLaneTail {
-    probe: AppendProbe,
-    norm: String,
-    front_offset: usize,
-    truncated: bool,
-    window_cut: u64,
-    partial_start: u64,
-    partial: Vec<u8>,
-    lines: VecDeque<(u64, usize)>,
-}
-
-impl MeldLaneTail {
-    fn approx_bytes(&self, path: &Path) -> usize {
-        path.as_os_str()
-            .len()
-            .saturating_add(self.norm.capacity())
-            .saturating_add(self.partial.capacity())
-            .saturating_add(self.lines.capacity().saturating_mul(std::mem::size_of::<(u64, usize)>()))
-            .saturating_add(256)
+/// The words of a lane an ask is matched on: its last [`MELD_SCAN_BYTES`], or only what was added since `seen`.
+fn meld_words(file: &mut fs::File, len: u64, seen: Option<u64>) -> std::io::Result<String> {
+    if seen == Some(len) {
+        return Ok(String::new());
     }
-
-    fn ingest_chunk(&mut self, bytes: &[u8], chunk_start: u64) {
-        let mut pos = 0usize;
-        while let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') {
-            let nl = pos + rel_nl;
-            let (line_start, norm_piece) = if !self.partial.is_empty() {
-                self.partial.extend_from_slice(&bytes[pos..nl]);
-                let start = self.partial_start;
-                let piece = norm(&String::from_utf8_lossy(&self.partial));
-                self.partial.clear();
-                (start, piece)
-            } else {
-                let start = chunk_start + pos as u64;
-                (start, norm(&String::from_utf8_lossy(&bytes[pos..nl])))
-            };
-            if !self.truncated || line_start > self.window_cut {
-                if !norm_piece.is_empty() {
-                    self.norm.push_str(&norm_piece);
-                }
-                if self.truncated {
-                    self.lines.push_back((line_start, norm_piece.len()));
-                }
-            }
-            pos = nl + 1;
-            self.partial_start = chunk_start + pos as u64;
-        }
-        if pos < bytes.len() {
-            if self.partial.is_empty() {
-                self.partial_start = chunk_start + pos as u64;
-            }
-            self.partial.extend_from_slice(&bytes[pos..]);
-        }
-    }
-
-    fn evict_to_tail(&mut self, file_len: u64) {
-        if !self.truncated {
-            return;
-        }
-        let cut = file_len.saturating_sub(MELD_SCAN_BYTES);
-        while self.lines.front().is_some_and(|(off, _)| *off <= cut) {
-            if let Some((_, nlen)) = self.lines.pop_front() {
-                self.front_offset = self.front_offset.saturating_add(nlen);
-            }
-        }
-        if cut > self.window_cut {
-            self.window_cut = cut;
-        }
-        if self.front_offset >= MELD_LANE_COMPACT_DEAD {
-            self.norm.drain(..self.front_offset);
-            self.front_offset = 0;
-            self.compact_storage();
-        }
-    }
-
-    fn compact_storage(&mut self) {
-        if self.norm.capacity() > self.norm.len() + 4096 {
-            self.norm.shrink_to_fit();
-        }
-        if self.lines.capacity() > self.lines.len() + 64 {
-            self.lines.shrink_to_fit();
-        }
-        if self.partial.is_empty() && self.partial.capacity() > 0 {
-            self.partial = Vec::new();
-        } else if self.partial.capacity() > self.partial.len() + 4096 {
-            self.partial.shrink_to_fit();
-        }
-    }
-
-    fn matches(&self, needles: &[String]) -> bool {
-        let base = &self.norm[self.front_offset..];
-        if self.partial.is_empty() || (self.truncated && self.partial_start <= self.window_cut) {
-            return needles.iter().any(|n| base.contains(n.as_str()));
-        }
-        let tail = norm(&String::from_utf8_lossy(&self.partial));
-        if tail.is_empty() {
-            return needles.iter().any(|n| base.contains(n.as_str()));
-        }
-        let mut combined = String::with_capacity(base.len() + tail.len());
-        combined.push_str(base);
-        combined.push_str(&tail);
-        needles.iter().any(|n| combined.contains(n.as_str()))
-    }
-}
-
-type MeldLaneCache = StatCache<PathBuf, Arc<MeldLaneTail>>;
-
-fn meld_lane_cache() -> &'static Mutex<MeldLaneCache> {
-    static CACHE: OnceLock<Mutex<MeldLaneCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            StatCache::new(MELD_LANE_CACHE_MAX_LANES)
-                .with_max_bytes(MELD_LANE_CACHE_MAX_BYTES)
-                .with_idle_ttl(Some(MELD_IDLE_TTL)),
-        )
-    })
-}
-
-fn build_meld_lane_tail(file: &mut fs::File, post_stamp: FileStamp) -> std::io::Result<MeldLaneTail> {
-    let file_len = post_stamp.len;
-    let truncated = file_len > MELD_SCAN_BYTES;
-    let from = file_len.saturating_sub(MELD_SCAN_BYTES);
-    let raw = read_exact_slice(file, from, file_len.saturating_sub(from))?;
-    if file_len >= COLD_FADVISE_BYTES && !raw.is_empty() {
+    let from = len.saturating_sub(MELD_SCAN_BYTES).max(seen.map_or(0, |at| at.saturating_sub(MELD_OVERLAP)));
+    let raw = read_exact_slice(file, from, len - from)?;
+    if len >= COLD_FADVISE_BYTES && !raw.is_empty() {
         fadvise_dontneed_range(file, from, raw.len() as u64);
     }
-    let probe = AppendProbe::capture(file, post_stamp, file_len)?;
-    let mut tail = MeldLaneTail {
-        probe,
-        norm: String::new(),
-        front_offset: 0,
-        truncated,
-        window_cut: from,
-        partial_start: from,
-        partial: Vec::new(),
-        lines: VecDeque::new(),
-    };
-    if truncated {
-        if let Some(first_nl) = raw.iter().position(|&b| b == b'\n') {
-            let start = from + first_nl as u64 + 1;
-            tail.partial_start = start;
-            tail.ingest_chunk(&raw[first_nl + 1..], start);
-        } else {
-            // No newline inside the entire 1 MiB tail; matches `tail_bytes_open` returning the whole buffer.
-            tail.norm = norm(&String::from_utf8_lossy(&raw));
-        }
-        tail.evict_to_tail(file_len);
-    } else {
-        tail.ingest_chunk(&raw, 0);
-    }
-    tail.compact_storage();
-    Ok(tail)
-}
-
-fn refresh_meld_lane_tail(lane: &Path, file: &mut fs::File, post_stamp: FileStamp) -> Option<Arc<MeldLaneTail>> {
-    let file_len = post_stamp.len;
-    let prev = meld_lane_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_if(lane, |_, _| true)
-        .cloned();
-    if let Some(mut held) = prev {
-        if file_len == 0 && held.probe.read_to == 0 && held.probe.stamp == post_stamp {
-            return Some(held);
-        }
-        if held.probe.prefix_matches(file, post_stamp) {
-            if file_len == held.probe.read_to {
-                return Some(held);
-            }
-            let delta = file_len.saturating_sub(held.probe.read_to);
-            let can_append = if file_len <= MELD_SCAN_BYTES {
-                !held.truncated
-            } else {
-                held.truncated && delta < MELD_SCAN_BYTES && (held.partial.len() as u64) <= MELD_SCAN_BYTES
-            };
-            if can_append {
-                if let Ok(appended) = read_exact_slice(file, held.probe.read_to, delta) {
-                    if file_len >= COLD_FADVISE_BYTES && !appended.is_empty() {
-                        fadvise_dontneed_range(file, held.probe.read_to, appended.len() as u64);
-                    }
-                    let entry = Arc::make_mut(&mut held);
-                    let start = entry.probe.read_to;
-                    entry.ingest_chunk(&appended, start);
-                    entry.evict_to_tail(file_len);
-                    let end_ok = file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == post_stamp);
-                    if end_ok && (entry.partial.len() as u64) <= MELD_SCAN_BYTES {
-                        if let Ok(probe) = AppendProbe::capture(file, post_stamp, file_len) {
-                            entry.probe = probe;
-                            let cost = entry.approx_bytes(lane);
-                            meld_lane_cache()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .put(lane.to_path_buf(), post_stamp, Arc::clone(&held), cost);
-                        }
-                    }
-                    return Some(held);
-                }
-            }
-        }
-    }
-    let fresh = Arc::new(build_meld_lane_tail(file, post_stamp).ok()?);
-    let end_ok = file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == post_stamp);
-    if end_ok && (fresh.partial.len() as u64) <= MELD_SCAN_BYTES {
-        let cost = fresh.approx_bytes(lane);
-        meld_lane_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(lane.to_path_buf(), post_stamp, Arc::clone(&fresh), cost);
-    } else {
-        meld_lane_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(lane);
-    }
-    Some(fresh)
-}
-
-/// Process-wide heap census for aftlog's bounded meld-lane check memo and shared lane-tail cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, Reading};
-    let now = Instant::now();
-    let checks = Reading::new(
-        "hooks.aftlog.meld_checks",
-        "aftlog.rs:MELD_ASK_CACHE",
-        "MELD_CACHE_MAX_ASKS (64) x MELD_CACHE_MAX_LANES_PER_ASK (1024), 10m idle TTL",
-    )
-    .bound(MELD_CACHE_MAX_ASKS)
-    .read_mut(meld_ask_cache(), |r, held| {
-        prune_meld_asks(held, now);
-        let mut total_lanes = 0usize;
-        let mut bytes: u64 = 0;
-        for entry in held.iter() {
-            total_lanes = total_lanes.saturating_add(entry.lanes.len());
-            bytes = bytes
-                .saturating_add(bytes_of(&entry.key.0))
-                .saturating_add(bytes_of(&entry.key.1))
-                .saturating_add((entry.lanes.capacity() * (std::mem::size_of::<PathBuf>() + std::mem::size_of::<MeldLaneCheck>() + 160)) as u64);
-        }
-        r.entries(total_lanes).bytes(bytes)
-    });
-    let tails = Reading::new(
-        "hooks.aftlog.meld_lane_tails",
-        "aftlog.rs:MELD_LANE_CACHE",
-        "MELD_LANE_CACHE_MAX_LANES (1024) / MELD_LANE_CACHE_MAX_BYTES (48 MiB), 10m idle TTL",
-    )
-    .bound(MELD_LANE_CACHE_MAX_LANES)
-    .bound_bytes(MELD_LANE_CACHE_MAX_BYTES as u64)
-    .read_mut(meld_lane_cache(), |r, held| {
-        held.prune_idle(now);
-        r.entries(held.len()).bytes(held.total_bytes() as u64)
-    });
-    vec![checks, tails]
+    Ok(norm(&String::from_utf8_lossy(&raw)))
 }
 
 fn needles_key(ns: &[String]) -> String {
@@ -1158,8 +919,7 @@ fn meld_answered(cite: String) -> Answered {
 }
 
 /// What the melds say about every remaining ask: scans each chat/dm lane AT MOST ONCE across all
-/// asks (reusing the shared bounded [`MELD_LANE_CACHE`] across new asks and [`MELD_ASK_CACHE`] on
-/// repeat asks), reading 0 B on settled lanes and only the appended delta on append-only growth.
+/// asks, and on a repeated ask ([`meld_ask_cache`]) reads 0 B of a settled lane and only what was added to a grown one.
 fn answered_in_melds_batch(
     chat_dir: &Path,
     asks: &[(&OpenAsk, &[String])],
@@ -1236,52 +996,30 @@ fn answered_in_melds_batch(
         }
 
         if !need_eval.is_empty() {
-            // Fast 0-byte settled hit in the shared per-lane tail cache across asks.
-            let shared_hit = if settled {
-                meld_lane_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_matching(lane, &stat)
-                    .cloned()
-            } else {
-                None
-            };
-            let lane_tail = match shared_hit {
-                Some(hit) => Some(hit),
-                None => {
-                    // fail-open-allow: advisory aftlog cross-check skips an unreadable chat/dm lane rather than failing the reading
-                    let Ok(mut file) = open_no_follow(lane, OpenOptions::new().read(true), true) else {
-                        next_pending.extend(need_eval);
-                        pending = next_pending;
-                        continue;
-                    };
-                    let Ok(meta) = file.metadata() else {
-                        next_pending.extend(need_eval);
-                        pending = next_pending;
-                        continue;
-                    };
-                    if !meta.is_file() {
-                        next_pending.extend(need_eval);
-                        pending = next_pending;
-                        continue;
-                    }
-                    let post_stamp = FileStamp::from_meta(&meta);
-                    refresh_meld_lane_tail(lane, &mut file, post_stamp)
-                }
-            };
-            let Some(lane_tail) = lane_tail else {
+            let read = (|| {
+                let mut file = open_no_follow(lane, OpenOptions::new().read(true), true).ok()?; // fail-open-allow: advisory: an unreadable lane is skipped
+                let stamp = file.metadata().ok().filter(|m| m.is_file()).map(|m| FileStamp::from_meta(&m))?;
+                // Only what was added, when every ask here has looked at all before it and found nothing.
+                let seen = need_eval
+                    .iter()
+                    .map(|&idx| {
+                        cached_maps[idx].get(lane).filter(|c| !c.matched && c.probe.prefix_matches(&mut file, stamp)).map(|c| c.probe.read_to)
+                    })
+                    .min()
+                    .flatten();
+                let words = meld_words(&mut file, stamp.len, seen).ok()?;
+                Some((words, AppendProbe::capture(&mut file, stamp, stamp.len).ok()?))
+            })();
+            let Some((words, probe)) = read else {
                 next_pending.extend(need_eval);
                 pending = next_pending;
                 continue;
             };
             for idx in need_eval {
-                let matched = lane_tail.matches(asks[idx].1);
-                if lane_tail.probe.read_to > 0 {
+                let matched = asks[idx].1.iter().any(|n| words.contains(n.as_str()));
+                if probe.read_to > 0 {
                     if cached_maps[idx].len() < MELD_CACHE_MAX_LANES_PER_ASK || cached_maps[idx].contains_key(lane) {
-                        cached_maps[idx].insert(
-                            lane.clone(),
-                            MeldLaneCheck { probe: lane_tail.probe.clone(), matched },
-                        );
+                        cached_maps[idx].insert(lane.clone(), MeldLaneCheck { probe: probe.clone(), matched });
                         dirty[idx] = true;
                     }
                 } else if cached_maps[idx].remove(lane).is_some() {
@@ -2096,134 +1834,5 @@ mod pending_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn make_meld_lane_body(pad_ch: &str, pad_len: usize, lines: usize) -> Vec<u8> {
-        let pad = pad_ch.repeat(pad_len);
-        let row = serde_json::to_string(&json!({"seat": "a", "text": pad})).unwrap() + "\n";
-        let mut body = Vec::with_capacity(row.len() * lines);
-        for _ in 0..lines {
-            body.extend_from_slice(row.as_bytes());
-        }
-        body
-    }
-
-    /// danger: stuck: aftlog::answered_in_melds_batch caches only per-ask results so every new unanswered ask re-reads the 1 MiB tail of all 599 chat/DM lanes (~40 MiB/ask on hook-after-slow)
-    #[test]
-    fn answered_in_melds_reuses_shared_lane_tails_across_new_asks() {
-        let dir = std::env::temp_dir().join(format!(
-            "aftlog-meld-shared-{}-{}",
-            std::process::id(),
-            fleetd_infra::time::unix_now_ns().unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let chat = dir.join("chat");
-        let dm = chat.join("dm");
-        fs::create_dir_all(&dm).unwrap();
-        let lane_body = make_meld_lane_body("q", 4000, 120);
-        for name in ["room-a.jsonl", "room-b.jsonl", "room-c.jsonl"] {
-            fs::write(chat.join(name), &lane_body).unwrap();
-        }
-        fs::write(dm.join("seat-x.jsonl"), &lane_body).unwrap();
-
-        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
-
-        let ask_a = OpenAsk {
-            slug: "sa".into(),
-            id: "aaaa1111-0001".into(),
-            at: "2026-12-26T01:00".into(),
-            words: "alpha first unseen question for warming shared lane tails".into(),
-        };
-        let ask_b = OpenAsk {
-            slug: "sb".into(),
-            id: "bbbb2222-0002".into(),
-            at: "2026-12-26T01:05".into(),
-            words: "beta brand new unanswered question never checked before".into(),
-        };
-        let ask_c = OpenAsk {
-            slug: "sc".into(),
-            id: "cccc3333-0003".into(),
-            at: "2026-12-26T01:10".into(),
-            words: "gamma appended later in one room only".into(),
-        };
-
-        // Cold pass warms the shared per-lane normalized tails once.
-        let got_a = answers_for(&dir, None, Some(&chat), std::slice::from_ref(&ask_a), None);
-        assert!(got_a.is_empty());
-
-        // Brand-new ask B must reuse the shared settled lane tails without re-reading ~2 MiB from disk.
-        let m0 = fleetd_infra::proc::thread_read_mark();
-        let got_b = answers_for(&dir, None, Some(&chat), std::slice::from_ref(&ask_b), None);
-        let delta_b = fleetd_infra::proc::thread_read_delta(m0).unwrap_or(0);
-        assert!(got_b.is_empty());
-        assert!(
-            delta_b < 64 * 1024,
-            "new ask re-read {delta_b} B across settled chat lanes (expected < 64 KiB)"
-        );
-
-        // Appending a matching line to one lane updates only that lane's delta and matches ask C.
-        let mut f = OpenOptions::new().append(true).open(chat.join("room-b.jsonl")).unwrap();
-        let row = serde_json::to_string(&json!({"seat": "b", "text": "settled cccc3333 in meld"})).unwrap() + "\n";
-        f.write_all(row.as_bytes()).unwrap();
-        drop(f);
-
-        let m1 = fleetd_infra::proc::thread_read_mark();
-        let got_c = answers_for(&dir, None, Some(&chat), std::slice::from_ref(&ask_c), None);
-        let delta_c = fleetd_infra::proc::thread_read_delta(m1).unwrap_or(0);
-        assert_eq!(got_c.get("cccc3333-0003").map(|a| a.cite.as_str()), Some("room-b"));
-        assert!(
-            delta_c < 64 * 1024,
-            "appended lane scan for new ask C read {delta_c} B (expected < 64 KiB)"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// danger: stuck: MELD_LANE_CACHE 32 MiB cap + unshrunk Vec/String doubling thrashes across ~600 live chat/DM lanes (99.4% full, 51 MiB burst on hook-after-slow)
-    #[test]
-    fn answered_in_melds_holds_over_32mib_working_set_without_lru_thrash() {
-        let dir = std::env::temp_dir().join(format!(
-            "aftlog-meld-cap-{}-{}",
-            std::process::id(),
-            fleetd_infra::time::unix_now_ns().unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let chat = dir.join("chat");
-        fs::create_dir_all(&chat).unwrap();
-        // 42 lanes x ~880 KiB raw (~850 KiB normalized) = ~36 MiB > old 32 MiB cap, < 96 MiB new cap.
-        let body = make_meld_lane_body("w", 8000, 108);
-        for i in 0..42usize {
-            fs::write(chat.join(format!("lane-{i:02}.jsonl")), &body).unwrap();
-        }
-        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
-        let ask1 = OpenAsk {
-            slug: "s1".into(),
-            id: "1111aaaa-0001".into(),
-            at: "2026-12-26T01:00".into(),
-            words: "first unseen question warming all forty two lanes".into(),
-        };
-        let ask2 = OpenAsk {
-            slug: "s2".into(),
-            id: "2222bbbb-0002".into(),
-            at: "2026-12-26T01:05".into(),
-            words: "second unseen question must not thrash forty two lanes".into(),
-        };
-        assert!(answers_for(&dir, None, Some(&chat), std::slice::from_ref(&ask1), None).is_empty());
-        let m0 = fleetd_infra::proc::thread_read_mark();
-        assert!(answers_for(&dir, None, Some(&chat), std::slice::from_ref(&ask2), None).is_empty());
-        let delta = fleetd_infra::proc::thread_read_delta(m0).unwrap_or(0);
-        let _ = fs::remove_dir_all(&dir);
-        assert!(
-            delta < 256 * 1024,
-            "new ask over 36 MiB settled meld working set re-read {delta} B (LRU thrash above 32 MiB cap)"
-        );
-        // 10-minute idle eviction drops stale meld ask entries without touching sibling tests' global cache.
-        let mut asks_local = vec![MeldAskEntry {
-            key: (PathBuf::from("/tmp/c"), "k".into()),
-            lanes: HashMap::new(),
-            last_access: Instant::now(),
-        }];
-        prune_meld_asks(&mut asks_local, Instant::now() + MELD_IDLE_TTL + Duration::from_secs(1));
-        assert!(asks_local.is_empty());
     }
 }

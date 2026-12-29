@@ -42,9 +42,8 @@ pub(crate) struct Turn<'a> {
 static PENDING: Mutex<Vec<(String, Pending)>> = Mutex::new(Vec::new());
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-fn setting(env: &Env<'_>, key: &str, default: u64) -> u64 {
-    env.settings.get(key).and_then(Value::as_u64).unwrap_or(default)
-}
+/// Maximum withheld note ids a fire-log line names per bucket (the count beside them stays exact).
+const FIRE_LOG_NAMES: usize = 8;
 
 /// `firelog._reflex`: prefix bare reflex ids as `reflex:<id>`.
 pub(crate) fn reflex_id(id: &str) -> String {
@@ -114,7 +113,7 @@ pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
     if let Some(attempt) = turn.attempt.filter(|a| !a.is_empty()) {
         out.set("attempt", PyJson::str(attempt));
     }
-    let cap = setting(env, "inject.fire_log_names", 8) as usize;
+    let cap = FIRE_LOG_NAMES;
     let mut withheld = Vec::new();
     let mut counts = Vec::new();
     for (why, ids) in [
@@ -292,18 +291,6 @@ fn append(_env: &Env<'_>, path: &Path, lines: &str) {
     if f.metadata().is_ok_and(|m| m.is_file()) {
         let _ = f.write_all(lines.as_bytes());
     }
-}
-
-/// The armed fire notes per session (their compiled patterns counted by their text).
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::HeapSize;
-    vec![fleetd_infra::heap::Reading::new("hooks.firelog.pending", "settle/firelog.rs:PENDING", "sessions with armed notes").read(&PENDING, |r, table| {
-        let bytes: usize = table
-            .iter()
-            .map(|(s, p)| s.heap_bytes() + p.seat.heap_bytes() + p.turn.heap_bytes() + p.path.heap_bytes() + p.notes.iter().map(|(n, _)| n.capacity() + 1024).sum::<usize>())
-            .sum();
-        r.entries(table.len()).bytes(bytes as u64)
-    })]
 }
 
 #[cfg(test)]

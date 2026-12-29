@@ -243,8 +243,15 @@ impl<P: Pass + 'static> Body for Worker<P> {
                 }
             }
             None => match self.running() {
-                Some(ran) if ran >= look => Outcome::Failed(format!("the {} worker has run for {:.0} s, past its look ({} {:.0} s); no second pass starts while it runs",
-                                                                   self.name, ran.as_secs_f64(), self.look_key, look.as_secs_f64())),
+                Some(ran) if ran >= look => {
+                    let bound = if self.look_key.is_empty() {
+                        format!("{:.0} s", look.as_secs_f64())
+                    } else {
+                        format!("{} {:.0} s", self.look_key, look.as_secs_f64())
+                    };
+                    Outcome::Failed(format!("the {} worker has run for {:.0} s, past its look ({bound}); no second pass starts while it runs",
+                                            self.name, ran.as_secs_f64()))
+                }
                 _ => Outcome::Unchanged,
             },
         };

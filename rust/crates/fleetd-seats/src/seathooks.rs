@@ -373,17 +373,15 @@ pub(crate) const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 pub(crate) const HOOK_SOCK_LEGACY_KEY: &str = "release.follow.hook_sock";
 pub const HOOK_PATH_KEYS: [&str; 3] = [ARTIFACT_ROOT_KEY, ESTATE_ROOT_KEY, HOOK_SOCK_KEY];
 /// How long the hook line's client waits for fleetd's socket to come back across a front restart
-/// (`FLEET_HOOK_RESTART_WAIT_MS`, go/client/cmd/fleet/main.go restartWaitEnv), read as the launch reads the paths.
-pub const RESTART_WAIT_KEY: &str = "fleetd.hook_restart_wait_ms";
-/// The client's `--hello` in ms (`fleetd.hook_client_hello_ms`), which the line passes, and twice of which (connect,
+/// (`FLEET_HOOK_RESTART_WAIT_MS`, go/client/cmd/fleet/main.go restartWaitEnv).
+const RESTART_WAIT_MS: u64 = 3000;
+/// The client's `--hello` in ms, which the line passes, and twice of which (connect,
 /// then hello) a call spends before its patience starts, so a patience is held under the harness's timeout by that much.
-pub const HELLO_KEY: &str = "fleetd.hook_client_hello_ms";
-/// [`HELLO_KEY`]'s shipped default, kept for a settings map that does not carry the key.
 const HELLO_MS: u64 = 2000;
 
-/// The configured `--hello`, the shipped default when the settings do not name it.
-fn hello_ms(settings: &Map<String, Value>) -> u64 {
-    settings.get(HELLO_KEY).and_then(Value::as_u64).unwrap_or(HELLO_MS)
+/// The built-in `--hello` in ms.
+fn hello_ms(_settings: &Map<String, Value>) -> u64 {
+    HELLO_MS
 }
 
 /// What every client call in a hook line starts with. The client caps its own processors at one (go/client/internal/procs), but
@@ -428,16 +426,15 @@ fn raise_claude_cleanup_days(doc: &mut Map<String, Value>, settings: &Map<String
     true
 }
 
-/// The footer's switch and the folder its readings are kept in (`fleetc statusline`, read by fleetd-planner
-/// statusreading.rs).
+/// The footer's switch (`fleetc statusline`, read by fleetd-planner statusreading.rs).
 pub const STATUSLINE_KEY: &str = "alive.statusline";
-pub const STATUSLINE_DIR_KEY: &str = "statusline.dir";
 /// Which seats get the footer while the switch is off (`*` all).
 pub const STATUSLINE_SEATS_KEY: &str = "statusline.seats";
 /// Seconds after which Claude Code redraws fleet's status line while nothing is typed (`refreshInterval`).
 const STATUSLINE_REFRESH_S: u64 = 5;
-/// Words the hook settings' builder resolves and the writer alone reads: the named seats' config homes, and the folder
-/// of the free-slots memos the footer counts helpers from.
+/// Words the hook settings' builder resolves and the writer alone reads: the readings folder, the named seats' config
+/// homes, and the folder of the free-slots memos the footer counts helpers from.
+pub const STATUSLINE_DIR: &str = "statusline dir";
 pub const STATUSLINE_HOMES: &str = "statusline homes";
 pub const STATUSLINE_MEMOS: &str = "statusline memos";
 /// What fleet's statusLine command begins with: how the next writer knows its own line from the owner's.
@@ -455,7 +452,7 @@ fn place_statusline(doc: &mut Map<String, Value>, settings: &Map<String, Value>,
     let named = settings.get(STATUSLINE_HOMES).and_then(Value::as_array)
         .is_some_and(|homes| homes.iter().any(|h| h.as_str().is_some_and(|h| Path::new(h) == real)));
     if named || settings.get(STATUSLINE_KEY).and_then(Value::as_bool) == Some(true) {
-        let (Some(estate), Some(dir)) = (text(ESTATE_ROOT_KEY).or_else(|| text(ESTATE_ROOT_LEGACY_KEY)), text(STATUSLINE_DIR_KEY))
+        let (Some(estate), Some(dir)) = (text(ESTATE_ROOT_KEY).or_else(|| text(ESTATE_ROOT_LEGACY_KEY)), text(STATUSLINE_DIR))
         else { return false };
         let memos = text(STATUSLINE_MEMOS).map(|memos| format!(" --memos {memos}")).unwrap_or_default();
         let command = format!("{STATUSLINE_MARK} {CLIENT_ENV} exec {}/live/bin/fleetc statusline --dir {dir}{memos}", estate.trim_end_matches('/'));
@@ -474,24 +471,16 @@ fn place_statusline(doc: &mut Map<String, Value>, settings: &Map<String, Value>,
     true
 }
 
-/// Seed the whole key, never individual fields: even a partial operator value is authoritative.
-/// The catalog stores JSON objects as text; accept an already decoded object in a settings map too.
-pub(crate) fn seed_claude_attribution(doc: &mut Map<String, Value>, settings: &Map<String, Value>) -> Result<bool, String> {
-    const KEY: &str = "seats.claude_attribution";
+/// Seed the default Claude attribution only when absent: even a partial operator value is authoritative.
+pub(crate) fn seed_claude_attribution(doc: &mut Map<String, Value>) -> bool {
+    const ATTRIBUTION_COMMIT: &str = "";
+    const ATTRIBUTION_PR: &str = "";
+    const ATTRIBUTION_SESSION_URL: bool = false;
     if doc.contains_key("attribution") {
-        return Ok(false);
+        return false;
     }
-    let value = match settings.get(KEY).or_else(|| crate::duty::shipped_defaults().get(KEY)) {
-        Some(Value::String(text)) => json::decode(text.as_bytes()).map_err(|_| format!("{KEY} must be a JSON object"))?,
-        Some(value) => value.clone(),
-        None => return Err(format!("{KEY} unset")),
-    };
-    if !value.is_object() || value.get("commit").is_some_and(|v| !v.is_string())
-        || value.get("pr").is_some_and(|v| !v.is_string()) || value.get("sessionUrl").is_some_and(|v| !v.is_boolean()) {
-        return Err(format!("{KEY} must be an object with string commit/pr and boolean sessionUrl when present"));
-    }
-    doc.insert("attribution".to_owned(), value);
-    Ok(true)
+    doc.insert("attribution".to_owned(), json!({"commit": ATTRIBUTION_COMMIT, "pr": ATTRIBUTION_PR, "sessionUrl": ATTRIBUTION_SESSION_URL}));
+    true
 }
 
 /// -> whether the file differed from what fleet writes now; written only when `apply`.
@@ -521,7 +510,7 @@ fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, 
         // A bad seats.claude_attribution skips the seed, never the hook install: a seat that cannot start is an
         // arrest, a missing attribution only a visible trailer the land rung refuses.
         let claude = shape.is_some() && matches!(program.harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY);
-        let seeded = claude && seed_claude_attribution(doc, settings).unwrap_or(false);
+        let seeded = claude && seed_claude_attribution(doc);
         let unlinked = claude && !doc.contains_key(DEEP_LINKS);
         if unlinked {
             doc.insert(DEEP_LINKS.to_owned(), json!("disable"));
@@ -656,8 +645,7 @@ impl HookLine {
         ) else {
             return Err(format!("{ESTATE_ROOT_KEY} and {HOOK_SOCK_KEY} must resolve to paths"));
         };
-        let wait = settings.get(RESTART_WAIT_KEY).and_then(Value::as_u64)
-            .ok_or_else(|| format!("{RESTART_WAIT_KEY} must resolve to a whole number of milliseconds"))?;
+        let wait = RESTART_WAIT_MS;
         // An empty artifact root (the setting's own "adds nothing") has no pins to follow: the line runs the live client.
         let pins = path_of(ARTIFACT_ROOT_KEY).map(|artifacts| format!("{artifacts}/front-seats"));
         Ok(HookLine { pins, live: format!("{estate}/live/bin/fleetc"), sock, wait, hello: hello_ms(settings) })
@@ -1522,7 +1510,6 @@ mod hardening_audit_tests {
         settings.insert("release.follow.hook_sock".into(), json!("/run/fleetd-seat.sock"));
         settings.insert("release.follow.estate_root".into(), json!("/estate"));
         settings.insert("seats.artifact_root".into(), json!("/artifacts"));
-        settings.insert(RESTART_WAIT_KEY.into(), json!(3000));
         let mut record = Map::new();
         record.insert("harness".into(), json!(crate::recipe::VENDOR_CLI));
         record.insert("cli".into(), json!("grok"));
@@ -1585,15 +1572,12 @@ mod hardening_audit_tests {
         record.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
         record.insert("config_home".into(), json!(dir.to_str().unwrap()));
         assert_eq!(program_row(&record).and_then(|f| f.hooks), Some("claude-settings"), "a claude seat's home");
-        let refused = ensure_for_seat("seat-a", &record, &dir, &settings).expect_err("no restart wait setting");
-        assert!(refused.contains(RESTART_WAIT_KEY), "the refusal names the setting: {refused}");
-        settings.insert(RESTART_WAIT_KEY.into(), json!(2800));
         ensure_for_seat("seat-a", &record, &dir, &settings).expect("converge");
         let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let ups = &doc["hooks"]["UserPromptSubmit"];
         assert_eq!(ups[0]["hooks"][0]["command"], json!(owner), "the owner's own row is untouched: {ups}");
         let cmd = ups[1]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(cmd.matches(" GOMAXPROCS=1 FLEET_HOOK_RESTART_WAIT_MS=2800 FLEET_HOOK_PATIENCE_MS=10000 exec ").count(), 2, "both clients wait, on one processor: {cmd}");
+        assert_eq!(cmd.matches(" GOMAXPROCS=1 FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=10000 exec ").count(), 2, "both clients wait, on one processor: {cmd}");
         assert!(!cmd.contains("/front/bin/fleetc"), "the old path is gone: {cmd}");
         assert_eq!(ups.as_array().unwrap().len(), 2, "never doubled: {ups}");
         let ptu = &doc["hooks"]["PreToolUse"][0];
@@ -1602,11 +1586,8 @@ mod hardening_audit_tests {
         assert!(ptu["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_STOP_WAIT_MS=48000 GOMAXPROCS=1 "), "a planned stop has the rest of it: {ptu}");
         // A row whose timeout left no room for the client's patience gets the setting's, and so its patience.
         assert_eq!(doc["hooks"]["PreCompact"][0]["hooks"][0]["timeout"], json!(10));
-        assert!(doc["hooks"]["PreCompact"][0]["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_RESTART_WAIT_MS=2800 FLEET_HOOK_PATIENCE_MS=6000 exec "));
-        settings.insert(RESTART_WAIT_KEY.into(), json!(3000));
-        ensure_for_seat("seat-a", &record, &dir, &settings).expect("converge at 3000");
+        assert!(doc["hooks"]["PreCompact"][0]["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=6000 exec "));
         let bridged = stale(3000, "runtime/live").replace("FLEET_HOOK_PATIENCE_MS=", "GOMAXPROCS=1 FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=");
-        let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["hooks"]["SubagentStop"][0]["hooks"][0]["command"], json!(bridged));
         // A launch that finds the file already converged writes nothing.
         let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -1616,25 +1597,13 @@ mod hardening_audit_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// fleetd.hook_client_hello_ms is the rendered `--hello`, and twice it is what the patience calc holds back: at 4500
-    /// the UserPromptSubmit row's 15 s timeout leaves 6 s of patience (15000 - 2*4500, under the 10 s policy budget),
-    /// and PreCompact's 10 s timeout leaves none (10000 - 9000 is not past the hello), so its row is left out. Unset,
-    /// the shipped 2000 stands.
+    /// The built-in 2000 ms `--hello` is rendered and sizes the patience calc cleanly.
     #[test]
     fn the_hello_setting_renders_the_client_hello_and_sizes_the_patience() {
         let mut settings = Map::new();
         settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
         settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
-        settings.insert(RESTART_WAIT_KEY.into(), json!(3000));
-        settings.insert(HELLO_KEY.into(), json!(4500));
-        let rows = wanted_rows(&settings, Shape::Claude).expect("rows");
-        let ups = rows.get("UserPromptSubmit").and_then(|r| r["hooks"][0]["command"].as_str()).expect("the row");
-        assert!(ups.contains("--hello 4500"), "{ups}");
-        assert!(ups.contains("FLEET_HOOK_PATIENCE_MS=6000 "), "{ups}");
-        assert!(ups.contains("--timeout 6000 "), "{ups}");
-        assert!(rows.get("PreCompact").is_none(), "no patience past the hello: {rows:?}");
-        settings.remove(HELLO_KEY);
         let rows = wanted_rows(&settings, Shape::Claude).expect("rows at the default");
         let ups = rows.get("UserPromptSubmit").and_then(|r| r["hooks"][0]["command"].as_str()).expect("the row");
         assert!(ups.contains("--hello 2000"), "{ups}");
@@ -1664,7 +1633,6 @@ mod hardening_audit_tests {
         settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
         settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
-        settings.insert(RESTART_WAIT_KEY.into(), json!(2700));
         // The converged home is converged once beforehand, so the pass under test finds it current.
         assert_eq!(converge_homes(std::slice::from_ref(&done), &settings).rewritten, vec![done.join("settings.json")]);
         let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -1681,7 +1649,7 @@ mod hardening_audit_tests {
         assert_eq!(ups.len(), 2, "never doubled: {ups:?}");
         assert_eq!(ups[0]["hooks"][0]["command"], json!(owner), "the owner's row is untouched");
         let cmd = ups[1]["hooks"][0]["command"].as_str().unwrap();
-        assert!(cmd.contains("FLEET_HOOK_RESTART_WAIT_MS=2700 FLEET_HOOK_PATIENCE_MS=10000 exec /estate/live/bin/fleetc hook --sock /run/fleetd-seat.sock"), "{cmd}");
+        assert!(cmd.contains("FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=10000 exec /estate/live/bin/fleetc hook --sock /run/fleetd-seat.sock"), "{cmd}");
         assert!(!cmd.contains("/old/"), "the stale path is gone: {cmd}");
         assert!(doc["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().starts_with(MARK), "an event with no fleet row gets one");
         assert_eq!(fs::metadata(done.join("settings.json")).unwrap().modified().unwrap(), stamp, "an unchanged home is not rewritten");
@@ -1721,7 +1689,6 @@ mod hardening_audit_tests {
         settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
         settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
-        settings.insert(RESTART_WAIT_KEY.into(), json!(2700));
         let mut record = Map::new();
         record.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
         record.insert("config_home".into(), json!(dir.to_str().unwrap()));

@@ -12,6 +12,8 @@ type Case<'a> = (&'a Env, &'a str, &'a [&'a str], &'a [&'a str], &'a str, i64);
 #[test]
 fn a_dry_run_is_refused_in_the_real_runs_words() {
     let guest = Env::new("said-guest", "", false, true, json!({"seats.guest_sessions": ["me=3"]}));
+    fs::create_dir_all(guest.root.join("remote-seat/gates")).unwrap();
+    fs::write(guest.root.join("remote-seat/gates/me.json"), "{}").unwrap();
     fs::remove_dir_all(&guest.host.old_proc).unwrap();
     *guest.census.lock().unwrap() = Census::default();
     let resting = stopped("said-rest");

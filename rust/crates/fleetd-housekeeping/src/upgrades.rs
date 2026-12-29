@@ -656,7 +656,8 @@ fn engine_pass<'d>(
     // middle of the next.
     let mut hold: Option<&str> = None;
     let begun = std::time::Instant::now();
-    let room_s = settings.int("upstream_watch.timeout_s") - crate::upgrade_engine::DOWNLOAD_TIMEOUT_S - 180;
+    const UPSTREAM_WATCH_TIMEOUT_S: i64 = 900;
+    let room_s = UPSTREAM_WATCH_TIMEOUT_S - crate::upgrade_engine::DOWNLOAD_TIMEOUT_S - 180;
     let room_s = room_s.max(1);
     for dep in order {
         if let Some(end) = engine.as_mut().and_then(|e| e.mend(dep)) {

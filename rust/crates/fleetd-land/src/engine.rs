@@ -142,25 +142,8 @@ const TRIED_MS: u64 = 3_600_000;
 /// The commit this program was built from: what its builder named in FLEET_BUILD_SHA, else the release it runs from. Where
 /// neither is a whole commit it is unknown, never guessed.
 pub fn built_from() -> String {
-    #[cfg(test)]
-    if let Some(build) = BUILT_FROM.with(|b| b.borrow().clone()) {
-        return build;
-    }
     let named = option_env!("FLEET_BUILD_SHA").map(str::to_owned).or_else(fleetd_infra::proc::own_release);
     named.and_then(|sha| Oid::try_from(sha).ok()).map_or_else(|| "unknown".into(), |sha| sha.to_string())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The build a test says this program is, where the real answer cannot be had twice: `built_from` reads it
-    /// first, and unset it answers for real. Per thread, so parallel tests never share one.
-    static BUILT_FROM: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// `built_from`'s answer on this thread: `Some` names the build ("unknown" included), `None` restores the real one.
-#[cfg(test)]
-pub(crate) fn set_built_from(build: Option<&str>) {
-    BUILT_FROM.with(|b| *b.borrow_mut() = build.map(str::to_owned));
 }
 
 /// Incremental state for [`still`]: folds [`Entry`] rows one by one without retaining the log.
@@ -263,6 +246,15 @@ struct Board {
     /// Reds with looks at main out ([Engine::main_first]), and how many. One each, never called off: the next one is asked when
     /// it ends. A second goes beside it only where what may be the cure has landed behind its head.
     looking: Mutex<HashMap<TestId, usize>>,
+    /// Which looks were said to have been held back, by red and rule: each is said once.
+    held_said: Mutex<BTreeSet<(TestId, Oid, &'static str)>>,
+}
+
+impl Board {
+    /// The line for a look that `rule` held back since `since_ms`, the first time that is said of this red and rule.
+    fn held_line(&self, test: &TestId, first_red: &Oid, rule: &'static str, since_ms: u64, now_ms: u64) -> Option<String> {
+        held(&self.held_said).insert((test.clone(), first_red.clone(), rule)).then(|| format!("look on {test} was held {} s by: {rule}", now_ms.saturating_sub(since_ms) / 1000))
+    }
 }
 
 /// Forwards `Log` calls while waking `Board::answered_wake` whenever `behind` writes a real test answer.
@@ -543,20 +535,19 @@ impl Enter for Seen<'_> {
     }
 }
 
-/// What a hunt has found and did not take out yet, for the red that began at `since`.
+/// What a hunt has found and did not take out yet, while that landing is still a suspect of the red.
 #[derive(Clone)]
 struct Found {
     change: ChangeId,
     landed: Option<Oid>,
-    since: Oid,
 }
 
 enum Hunted {
     /// Actively participating in the shared-head hunt pool. What a look knew of its red when it closed it and cut the hunt:
     /// the hunt's end writes that down, if the hunt wrote nothing of the red itself.
     Now(Option<(Now, Option<TestId>)>),
-    /// It came to nothing: not again before a round that began after it, nor before this time.
-    Rest { round: u64, until_ms: u64 },
+    /// It came to nothing (waiting for a round after `round` and `until_ms`), or found its change and waits only for `until_ms` (`round: None`).
+    Rest { round: Option<u64>, until_ms: u64 },
     /// Asked on main's newest head since then, together with all that were seen with it. No hunt before the answer.
     Asked { since_ms: u64 },
     /// Red on main's newest head too, or nobody could say, at this time: it is hunted.
@@ -873,7 +864,7 @@ impl Engine<'_> {
         }
         beats.insert(part, now);
         let round = board.rounds.load(Ordering::SeqCst);
-        if let Err(Fault(why)) = self.log.append(now, Event::Beat { part: part.name().into(), round, did: did.into(), ended: None }) {
+        if let Err(Fault(why)) = self.log.append(now, Event::Beat { tally: None, part: part.name().into(), round, did: did.into(), ended: None }) {
             (self.say)(&format!("the beat of {}: {why}", part.name()));
         }
     }
@@ -966,7 +957,7 @@ impl Engine<'_> {
                 }
                 if let Some(none) = &round.twice {
                     let did = crate::words::say_no_answer(none);
-                    self.log.append(self.time.now_ms(), Event::Beat { part: behind::PART.into(), round: board.rounds.load(Ordering::SeqCst), did, ended: None })?;
+                    self.log.append(self.time.now_ms(), Event::Beat { tally: None, part: behind::PART.into(), round: board.rounds.load(Ordering::SeqCst), did, ended: None })?;
                 }
                 if round.proofs.is_empty() {
                     self.pause_behind(board, ask, self.conf.look_ms);
@@ -1093,7 +1084,7 @@ impl Engine<'_> {
         let paths: Vec<String> = l.touched.paths.iter().cloned().collect();
         let scan = crate::scans::found(&l.place, &l.author, &paths, printed.as_deref(), format!("{} job {}", red.runner, red.job));
         (self.say)(&format!("!!!! {}", scan.line()));
-        Event::Beat { part: Part::Enter.name().into(), round: 0, did: crate::words::say_past_scan(&scan), ended: None }
+        Event::Beat { tally: None, part: Part::Enter.name().into(), round: 0, did: crate::words::say_past_scan(&scan), ended: None }
     }
 
     /// Every red goes to a hunt as soon as its answer is in the log, the ones with the fewest suspects first; the reds that were
@@ -1122,6 +1113,8 @@ impl Engine<'_> {
             let mut says: HashMap<(TestId, Oid), Option<Said>> = HashMap::new();
             // By open red: the newest landing (index in `builds.line`) there was when it was last asked, or found to need none.
             let mut watched: HashMap<TestId, usize> = HashMap::new();
+            // By open red whose look is held back though a landing reaches it: its first red, the rule, and since when.
+            let mut held_back: HashMap<TestId, (Oid, &'static str, u64)> = HashMap::new();
             let key = |r: &Red| (r.test.clone(), r.first_red.commit.clone());
             while !(self.over)() {
                 if broker.is_stopped() && !(self.over)() {
@@ -1144,7 +1137,7 @@ impl Engine<'_> {
                     reds.follow(self.log)?;
                     for (test, until, line) in mem::take(&mut reworded) {
                         let did = crate::words::say_new_words(&test, &until, &line);
-                        self.log.append(self.time.now_ms(), Event::Beat { part: TAKE_OUT.into(), round: board.rounds.load(Ordering::SeqCst), did, ended: None })?;
+                        self.log.append(self.time.now_ms(), Event::Beat { tally: None, part: TAKE_OUT.into(), round: board.rounds.load(Ordering::SeqCst), did, ended: None })?;
                         // A hunt that runs goes on for the old words; a rest after one says nothing of the new.
                         if !matches!(hunts.get(&test), Some(Hunted::Now(_))) {
                             hunts.remove(&test);
@@ -1164,7 +1157,7 @@ impl Engine<'_> {
                     let is_open = |t: &TestId| open.iter().find(|r| r.test == *t);
                     let rests = |hunts: &HashMap<TestId, Hunted>, t: &TestId| match hunts.get(t) {
                         Some(Hunted::Now(_)) => true,
-                        Some(Hunted::Rest { round, until_ms }) => board.rounds.load(Ordering::SeqCst) <= *round || now < *until_ms,
+                        Some(Hunted::Rest { round, until_ms }) => round.is_some_and(|r| board.rounds.load(Ordering::SeqCst) <= r) || now < *until_ms,
                         Some(Hunted::Asked { .. } | Hunted::StillRed { .. }) | None => false,
                     };
                     freed.retain(|t, _| is_open(t).is_some());
@@ -1221,8 +1214,9 @@ impl Engine<'_> {
                             continue;
                         }
                         let full = self.conf.hunts_at_once == 0 || running >= MAX_ACTIVE_HUNTS;
+                        let has_kept = held(&board.kept).contains_key(&red.test);
                         let (first, wait) = match hunts.get(&red.test) {
-                            _ if !reds.asks_main_first(red) => (false, false),
+                            _ if has_kept || !reds.asks_main_first(red) => (false, false),
                             Some(Hunted::Asked { since_ms }) => (false, awaited(*since_ms)),
                             // Main may have cured it while it stood in line.
                             Some(Hunted::StillRed { at_ms }) => (full && now >= at_ms.saturating_add(self.conf.again_ms), false),
@@ -1257,7 +1251,8 @@ impl Engine<'_> {
                     watched.retain(|t, _| is_open(t).is_some());
                     let mut watch_only: BTreeSet<TestId> = BTreeSet::new();
                     let mut maybe_cured: BTreeSet<TestId> = BTreeSet::new();
-                    let kept: HashMap<TestId, (Oid, ChangeId)> = held(&board.kept).iter().map(|(t, k)| (t.clone(), (k.since.clone(), k.change.clone()))).collect();
+                    let mut holds: HashMap<TestId, (Oid, &'static str)> = HashMap::new();
+                    let kept: HashMap<TestId, (Option<Oid>, ChangeId)> = held(&board.kept).iter().map(|(t, k)| (t.clone(), (k.landed.clone(), k.change.clone()))).collect();
                     if self.conf.hunts_at_once > 0 && !open.is_empty() {
                         self.sync_builds(board)?;
                         let state = held(&board.builds);
@@ -1270,18 +1265,29 @@ impl Engine<'_> {
                                 let Some(floor) = state.fail_floor(&red.test, &red.first_red.commit) else { continue };
                                 let last = watched.get(&red.test).copied();
                                 let out = looking.get(&red.test).copied().unwrap_or(0);
-                                if later.contains(&red.test) || tip <= floor || last.is_some_and(|at| tip <= at) || out > 1 {
+                                if later.contains(&red.test) || tip <= floor || last.is_some_and(|at| tip <= at) {
                                     continue;
                                 }
                                 let asked_on = looked_guard.get(&red.test).and_then(|l| state.builds.pos(&l.head));
                                 let base = floor.max(asked_on.or(last).unwrap_or(0));
                                 let since = state.builds.line.get(base + 1..=tip).unwrap_or(&[]);
                                 let reached: Vec<&Landed> = since.iter().filter(|l| l.undoes.is_some() || self.reach.reaches(&red.test, &l.touched) != Some(false)).map(|l| &**l).collect();
-                                let guilty = kept.get(&red.test).filter(|(at, _)| *at == red.first_red.commit).map(|(_, c)| c);
+                                let guilty = kept
+                                    .get(&red.test)
+                                    .filter(|(landed, c)| red.between.iter().rfind(|l| l.change == *c).is_some_and(|l| landed.as_ref() == Some(&l.place.commit)))
+                                    .map(|(_, c)| c);
                                 let said = says.get(&key(red)).and_then(Option::as_ref);
                                 let cure = reached.iter().any(|l| may_cure(red, guilty, said, l));
                                 // The look that is out has not chosen its head yet: it will be the newest.
-                                if out > 0 && !(cure && asked_on.is_some()) {
+                                if out > 1 || (out > 0 && !(cure && asked_on.is_some())) {
+                                    if !reached.is_empty() {
+                                        let rule = match (out, cure) {
+                                            (0 | 1, false) => "one look is out and may_cure sees no cure",
+                                            (0 | 1, true) => "one look is out that has not chosen its head",
+                                            _ => "two looks are out",
+                                        };
+                                        holds.insert(red.test.clone(), (red.first_red.commit.clone(), rule));
+                                    }
                                     continue;
                                 }
                                 watched.insert(red.test.clone(), tip);
@@ -1298,6 +1304,17 @@ impl Engine<'_> {
                             }
                         }
                     }
+                    // A hold is said when it has ended, with how long it was.
+                    held_back.retain(|test, (first_red, rule, since)| {
+                        let still = holds.get(test).is_some_and(|(f, r)| f == first_red && r == rule);
+                        if let Some(line) = (!still).then(|| board.held_line(test, first_red, rule, *since, now)).flatten() {
+                            (self.say)(&line);
+                        }
+                        still
+                    });
+                    for (test, (first_red, rule)) in holds {
+                        held_back.entry(test).or_insert((first_red, rule, now));
+                    }
                     // Each is asked when it is seen: one question out at a time made a red wait for the answer about another.
                     // The open reds in `ask_after` go in one job: each would build the same crates for one test.
                     let mut asks: Vec<(Vec<Red>, Pace)> = Vec::new();
@@ -1313,7 +1330,7 @@ impl Engine<'_> {
                     for (batch, pace) in &asks {
                         batch.iter().for_each(|r| *held(&board.looking).entry(r.test.clone()).or_default() += 1);
                         for red in batch {
-                            if !(pace.after() && watch_only.contains(&red.test)) && !matches!(hunts.get(&red.test), Some(Hunted::Now(_) | Hunted::Rest { .. })) {
+                            if !(pace.after() && watch_only.contains(&red.test)) && !rests(&hunts, &red.test) {
                                 hunts.insert(red.test.clone(), Hunted::Asked { since_ms: now });
                             }
                         }
@@ -1427,7 +1444,7 @@ impl Engine<'_> {
                     match self.spare(red, now, same.map(|r| &r.test)) {
                         Ok(true) => drop(hunts.remove(&red.test)),
                         Ok(false) => {
-                            let rest = Hunted::Rest { round: ctx.board.rounds.load(Ordering::SeqCst), until_ms: at_ms.saturating_add(self.conf.again_ms) };
+                            let rest = Hunted::Rest { round: Some(ctx.board.rounds.load(Ordering::SeqCst)), until_ms: at_ms.saturating_add(self.conf.again_ms) };
                             hunts.insert(red.test.clone(), rest);
                         }
                         Err(_) => {
@@ -1445,7 +1462,7 @@ impl Engine<'_> {
                 Some(Ok(true)) => drop(hunts.remove(&red.test)),
                 // Said already: it rests, so that it is not asked again at once.
                 Some(Ok(false)) => {
-                    let rest = Hunted::Rest { round: ctx.board.rounds.load(Ordering::SeqCst), until_ms: at_ms.saturating_add(self.conf.again_ms) };
+                    let rest = Hunted::Rest { round: Some(ctx.board.rounds.load(Ordering::SeqCst)), until_ms: at_ms.saturating_add(self.conf.again_ms) };
                     hunts.insert(red.test.clone(), rest);
                 }
                 _ => {
@@ -1541,7 +1558,17 @@ impl Engine<'_> {
             let Some(n0) = held(&board.builds).builds.line.len().checked_sub(1) else {
                 return Ok(Look::Checked(spared));
             };
-            match self.wait_confirm_head(board, part, n0)? {
+            let confirm = self.wait_confirm_head(board, part, n0)?;
+            let waited_to = self.time.now_ms();
+            // A look before a take-out waits too, by its own rule: only the looks at open reds are said.
+            if pace.after() && waited_to >= began.saturating_add(1000) {
+                for red in &reds {
+                    if let Some(line) = board.held_line(&red.test, &red.first_red.commit, "the type check of the newest head", began, waited_to) {
+                        (self.say)(&line);
+                    }
+                }
+            }
+            match confirm {
                 Confirm::Head { landed, .. } => {
                     self.sync_builds(board)?;
                     now_ms = self.time.now_ms();
@@ -1706,7 +1733,7 @@ impl Engine<'_> {
             .filter_map(|a| {
                 let Check::Test(t) = &a.check else { return None };
                 let did = format!("{t} on {}: {}, {seconds} s", a.place.commit, said(t));
-                Some(Event::Beat { part: LOOK.into(), round, did, ended: None })
+                Some(Event::Beat { tally: None, part: LOOK.into(), round, did, ended: None })
             })
             .collect();
         if !beats.is_empty() {
@@ -1763,12 +1790,11 @@ impl Engine<'_> {
         {
             return Ok(false);
         }
-        let since = &red.first_red.commit;
         let suspect = |change: &ChangeId| red.between.iter().rfind(|l| l.change == *change);
         let rows = self.log.after(0, usize::MAX)?;
         let has_kept = held(&board.kept)
             .get(&red.test)
-            .is_some_and(|k| k.since == *since && suspect(&k.change).is_some_and(|l| k.landed.as_ref() == Some(&l.place.commit) && !take_out::is_gone(&rows, l)));
+            .is_some_and(|k| suspect(&k.change).is_some_and(|l| k.landed.as_ref() == Some(&l.place.commit) && !take_out::is_gone(&rows, l)));
         Ok(!has_kept)
     }
 
@@ -1858,7 +1884,8 @@ impl Engine<'_> {
         if rest == 0 {
             hunts.remove(&red.test);
         } else {
-            let round = ctx.board.rounds.load(Ordering::SeqCst);
+            let has_kept = held(&ctx.board.kept).contains_key(&red.test);
+            let round = (!has_kept).then(|| ctx.board.rounds.load(Ordering::SeqCst));
             hunts.insert(red.test.clone(), Hunted::Rest { round, until_ms: self.time.now_ms().saturating_add(rest) });
         }
     }
@@ -1987,20 +2014,19 @@ impl Engine<'_> {
         };
         let blame = Blame { set: self.conf.out.clone(), run: &run, has: &has, trees: ctx.trees, reach: self.reach, enter: &enter, log, time: self.time, going: &board.going };
         let because = Because::Test(red.test.clone());
-        let since = red.first_red.commit.clone();
         // Of two landings of one name among the suspects the newer one.
         let suspect = |change: &ChangeId| red.between.iter().rfind(|l| l.change == *change);
         let keep = |change: ChangeId| {
             let landed = suspect(&change).map(|l| l.place.commit.clone());
-            drop(held(&board.kept).insert(red.test.clone(), Found { change, landed, since: since.clone() }));
+            drop(held(&board.kept).insert(red.test.clone(), Found { change, landed }));
         };
         // What was found for an older red, or is out since, says nothing of this one.
         let rows = self.log.after(0, usize::MAX)?;
-        let kept = held(&board.kept).get(&red.test).filter(|k| k.since == since && suspect(&k.change).is_some_and(|l| k.landed.as_ref() == Some(&l.place.commit) && !take_out::is_gone(&rows, l))).cloned();
+        let kept = held(&board.kept).get(&red.test).filter(|k| suspect(&k.change).is_some_and(|l| k.landed.as_ref() == Some(&l.place.commit) && !take_out::is_gone(&rows, l))).cloned();
         // Nobody else was asked with this red about what is found, so nobody has said the same.
         let nobody_else = || ctx.broker.groups(|groups| groups.iter_mut().filter(|g| g.lead == red.test).for_each(|g| g.with.values_mut().for_each(|whole| *whole = false)));
         let of_another = kept.is_none();
-        let kept = kept.or_else(|| known.map(|l| Found { change: l.change.clone(), landed: Some(l.place.commit.clone()), since: since.clone() }));
+        let kept = kept.or_else(|| known.map(|l| Found { change: l.change.clone(), landed: Some(l.place.commit.clone()) }));
         // What waits for the word of a person costs nothing meanwhile.
         let named = |change: &ChangeId, why: &str| {
             (self.say)(&format!("STAYS: {} is guilty of {}: {why}", change.0, red.test));
@@ -2163,8 +2189,8 @@ impl Engine<'_> {
         }
         let where_ = if paths.is_empty() { "on its own lane".into() } else { format!("in {}", paths.join(" ")) };
         let why = format!(
-            "{} is red with it. It does not come out with the at most {} later changes that may go with it, {where_}. So {author} repairs it: a cure on top of main, handed in like any change",
-            red.test, self.conf.fall_with
+            "{} is red with it. It does not come out with the at most {} later changes that may go with it, {where_}. {}",
+            red.test, self.conf.fall_with, take_out::say_repairs(&author)
         );
         (self.say)(&format!("STAYS: {}: {why}", change.0));
         self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why, read_first: false }).map(drop)
@@ -2237,7 +2263,7 @@ impl Engine<'_> {
             *lane = false;
             (self.say)(&format!("the later landings of its lane do not go out with {}: {why}", change.0));
             if taken.iter().any(|(.., of_lane)| *of_lane) {
-                self.log.append(self.time.now_ms(), Event::Beat { part: TAKE_OUT.into(), round: 0, did: crate::words::say_lane_alone(change), ended: None })?;
+                self.log.append(self.time.now_ms(), Event::Beat { tally: None, part: TAKE_OUT.into(), round: 0, did: crate::words::say_lane_alone(change), ended: None })?;
             }
             Ok(())
         };
@@ -2487,7 +2513,7 @@ impl Engine<'_> {
                 }
             };
             let record = crate::words::Reentered { change: landed.change, out, guilty: guilty.clone(), end };
-            self.log.append(self.time.now_ms(), Event::Beat { part: TAKE_OUT.into(), round: 0, did: crate::words::say_reenter(&record), ended: None })?;
+            self.log.append(self.time.now_ms(), Event::Beat { tally: None, part: TAKE_OUT.into(), round: 0, did: crate::words::say_reenter(&record), ended: None })?;
         }
         Ok(())
     }
@@ -2642,7 +2668,7 @@ mod tests {
                 change: ChangeId(format!("c{n}")),
                 author: "ann".into(),
                 place: place(n),
-                touched: crate::kinds::Touched { parts: BTreeSet::from(["app".into()]), ..Default::default() },
+                touched: crate::kinds::Touched { parts: ["app".into()].into(), ..Default::default() },
                 chosen: vec![],
                 asked_at_ms: n as u64,
                 waited: vec![],
@@ -2656,7 +2682,7 @@ mod tests {
             log.append(
                 n as u64,
                 Event::Answered(Proof {
-                    check: Check::Types(BTreeSet::from(["app".into()])),
+                    check: Check::Types(["app".into()].into()),
                     place: place(n),
                     answer: Answer::Passed,
                     inputs: None,
@@ -2714,7 +2740,7 @@ mod tests {
                 change: ChangeId(format!("c{next}")),
                 author: "ann".into(),
                 place: place(next),
-                touched: crate::kinds::Touched { parts: BTreeSet::from(["app".into()]), ..Default::default() },
+                touched: crate::kinds::Touched { parts: ["app".into()].into(), ..Default::default() },
                 chosen: vec![],
                 asked_at_ms: next as u64,
                 waited: vec![],
@@ -2729,7 +2755,7 @@ mod tests {
         log.append(
             next as u64,
             Event::Answered(Proof {
-                check: Check::Types(BTreeSet::from(["app".into()])),
+                check: Check::Types(["app".into()].into()),
                 place: place(next),
                 answer: Answer::Passed,
                 inputs: None,
@@ -2768,7 +2794,7 @@ mod tests {
                     change: ChangeId(format!("c{n}")),
                     author: "ann".into(),
                     place: place(n),
-                    touched: crate::kinds::Touched { parts: BTreeSet::from(["app".into()]), ..Default::default() },
+                    touched: crate::kinds::Touched { parts: ["app".into()].into(), ..Default::default() },
                     chosen: vec![],
                     asked_at_ms: n as u64,
                     waited: vec![],

@@ -316,6 +316,14 @@ pub(crate) fn asks_a_word(guilty: &ChangeId, one: &Landed, why: &str) -> String 
     format!("{ASKS_A_WORD}: {who} {why}. Next: enter its cure, or fleet land undo {} WHY", guilty.0)
 }
 
+/// So begins what is said of a guilty change that later ones stand on, before the files they clash in.
+pub const NOT_ALONE: &str = "it does not come out alone: ";
+
+/// What the author of a guilty change that stays is asked for.
+pub fn say_repairs(author: &str) -> String {
+    format!("So {author} repairs it: a cure on top of main, handed in like any change")
+}
+
 /// So begins what is said of a red whose change another red hides.
 pub const HIDDEN: &str = "main was red for another reason before";
 /// Behind it stands the line of the red that was hunted.
@@ -668,7 +676,7 @@ impl Blame<'_> {
             End::Open(why) | End::Hidden(why) => (None, Some(why.clone())),
             End::Held { change, why } => (Some(change.clone()), Some(match why {
                 Hold::IsATakeOut => "it takes another change out itself".to_owned(),
-                Hold::Clash(paths) => if paths.is_empty() { "later landings of its lane stand on it".to_owned() } else { format!("it does not come out alone: {}", paths.join(" ")) },
+                Hold::Clash(paths) => if paths.is_empty() { "later landings of its lane stand on it".to_owned() } else { format!("{NOT_ALONE}{}", paths.join(" ")) },
                 Hold::HourIsFull(n) => format!("{HOUR_IS_FULL}{n} went out within the hour"),
                 Hold::RedOnce(_) => RED_ONCE.to_owned(),
                 Hold::AsksAWord(why) | Hold::NoBuild(why) | Hold::BornRed(why) => why.clone(),
@@ -941,7 +949,7 @@ impl<'a> AtPush<'a> {
     }
 
     fn say(&self, did: String) -> Result<(), Fault> {
-        self.log.append(self.time.now_ms(), Event::Beat { part: crate::watch::TAKE_OUT.into(), round: 0, did, ended: None }).map(drop)
+        self.log.append(self.time.now_ms(), Event::Beat { tally: None, part: crate::watch::TAKE_OUT.into(), round: 0, did, ended: None }).map(drop)
     }
 
     /// One push of the take-out of `l`, which goes for the guilt of `of`. None: it was stopped, main was asked and has the red

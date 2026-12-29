@@ -358,16 +358,6 @@ fn conversation_in(home: &str, wt: &str, sid: &str) -> Result<Option<(PathBuf, b
 /// an other-folder copy as stale.
 const STALE_FALLBACK_SLACK_S: f64 = 60.0;
 
-fn file_mtime_epoch(path: &Path) -> Option<f64> {
-    std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs_f64())
-}
-
 /// Whether `other`'s bytes are a prefix of `src`'s plain bytes (opening either plain or packed transcripts read-only).
 fn other_is_prefix_of_src(other: &Path, src: &Path) -> std::io::Result<bool> {
     let a = fleetd_infra::transcript::open_own(other)?;
@@ -399,7 +389,7 @@ fn carry(global: Option<&Path>, record: &Map<String, Value>, old_home: Option<&s
         if let Some(global) = global {
             let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
             if let Some((call, _, ended)) = crate::gather::hook_edges(global, sid, now) {
-                if let (Some(last_turn), Some(mtime)) = ([call, ended].into_iter().flatten().reduce(f64::max), file_mtime_epoch(&src)) {
+                if let (Some(last_turn), Some(mtime)) = ([call, ended].into_iter().flatten().reduce(f64::max), super::handoff::mtime(&src)) {
                     if mtime + STALE_FALLBACK_SLACK_S < last_turn {
                         let lag = (last_turn - mtime) as i64;
                         return Err(format!(

@@ -7,17 +7,21 @@ use serde_json::{Map, Value};
 
 use crate::{release_follower::LIVE_LINK, units, ReleaseError};
 
+/// The first line of every fragment the installers write.
+pub(crate) const UNIT_MARK: &str = "# fleet route unit: ";
+pub(crate) const OLD_UNIT_MARK: &str = "# fleet route unit: ";
+
 const SCHEDULER_ARGV: &str = "fabd_node.argv";
 const SCHEDULER_EVERY: &str = "fabd_node.every";
 
-/// Canonical built-in timer setting keys (matches `go/kept-client/routes.json` `timers`).
-/// When a timer row omits `argv`, `at`/`every`, or `timeout_s`, its canonical setting key is used.
-fn canonical_timer_keys(id: &str) -> Option<(&'static str, Cadence<'static>, &'static str)> {
+/// Canonical built-in timer defaults (matches `go/kept-client/routes.json` `timers`).
+/// When a timer row omits `argv`, `at`/`every`, or `timeout_s`, its canonical default is used.
+fn canonical_timer_keys(id: &str) -> Option<(&'static str, Cadence<'static>, TimeoutSpec<'static>)> {
     match id {
-        "burndown" => Some(("burndown.argv", Cadence::Daily("burndown.at"), "burndown.timeout_s")),
-        "calibrate" => Some(("calibrate.argv", Cadence::Interval("calibrate.every"), "calibrate.timeout_s")),
-        "console_follow" => Some(("consolefollow.argv", Cadence::Interval("consolefollow.every"), "consolefollow.timeout_s")),
-        "corpus" => Some(("corpus.argv", Cadence::Daily("corpus.at"), "corpus.timeout_s")),
+        "burndown" => Some(("burndown.argv", Cadence::Daily(TextSpec::Key("burndown.at")), TimeoutSpec::Literal(600))),
+        "calibrate" => Some(("calibrate.argv", Cadence::Interval(TextSpec::Key("calibrate.every")), TimeoutSpec::Literal(1800))),
+        "console_follow" => Some(("consolefollow.argv", Cadence::Interval(TextSpec::Key("consolefollow.every")), TimeoutSpec::Literal(3600))),
+        "corpus" => Some(("corpus.argv", Cadence::Daily(TextSpec::Key("corpus.at")), TimeoutSpec::Literal(3600))),
         _ => None,
     }
 }
@@ -103,20 +107,23 @@ pub fn render_route_units(
             return Err(invalid(format!("timer {id}: duplicate unit {}", row.unit)));
         }
         let scheduler_row =
-            row.argv == SCHEDULER_ARGV || id == "fabd_node" || row.unit == "fleet-fabd-node";
+            matches!(row.argv, ListSpec::Key(k) if k == SCHEDULER_ARGV) || id == "fabd_node" || row.unit == "fleet-fabd-node";
         let mut settings = |key: &str| lookup(release, key);
         let setting = |value: Option<Value>, key: &str| {
             value.ok_or_else(|| row.bad(format!("missing setting {key}")))
         };
-        let raw_argv = setting(settings(row.argv)?, row.argv)?;
+        let argv_label = row.argv.label("argv");
+        let raw_argv = match row.argv {
+            ListSpec::Key(key) => setting(settings(key)?, key)?,
+            ListSpec::Literal(v) => v.clone(),
+        };
         let mut argv = raw_argv
             .as_array()
             .filter(|words| !words.is_empty())
             .and_then(|words| words.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
             .ok_or_else(|| {
                 row.bad(format!(
-                    "{} must be nonempty plain ExecStart words",
-                    row.argv
+                    "{argv_label} must be nonempty plain ExecStart words"
                 ))
             })?;
         // Read the explicit scheduler pin as the native pass does, including --release=.
@@ -173,7 +180,7 @@ pub fn render_route_units(
             })
             .collect();
         if !argv.iter().all(|w| expanded_word(w)) || !command_word(&argv[0]) {
-            return Err(row.bad(format!("{} has unsafe expanded ExecStart words", row.argv)));
+            return Err(row.bad(format!("{argv_label} has unsafe expanded ExecStart words")));
         }
         if scheduler_row && argv[0] != format!("{run_root}/bin/fleetd") {
             return Err(row.bad("scheduler ExecStart must use the chosen artifact's native fleetd"));
@@ -185,8 +192,11 @@ pub fn render_route_units(
         {
             return Err(row.bad("pinned unit argv refers to a live link"));
         }
-        let timeout = positive(&setting(settings(row.timeout)?, row.timeout)?)
-            .ok_or_else(|| row.bad(format!("{} must be positive whole seconds", row.timeout)))?;
+        let timeout = match row.timeout {
+            TimeoutSpec::Literal(secs) => secs,
+            TimeoutSpec::Key(key) => positive(&setting(settings(key)?, key)?)
+                .ok_or_else(|| row.bad(format!("{key} must be positive whole seconds")))?,
+        };
         let slice = settings("servicetier.slice")?.unwrap_or_else(|| Value::from("fleet.slice"));
         let slice = slice
             .as_str()
@@ -210,18 +220,23 @@ pub fn render_route_units(
             extra.push_str(&format!("Environment=FLEETD_SCHEDULED={stem}\n"));
         }
         let service_text = format!(
-            "# fleet route unit: {service}\n[Unit]\nDescription={stem} for release pair {run_root}\n\n[Service]\nType=oneshot\nWorkingDirectory={run_root}\n{extra}Environment=PYTHONDONTWRITEBYTECODE=1\nNice=19\nIOSchedulingClass=idle\nCPUQuota=50%\nSlice={slice}\nMemoryMax={memory}G\nMemorySwapMax=0\nTimeoutStartSec={timeout}\nExecStart={}\n",
+            "{UNIT_MARK}{service}\n[Unit]\nDescription={stem} for release pair {run_root}\n\n[Service]\nType=oneshot\nWorkingDirectory={run_root}\n{extra}Environment=PYTHONDONTWRITEBYTECODE=1\nNice=19\nIOSchedulingClass=idle\nCPUQuota=50%\nSlice={slice}\nMemoryMax={memory}G\nMemorySwapMax=0\nTimeoutStartSec={timeout}\nExecStart={}\n",
             argv.join(" "),
         );
-        let cadence_key = if scheduler_row && row.cadence.key().is_empty() {
-            SCHEDULER_EVERY
-        } else {
-            row.cadence.key()
+        let cadence_val: String = match row.cadence.spec() {
+            TextSpec::Literal(lit) => match settings(lit)? {
+                Some(v) => v.as_str().ok_or_else(|| row.bad("cadence is not text"))?.to_owned(),
+                None => lit.to_owned(),
+            },
+            TextSpec::Key(k) => {
+                let cadence_key = if scheduler_row && k.is_empty() { SCHEDULER_EVERY } else { k };
+                setting(settings(cadence_key)?, cadence_key)?
+                    .as_str()
+                    .ok_or_else(|| row.bad("cadence is not text"))?
+                    .to_owned()
+            }
         };
-        let cadence = setting(settings(cadence_key)?, cadence_key)?;
-        let cadence = cadence
-            .as_str()
-            .ok_or_else(|| row.bad("cadence is not text"))?;
+        let cadence = cadence_val.as_str();
         let (description, trigger) = match row.cadence {
             Cadence::Daily(_) if clock(cadence) => (
                 format!("daily at {cadence}"),
@@ -230,16 +245,28 @@ pub fn render_route_units(
             Cadence::Interval(_)
                 if span(cadence) && cadence.bytes().any(|b| matches!(b, b'1'..=b'9')) =>
             {
-                let mut start = |key, default: &str| -> Result<String, ReleaseError> {
-                    let Some(key) = key else {
-                        return Ok(default.to_owned());
-                    };
-                    let value = setting(settings(key)?, key)?;
-                    value
-                        .as_str()
-                        .filter(|s| span(s))
-                        .map(str::to_owned)
-                        .ok_or_else(|| row.bad(format!("{key} must be a systemd time span")))
+                let mut start = |spec: Option<TextSpec<'_>>, default: &str| -> Result<String, ReleaseError> {
+                    match spec {
+                        None => Ok(default.to_owned()),
+                        Some(TextSpec::Literal(lit)) => {
+                            let resolved = match settings(lit)? {
+                                Some(v) => v
+                                    .as_str()
+                                    .ok_or_else(|| row.bad(format!("{lit} must be a systemd time span")))?
+                                    .to_owned(),
+                                None => lit.to_owned(),
+                            };
+                            if span(&resolved) { Ok(resolved) } else { Err(row.bad(format!("{lit} must be a systemd time span"))) }
+                        }
+                        Some(TextSpec::Key(key)) => {
+                            let value = setting(settings(key)?, key)?;
+                            value
+                                .as_str()
+                                .filter(|s| span(s))
+                                .map(str::to_owned)
+                                .ok_or_else(|| row.bad(format!("{key} must be a systemd time span")))
+                        }
+                    }
                 };
                 let boot = start(row.boot, "15min")?;
                 let spread = start(row.spread, "120")?;
@@ -253,7 +280,7 @@ pub fn render_route_units(
             _ => {
                 return Err(row.bad(format!(
                     "invalid cadence {cadence:?} for {}",
-                    row.cadence.key()
+                    row.cadence.label()
                 )))
             }
         };
@@ -270,18 +297,22 @@ pub fn render_route_units(
                 format!("{trigger}\nAccuracySec={slack}")
             }
         };
-        let timer_text = format!("# fleet route unit: {timer}\n[Unit]\nDescription={stem} {description}\n\n[Timer]\n{trigger}\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n");
+        let timer_text = format!("{UNIT_MARK}{timer}\n[Unit]\nDescription={stem} {description}\n\n[Timer]\n{trigger}\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n");
         if let Some(watch) = row.watch {
-            let watch_value = setting(settings(watch)?, watch)?;
+            let watch_label = watch.label("watch");
+            let watch_value = match watch {
+                ListSpec::Key(key) => setting(settings(key)?, key)?,
+                ListSpec::Literal(v) => v.clone(),
+            };
             let paths = watch_value
                 .as_array()
                 .filter(|paths| !paths.is_empty())
-                .ok_or_else(|| row.bad(format!("{watch} must contain watched paths")))?;
+                .ok_or_else(|| row.bad(format!("{watch_label} must contain watched paths")))?;
             let mut changes = String::new();
             for value in paths {
                 let raw = value
                     .as_str()
-                    .ok_or_else(|| row.bad(format!("{watch} must contain text paths")))?;
+                    .ok_or_else(|| row.bad(format!("{watch_label} must contain text paths")))?;
                 let path = match raw.strip_prefix('~') {
                     Some(s) if s.is_empty() || s.starts_with('/') => {
                         let parent = Path::new(fleet_home)
@@ -291,10 +322,10 @@ pub fn render_route_units(
                     }
                     _ => PathBuf::from(raw),
                 };
-                changes.push_str(&format!("PathChanged={}\n", path_text(&path, watch)?));
+                changes.push_str(&format!("PathChanged={}\n", path_text(&path, watch_label)?));
             }
             let name = units::scoped_unit_name(scope.as_deref(), &format!("{}.path", row.unit))?;
-            let body = format!("# fleet route unit: {name}\n[Unit]\nDescription={stem} on a change of a watched path\n\n[Path]\n{changes}Unit={service}\n\n[Install]\nWantedBy=paths.target\n");
+            let body = format!("{UNIT_MARK}{name}\n[Unit]\nDescription={stem} on a change of a watched path\n\n[Path]\n{changes}Unit={service}\n\n[Install]\nWantedBy=paths.target\n");
             files.push(RouteUnitFile {
                 name,
                 kind: RouteUnitKind::Path,
@@ -316,32 +347,65 @@ pub fn render_route_units(
     Ok(RouteUnitPlan { files })
 }
 
+#[derive(Clone, Copy)]
+enum ListSpec<'a> {
+    Key(&'a str),
+    Literal(&'a Value),
+}
+
+impl<'a> ListSpec<'a> {
+    fn label(self, field: &'static str) -> &'a str {
+        match self { Self::Key(k) => k, Self::Literal(_) => field }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TimeoutSpec<'a> {
+    Key(&'a str),
+    Literal(u64),
+}
+
+#[derive(Clone, Copy)]
+enum TextSpec<'a> {
+    Key(&'a str),
+    Literal(&'a str),
+}
+
+impl<'a> TextSpec<'a> {
+    /// Matches `go/staging/timers.go` and `checks/settingsreaders.go`: a dotted string names a setting key; any other nonempty text is a literal value.
+    fn parse(raw: &'a str) -> Self {
+        if raw.contains('.') { Self::Key(raw) } else { Self::Literal(raw) }
+    }
+    fn label(self) -> &'a str {
+        match self { Self::Key(s) | Self::Literal(s) => s }
+    }
+}
+
 struct TimerRow<'a> {
     id: &'a str,
     unit: &'a str,
-    argv: &'a str,
-    timeout: &'a str,
+    argv: ListSpec<'a>,
+    timeout: TimeoutSpec<'a>,
     cadence: Cadence<'a>,
-    boot: Option<&'a str>,
-    spread: Option<&'a str>,
+    boot: Option<TextSpec<'a>>,
+    spread: Option<TextSpec<'a>>,
     accuracy: Option<&'a str>,
-    watch: Option<&'a str>,
+    watch: Option<ListSpec<'a>>,
     scheduled: bool,
     success: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
 enum Cadence<'a> {
-    Daily(&'a str),
-    Interval(&'a str),
+    Daily(TextSpec<'a>),
+    Interval(TextSpec<'a>),
 }
 
 impl<'a> Cadence<'a> {
-    fn key(self) -> &'a str {
-        match self {
-            Self::Daily(k) | Self::Interval(k) => k,
-        }
+    fn spec(self) -> TextSpec<'a> {
+        match self { Self::Daily(s) | Self::Interval(s) => s }
     }
+    fn label(self) -> &'a str { self.spec().label() }
 }
 
 impl<'a> TimerRow<'a> {
@@ -379,11 +443,11 @@ impl<'a> TimerRow<'a> {
             ));
         }
         let defaults = canonical_timer_keys(id);
-        let boot = opt("boot")?;
-        let spread = opt("spread")?;
+        let boot = opt("boot")?.map(TextSpec::parse);
+        let spread = opt("spread")?.map(TextSpec::parse);
         let cadence = match (opt("at")?, opt("every")?) {
-            (Some(k), None) if boot.is_none() && spread.is_none() => Cadence::Daily(k),
-            (None, Some(k)) => Cadence::Interval(k),
+            (Some(k), None) if boot.is_none() && spread.is_none() => Cadence::Daily(TextSpec::parse(k)),
+            (None, Some(k)) => Cadence::Interval(TextSpec::parse(k)),
             (None, None) if boot.is_none() && spread.is_none() => match defaults {
                 Some((_, c, _)) => c,
                 None => {
@@ -421,14 +485,24 @@ impl<'a> TimerRow<'a> {
         Ok(Self {
             id,
             unit,
-            argv: match opt("argv")? {
-                Some(k) => k,
+            argv: match doc.get("argv") {
+                Some(Value::String(k)) if !k.is_empty() => ListSpec::Key(k.as_str()),
+                Some(v @ Value::Array(_)) => ListSpec::Literal(v),
+                Some(_) => return Err(invalid(format!("timer {id}: argv must be nonempty text or word list"))),
                 None => defaults
-                    .map(|(a, _, _)| a)
+                    .map(|(a, _, _)| ListSpec::Key(a))
                     .ok_or_else(|| invalid(format!("timer {id}: missing argv")))?,
             },
-            timeout: match opt("timeout_s")? {
-                Some(k) => k,
+            timeout: match doc.get("timeout_s") {
+                Some(v) => {
+                    if let Some(secs) = positive(v) {
+                        TimeoutSpec::Literal(secs)
+                    } else if let Some(k) = v.as_str().filter(|s| !s.is_empty()) {
+                        TimeoutSpec::Key(k)
+                    } else {
+                        return Err(invalid(format!("timer {id}: timeout_s must be positive whole seconds or a setting key")));
+                    }
+                }
                 None => defaults
                     .map(|(_, _, t)| t)
                     .ok_or_else(|| invalid(format!("timer {id}: missing timeout_s")))?,
@@ -437,7 +511,12 @@ impl<'a> TimerRow<'a> {
             boot,
             spread,
             accuracy: opt("accuracy")?,
-            watch: opt("watch")?,
+            watch: match doc.get("watch") {
+                None => None,
+                Some(Value::String(k)) if !k.is_empty() => Some(ListSpec::Key(k.as_str())),
+                Some(v @ Value::Array(_)) => Some(ListSpec::Literal(v)),
+                Some(_) => return Err(invalid(format!("timer {id}: watch must be nonempty text or path list"))),
+            },
             scheduled,
             success,
         })
@@ -862,27 +941,24 @@ mod tests {
         let settings = json!({
             "burndown.argv": ["{release}/bin/fleetd", "tick", "burndown", "run"],
             "burndown.at": "23:45",
-            "burndown.timeout_s": 500,
             "calibrate.argv": ["{release}/bin/fleetd", "tick", "calibrate", "run"],
             "calibrate.every": "2h",
-            "calibrate.timeout_s": 1200,
             "consolefollow.argv": ["{release}/bin/fleetd", "tick", "console_follow", "run"],
             "consolefollow.every": "90s",
-            "consolefollow.timeout_s": 1800,
             "corpus.argv": ["{release}/bin/fleetd", "tick", "corpus", "backup"],
-            "corpus.at": "01:15",
-            "corpus.timeout_s": 2400
+            "corpus.at": "01:15"
         });
         let plan_on = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
             Ok(settings.get(k).cloned())
         }).unwrap();
         assert!(text(&plan_on, "fleet-burndown.timer").contains("OnCalendar=*-*-* 23:45:00"));
-        assert!(text(&plan_on, "fleet-burndown.service").contains("TimeoutStartSec=500"));
+        assert!(text(&plan_on, "fleet-burndown.service").contains("TimeoutStartSec=600"));
         assert!(text(&plan_on, "fleet-calibrate.timer").contains("OnUnitActiveSec=2h"));
-        assert!(text(&plan_on, "fleet-calibrate.service").contains("TimeoutStartSec=1200"));
+        assert!(text(&plan_on, "fleet-calibrate.service").contains("TimeoutStartSec=1800"));
         assert!(text(&plan_on, "fab-console-follow.timer").contains("OnUnitActiveSec=90s"));
+        assert!(text(&plan_on, "fab-console-follow.service").contains("TimeoutStartSec=3600"));
         assert!(text(&plan_on, "fleet-corpus-backup.timer").contains("OnCalendar=*-*-* 01:15:00"));
-        assert!(text(&plan_on, "fleet-corpus-backup.service").contains("TimeoutStartSec=2400"));
+        assert!(text(&plan_on, "fleet-corpus-backup.service").contains("TimeoutStartSec=3600"));
     }
 
     #[test]
@@ -893,7 +969,7 @@ mod tests {
                     "unit": "fleet-fabd-node",
                     "argv": SCHEDULER_ARGV,
                     "every": SCHEDULER_EVERY,
-                    "timeout_s": "fabd_node.timeout_s"
+                    "timeout_s": 600
                 }
             }
         });
@@ -902,12 +978,12 @@ mod tests {
             live(RELEASE),
             &json!({
                 "fabd_node.argv": ["{release}/bin/fleetd", "tick", "fabd_node", "follow", "--fleet-home", "{fleet_home}"],
-                "fabd_node.every": "7min",
-                "fabd_node.timeout_s": 600
+                "fabd_node.every": "7min"
             }),
         )
         .unwrap();
         assert!(text(&plan, "fleet-fabd-node.timer").contains("\nOnUnitActiveSec=7min\n"));
+        assert!(text(&plan, "fleet-fabd-node.service").contains("\nTimeoutStartSec=600\n"));
     }
 
     #[test]
@@ -915,30 +991,37 @@ mod tests {
         let all_routes: Value =
             serde_json::from_str(include_str!("../../../../go/kept-client/routes.json")).unwrap();
         let routes = json!({ "timers": { "mirror_refresh": all_routes["timers"]["mirror_refresh"] } });
-        let custom = json!({
-            "mirror_refresh.argv": ["{release}/entry-points/fab", "mirror", "ensure", "--all", "--quiet"],
-            "mirror_refresh.every": "15min",
-            "mirror_refresh.boot": "90s",
-            "mirror_refresh.timeout_s": 420
-        });
-        let plan = render(&routes, live(RELEASE), &custom).unwrap();
+        let plan = render(&routes, live(RELEASE), &json!({})).unwrap();
         let svc = text(&plan, "fab-mirror-refresh.service");
         let tmr = text(&plan, "fab-mirror-refresh.timer");
         assert!(
-            svc.contains(&format!("\nExecStart={ESTATE}/live/entry-points/fab mirror ensure --all --quiet\n")),
-            "mirror_refresh.argv must control ExecStart: {svc}"
+            svc.contains(&format!("\nExecStart={ESTATE}/live/entry-points/fab mirror ensure --all\n")),
+            "literal argv must control ExecStart: {svc}"
         );
         assert!(
-            svc.contains("\nTimeoutStartSec=420\n"),
-            "mirror_refresh.timeout_s must control TimeoutStartSec: {svc}"
+            svc.contains("\nTimeoutStartSec=1800\n"),
+            "literal timeout_s must control TimeoutStartSec: {svc}"
         );
         assert!(
-            tmr.contains("\nOnUnitActiveSec=15min\n"),
-            "mirror_refresh.every must control OnUnitActiveSec: {tmr}"
+            tmr.contains("\nOnUnitActiveSec=300s\n"),
+            "literal every must control OnUnitActiveSec: {tmr}"
         );
         assert!(
-            tmr.contains("\nOnBootSec=90s\n"),
-            "mirror_refresh.boot must control OnBootSec: {tmr}"
+            tmr.contains("\nOnBootSec=300s\n"),
+            "literal boot must control OnBootSec: {tmr}"
         );
+        // Legacy routes.json rows carrying dotted setting keys still resolve through lookup.
+        let legacy = json!({ "timers": { "mirror_refresh": {
+            "unit": "fab-mirror-refresh", "argv": "legacy.argv", "every": "legacy.every",
+            "boot": "legacy.boot", "timeout_s": "legacy.timeout_s"
+        }}});
+        let legacy_plan = render(&legacy, live(RELEASE), &json!({
+            "legacy.argv": ["{release}/entry-points/fab", "mirror", "ensure", "--all", "--quiet"],
+            "legacy.every": "15min", "legacy.boot": "90s", "legacy.timeout_s": 420
+        })).unwrap();
+        assert!(text(&legacy_plan, "fab-mirror-refresh.service").contains("ensure --all --quiet\n"));
+        assert!(text(&legacy_plan, "fab-mirror-refresh.timer").contains("\nOnUnitActiveSec=15min\n"));
+        assert!(text(&legacy_plan, "fab-mirror-refresh.service").contains("\nTimeoutStartSec=420\n"));
+        assert!(text(&legacy_plan, "fab-mirror-refresh.timer").contains("\nOnBootSec=90s\n"));
     }
 }

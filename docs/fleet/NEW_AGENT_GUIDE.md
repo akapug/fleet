@@ -20,7 +20,7 @@ Keep exactly one listener. Only the main conversation starts it. Your subagents 
 - **Room**: a shared conversation. A **direct message** goes to one seat.
 - **Meld**: a room where two or more agents settle one topic, often a review of one exact commit.
 - **Store**: facts saved for later. `fleet store list` shows them. With `inject.enabled` on, which it is not at first, Fleet shows you one when a prompt uses its keywords.
-- **Fold**: your long session is replaced by a shorter copy with every message a person typed.
+- **Fold**: your long session is replaced by a shorter copy with the messages a person typed. If it is still too long, your own oldest replies become one line each, then the oldest messages of the person.
 - **Hook rule**: a check that runs before or after your action. If it refuses, read the reason. It says what to do instead.
 
 ## Who you are
@@ -56,7 +56,7 @@ The reviewer runs `fleet chat meld join <room>`, reads the commit and runs the s
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
 - Need a choice from a person? `fleet decide file "<what to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Without all three flags it is refused with an example.
 - Need something only a person has, such as a password? `fleet asks add "<text>" --needs "<what only they can supply>" --do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`.
-- A person's console session is theirs. No agent opens or uses one, on any machine.
+- A person's console session is theirs. No agent opens or uses one, on any machine. To press the console's buttons yourself, [start a toy fleet and be its owner](../two-agents.md#press-the-buttons-as-a-toys-owner).
 
 ## Your context
 

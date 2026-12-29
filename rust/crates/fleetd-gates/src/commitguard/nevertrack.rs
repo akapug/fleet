@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -878,9 +879,25 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
         if files <= note_files { return Some(row); }
         if !said.borrow_mut().insert(i) { return None; }
         let Some(at) = quiet_stamped_today(repo, i) else { return Some(row); };
-        if git::exists(&at) { return None; }
-        if std::fs::create_dir_all(at.parent()?).is_err() || std::fs::write(&at, format!("needle #{i}: {files} file(s) of HEAD\n")).is_err() {
+        if std::fs::create_dir_all(at.parent()?).is_err() {
             return Some(row);
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        match fleetd_infra::fs::open_no_follow(&at, &mut opts, false) {
+            Ok(mut f) => {
+                if writeln!(f, "needle #{i}: {files} file(s) of HEAD").is_err() {
+                    let _ = std::fs::remove_file(&at);
+                    return Some(row);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file()) {
+                    return None;
+                }
+                return Some(row);
+            }
+            Err(_) => return Some(row),
         }
         Some(format!("note: private needle #{i} of {shown} already stands in {files} file(s) of HEAD — ordinary text of this private repository. It is NOT blocked by this commit, and this repository prints it at most once a day; it needs its own scrub commit."))
     };
@@ -1422,11 +1439,16 @@ mod tests {
         assert!(!said.contains("ALREADY IN HEAD"), "the per-file line must give way to the one line: {said}");
 
         // Stamps live inside repo's FLEET_HOME/_global/never-track-quiet with YYYY-MM-DD names (never host ~/.fleet).
+        use std::os::unix::fs::PermissionsExt;
         let quiet_dir = root.join("home/_global/never-track-quiet");
         let stamps: Vec<String> = std::fs::read_dir(&quiet_dir).unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(stamps.len(), 2, "expected one stamp per needle in {}: {stamps:?}", quiet_dir.display());
         assert!(stamps.iter().all(|s| s.ends_with(&format!(".{day}"))), "stamps must end with .{day}: {stamps:?}");
+        for s in &stamps {
+            let mode = std::fs::symlink_metadata(quiet_dir.join(s)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "quiet stamp {s} must be mode 0600, got {mode:o}");
+        }
 
         // A second commit the same day: no quieted line and no per-file line (only the normal needle census).
         std::fs::write(root.join("f4.txt"), "ordinary text mentioning zorblword and quuxword here four\n").unwrap();
@@ -1434,6 +1456,18 @@ mod tests {
         let (rc, said) = run_nt(&repo);
         assert_eq!(rc, 0, "a pre-existing needle must not block the second commit either: {said}");
         assert!(!said.contains("file(s) of HEAD") && !said.contains("ALREADY IN HEAD"), "the quieted line prints at most once a day for the repository: {said}");
+
+        // A dangling symlink at the stamp path must never be followed and must not silence the per-file note.
+        let stamp_path = quiet_dir.join(&stamps[0]);
+        let outside = root.join("outside-target.txt");
+        std::fs::remove_file(&stamp_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &stamp_path).unwrap();
+        std::fs::write(root.join("f5.txt"), "ordinary text mentioning zorblword and quuxword here five\n").unwrap();
+        git(&["add", "f5.txt"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 0, "dangling symlink at stamp path must not block commit: {said}");
+        assert!(!outside.exists(), "dangling symlink target must never be created or written");
+        assert!(said.contains("ALREADY IN HEAD"), "dangling symlink at stamp path must fall back to per-file note: {said}");
 
         // The same word NEW in a file is still refused, with the word never printed.
         std::fs::write(root.join("f_new.txt"), "a new file carrying zorblword\n").unwrap();

@@ -139,7 +139,12 @@ pub fn ending(path: &Path, tail_bytes: u64) -> Option<Ending> {
             return got.clone();
         }
     }
-    let got = main_ending(&crate::gather::tail_lines(path, tail_bytes)?);
+    // The newest record that decides does so whatever stands above it; only after a tool's result the calls above count.
+    let got = match main_ending(&crate::gather::tail_lines(path, tail_bytes.min(crate::gather::TAIL_NEAR))?) {
+        Some(Ending::ToolCall(what, at)) if what.starts_with("a tool call") => Some(Ending::ToolCall(what, at)),
+        Some(Ending::Ended) => Some(Ending::Ended),
+        _ => main_ending(&crate::gather::tail_lines(path, tail_bytes)?),
+    };
     let mut held = memo.lock().ok()?;
     if held.len() >= ENDINGS_MAX {
         held.clear();
@@ -210,37 +215,30 @@ pub fn main_ending(lines: &[String]) -> Option<Ending> {
     None
 }
 
-/// The tool call of the reply above `result` that no record below it answered: Claude Code writes one record per
-/// tool_use, so a reply that called two tools in parallel and had one answered leaves the other running. Every id
-/// its `tool_use` blocks asked for, matched against the `tool_use_id` of the `tool_result` blocks of the records
-/// BELOW it — an assistant record's own blocks never hold a result. None decides nothing, as this crate's gauges
-/// always do: no reply that reads, no call that reads, or every call answered (the hung request after a tool result,
-/// which must still read jammed) — only a call whose id no record answered is held.
+/// The tool call of the reply above `result` that no record answered: Claude Code writes one record per tool_use, so
+/// a reply that called two tools in parallel and had one answered leaves the other running. The ids this result
+/// answers stand in the `tool_result` blocks of its OWN `content` — never on its message; the reply they belong to is
+/// every record under the same `message.id`, and a call is held when ANY id it asked for has no result of its own.
+/// None decides nothing, as this crate's gauges always do: no result that reads, no call that reads, or every call
+/// answered (the hung request after a tool result, which must still read jammed).
 fn open_call(lines: &[String], msg: Option<&Map<String, Value>>) -> Option<String> {
-    let parsed: Vec<Value> = lines.iter().rev().skip(1).filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
-    // ONE REPLY: every record of the message id this result answers, not only the newest — Claude Code writes one
-    // record per tool_use, so a reply that called two tools in parallel is several records under one `message.id`.
-    let id = msg.and_then(|m| m.get("tool_use_id")).and_then(Value::as_str);
-    let replies: Vec<&Value> = match id {
-        Some(id) => parsed.iter().filter(|r| r.get("type").and_then(Value::as_str) == Some("assistant")
-            && r.get("message").and_then(|m| m.get("content")).and_then(Value::as_array).is_some_and(|blocks| blocks.iter()
-                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use") && b.get("id").and_then(Value::as_str) == Some(id)))).collect(),
-        None => vec![],
-    };
-    let asked = block_ids(replies.iter().copied(), "tool_use", "id");
-    let head = asked.first()?;
-    let answered: BTreeSet<String> = block_ids(parsed.iter().filter(|r| r.get("type").and_then(Value::as_str) == Some("user")), "tool_result", "tool_use_id").into_iter().collect();
-    if answered.contains(head) { None } else { Some(format!("{} of its {} tool calls with no result yet", asked.len().saturating_sub(answered.len()), asked.len())) }
-}
-
-/// Every `key` of the blocks of kind `kind` in `records` (one read for a reply's `tool_use` ids and a result's
-/// `tool_use_id`, the two that stand apart only in the kind and the key).
-fn block_ids<'a>(records: impl Iterator<Item = &'a Value>, kind: &str, key: &str) -> Vec<String> {
-    records.filter_map(|r| r.get("message").and_then(|m| m.get("content")).and_then(Value::as_array))
-        .flatten()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some(kind))
-        .filter_map(|b| b.get(key).and_then(Value::as_str).map(str::to_owned))
-        .collect()
+    let ids: BTreeSet<String> = msg.and_then(|m| m.get("content")).and_then(Value::as_array).map(|blocks| blocks.iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str).map(str::to_owned)).collect()).unwrap_or_default();
+    if ids.is_empty() {
+        return None;
+    }
+    let parsed: Vec<Value> = lines.iter().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    // ONE REPLY: every record under the `message.id` those results answer, not only the newest — Claude Code writes
+    // one record per tool_use, so a reply that called two tools in parallel is several records under one `message.id`.
+    let replies: BTreeSet<String> = parsed.iter().filter(|r| crate::fold::uses(r).iter().any(|id| ids.contains(id)))
+        .filter_map(|r| r.get("message").and_then(|m| m.get("id")).and_then(Value::as_str).map(str::to_owned)).collect();
+    let asked: BTreeSet<String> = parsed.iter()
+        .filter(|r| r.get("message").and_then(|m| m.get("id")).and_then(Value::as_str).is_some_and(|id| replies.contains(id)))
+        .flat_map(crate::fold::uses).collect();
+    let answered: BTreeSet<String> = parsed.iter().flat_map(crate::fold::results).collect();
+    let held = asked.iter().filter(|id| !answered.contains(*id)).count();
+    (held > 0).then(|| format!("{held} of its {} tool calls with no result yet", asked.len()))
 }
 
 fn tool_names(message: Option<&Value>) -> String {
@@ -388,20 +386,6 @@ struct NetTcpSnap {
 const NET_TCP_SNAP_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 
 static NET_TCP_SNAP: OnceLock<Mutex<Option<NetTcpSnap>>> = OnceLock::new();
-
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new("seats.working.net_tcp_snap", "working.rs:NET_TCP_SNAP", "established tcp snapshot")
-        .bound(1)
-        .bound_bytes(1 << 20);
-    vec![match NET_TCP_SNAP.get() {
-        Some(m) => r.read(m, |rd, slot| match slot.as_ref() {
-            Some(s) => rd.entries(1).bytes((s.established.capacity() * 16 + 128) as u64).estimate(),
-            None => rd.entries(0).bytes(0),
-        }),
-        None => r.entries(0).bytes(0),
-    }]
-}
 
 fn parse_established_tcp(table: &str, out: &mut Vec<(u16, u64)>) {
     for row in table.lines().skip(1) {

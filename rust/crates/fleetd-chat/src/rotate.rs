@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Retained-row-ID file byte budget before trimming to the newest half.
+pub(crate) const ROW_HOME_KEEP_BYTES: u64 = 1_048_576;
+
 /// `_remapped(row, old, cut, new, mapping)`: the row on the new file. `off`/`base` move back by the cut; `ct` is the old
 /// generation's and is dropped; `at` (the [dev, ino, off] witness) moves only when it named the old file at the row's own
 /// offset; `held`/`done` occurrence tokens naming the old file are respelled for the new one, or dropped when they name a
@@ -654,7 +657,7 @@ pub(crate) fn cursors_by_room(store: &ChatStore) -> Result<HashMap<String, Vec<c
 /// `body` holds no such row a read cursor stands at the start (`Reanchored::rewound`), never past a row it may not have read,
 /// and a wake cursor after this boot's restore marker (`Reanchored::wake_at_marker`): the restored rows are delivered on
 /// read, never rung again.
-pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: Option<(u64, u64)>, shift: Option<&Shift>, reached: &str) -> Result<Plan> {
+pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: Option<(u64, u64)>, shift: Option<&Shift>, reached: &str, closed: Option<&str>) -> Result<Plan> {
     let said = said_rows(body);
     let ends: HashMap<&str, u64> = said.iter().map(|r| (r.key.as_str(), r.end)).collect();
     let mut plan = Plan { moves: Vec::new(), counts: Reanchored::default(), unreadable: Vec::new() };
@@ -699,12 +702,19 @@ pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: O
             plan.moves.push((name.path, row, Target::Shift));
             continue;
         }
+        // A restore marker's id is the room's, every boot (wake::marker_id): the marker this cursor stood after closed the
+        // previous boot's restore, and the rows posted after it then now sit ABOVE this boot's marker, so its key names a
+        // different place here. That marker stood after the row `closed` (the flush mark keeps it), and so does the
+        // cursor; when the row did not come back, those before it did not either. A wake cursor stands where this boot's
+        // marker lets a position start.
         let stood_on_marker = key.as_ref().is_some_and(|k| k.as_deref() == Some(crate::wake::marker_id(&name.room).as_str()));
         let key = key.filter(|_| !stood_on_marker);
         let off = row.get("off").and_then(Value::as_u64).unwrap_or(0);
         if let (true, Some(end), Some((wake_off, wake_key))) = (stood_on_marker, marker_end, &wake_at) {
             let target = if name.beacon {
                 Target::At(*wake_off, wake_key.clone())
+            } else if let Some(row) = closed {
+                ends.get(row).map_or(Target::At(0, None), |end| Target::At(*end, Some(row.to_owned())))
             } else {
                 let ct = row.get("ct").and_then(Value::as_i64).map(|ct| crate::store::format_unix_ts((ct / 1_000_000_000).max(0) as u64));
                 before_first_since(&said, ct.as_deref().unwrap_or(reached), end)
@@ -900,24 +910,6 @@ fn rotate_settled() -> &'static Condvar {
     ROTATE_SETTLED.get_or_init(Condvar::new)
 }
 
-/// Process-wide heap census for post-time rotation's retry throttle and queue.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(state) = ROTATE_STATE.get() else {
-        return Vec::new();
-    };
-    vec![fleetd_infra::heap::Reading::new(
-        "chat.rotate.after_post",
-        "rotate.rs:ROTATE_STATE",
-        "TRIED_MAX / QUEUE_MAX",
-    )
-    .bound(TRIED_MAX)
-    .read(state, |r, held| {
-        let bytes = held.tried.len() * 96 + held.queue.len() * 128 + held.queued.len() * 80;
-        r.entries(held.tried.len() + held.queue.len())
-            .bytes(bytes as u64)
-    })]
-}
-
 /// Compact parent metadata stored in `state/rowhome/<room>.refs` for rows cut by rotation,
 /// bounded by `chat.row_home_keep_bytes` so replies by exact ID, prefix ID, or timestamp still
 /// resolve after rotation without touching live-hit lookup paths.
@@ -952,8 +944,6 @@ fn append_bounded_rowhome(_store: &ChatStore, path: &Path, payload: &[u8]) -> st
         fh.write_all(payload)?;
         fh.metadata()?.len()
     };
-    /// Retained-row-ID file byte budget before trimming to the newest half.
-    const ROW_HOME_KEEP_BYTES: u64 = 1_048_576;
     let keep = ROW_HOME_KEEP_BYTES;
     if keep > 0 && size > keep {
         let data = fleetd_infra::fs::read_regular(path)?;
@@ -1451,11 +1441,11 @@ fn standing_resume_index(rows: &[StandingRow], carries: &[Value], head: &str) ->
     None
 }
 
-fn standing_carry(dropped: &[StandingRow], head: &str, carries: &[Value]) -> Vec<Value> {
+fn standing_carry(dropped: &[StandingRow], head: &str, carries: &[Value], now: &std::collections::BTreeMap<String, String>) -> Vec<Value> {
     let dropped_head = dropped
         .first()
         .map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
-    let got = standing::fold(dropped, Some(carries), dropped_head.as_deref());
+    let got = standing::fold(dropped, Some(carries), dropped_head.as_deref(), now);
     let point = json!({
         "pair": got.pair,
         "members": got.members,
@@ -1517,7 +1507,7 @@ fn carry_standing_rows(store: &ChatStore, room: &str, rows: &[crate::types::Chat
         Err(_) => return false,
     };
     let dropped: Vec<StandingRow> = rows[..cut].iter().map(standing_row_from_chat).collect();
-    let next = standing_carry(&dropped, &head, &carries);
+    let next = standing_carry(&dropped, &head, &carries, &crate::roster::renamed_here(store));
     let Ok(bytes) = serde_json::to_vec(&next) else {
         return false;
     };
@@ -1827,7 +1817,7 @@ pub fn after_post(store: &ChatStore, room: &str) -> bool {
     if cap == 0 {
         return false;
     }
-    let again = settings.usize("chat.rotation_retry_bytes") as u64;
+    let again = store.rotation_retry_bytes;
     let Ok(resolved) = store.resolve_dm_target(room) else {
         return false;
     };
@@ -1922,7 +1912,7 @@ pub fn queue(store: &ChatStore, room: &str) {
     if size <= cap {
         return;
     }
-    let again = settings.usize("chat.rotation_retry_bytes") as u64;
+    let again = store.rotation_retry_bytes;
     let key = (store.chat_dir.clone(), slug(&resolved));
     let spawn = {
         let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());

@@ -70,7 +70,7 @@ impl Default for Rules {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Before {
     pub test: TestId,
-    pub paths: BTreeSet<String>,
+    pub paths: crate::kinds::Names,
 }
 
 /// A test that is there.
@@ -551,7 +551,7 @@ struct Seen {
     /// Those of them that name a danger.
     guards: BTreeSet<TestId>,
     commits: FastMap<Oid, u32>,
-    touched: Vec<BTreeSet<String>>,
+    touched: Vec<crate::kinds::Names>,
     test_ids: FastMap<TestId, u32>,
     tests: Vec<TestId>,
     /// `(commit_id << 32) | test_id` for every test that answered Passed on that commit.
@@ -572,7 +572,7 @@ impl Seen {
             return id;
         }
         let id = self.touched.len() as u32;
-        self.touched.push(BTreeSet::new());
+        self.touched.push(Default::default());
         self.commits.insert(commit.clone(), id);
         id
     }

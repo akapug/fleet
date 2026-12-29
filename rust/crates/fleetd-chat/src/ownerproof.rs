@@ -7,7 +7,8 @@
 //! that no record holds it ([`shown`]). The read asks the record again: the stamp says where to look, never that it is so.
 //!
 //! A quote that is not word for word his names the nearest prompt instead, to be read beside it; that proves nothing.
-//! What he types in his signed-in console is a prompt too: [`keep_typed`] records it as the console posts it.
+//! What he types in his signed-in console is a prompt too: [`keep_typed`] records it as the console posts it. What he says by
+//! phone is kept beside it and typed by nobody: a quote of it reads "heard by phone", and backs nothing.
 //!
 //! "proven" is a quote that is his whole prompt. A whole sentence of a longer one is said to be his own words, plainly; words
 //! from inside a sentence are his too, and the reader is sent to the sentence, since a "do not" may stand before them.
@@ -347,7 +348,7 @@ impl OwnerPrompt {
             return "    the prompt also holds what looks like a secret, so it is not shown".to_string();
         }
         let at = self.low[..at].chars().count();
-        format!("    the prompt: \"{}\"", launder(&excerpt(&fold(&strip_pasted(&self.row.text)), at, PROMPT_CHARS)))
+        format!("    {}: \"{}\"", if self.row.phoned { "what was heard" } else { "the prompt" }, launder(&excerpt(&fold(&strip_pasted(&self.row.text)), at, PROMPT_CHARS)))
     }
 
     fn short(&self) -> String {
@@ -428,6 +429,70 @@ pub(crate) fn typed_record(settings: &Settings, row: &Row) -> Option<String> {
     (his && !withdrawn(&path).ok()?(&id)).then(|| id.chars().take(ID_SHOWN).collect())
 }
 
+/// What [`dm_with_did`] writes around the record's id: after fleet's sentence when his words stand in it, else before it.
+const SAID_AFTER: &str = " (typed on his signed-in device, record ";
+const SAID_BEFORE: &str = "The owner typed this on his signed-in device (record ";
+
+/// What he did on a card on a signed-in device of his.
+#[derive(Clone, Copy)]
+pub(crate) enum Did<'a> {
+    /// The words he typed for the press.
+    Typed(&'a str),
+    /// The card and the option he pressed, no word typed. It is kept apart from the record of his words: a button's words are
+    /// none of his, so no quote, order or grant finds one there.
+    Pressed(&'a str),
+}
+
+impl Did<'_> {
+    /// The id of its record: it holds the lane, the time, fleet's whole sentence and what he did, so it stands for that one row
+    /// and for no other text.
+    fn record_id(self, room: &str, ts: &str, sent: &str) -> String {
+        match self {
+            Did::Typed(words) => record_id(&format!("card\0{room}\0{ts}\0{sent}\0{words}")),
+            Did::Pressed(what) => record_id(&format!("press\0{room}\0{ts}\0{sent}\0{what}")),
+        }
+    }
+}
+
+/// The header of `row`, fleet's row about his press on a card ([`dm_with_did`]), when a record proves it: the record must name
+/// this very row, and its own id must come out of the row's lane, time and whole text. A row a seat signed is never one, nor is
+/// one whose text differs by a letter, whatever name and id it carries. Nor one a `reader` other than the record's `to`
+/// is woken with: a copy in another agent's lane or a room is byte for byte the same.
+pub(crate) fn card_header(settings: &Settings, row: &Row, reader: &[String]) -> Option<String> {
+    let word = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let owners = crate::postop::owner_names(settings);
+    if row.contains_key("ksig") || !crate::needs_act::bears_owner_name(row, &owners) {
+        return None;
+    }
+    let (place, ts, text) = (word("id")?, word("ts")?, word("text")?);
+    let short = |id: &str| id.chars().take(ID_SHOWN).collect::<String>();
+    let typed = |p: &OwnerRow, room: &str| {
+        let (words, shown, (act, body)) = (p.text.as_str(), short(&p.id), act_apart(text));
+        let sent = match text.strip_suffix(&format!("{SAID_AFTER}{shown})")) {
+            Some(sent) => sent.to_owned(),
+            None => format!("{act}{}", body.strip_prefix(&format!("{SAID_BEFORE}{shown}): \"{words}\"\n"))?),
+        };
+        (p.id == Did::Typed(words).record_id(room, ts, &sent)).then(|| format!("{}{shown}) ", crate::names::CARD_HEADER))
+    };
+    let pressed = |p: &OwnerRow, room: &str| {
+        (p.id == Did::Pressed(&p.text).record_id(room, ts, text)).then(|| format!("{}{}) ", crate::names::PRESS_HEADER, short(&p.id)))
+    };
+    let find = |path: &Path, proves: &dyn Fn(&OwnerRow, &str) -> Option<String>| {
+        let (prompts, gone) = (owner_prompts(path).ok()?, withdrawn(path).ok()?);
+        prompts.named(place).into_iter().map(|n| &prompts.at(n).row)
+            .filter(|p| p.place == place && p.not_his.is_none() && his_alone(p, &owners) && !gone(&p.id))
+            .filter(|p| reader.is_empty() || p.to.as_deref().is_some_and(|to| crate::names::names_match(to, reader)))
+            .find_map(|p| proves(p, p.console.as_deref()?))
+    };
+    let words = record_file(settings);
+    find(&words, &typed).or_else(|| find(&fleetd_infra::ownerwords::presses_path(&words), &pressed))
+}
+
+/// A leading [ACT] tag, and the text after it.
+fn act_apart(text: &str) -> (&str, &str) {
+    text.strip_prefix("[ACT] ").map_or(("", text), |rest| ("[ACT] ", rest))
+}
+
 /// For each chat row id, the device its console message was sent from, by the name his network gave it, or "the hub itself".
 /// None: he did not send it in his console, or the record is older than the name. For his own page only.
 pub fn sent_from(settings: &Settings, ids: &[&str]) -> Vec<Option<String>> {
@@ -492,27 +557,25 @@ pub fn wake_whole(settings: &Settings, short_id: &str, seen_prefix: &str, seat: 
             return None;
         }
     }
-    // The doorbell's line shows his line breaks, a delivery line drops them.
-    let lines = crate::doorbell::join_body(&row.text);
-    if !lines.starts_with(visible) && !launder(&row.text).starts_with(visible) {
+    if !crate::names::one_line(&row.text).starts_with(visible) {
         return None;
     }
-    let shown = crate::names::row_text(&lines, Some(&row.place), crate::wake::owner_row_bytes(settings));
+    let shown = crate::names::row_text(&row.text, Some(&row.place), crate::wake::owner_row_bytes(settings));
     Some((owner_label(settings), shown))
 }
 
 /// Take back the record of a message that was not written after all.
 pub(crate) fn withdraw_typed(store: &ChatStore, settings: &Settings, place: &str) -> Result<(), String> {
-    withdraw_id(store, settings, &record_id(place))
+    withdraw_id(&crate::ackop::owner_record_path(store, settings), &record_id(place))
 }
 
-fn withdraw_id(store: &ChatStore, settings: &Settings, id: &str) -> Result<(), String> {
-    let path = fleetd_infra::ownerwords::withdrawn_path(&crate::ackop::owner_record_path(store, settings));
+fn withdraw_id(record: &Path, id: &str) -> Result<(), String> {
+    let path = fleetd_infra::ownerwords::withdrawn_path(record);
     let line = json!({"act": "withdraw", "id": id, "by": "console", "at": crate::store::now_ts(), "because": "the message was not written"});
     fleetd_infra::ownerwords::append_rows(&path, &[line]).map(|_| ())
 }
 
-/// Keep what he typed in his signed-in console as the record keeps a prompt: `text` as he typed it, the chat `row` it became,
+/// Keep what he typed in his signed-in console, or said by phone, as the record keeps a prompt: `text` as it came, the chat `row` it became,
 /// the seat it was sent `to`, and where it was sent `from`, which decides whether it proves him (`ownerwords::attributed`); the
 /// device's name proves nothing. The id is the row's own hashed, so an ack of the chat row never reads as a close of a directive, and the row kept twice is one: false when it was there. `seat` stays null: it was typed at no pane.
 pub fn keep_typed(store: &ChatStore, settings: &Settings, row: &ChatRow, room: &str, text: &str, typed: &crate::post::Typed) -> Result<bool, String> {
@@ -520,48 +583,63 @@ pub fn keep_typed(store: &ChatStore, settings: &Settings, row: &ChatRow, room: &
     let row = json!({"id": record_id(place), "at": row.ts, "session": null, "seat": null, "to": typed.to, "speaker": row.from.to_lowercase(),
                      "speaker_by": "console", "device": typed.from.from.word(), "device_name": typed.from.name,
                      "place": {"room": room, "record": place}, "text": text});
-    keep_row(store, settings, row)
+    let kept = keep_row(&crate::ackop::owner_record_path(store, settings), &row)?;
+    if kept { tell_his_lead(store, &row); }
+    Ok(kept)
 }
 
 /// Write one console row of the record; false when its id stands there.
-fn keep_row(store: &ChatStore, settings: &Settings, kept: Value) -> Result<bool, String> {
+fn keep_row(record: &Path, kept: &Value) -> Result<bool, String> {
     let id = kept["id"].as_str().unwrap_or_default();
-    let record = crate::ackop::owner_record_path(store, settings);
     let dir = record.parent().ok_or("the record has no folder")?;
     fleetd_infra::fs::create_private_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let guard = LockGuard::dir_until(dir, Instant::now() + LOCK_WAIT, LOCK_STEP).map_err(|e| format!("{} stayed locked: {e}", dir.display()))?;
-    if record.exists() && !owner_matches(&record, id, None)?.is_empty() {
+    if record.exists() && !owner_matches(record, id, None)?.is_empty() {
         return Ok(false);
     }
-    fleetd_infra::ownerwords::append_rows(&record, std::slice::from_ref(&kept))?;
+    fleetd_infra::ownerwords::append_rows(record, std::slice::from_ref(kept))?;
     drop(guard);
-    if let Some(Err(why)) = kept.as_object().map(|row| crate::ownerrelay::tell_lead(store, row, fleetd_infra::time::now_epoch())) {
-        eprintln!("chat: the lead was not told he wrote to an agent: {why}");
-    }
     Ok(true)
 }
 
-/// Tell seat `to` in fleet's `text` what he did to a card of his on a signed-in device of his, with the `words` he typed there:
-/// they go into the record of his words alone, before the row that names that record, so whoever is woken by it finds them.
-/// The row itself is fleet's sentence and never reads as his typed word. -> the row's id, and the record's.
-pub(crate) fn dm_with_said(store: &ChatStore, to: &str, owner: &str, text: &str, from: &fleetd_infra::ownerwords::Sender, words: &str) -> Result<(String, String), String> {
+/// The lead of the seat he wrote to hears of it, after the words are kept.
+fn tell_his_lead(store: &ChatStore, kept: &Value) {
+    if let Some(Err(why)) = kept.as_object().map(|row| crate::ownerrelay::tell_lead(store, row, fleetd_infra::time::now_epoch())) {
+        eprintln!("chat: the lead was not told he wrote to an agent: {why}");
+    }
+}
+
+/// Tell seat `to` in fleet's `text` what he did to a card on a signed-in device of his. The record of it is written before the
+/// row, so whoever is woken by the row finds it: the words he typed go into the record of his words alone, and the row names
+/// that record; a press with no word typed goes into the file of his presses, and the row says what it always said. The row is
+/// fleet's sentence and never reads as his typed message; [`card_header`] tells its reader whose press it is.
+/// -> the row's id, and the record's.
+pub(crate) fn dm_with_did(store: &ChatStore, to: &str, owner: &str, text: &str, from: &fleetd_infra::ownerwords::Sender, did: Did<'_>) -> Result<(String, String), String> {
     let settings = store.settings();
     let (room, ts) = (store.resolve_dm_target(&crate::store::dm_room(to)).map_err(|e| e.to_string())?, crate::store::now_ts());
-    let id = record_id(&format!("card\0{room}\0{ts}\0{text}\0{words}"));
+    let id = did.record_id(&room, &ts, text);
     let shown: String = id.chars().take(ID_SHOWN).collect();
-    let (act, body) = text.strip_prefix("[ACT] ").map_or(("", text), |rest| ("[ACT] ", rest));
-    let text = if body.contains(words) { format!("{act}{body} (typed on his signed-in device, record {shown})") }
-        else { format!("{act}The owner typed this on his signed-in device (record {shown}): \"{words}\"\n{body}") };
+    let words = crate::ackop::owner_record_path(store, &settings);
+    let (record, what, text) = match did {
+        Did::Typed(said) => {
+            let (act, body) = act_apart(text);
+            let text = if body.contains(said) { format!("{act}{body}{SAID_AFTER}{shown})") }
+                else { format!("{act}{SAID_BEFORE}{shown}): \"{said}\"\n{body}") };
+            (words, said, text)
+        }
+        Did::Pressed(what) => (fleetd_infra::ownerwords::presses_path(&words), what, text.to_owned()),
+    };
     // The row's id stands before the row does, so the record names the row he can open.
     let place = crate::post::keyed_id_for_room(&room, owner.trim(), &id);
     let row = json!({"id": id, "at": ts, "session": null, "seat": null, "to": to, "speaker": owner.to_lowercase(), "speaker_by": "console",
-                     "device": from.from.word(), "device_name": from.name, "place": {"room": room, "record": place}, "text": words});
-    let kept = keep_row(store, &settings, row)?;
+                     "device": from.from.word(), "device_name": from.name, "place": {"room": room, "record": place}, "text": what});
+    let kept = keep_row(&record, &row)?;
+    if kept && matches!(did, Did::Typed(_)) { tell_his_lead(store, &row); }
     let opts = crate::post::PostOptions { ts_override: Some(ts), row_key: Some(id.clone()), ..Default::default() };
     let sent = crate::post::dm(store, to, owner, &text, &opts).map(|(_, row)| row.id.unwrap_or_default()).map_err(|e| e.to_string());
     if kept && sent.is_err() {
-        if let Err(why) = withdraw_id(store, &settings, &id) {
-            eprintln!("chat: the row about {shown} was not written, and the record of the owner's words still holds it: {why}");
+        if let Err(why) = withdraw_id(&record, &id) {
+            eprintln!("chat: the row about {shown} was not written, and its record still stands: {why}");
         }
     }
     sent.map(|row| (row, id))
@@ -750,25 +828,31 @@ pub(crate) fn shown(store: &ChatStore, settings: &Settings, row: &Row, may: &dyn
     for (n, quotes) in found.proven.iter().take(LINKS_MAX) {
         let p = record.at(*n);
         let at = minute(&p.row.at);
+        let heard = p.row.phoned.then(|| fleetd_infra::ownerwords::heard_by_phone(&p.short()));
         if held_back(p, may) {
             let much = match quotes.iter().map(|q| cut_of(p, q)).next() {
                 None => "this names",
                 Some(Cut::Whole) => "the quote is the whole of",
                 Some(_) => "the quote is a part of",
             };
+            if let Some(heard) = heard {
+                lines.push(launder(&format!("  {heard}: {much} what {} said there, {at}; its words are not shown here", owner_label(settings))));
+                continue;
+            }
             let doubt = p.row.not_his.map_or(String::new(), |by| format!(", NOT proven as his: sent in the console by {by}"));
             lines.push(launder(&format!("  {much} a private message of {}, {at}, record {}{doubt}; its words are not shown here", owner_label(settings), p.short())));
             continue;
         }
+        let head = |cut: &Cut| heard.as_ref().map_or_else(|| format!("{}, {at}, record {}", typed_by(&p.row, cut, settings), p.short()), |heard| format!("{heard}, {at}"));
         // Whole and cut quotes of one prompt are said apart, so a cut one casts no doubt on a whole one beside it.
         for cut in [Cut::Whole, Cut::Sentences, Cut::Within] {
             let these: Vec<String> = quotes.iter().filter(|q| cut_of(p, q) == cut).map(|q| format!("\"{q}\"")).collect();
             if !these.is_empty() {
-                lines.push(launder(&format!("  {}, {at}, record {}: {}", typed_by(&p.row, &cut, settings), p.short(), these.join("; "))));
+                lines.push(launder(&format!("  {}: {}", head(&cut), these.join("; "))));
             }
         }
         if quotes.is_empty() {
-            lines.push(launder(&format!("  {}, {at}, record {}", typed_by(&p.row, &Cut::Whole, settings), p.short())));
+            lines.push(launder(&format!("  {}", head(&Cut::Whole))));
         }
         lines.push(p.shown(quotes.first().and_then(|q| find_span(&p.low, q)).unwrap_or(0), settings));
         let before = crate::ownerasked::asked(&p.row, quotes);
@@ -783,7 +867,8 @@ pub(crate) fn shown(store: &ChatStore, settings: &Settings, row: &Row, may: &dyn
         }
         if let Some(to) = &p.row.console {
             let to = p.row.to.as_ref().map_or_else(|| format!("in {to}"), |seat| format!("to {seat}"));
-            lines.push(launder(&format!("    typed in the signed-in console, {to}: fleet chat read --id {}", p.row.place)));
+            let how = if p.row.phoned { "said by phone" } else { "typed in the signed-in console" };
+            lines.push(launder(&format!("    {how}, {to}: fleet chat read --id {}", p.row.place)));
         }
         if let Some(session) = &p.row.session {
             let more = if before.is_some() { "the talk around it" } else { "what he was answering is not read here; look back for it" };
@@ -861,7 +946,9 @@ pub(crate) fn names_him(speakers: &[String], owners: &[String]) -> bool {
 
 /// Who typed a prompt, and whether the record says it was him alone: another person at his pane, or no speaker, is said as it is.
 fn typist(row: &OwnerRow, settings: &Settings) -> (String, bool) {
-    if row.speakers.is_empty() {
+    if row.phoned {
+        ("heard by phone, not typed".to_string(), false)
+    } else if row.speakers.is_empty() {
         ("unknown speaker".to_string(), false)
     } else if his_alone(row, &crate::postop::owner_names(settings)) {
         (owner_label(settings), true)

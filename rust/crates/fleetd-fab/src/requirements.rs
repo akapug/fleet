@@ -868,6 +868,13 @@ fn toolchains<'a>(pairs: impl Iterator<Item = &'a str>) -> impl Iterator<Item = 
     pairs.filter_map(|pair| pair.split_once('+').map(|(channel, _)| channel))
 }
 
+/// The first requirement the node's own reading says it has not: no wait on it brings that. A fact not read yet is none, nor
+/// one whose last read was missed: the record still shows the older reading.
+pub(crate) fn lacked<'a>(node: &NodeRecord, requires: &'a [String]) -> Option<&'a String> {
+    let read_as = |r: &str| kind(if r == USERNS_SANDBOXED_ASK { USERNS_HELPER_FACT } else { r }).to_owned();
+    requires.iter().find(|r| evidence(node, r) == Evidence::Unsupported && unread_ms(node, &read_as(r), 0).is_none())
+}
+
 pub(crate) fn supports(node: &NodeRecord, requires: &[String]) -> bool {
     requires.iter().all(|r| evidence(node, r) == Evidence::Supported)
 }

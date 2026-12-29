@@ -78,7 +78,7 @@ impl Busy<'_> {
                     if now.saturating_sub(last) >= self.beat_ms && age <= self.longest_ms {
                         last = now;
                         // fail-open-allow: a beat that can not be written is a missing beat, which is what it has to show
-                        let _ = self.log.append(now, Event::Beat { part: self.part.into(), round: self.round, did: format!("{STILL}{}, {} s", step(), age / 1000), ended: None });
+                        let _ = self.log.append(now, Event::Beat { tally: None, part: self.part.into(), round: self.round, did: format!("{STILL}{}, {} s", step(), age / 1000), ended: None });
                     }
                 }
             });
@@ -166,14 +166,15 @@ pub fn unanswered(rows: &[Entry], now_ms: u64) -> Option<String> {
     state.say(now_ms)
 }
 
-/// Incremental state for [`left`]: tracks only open refused branches and reads on their tips
-/// without retaining every historical change row in memory.
+/// Incremental state for the refused-lane fold: tracks only open refused branches and reads on
+/// their tips without retaining every historical change row in memory.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct LeftState {
+pub struct LeftState {
     last: HashMap<String, (Change, Option<(u64, Refusal)>)>,
     reads: HashMap<Oid, Vec<Reader>>,
     /// Branches whose landing was taken out of main and has not landed again since.
     /// A `NOTHING` refusal on such a branch still rings because its author believes it is in.
+    #[serde(serialize_with = "crate::log::ser_set")]
     taken_out: HashSet<String>,
 }
 
@@ -182,7 +183,7 @@ fn is_nothing(why: &Refusal) -> bool {
 }
 
 impl LeftState {
-    pub(crate) fn take(&mut self, e: &Entry) {
+    pub fn take(&mut self, e: &Entry) {
         match &e.event {
             Event::Asked(c) => drop(self.last.insert(branch_of(&c.id).to_owned(), (c.clone(), None))),
             Event::Refused { change, why, .. } => {
@@ -208,7 +209,7 @@ impl LeftState {
             Event::TakenOut { change, .. } => {
                 self.taken_out.insert(branch_of(change).to_owned());
             }
-            Event::Read { tip, by, family } => {
+            Event::Read { tip, by, family, .. } => {
                 let all = self.reads.entry(tip.clone()).or_default();
                 all.push((by.clone(), family.clone()));
                 for (_, no) in self.last.values_mut().filter(|(c, _)| c.tip == *tip && counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)) {
@@ -225,7 +226,9 @@ impl LeftState {
         }
     }
 
-    pub(crate) fn left(&self, now_ms: u64, after_ms: u64) -> Vec<(u64, Change, Refusal)> {
+    /// The changes that were refused longer ago than `after_ms`, and less than a day more, and that neither their author nor a
+    /// reader has come back to.
+    pub fn left(&self, now_ms: u64, after_ms: u64) -> Vec<(u64, Change, Refusal)> {
         let since = |at: u64| (after_ms..after_ms.saturating_add(86_400_000)).contains(&now_ms.saturating_sub(at));
         let mut out: Vec<_> = self
             .last
@@ -266,69 +269,6 @@ impl LeftState {
         }
         Ok(None)
     }
-
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>()
-            + self.last.capacity() * std::mem::size_of::<(String, (Change, Option<(u64, Refusal)>))>()
-            + self.reads.capacity() * std::mem::size_of::<(Oid, Vec<Reader>)>()
-            + self.taken_out.capacity() * std::mem::size_of::<String>()) as u64
-    }
-}
-
-/// The changes that were refused longer ago than `after_ms`, and less than a day more, and that neither their author nor a
-/// reader has come back to.
-pub fn left(rows: &[Entry], now_ms: u64, after_ms: u64) -> Vec<(u64, &Change, &Refusal)> {
-    // By branch: what was asked last, and since when it is refused and nobody has read it.
-    type Last<'a> = (&'a Change, Option<(u64, &'a Refusal)>);
-    let mut last: HashMap<&str, Last> = HashMap::new();
-    let mut reads: HashMap<&Oid, Vec<Reader>> = HashMap::new();
-    let mut taken_out: HashSet<&str> = HashSet::new();
-    for e in rows {
-        match &e.event {
-            Event::Asked(c) => drop(last.insert(branch_of(&c.id), (c, None))),
-            Event::Refused { change, why, .. } => {
-                let branch = branch_of(change);
-                if let Some((c, no)) = last.get_mut(branch) {
-                    if is_nothing(why) && !taken_out.contains(branch) {
-                        *no = None;
-                    } else {
-                        *no = (c.id == *change).then_some((e.at_ms, why));
-                    }
-                }
-            }
-            Event::Landed(l) => {
-                let branch = branch_of(&l.change);
-                last.remove(branch);
-                taken_out.remove(branch);
-            }
-            Event::Through { change, .. } => {
-                let branch = branch_of(change);
-                last.remove(branch);
-                taken_out.remove(branch);
-            }
-            Event::TakenOut { change, .. } => {
-                taken_out.insert(branch_of(change));
-            }
-            Event::Read { tip, by, family } => {
-                let all = reads.entry(tip).or_default();
-                all.push((by.clone(), family.clone()));
-                for (_, no) in last.values_mut().filter(|(c, _)| c.tip == *tip && counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)) {
-                    *no = None;
-                }
-            }
-            Event::Beat { did, .. } => {
-                if let Some(g) = crate::words::giveup(did) {
-                    let lane = g.lane.split('~').next().unwrap_or(&g.lane);
-                    last.remove(lane);
-                }
-            }
-            _ => {}
-        }
-    }
-    let since = |at: u64| (after_ms..after_ms.saturating_add(86_400_000)).contains(&now_ms.saturating_sub(at));
-    let mut left: Vec<_> = last.into_values().filter_map(|(c, no)| no.filter(|(at, _)| since(*at)).map(|(at, why)| (at, c, why))).collect();
-    left.sort_by_key(|(at, ..)| *at);
-    left
 }
 
 /// The tips of refused changes that owe nobody anything, asked of the store's own main: an ancestor of it, a tip with nothing of
@@ -436,6 +376,7 @@ pub(crate) struct SilentState {
     #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
     ended: HashMap<TestId, (Option<usize>, u64)>,
     // The commits that an engine up to 7 made for its line of steps: neither main's nor a hunt's.
+    #[serde(serialize_with = "crate::log::ser_set")]
     line_commits: HashSet<Oid>,
     // The last sign of any hunt: a red that waits for its turn is not one that nobody works on.
     hunted_ms: u64,
@@ -566,15 +507,6 @@ impl SilentState {
         out
     }
 
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (self.heads.capacity() * std::mem::size_of::<(Oid, u64)>()
-            + self.at.capacity() * std::mem::size_of::<(Oid, usize)>()
-            + self.rounds.capacity() * std::mem::size_of::<u64>()
-            + self.told.capacity() * std::mem::size_of::<(TestId, Oid)>()
-            + self.ended.capacity() * std::mem::size_of::<(TestId, (Option<usize>, u64))>()
-            + self.line_commits.capacity() * std::mem::size_of::<Oid>()
-            + self.open_asks.capacity() * std::mem::size_of::<(ChangeId, u64)>()) as u64
-    }
 }
 
 /// Every part that owes something for longer than `limit_ms`.

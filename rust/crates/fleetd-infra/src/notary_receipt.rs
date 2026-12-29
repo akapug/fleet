@@ -28,19 +28,6 @@ static TREE_OID_CACHE: OnceLock<Mutex<TreeOidCache>> = OnceLock::new();
 
 fn tree_oid_cache() -> &'static Mutex<TreeOidCache> {
     TREE_OID_CACHE.get_or_init(|| {
-        crate::heap::register(|| {
-            use crate::heap::Reading;
-            let r = Reading::new(
-                "infra.notary_receipt.tree_oid_cache",
-                "notary_receipt.rs:TREE_OID_CACHE",
-                "immutable commit->tree OID cache for verified push receipts",
-            )
-            .bound(TREE_OID_CACHE_CAP);
-            let Some(held) = TREE_OID_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(TreeOidCache::default())
     })
 }

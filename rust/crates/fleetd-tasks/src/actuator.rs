@@ -17,6 +17,7 @@
 
 use crate::custody::Store;
 use crate::settings::Settings;
+use fleetd_infra::attribution::strip_prefix_ci;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::json::encode_compact_sorted;
 use serde_json::{json, Map, Value};
@@ -2081,7 +2082,6 @@ fn policy_scope(row: &Value, seat: &Value, policy: &Value) -> Option<Value> {
         out
     });
     let mut scope = json!({
-        "custody.headroom_floor_pct": policy.get("custody.headroom_floor_pct").cloned().unwrap_or(Value::Null),
         "capacity.provider_families": named,
     });
     if row["project"] != seat["project"] {
@@ -2089,10 +2089,6 @@ fn policy_scope(row: &Value, seat: &Value, policy: &Value) -> Option<Value> {
             policy["custody.any_project_seats"].as_array().is_some_and(|a| a.iter().any(|w| w.as_str() == Some(n)))
         });
         scope["custody.any_project_seats"] = Value::Bool(allowed);
-    }
-    if truthy(&seat["antigravity_group"]) {
-        scope["vendorread.antigravity_model_groups"] =
-            policy.get("vendorread.antigravity_model_groups").cloned().unwrap_or(Value::Null);
     }
     Some(scope)
 }
@@ -2349,12 +2345,6 @@ const UNBLOCK_CACHE_MAX: usize = 32;
 fn unblock_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, UnblockCacheEntry>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, UnblockCacheEntry>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("tasks.actuator.unblock_authority", "actuator.rs:unblock_cache", "stamp-keyed project lead & owner authority for UNBLOCKED:")
-                .bound(UNBLOCK_CACHE_MAX);
-            Some(vec![r.read(unblock_cache(), |r, m| r.entries(m.len()))])
-        });
         std::sync::Mutex::new(std::collections::HashMap::new())
     })
 }
@@ -2504,12 +2494,6 @@ pub fn way_on_for_a_second_seat(id: &str) -> String {
     format!("A hold on {id} is that seat's work under way, not work nobody is doing and no block on yours: file your own row and claim a lane on it (`fab task add TITLE --act TEXT --due WHEN`, then `fab work claim <lane> --task {id}`).")
 }
 
-fn strip_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let b = s.as_bytes();
-    let p = prefix.as_bytes();
-    (b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p)).then(|| &s[p.len()..])
-}
-
 fn trim_directive_lead(line: &str) -> &str {
     let mut s = line.trim_start_matches([' ', '\t']);
     for bullet in ["- ", "* ", "> "] {
@@ -2525,7 +2509,7 @@ fn hold_or_drop_line(line: &str) -> Option<(&'static str, String)> {
     let s = trim_directive_lead(line);
     let (kind, after) = [("ON HOLD", "hold"), ("HOLD", "hold"), ("DROPPED", "drop"), ("DROP", "drop")]
         .into_iter()
-        .find_map(|(kw, kind)| strip_ascii_ci(s, kw).map(|r| (kind, r)))?;
+        .find_map(|(kw, kind)| strip_prefix_ci(s, kw).map(|r| (kind, r)))?;
     let rest = after.trim_start_matches(['*', '_']);
     // Bare directive on its own line (`HOLD`, `DROP`, `HOLD!`, `**HOLD**`).
     let trimmed = rest.trim();
@@ -2556,7 +2540,7 @@ fn unhold_line(line: &str) -> bool {
     let s = trim_directive_lead(line);
     let Some(after) = ["UNHOLD", "HOLD LIFTED", "CLEAR HOLD", "RESUME"]
         .into_iter()
-        .find_map(|k| strip_ascii_ci(s, k))
+        .find_map(|k| strip_prefix_ci(s, k))
     else {
         return false;
     };

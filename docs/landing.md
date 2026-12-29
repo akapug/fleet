@@ -39,7 +39,7 @@ The push goes through your repository's `pre-push` hook. If `main` moved meanwhi
 
 Before anything else `fleet land enter` looks for keys and passwords of known shapes in every line that the lane's commits add, also in one that a later commit takes out again. A find refuses the change and names the file and the line, never the text. For what only looks like a key, add its line id and a reason to `.fab/secret-admit`.
 
-What `fleet projects add` set is enough for `fleet land enter`; the last two settings above are advised, as a pair. Without `land.gate_trusted_paths` the lane's own copies of the test files run.
+What `fleet projects add` set is enough for `fleet land enter`; the last two settings above are advised, as a pair. With them a change of your test files follows the rule below. They do not choose which copies run with the command above: it always runs the lane's own. Only a command that tests the folder it starts in runs your checked copies ([more](#limits-in-01)).
 
 A change of a database migration, of the files in `land.gate_trusted_paths`, of Git hooks kept in the repository, of `.fab/secret-admit` or of a file you named to `fleet projects add` follows the project's `dangers_mode` (**default: `flag`**):
 

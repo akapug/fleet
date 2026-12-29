@@ -10,10 +10,9 @@ use crate::pyjson::{self, PyJson};
 /// The record's name under `<global>/.state`.
 pub const FILE: &str = "panetyped.jsonl";
 
-/// The typed record's shipped bound: the file keeps its newest whole lines under `panetyped.ledger_max_bytes`,
-/// never fewer than [`MIN_LINES`]. 4 MiB holds months of sends at the shipped rate (~40 KB/day live) while the
-/// readers' windows (`punt.typed_window_s`, `resumeturn.relay_text_window_secs`) are hours, so the floor never
-/// comes near binding.
+/// The typed record's shipped bound: the file keeps its newest whole lines under [`DEFAULT_MAX_BYTES`], never fewer
+/// than [`MIN_LINES`]. 4 MiB holds months of sends at the shipped rate (~40 KB/day live) while the readers' windows
+/// (`punt.typed_window_s`, `resumeturn.relay_text_window_secs`) are hours, so the floor never comes near binding.
 pub const DEFAULT_MAX_BYTES: u64 = 4 << 20;
 /// The fewest whole lines a trim keeps, however far over the byte cap the file sits: far more than any reader's window.
 pub const MIN_LINES: usize = 512;

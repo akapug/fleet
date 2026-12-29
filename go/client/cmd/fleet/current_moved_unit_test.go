@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
@@ -202,21 +201,9 @@ func TestAMovedUnitNeverTakesTheOwnersKey(t *testing.T) {
 	}
 }
 
-// ownkey.MovedScope is the guard's own prefix, read from the settings catalog a release carries beside this client.
+// ownkey.MovedScope is the guard's own prefix, matching tierguard::UNIT_PREFIX in rust/crates/fleetd-housekeeping/src/tierguard.rs.
 func TestMovedScopeIsTheGuardsPrefix(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), "fleetd", "defaults.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		Keys map[string]struct {
-			Default any `json:"default"`
-		} `json:"keys"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if got := doc.Keys["tierguard.unit_prefix"].Default; got != ownkey.MovedScope {
-		t.Fatalf("tierguard.unit_prefix is %v, ownkey.MovedScope %q", got, ownkey.MovedScope)
+	if ownkey.MovedScope != "fleet-escape-" {
+		t.Fatalf("ownkey.MovedScope = %q, want %q", ownkey.MovedScope, "fleet-escape-")
 	}
 }

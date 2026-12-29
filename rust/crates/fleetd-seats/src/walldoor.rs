@@ -11,8 +11,8 @@
 //! 4. RESUME it at T from the door's own tick: the rest it wrote is ended (never one another hand wrote since: that one
 //!    RELEASES the entry, and a hand that ends this one early releases it at that moment: [`Door::release`]), and a stopped
 //!    seat is resumed with a first line, a running one typed that line. RESUMED means its model answered after the wall
-//!    ([`Door::with_answered`]): until then the entry stays open and is tried again every `seats.wall_continue_retry_s`, and
-//!    after `seats.wall_continue_max_misses` tries the entry is released and the lead told once. A new wall is a new entry.
+//!    ([`Door::with_answered`]): until then the entry stays open and is tried again every `WALL_CONTINUE_RETRY_S`, and
+//!    after five tries the entry is released and the lead told once. A new wall is a new entry.
 //!
 //! THE RECORD (`<global>/.state/wall-door.json`) holds one entry per seat, so a restart resumes on time and never rests,
 //! reroutes or stops twice for one wall. An entry's `until` is the wall's identity, the page's stated date, which every
@@ -20,7 +20,7 @@
 //! reading seconds apart, or none, moves nothing.
 
 use crate::health::ApiReading;
-use crate::recipe::{Lookup, Settings};
+use crate::recipe::Settings;
 use crate::wake::{read, rest, Reader};
 use fleetd_infra::fs::{create_private_dirs, LockGuard};
 use serde_json::{json, Map, Value};
@@ -28,10 +28,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const LINE_KEY: &str = "seats.wall_continue_line";
-pub const RETRY_KEY: &str = "seats.wall_continue_retry_s";
-pub const MAX_MISSES_KEY: &str = "seats.wall_continue_max_misses";
-pub const SKEW_KEY: &str = "seats.wall_continue_skew_s";
+/// Seconds between looks after a wall-continue miss (120 s).
+pub const WALL_CONTINUE_RETRY_S: i64 = 120;
+/// Looks before the lead is paged once when a wall-continue turn misses.
+pub const WALL_CONTINUE_MAX_MISSES: i64 = 5;
+/// Seconds past a stated vendor reset before its turn is typed.
+pub const WALL_CONTINUE_SKEW_S: i64 = 30;
 /// Seconds within which two stated resets count as one wall (matches `fleetd_planner::publisher::RESET_TOLERANCE_S`).
 pub const RESET_TOLERANCE_S: i64 = 300;
 /// How long after a wall rest a non-Claude seat's write still counts as the walled turn's own, not progress past the wall (prior default of seats.wall_ran_past_grace_s).
@@ -57,16 +59,8 @@ pub struct Knobs {
 }
 
 impl Knobs {
-    pub fn read(settings: &dyn Settings) -> Knobs {
-        let int = |key: &str, fallback: i64| match settings.setting(key) {
-            Lookup::Value(Value::Number(n)) => n.as_f64().map_or(fallback, |f| f.trunc() as i64),
-            _ => fallback,
-        };
-        let line = match settings.setting(LINE_KEY) {
-            Lookup::Value(Value::String(line)) => line,
-            _ => LINE_DEFAULT.to_owned(),
-        };
-        Knobs { line, retry_s: int(RETRY_KEY, 120), max_misses: int(MAX_MISSES_KEY, 5), skew_s: int(SKEW_KEY, 30), tolerance_s: RESET_TOLERANCE_S }
+    pub fn read(_settings: &dyn Settings) -> Knobs {
+        Knobs { line: LINE_DEFAULT.to_owned(), retry_s: WALL_CONTINUE_RETRY_S, max_misses: WALL_CONTINUE_MAX_MISSES, skew_s: WALL_CONTINUE_SKEW_S, tolerance_s: RESET_TOLERANCE_S }
     }
 
     /// Continue line with `{reset}` replaced by the stated reset's `HH:MMZ`, whitespace collapsed. Empty is off.
@@ -106,7 +100,7 @@ pub trait Waker {
 pub fn type_continue(waker: Option<&dyn Waker>, seat: &str, line: &str, key: &str, reset_at: f64, slack: i64) -> (String, String) {
     let Some(waker) = waker else { return ("unbound".into(), "no pane waker is bound here".into()) };
     if line.is_empty() {
-        return ("off".into(), format!("{LINE_KEY} is empty: no turn is typed (the rollback)"));
+        return ("off".into(), "wall continue line is empty: no turn is typed".into());
     }
     if let Some(typed) = typed_near(&waker.typed_rows(seat), seat, reset_at, slack) {
         return ("already".into(), format!("this wall's turn was already typed into its pane ({typed})"));
@@ -298,14 +292,11 @@ pub const RECORD: &str = "wall-door.json";
 /// Who the rest record names, and the role a derived rest writes.
 pub const BY: &str = "seat-health wall door";
 pub const ROLE: &str = "derived";
-pub const ENABLED_KEY: &str = "bones.seathealth.wall_door";
-pub const MIN_KEY: &str = "bones.seathealth.wall_door_min_s";
+/// Shortest wall (seconds ahead) that enters the wall door rather than a short waiting continue.
+pub const WALL_DOOR_MIN_DEFAULT_S: f64 = 1800.0;
 pub const LOOK_KEY: &str = "bones.seathealth.look_s";
-/// Whether the door's tick resumes a hand's wall rest ([`Door::adopt`]) at its date (default on; off is the rollback).
-pub const HAND_KEY: &str = "seats.wall_rest_resume";
 /// The shortest wall (from its page to its rest's end) at which the door stops the seat's process, not only rests
 /// it.
-pub const STOP_MIN_KEY: &str = "bones.seathealth.wall_door_stop_min_s";
 const STOP_MIN_DEFAULT_S: f64 = 5400.0;
 /// How long a wall's rest must have held, with no served turn, before the seat's work is offered to others. 0
 /// offers it at once.
@@ -313,14 +304,12 @@ pub const COVER_AFTER_KEY: &str = "seats.wall_cover_after_s";
 const COVER_AFTER_DEFAULT_S: f64 = 300.0;
 /// The shortest wall (its page to its rest's end) that moves everything unfinished; a shorter one the door opens for moves
 /// only what something waits on.
-pub const MOVE_ALL_KEY: &str = "seats.wall_move_all_min_s";
 const MOVE_ALL_DEFAULT_S: f64 = 3600.0;
 /// How long a pool seat rests before its pool is asked again, while another account has room or the pool does not read.
-pub const POOL_LOOK_KEY: &str = "seats.wall_pool_look_s";
 const POOL_LOOK_DEFAULT_S: f64 = 300.0;
 /// [`Door::post_rows`]' answer for a seat that owes no open task.
 const NOTHING_POSTED: &str = "0 open task(s) posted for cover";
-const GRACE_KEY: &str = "bones.seathealth.dated_wait_grace_s";
+const DATED_WAIT_GRACE_DEFAULT_S: f64 = 60.0;
 /// A seat entry's owed wall turn ([`Door::owed`], [`Door::keep_owed`]): `{key, reset_at, next_at, misses}`.
 pub const OWED_FIELD: &str = "owed_turn";
 /// What a hand's wall rest's seat reads at its date: the end of the latest window its own pool's meter still reads spent
@@ -454,6 +443,16 @@ pub struct Seams<'a> {
     pub hands: Option<&'a HandFn<'a>>,
 }
 
+/// The words the door's rest for a prepaid key at EMPTY begins with.
+pub(crate) const CREDIT_USED: &str = "its prepaid credit is used up";
+/// What an entry's `refilled` holds when the ledger, not a meter, says it may come back.
+const CREDIT_BACK: &str = "the ledger holds its key empty no longer";
+
+
+/// Each seat whose prepaid key reads at an instant: EMPTY by the vendor's own word, with when the refusals began and when
+/// the key renews, or None for a key not empty (duty 10's accounts, bound by the front: this crate sits below them).
+pub type CreditFn = std::sync::Arc<dyn Fn(f64) -> BTreeMap<String, Option<(f64, f64)>> + Send + Sync>;
+
 pub fn opens(enabled: bool, min_s: f64, reading: &ApiReading, now: f64) -> Option<f64> {
     if reading.remedy.as_deref() != Some("continue") { return None; }
     eligible(enabled, min_s, reading.wait_until?, now)
@@ -473,6 +472,7 @@ pub struct Door {
     pool: Option<PoolFn>,
     freezer: Option<FreezerSeam>,
     meters: Option<(MetersFn, SetterFn)>,
+    credit: Option<CreditFn>,
 }
 
 /// `now` -> each seat the planner's mode picture puts on a meter: (percent left, when that reading was taken).
@@ -660,7 +660,7 @@ fn needs_cover(row: &Map<String, Value>, seat: &str) -> bool {
 
 impl Door {
     pub fn new(global_dir: &Path) -> Door {
-        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None, meters: None }
+        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None, meters: None, credit: None }
     }
 
     /// Bind optional cgroup freeze/thaw hooks so step 3 can hold a seat in its cgroup and step 4 / release thaws it.
@@ -719,6 +719,40 @@ impl Door {
     pub fn with_stood_down(mut self, held: crate::healthtick::StoodDownFn) -> Self {
         self.stood_down = Some(held);
         self
+    }
+
+    /// Bind the ledger's reading of the prepaid keys ([`CreditFn`]).
+    pub fn with_credit(mut self, read: CreditFn) -> Self {
+        self.credit = Some(read);
+        self
+    }
+
+    pub(crate) fn empty_credit(&self, now: f64) -> BTreeMap<String, Option<(f64, f64)>> {
+        self.credit.as_ref().map_or_else(BTreeMap::new, |read| read(now))
+    }
+
+    /// CREDIT BACK BEFORE THE RENEWAL: a rest this door wrote for an empty key is due now once the ledger READS that key
+    /// as empty no longer (another request of it was served, or its budget word was renewed). An unread key ends nothing.
+    pub(crate) fn topped_up(&self, credit: &BTreeMap<String, Option<(f64, f64)>>, grace_s: f64, now: f64) -> Vec<String> {
+        let _held_lock = match self.locked() { Ok(guard) => guard, Err(why) => return vec![format!("wall door: {why}")] };
+        let Some(mut held) = self.held() else { return Vec::new() };
+        let mut lines = Vec::new();
+        for (seat, entry) in held.iter_mut() {
+            let Some(entry) = entry.as_object_mut().filter(|e| {
+                open(e) && tries(e) == 0 && credit.get(seat) == Some(&None)
+                    && e.get("reading").and_then(Value::as_str).is_some_and(|r| r.starts_with(CREDIT_USED))
+                    && num(e, "resume_at").is_some_and(|at| at > now)
+                    // At the renewal itself the rest keeps its grace.
+                    && num(e, "until").is_some_and(|until| now < until - grace_s)
+            }) else { continue };
+            entry.insert("refilled".into(), json!(CREDIT_BACK));
+            entry.insert("resume_at".into(), json!(now));
+            lines.push(format!("{seat}: wall door: {CREDIT_BACK}, so its rest ends now"));
+        }
+        match if lines.is_empty() { Ok(()) } else { self.save(&held) } {
+            Ok(()) => lines,
+            Err(why) => vec![format!("wall door: its record did not write ({why})")],
+        }
     }
 
     /// Bind the reader of a seat's own answer, so `resumed` means the seat ran a model turn after its wall. Unbound, the
@@ -814,13 +848,13 @@ impl Door {
     fn stop_step(&self, seams: &Seams<'_>, seat: &str, because: &str, length: f64) -> (bool, Vec<String>, String) {
         let (tickets, tickets_why) = (seams.tickets)(seat);
         let tickets = tickets.unwrap_or_default();
-        let min = self.number(STOP_MIN_KEY, STOP_MIN_DEFAULT_S);
+        let min = STOP_MIN_DEFAULT_S;
         let (stopped, said) = if let Some(why) = &tickets_why {
             (false, format!("not stopped: its land tickets did not read ({why})"))
         } else if !tickets.is_empty() {
             (false, format!("not stopped: it holds queued land ticket(s) {}, which a stop would orphan", tickets.join(", ")))
         } else if length < min {
-            (false, format!("not stopped: its wall is {} s, shorter than {STOP_MIN_KEY} ({} s), so it only rests", length as i64, min as i64))
+            (false, format!("not stopped: its wall is {} s, shorter than wall door stop min ({} s), so it only rests", length as i64, min as i64))
         } else if let Some(stop) = seams.stop {
             match stop(seat, because) {
                 Ok(said) => (said.ok, if said.words.is_empty() { (if said.ok { "stopped" } else { "?" }).to_owned() } else { said.words }),
@@ -842,7 +876,7 @@ impl Door {
             && entry.get("frozen").and_then(Value::as_bool) != Some(true)
             // An asked seat was thawed to answer; a stop would end the process that is to answer.
             && entry.get("login_asks").is_none()
-            && end - since >= self.number(STOP_MIN_KEY, STOP_MIN_DEFAULT_S) && end - now >= self.number(MIN_KEY, 1800.0)
+            && end - since >= STOP_MIN_DEFAULT_S && end - now >= WALL_DOOR_MIN_DEFAULT_S
             && self.moved_off(seat, entry, sight) == Moved::No
             && matches!(read::rest_record(&self.global_dir, seat), Reader::Read(r) if r.by == BY && Some(r.at) == num(entry, "rest_at") && r.ended.is_none())
     }
@@ -882,13 +916,13 @@ impl Door {
     /// unfinished. -> the lanes named, why none read, and what was done with the rows.
     #[allow(clippy::too_many_arguments)]
     fn offer(&self, seams: &Seams<'_>, seat: &str, (since, stated, end): (f64, f64, f64), polling: bool, source: &str, key: &str, now: f64) -> (Vec<String>, Option<String>, String) {
-        let min = self.number(MIN_KEY, 1800.0);
+        let min = WALL_DOOR_MIN_DEFAULT_S;
         // A poll schedules a look, not a reset. Only then does the refused account's date measure the wall.
         let length = (if polling { stated } else { end }) - since;
         if length < min {
-            return (Vec::new(), None, format!("{NOTHING_POSTED}: a wall under {MIN_KEY} moves nothing"));
+            return (Vec::new(), None, format!("{NOTHING_POSTED}: a wall under {} s moves nothing", min as i64));
         }
-        let waited = length < self.number(MOVE_ALL_KEY, MOVE_ALL_DEFAULT_S);
+        let waited = length < MOVE_ALL_DEFAULT_S;
         let asked = waited.then(|| self.rows.as_ref().and_then(|(read, _)| read().ok()).unwrap_or_default());
         let (moved, lanes_why, kept) = self.reroute(seams, seat, end, source, key, asked.as_deref());
         let mut tasks = self.post_rows(seat, stated, end, now, waited);
@@ -943,7 +977,7 @@ impl Door {
             let since = num(entry, "since").unwrap_or(now);
             // Entries written before pool_poll kept no distinction. Preserve their short-rest rule until a fresh look.
             let polling = entry.get("pool_poll").and_then(Value::as_bool).unwrap_or_else(|| {
-                entry.get("pooled").and_then(Value::as_bool) == Some(true) && end - since < self.number(MIN_KEY, 1800.0)
+                entry.get("pooled").and_then(Value::as_bool) == Some(true) && end - since < WALL_DOOR_MIN_DEFAULT_S
             });
             let (moved, lanes_why, tasks) = self.offer(seams, &seat, (since, stated, end), polling, &source, &key, now);
             let said = format!("{} in-flight lane(s) posted for reroute; {tasks}", moved.len());
@@ -1154,7 +1188,7 @@ impl Door {
             return Err("wall reset UNKNOWN or already passed".into());
         }
         // A clock drawn to the minute is cut, so the turn goes in a little after it.
-        let end = until + self.number(SKEW_KEY, 30.0);
+        let end = until + WALL_CONTINUE_SKEW_S as f64;
         let _held_lock = self.locked()?;
         let mut held = self.held().ok_or("wall-door: its record does not read")?;
         if let Some(existing) = held.get_mut(seat).and_then(Value::as_object_mut) {
@@ -1449,7 +1483,9 @@ impl Door {
             let pooled = login.filter(|(home, _)| told.is_none() && self.on_pool_home(Path::new(home)));
             let by_pool = pooled.map(|(_, account)| self.pool_end(account, stated, since, now));
             let polling = by_pool.as_ref().is_some_and(|end| end.polling);
-            let (until, source, because) = if let Some(end) = by_pool { (end.until, end.source, end.because) } else { match meter().and_then(|at| if at.is_finite() && at > now { Ok(at) } else { Err("the reset it names has passed".into()) }) {
+            let (until, source, because) = if let Some(end) = by_pool { (end.until, end.source, end.because) } else if reading.starts_with(CREDIT_USED) {
+                (stated, "its prepaid credit", reading.to_owned())
+            } else { match meter().and_then(|at| if at.is_finite() && at > now { Ok(at) } else { Err("the reset it names has passed".into()) }) {
                 Ok(at) if at == stated => (at, "its pool's meter", format!("walled until {} by its pool's meter (its error states no date)", rest::epoch_ts(at))),
                 Ok(at) => (at, "its pool's meter", format!("walled until {} by its pool's meter (its error's stated wait said {})", rest::epoch_ts(at), rest::epoch_ts(stated))),
                 Err(why) => (stated, "its error", format!("walled until {} by its error's stated wait (its pool's meter: {why})", rest::epoch_ts(stated))),
@@ -1689,7 +1725,7 @@ impl Door {
     /// Its home moved and its process may hold the old login, UNKNOWN because of `why`: the rest stands, and one line asks
     /// ([`Waker::ask`]), through that rest and no other hold. The turn that line starts is the proof: a served one ends the
     /// rest, a refused one leaves it. Each move of the home is asked anew. A line that did not go in is tried again at each
-    /// look, `seats.wall_continue_max_misses` times, and then the seat's lead is told once.
+    /// look, up to five tries in all, and then the seat's lead is told once.
     fn ask_login(&self, seams: &Seams<'_>, entry: &mut Map<String, Value>, seat: &str, why: &str, now: f64) -> Option<String> {
         let moved = entry.get("home").and_then(Value::as_str).and_then(|home| crate::served::home_moved(Path::new(home))).map_or(0, |at| at as i64);
         if entry.get("login_moved").and_then(Value::as_i64) != Some(moved) {
@@ -1698,7 +1734,7 @@ impl Door {
             entry.insert("login_moved".into(), json!(moved));
         }
         let asked = entry.get("login_asks").and_then(Value::as_i64).unwrap_or(0);
-        let max = self.number(MAX_MISSES_KEY, 5.0).max(1.0) as i64;
+        let max = WALL_CONTINUE_MAX_MISSES;
         let last = entry.get("login_said").and_then(Value::as_str) == Some("sent") || asked >= max;
         let rest_at = num(entry, "rest_at").filter(|_| !last)?;
         let since = num(entry, "since").unwrap_or(now) as i64;
@@ -1736,7 +1772,7 @@ impl Door {
             " Your process was stopped for the wall, and its Monitors and background waiter ended with it: arm again what you still need."
         } else { "" };
         if let Some(left) = entry.get("refilled").and_then(Value::as_str) {
-            return format!("[fleet wall door] You are back before the date your wall rest gave: your meter reads {left} left. {what}{ended} Read your room before you continue: work may have moved, and do not resume a lane another seat now carries.");
+            return format!("[fleet wall door] You are back before the date your wall rest gave: {}. {what}{ended} Read your room before you continue: work may have moved, and do not resume a lane another seat now carries.", if left == CREDIT_BACK { left.to_owned() } else { format!("your meter reads {left} left") });
         }
         if let Some(onto) = entry.get("moved_to").and_then(Value::as_str) {
             let was = entry.get("account").and_then(Value::as_str).map_or_else(|| "an account's limit".to_owned(), |was| format!("{was}'s limit"));
@@ -1778,10 +1814,10 @@ impl Door {
     /// When a pool seat refused on `account` is looked at again, and why. `stated` is that account's own date.
     fn pool_end(&self, account: &str, stated: f64, since: f64, now: f64) -> PoolEnd {
         let look = self.pool.as_ref().map_or_else(|| Err("no reader of it is bound here".to_owned()), |read| read(account, since, now));
-        let again = stated.min(now + self.number(POOL_LOOK_KEY, POOL_LOOK_DEFAULT_S).max(1.0));
+        let again = stated.min(now + POOL_LOOK_DEFAULT_S);
         let (reset, source, why, active) = match look {
             Ok(PoolLook::Walled(at)) if at > now => {
-                let until = stated.min(at + self.number(GRACE_KEY, 60.0));
+                let until = stated.min(at + DATED_WAIT_GRACE_DEFAULT_S);
                 (Some(until), "its pool's meter", format!("every account of its pool is at its limit, and the soonest works again at {}", rest::epoch_ts(until)), false)
             }
             Ok(PoolLook::Walled(_)) => (None, "its pool's meter", "the soonest account of its pool is due back now".to_owned(), false),
@@ -1873,21 +1909,25 @@ impl Door {
     /// login, so nothing is offered for cover, stopped or asked its login here, and no other entry is looked at.
     pub(crate) fn tick_watches(&self, seams: &Seams<'_>, now: f64) -> Vec<String> {
         if !now.is_finite() { return Vec::new(); }
-        self.tick_due(seams, now, None, &watch_only, Vec::new())
+        self.tick_due(seams, now, None, &watch_only, Vec::new(), None)
     }
 
     /// The door's own tick over the entries `may` lets come back: a watch waits out a whole-fleet hold.
     pub(crate) fn tick_where(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>, may: &dyn Fn(&Map<String, Value>) -> bool) -> Vec<String> {
+        self.tick_where_with_retry(seams, now, sight, may, None)
+    }
+
+    pub(crate) fn tick_where_with_retry(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>, may: &dyn Fn(&Map<String, Value>) -> bool, retry_override: Option<f64>) -> Vec<String> {
         if !now.is_finite() {
             return vec!["wall door: clock is not finite".into()];
         }
         let mut lines = self.cover_later(seams, now, sight);
         lines.extend(self.stop_again(seams, now, sight));
-        self.tick_due(seams, now, sight, may, lines)
+        self.tick_due(seams, now, sight, may, lines, retry_override)
     }
 
     /// Step 4 over each due entry `may` takes, its lines after `lines`.
-    fn tick_due(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>, may: &dyn Fn(&Map<String, Value>) -> bool, mut lines: Vec<String>) -> Vec<String> {
+    fn tick_due(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>, may: &dyn Fn(&Map<String, Value>) -> bool, mut lines: Vec<String>, retry_override: Option<f64>) -> Vec<String> {
         let due_of = |held: &Map<String, Value>| -> Vec<String> {
             held.iter()
                 .filter(|(seat, e)| e.as_object().is_some_and(|e| open(e) && may(e) && (seams.hands.is_some() || hand(e).is_none())
@@ -1905,15 +1945,15 @@ impl Door {
         let _held_lock = match self.locked() { Ok(guard) => guard, Err(why) => return unread(lines, why) };
         let Some(mut held) = self.held() else { return unread(lines, "its record does not read".into()) };
         let due = due_of(&held);
-        let (retry_s, max_tries) = (self.number(RETRY_KEY, 120.0), self.number(MAX_MISSES_KEY, 5.0).max(1.0) as i64);
+        let (retry_s, max_tries) = (retry_override.unwrap_or(WALL_CONTINUE_RETRY_S as f64), WALL_CONTINUE_MAX_MISSES);
         for seat in &due {
             let Some(entry) = held.get_mut(seat).and_then(Value::as_object_mut) else { continue };
             let holder = holder(entry);
             let tried = tries(entry);
             let since = num(entry, "since").unwrap_or(0.0) as i64;
             // RESUMED MEANS IT ANSWERED. A try is not the end: until the seat's own model turn, no error, is read after the
-            // wall, the entry stays open and is tried again `seats.wall_continue_retry_s` later, and after
-            // `seats.wall_continue_max_misses` tries its lead is told once.
+            // wall, the entry stays open and is tried again `WALL_CONTINUE_RETRY_S` later, and after five tries its lead is
+            // told once.
             let mut unread = false;
             if tried > 0 {
                 let still_frozen = entry.get("frozen").and_then(Value::as_bool) == Some(true);
@@ -2027,7 +2067,7 @@ impl Door {
             }
             let why = match &moved {
                 Some((home, was, onto)) => format!("its home {home} moved off {was}, onto {onto}"),
-                None => entry.get("refilled").and_then(Value::as_str).map_or_else(|| "its wall passed".to_owned(), |left| format!("its meter reads {left} left again")),
+                None => entry.get("refilled").and_then(Value::as_str).map_or_else(|| "its wall passed".to_owned(), |left| if left == CREDIT_BACK { left.to_owned() } else { format!("its meter reads {left} left again") }),
             };
             let ended = ours.and_then(|standing| match standing {
                 Some(was_rest) => rest::end_over(&self.global_dir, seat, &was_rest, BY, ROLE, Some(&why), now)
@@ -2289,7 +2329,7 @@ mod resume_tests {
         let short = Rig::new("short");
         let said = short.enter(AT + 5_000.0, AT);
         short.tick(AT + 60.0);
-        assert!(said.contains(STOP_MIN_KEY) && short.stops.get() == 0 && short.entry()["stopped"] == json!(false), "{said}");
+        assert!(said.contains("shorter than wall door stop min") && short.stops.get() == 0 && short.entry()["stopped"] == json!(false), "{said}");
     }
 
     /// The seat's turn after its wall is refused at a NEW wall (weekly after hourly): the entry is still open, waiting for an

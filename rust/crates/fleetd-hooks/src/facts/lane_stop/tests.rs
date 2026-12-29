@@ -348,8 +348,11 @@ mod pkill_reach_security_tests {
         DirtyGitBed::git(repo, &["commit", "-q", "-m", "d"]);
         assert_eq!(bed.read(json!("lane-snap"), BTreeMap::new())["dirty"], json!(0), "a moved HEAD reads git again");
         assert_eq!(bed.launches(), 2);
-        bed.read(json!("lane-snap"), BTreeMap::from([("lane_ledger.dirty_max_age_s".to_owned(), json!(0))]));
-        assert_eq!(bed.launches(), 3, "lane_ledger.dirty_max_age_s bounds how long a snapshot answers");
+        if let Some(snap) = dirty_snapshots().lock().unwrap().get_mut(repo.to_str().unwrap()) {
+            snap.at -= std::time::Duration::from_secs(61);
+        }
+        bed.read(json!("lane-snap"), BTreeMap::new());
+        assert_eq!(bed.launches(), 3, "the 60s dirty snapshot TTL bounds how long a snapshot answers");
         fs::write(repo.join("later.txt"), "l\n").unwrap();
         DirtyGitBed::git(repo, &["add", "later.txt"]);
         let off = BTreeMap::from([("fleetd.request_spawn".to_owned(), json!(false))]);

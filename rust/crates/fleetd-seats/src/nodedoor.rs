@@ -31,9 +31,9 @@ fn config(duty: &SeatsDuty) -> nd::Config {
     nd::Config {
         picking: nd::Picking { here, endpoint_families },
         order: hs.get(nd::KEY_RETURN_ORDER).map(|v| words(&v)).unwrap_or_default(),
-        checks: hs.get(nd::KEY_RETURN_CHECKS).map(|v| words(&v)).unwrap_or_default(),
-        check_s: hs.number(nd::KEY_RETURN_CHECK_S).unwrap_or(180.0).max(0.0),
-        batch: hs.count(nd::KEY_RETURN_BATCH).unwrap_or(4).max(1) as usize,
+        checks: nd::RETURN_CHECKS_DEFAULT.iter().map(|w| (*w).to_owned()).collect(),
+        check_s: nd::RETURN_CHECK_S_DEFAULT,
+        batch: nd::RETURN_BATCH_DEFAULT,
     }
 }
 
@@ -247,7 +247,7 @@ impl Ports for DutyPorts<'_> {
                     }
                 }
                 nd::CHECK_WAITER | nd::CHECK_CARRY | nd::CHECK_FACE => {}
-                other => failures.push(format!("{} names {other}, which no check answers", nd::KEY_RETURN_CHECKS)),
+                other => failures.push(format!("node return checks names {other}, which no check answers")),
             }
         }
         failures
@@ -335,9 +335,8 @@ impl SeatsDuty {
     /// directory and one of `.state/node-drain`; `seats.node_hold_follow` false, or no marker directory, skips the first.
     pub fn node_drains_as_kernel(&self) -> Vec<String> {
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-        // A switch that drains seats is off when it does not read: an unreadable setting starts no drain.
-        let held = match (hs.flag(nd::KEY_HOLD_FOLLOW).unwrap_or(false), hold_dir(&hs)) {
-            (true, Ok(dir)) => nd::nodes_to_follow(&self.global_dir, &dir),
+        let held = match hold_dir(&hs) {
+            Ok(dir) => nd::nodes_to_follow(&self.global_dir, &dir),
             _ => Vec::new(),
         };
         let mut said = Vec::new();

@@ -93,7 +93,7 @@ pub struct ReleaseFollowerSettings {
     #[serde(default = "prebuild_default")]
     pub prebuild_during_watch: bool,
     /// How much older than main's tip a commit may be that the watch's pre-build takes instead, because the landing engine
-    /// listed its tests and none are red (`release.follow.listed_reach_s`, [`listed_head`]); 0 takes the tip.
+    /// listed its tests and none are red ([`listed_head`]); 0 takes the tip.
     #[serde(default)]
     pub listed_reach_s: u64,
     /// So many tests that went red in what a release brings keep it from going live (`release.follow.stop_reds`,
@@ -861,10 +861,6 @@ pub struct OwedPage {
 /// Owed pages kept; past it the oldest goes, so an estate with no lead does not grow its record with every release.
 const OWED_PAGES_KEPT: usize = 16;
 
-/// The one run of console_presses of a version the follower built: its job, and what it said once it ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Press { pub job: Option<String>, pub at: u64, pub said: Option<String> }
-
 /// What the channel remembers between ticks (`<estate>/follow-state.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FollowState {
@@ -954,9 +950,6 @@ pub struct FollowState {
     /// The staging proof of the live release (release_follow_proof.rs).
     #[serde(default)]
     pub release_proof: ReleaseProof,
-    /// The console's buttons pressed on each version built, by its commit ([`read_presses`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub presses: BTreeMap<String, Press>,
     /// Unix timestamp of the currently scheduled one-shot wake timer, so repeated holds never double-arm it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_at: Option<u64>,
@@ -1320,11 +1313,18 @@ fn urgency(host: &mut dyn Host, s: &ReleaseFollowerSettings, state: &FollowState
     Ok((asked.first().map_or(settled, |i| i.sha.as_str()).to_owned(), urgent, asked, note))
 }
 
-fn newer_intent(host: &mut dyn Host, s: &ReleaseFollowerSettings, sha: &str, clock: &TickClock) -> Option<String> {
-    let repo = s.repo.display().to_string();
-    let intent = open_intents(s, clock.now()).ok()?.into_iter().filter(|i| i.ts > clock.start() && i.sha != sha).find(|i|
-        host.run(&argv(&["env", "GIT_CONFIG_GLOBAL=/dev/null", "git", "-C", &repo, "merge-base", "--is-ancestor", &i.sha, sha]), &s.repo).0 != 0)?;
-    Some(format!("yield: break glass by {} for {} was recorded while this tick built {}, which does not carry it; nothing flipped, and the next tick deploys it", intent.actor, short(&intent.sha), short(sha)))
+fn newer_intent(host: &mut dyn Host, s: &ReleaseFollowerSettings, sha: &str, clock: &TickClock) -> Result<Option<String>, String> {
+    // An unreadable ledger holds nothing: no intent is known, so nothing yields here. Every one is asked, newest first:
+    // a pick that carries one of them may still lack another, and that one is what makes it yield.
+    for intent in open_intents(s, clock.now()).unwrap_or_default() {
+        if intent.ts <= clock.start() || intent.sha == sha { continue; }
+        // Only git's 1 means the pick does not carry it. carries_live keeps git's own words for any other nonzero
+        // (128: no such commit, history not there), and `?` holds the release there rather than claiming absence.
+        if !carries_live(host, &s.repo, &intent.sha, sha)? {
+            return Ok(Some(format!("yield: break glass by {} for {} was recorded while this tick built {}, which does not carry it; nothing flipped, and the next tick deploys it", intent.actor, short(&intent.sha), short(sha))));
+        }
+    }
+    Ok(None)
 }
 
 /// How the line of a pass begins whose commit is unwanted since it was picked, after the commit's own name.
@@ -1352,15 +1352,15 @@ fn unwanted_since(s: &ReleaseFollowerSettings, host: &mut dyn Host, live: &str, 
 /// dropped call is dialled again), and it has been waited for less than release.follow.wait_for_call_s. None: no call, a call state that does not read, or it has waited long enough.
 fn call_holds(s: &ReleaseFollowerSettings, state: &mut FollowState, now: u64) -> Option<String> {
     let global = s.hook_homes.as_deref()?;
-    // Ten minutes is console.voice_quiet_end_min's default, taken too where it is 0: an old sheet never holds a release.
-    let quiet = fleet_setting(global, "console.voice_quiet_end_min").and_then(|v| v.as_u64()).filter(|m| *m > 0).unwrap_or(10);
+    let quiet = fleetd_infra::oncall::unclosed_min(fleet_setting(global, "console.voice_quiet_end_min").and_then(|v| v.as_u64()));
     if !fleetd_infra::oncall::call_is_open(&s.front_state_root, now, quiet * 60, 120) {
         state.call_since = None;
         return None;
     }
-    let limit = fleet_setting(global, "release.follow.wait_for_call_s").and_then(|v| v.as_u64()).unwrap_or(3600);
+    const WAIT_FOR_CALL_S: u64 = 3600;
+    let limit = WAIT_FOR_CALL_S;
     let held = now.saturating_sub(*state.call_since.get_or_insert(now));
-    (held < limit).then(|| format!("a voice call is open and the switch waits for it and two minutes more, {held} s of at most release.follow.wait_for_call_s {limit}"))
+    (held < limit).then(|| format!("a voice call is open and the switch waits for it and two minutes more, {held} s of at most {limit} s"))
 }
 
 /// Why a commit is not switched to for a row it does not fit or for what main took back since, and what to ask for in its place; None: nothing.
@@ -1516,12 +1516,8 @@ fn tick_units(release_dir: &Path, channel: &str, verb: &str, timeout: u64) -> (S
 
 // writes: ~/.config/systemd/user; shipped release.follow.enabled
 fn write_units(s: &ReleaseFollowerSettings, rel: &Path) -> Result<(), String> {
-    // The tick always passes the fleet global in hook_homes, even when route timer ownership is off.
     // Only the follower gets the build/deploy budget; lag must still page during a long build.
-    let follow = s.hook_homes.as_deref()
-        .and_then(|global| fleet_setting(global, "releasefollow.timeout_s"))
-        .and_then(|value| value.as_u64().filter(|seconds| *seconds > 0))
-        .map_or_else(|| render_units(rel, &s.channel), |seconds| tick_units(rel, &s.channel, "run", seconds));
+    let follow = render_units(rel, &s.channel);
     for (base, (service, timer)) in [(unit_base(&s.channel), follow), (lag_unit_base(&s.channel), tick_units(rel, &s.channel, "lag", TICK_S))] {
         for (name, body) in [(format!("{base}.service"), service), (format!("{base}.timer"), timer)] {
             fleetd_infra::fs::replace_atomic(&s.unit_dir.join(&name), body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o644 }).map_err(|e| format!("{name}: {e}"))?;
@@ -2087,42 +2083,7 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
         state.release_proof = proof;
         if let Some((sha, body)) = red { owe_page(&mut state, format!("release-proof:{sha}"), body, now); }
     }
-    read_presses(s, host, &mut state, tick_clock.now());
     end_tick(s, host, &mut state, &state_path, line, note, Some(held))
-}
-
-const PRESSES_KEPT: usize = 32;
-const PRESSES_WAIT_S: u64 = 7200;
-const CONSOLE_KEEPER: &str = "fleet-demotb-claude";
-
-/// Each version the follower builds gets one job of console_presses, submitted right behind its build. It holds nothing.
-fn keep_press(state: &mut FollowState, sha: &str, submitted: Result<String, String>, now: u64) {
-    let (job, said) = match submitted {
-        Ok(job) => (Some(job), None),
-        Err(why) => (None, Some(format!("not run: {why}"))),
-    };
-    state.presses.insert(sha.to_owned(), Press { job, at: now, said });
-    while state.presses.len() > PRESSES_KEPT {
-        let Some(oldest) = state.presses.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| k.clone()) else { break };
-        state.presses.remove(&oldest);
-    }
-}
-
-/// Read each open run. A red one is one line to the console's keeper, once: its answer is kept before the next tick.
-fn read_presses(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, now: u64) {
-    let open: Vec<_> = state.presses.iter().filter(|(_, p)| p.said.is_none()).filter_map(|(sha, p)| Some((sha.clone(), p.job.clone()?, p.at))).collect();
-    for (sha, job, at) in open {
-        let said = match crate::release_follower_build::pressed(|w, d| host.run(w, d), &s.scratch, &job) {
-            Some(said) => said,
-            None if now.saturating_sub(at) >= PRESSES_WAIT_S => "not run: no answer from fab in 2 h".to_owned(),
-            None => continue,
-        };
-        if let Some(line) = said.strip_prefix("red: ") {
-            let body = format!("version {} did not pass the press of every console button ({job}): {line}. Nothing was held.", short(&sha));
-            tell_asker(host, state, format!("console-presses/{}", short(&sha)), CONSOLE_KEEPER, &body, now);
-        }
-        if let Some(p) = state.presses.get_mut(&sha) { p.said = Some(said); }
-    }
 }
 
 /// The builds `state` names: its build and its prebuild.
@@ -2427,7 +2388,10 @@ pub(crate) fn carries_live(host: &mut dyn Host, repo: &Path, live: &str, candida
     match host.run(&args, repo) {
         (0, _) => Ok(true),
         (1, _) => Ok(false),
-        (code, _) => Err(format!("git merge-base --is-ancestor {live} {candidate} exited {code}; no release")),
+        (code, said) => {
+            let git_said = said.trim().lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it said nothing");
+            Err(format!("git merge-base --is-ancestor {live} {candidate} exited {code}: {git_said:.200}"))
+        }
     }
 }
 
@@ -2625,7 +2589,7 @@ fn tell_red(state: &mut FollowState, live: &str, line: &Result<String, String>, 
         or a commit asked for by name: fab release follow --break-glass SHA --actor NAME --reason TEXT", short(live)), now);
 }
 
-/// The newest eligible listed head ahead of live within release.follow.listed_reach_s of the tip with no red tests,
+/// The newest eligible listed head ahead of live within `s.listed_reach_s` of the tip with no red tests,
 /// and the number still without an answer there. A preference and never a wait: a missing or unreadable list leaves the tip.
 fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<(String, usize)> {
     if s.listed_reach_s == 0 { return None; }
@@ -2693,17 +2657,11 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
     let job = if s.estate_root.join("releases").join(tip).join("bin/fleetd").exists() { None } else {
         let generation = state.build_generation.get(tip).copied().unwrap_or_default();
         match crate::release_follower_build::prebuild(|w, d| host.run(w, d), &s.repo, &s.scratch, tip, s.build_ask(), generation) {
-            Ok(job) => {
-                if !state.presses.get(tip).is_some_and(|p| p.job.is_some()) {
-                    let submitted = crate::release_follower_build::presses(|w, d| host.run(w, d), &s.repo, &s.scratch, tip);
-                    keep_press(state, tip, submitted, now);
-                }
-                Some(job)
-            }
+            Ok(job) => Some(job),
             Err(e) => return format!("; the pre-build of {} did not submit ({e}): the next tick submits it again", short(tip)),
         }
     };
-    let said = format!("; pre-building {} meanwhile ({}, release.follow.prebuild_during_watch){taken}", short(tip), job.as_deref().unwrap_or("already staged"));
+    let said = format!("; pre-building {} meanwhile ({}, prebuild_during_watch){taken}", short(tip), job.as_deref().unwrap_or("already staged"));
     state.prebuild = Some(Prebuild { sha: tip.to_owned(), job, at: now, watched: live.to_owned() });
     said
 }
@@ -3319,7 +3277,7 @@ pub fn status(s: &ReleaseFollowerSettings, now: u64) -> Result<serde_json::Value
         "channel": s.channel, "estate": s.estate_root, "live": trial.map(|(from, ..)| from).or(live),
         "last_follow_decision": state.last_follow_decision,
         "not_without": rows.map_or_else(|e| serde_json::json!(e), |rows| serde_json::json!(rows)),
-        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "rehearsal": state.rehearsal, "wake_at": state.wake_at, "release_lag": state.lag, "release_proof": state.release_proof, "presses": state.presses, "watch_ends": state.watch_ends, "owed_pages": state.owed_pages, "page_seat": s.page_seat,
+        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "rehearsal": state.rehearsal, "wake_at": state.wake_at, "release_lag": state.lag, "release_proof": state.release_proof, "watch_ends": state.watch_ends, "owed_pages": state.owed_pages, "page_seat": s.page_seat,
         "lag_page": crate::releaselag::read_page_memory(&s.estate_root.join(crate::releaselag::LAG_PAGE_NAME)),
         "lag_settings": s.lag,
         "pinned_release_units": pinned_units,
@@ -3915,7 +3873,6 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         let generation = state.build_generation.get(sha).copied().unwrap_or_default();
         let state_path = s.estate_root.join("follow-state.json");
         let started = std::time::Instant::now();
-        let mut press = !state.presses.get(sha).is_some_and(|p| p.job.is_some());
         // A wait inside an open watch is the next tick's.
         let watching = state.watch.is_some() && matches!(flip, Flip::Follow { judge_first: true, .. });
         let (waited, left_building) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
@@ -3932,15 +3889,7 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         };
         let ask = !matches!(flip, Flip::Revert { .. });
         let mut unwanted = None;
-        let mut submitted = None;
         let run = |words: &[String], dir: &Path| {
-            // The presses go right behind the build's own submit, before anything is waited on.
-            if press && words.iter().any(|w| w == "test") {
-                press = false;
-                let answer = host.run(words, dir);
-                submitted = Some(crate::release_follower_build::presses(|w, d| host.run(w, d), &s.repo, &s.scratch, sha));
-                return answer;
-            }
             if !(ask && words.starts_with(&argv(&["fab", "job", "wait"]))) { return host.run(words, dir); }
             let look = [words, &argv(&["--timeout", &BUILD_LOOK_S.to_string()])].concat();
             for _ in 0..BUILD_LOOKS {
@@ -3953,7 +3902,6 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
             (-2, "the build's wait ended".to_owned())
         };
         let built = build(run, before_wait, &s.repo, &s.scratch, sha, s.build_ask(), 1, generation);
-        if let Some(submitted) = submitted { keep_press(state, sha, submitted, now); }
         let bin = match built {
             Ok(bin) => {
                 // A watch prebuild can replay instantly, which is not a sample of a cold wait.
@@ -4046,7 +3994,7 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         if let Some(why) = red_in(s, host, live, sha) { return Ok(why); }
     }
     if !matches!(flip, Flip::Revert { .. }) {
-        if let Some(why) = newer_intent(host, s, sha, clock) { return Ok(why); }
+        if let Some(why) = newer_intent(host, s, sha, clock)? { return Ok(why); }
     }
     if unit_prop(host, &s.front_unit, "KillMode", wt) != "control-group" {
         return Err("no verified rollback without KillMode=control-group; nothing flipped".to_owned());
@@ -5278,7 +5226,7 @@ mod tests {
         fn submits(&self) -> Vec<String> {
             self.calls.iter().filter(|a| a.first().is_some_and(|w| w == "fab") && a.get(1).is_some_and(|w| w == "test"))
                 .map(|a| a.windows(2).find(|w| w[0] == "--key").map(|w| w[1].clone()).unwrap_or_default())
-                .filter(|key| !key.starts_with("presses-")).collect()
+                .collect()
         }
         fn added(&self) -> Vec<String> {
             self.calls.iter().filter(|a| a.iter().any(|w| w == "worktree") && a.iter().any(|w| w == "add")).filter_map(|a| a.last().cloned()).collect()
@@ -5349,49 +5297,6 @@ mod tests {
         // canary), so min_interval_s 900 still runs when the watch's first ticks come.
         save_state(&s.estate_root.join("follow-state.json"), &FollowState { watch: Some(watch), last_flip_at: Some(NOW - 400), ..FollowState::default() }).expect("seed state");
         s
-    }
-
-    /// A version's console_presses runs beside its build; a red one is one line to fleet-demotb-claude, once, and nothing waits.
-    #[test]
-    fn a_dead_button_is_told_once_and_holds_nothing() {
-        struct Presses { inner: PrebuildHost, ended: bool, submits: usize, lines: Vec<(String, String)> }
-        impl Host for Presses {
-            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
-                if argv.iter().any(|a| a.starts_with("presses-")) {
-                    self.submits += 1;
-                    let key = format!("presses-{SETTLED}");
-                    return (0, serde_json::json!({"job": JOB2, "project": "release", "key": key,
-                        "receipt": {"outcome": "ACCEPTED", "receipt_id": "r", "commit_seq": 1, "job_id": JOB2}}).to_string());
-                }
-                if argv.iter().any(|a| a == JOB2) && argv[2] == "log" {
-                    return (0, "PRESS idle | Relaunch | done: ok | process | as said: yes\nPRESS resting | Resume | done: Resumed | nothing changed | as said: NO\n".to_owned());
-                }
-                if argv.iter().any(|a| a == JOB2) {
-                    let state = if self.ended { "FAILED" } else { "RUNNING" };
-                    return (0, serde_json::json!({"job_id": JOB2, "project_id": "release", "terminal": self.ended, "state": state}).to_string());
-                }
-                self.inner.run(argv, cwd)
-            }
-            fn page_lag(&mut self, seat: &str, text: &str, _: &str) -> Result<(), String> { self.lines.push((seat.to_owned(), text.to_owned())); Ok(()) }
-            fn sleep(&mut self, _: u64) {}
-            front_process!(none);
-        }
-        let root = test_dir();
-        let s = watched(&root);
-        let mut host = Presses { inner: PrebuildHost::new(SETTLED), ended: false, submits: 0, lines: Vec::new() };
-        let said = run_tick(&s, &mut host, NOW).expect("a hold");
-        assert!(said.contains("pre-building"), "{said}");
-        assert_eq!((host.submits, host.lines.len(), host.inner.submits().len()), (1, 0, 1), "started beside the build, nothing waited on");
-        assert!(!host.inner.swapped_or_waited());
-        host.ended = true;
-        for at in [NOW + 300, NOW + 600] { run_tick(&s, &mut host, at).expect("a hold"); }
-        let told: Vec<_> = host.lines.iter().filter(|(_, text)| text.contains("console button")).collect();
-        assert_eq!((host.submits, told.len()), (1, 1), "{:?}", host.lines);
-        let (seat, text) = told[0];
-        println!("LINE to {seat}: {text}");
-        assert!(seat == "fleet-demotb-claude" && text.contains("PRESS resting | Resume |") && text.contains(short(SETTLED)), "{text}");
-        assert!(status(&s, NOW).unwrap()["presses"][SETTLED]["said"].as_str().is_some_and(|w| w.starts_with("red: PRESS resting")));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What took a release back is on disk before live moves: the units that breached, and none when only the front did.

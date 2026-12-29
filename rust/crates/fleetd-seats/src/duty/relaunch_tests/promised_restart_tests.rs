@@ -189,3 +189,36 @@ fn a_long_turn_is_told_nothing_when_the_setting_is_off_or_the_owner_holds_the_se
         assert!(!told.lock().unwrap().iter().any(|t| t.contains("waits for the end of this turn")), "{tag}: {:?}", told.lock().unwrap());
     }
 }
+
+#[test]
+fn a_stalled_folder_move_tells_the_lead_once_while_work_stays_held() {
+    use crate::relaunchqueue as q;
+    let (mut env, con, _) = devin("move-long-turn");
+    let records = env.root.join("_global/fleetd-front/seats");
+    let to = env.root.join("second");
+    fs::create_dir(&to).unwrap();
+    let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let into = Arc::clone(&told);
+    env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, _: &str| { into.lock().unwrap().push((to.to_owned(), text.to_owned())); Ok(()) }));
+    head(&con, 1, "user", 7200);
+    turn(&env, 7200.0, None);
+    let (rc, text) = env.relaunch(&["--cwd", to.to_str().unwrap()]);
+    assert!(rc == 0 && text.contains("queued"), "{rc} {text}");
+    env.duty.queued_relaunches_as_kernel();
+    assert!(told.lock().unwrap().iter().all(|(who, _)| who == "me"));
+    let mut doc = q::read(&records, "me").unwrap();
+    let queued = doc[q::QUEUED_AT].as_f64().unwrap();
+    doc.insert(q::QUEUED_AT.into(), json!(queued - 3601.0));
+    q::write(&records, "me", &doc).unwrap();
+    let said = env.duty.queued_relaunches_as_kernel();
+    env.duty.queued_relaunches_as_kernel();
+    env.relaunch(&["--cwd", to.to_str().unwrap()]);
+    env.duty.queued_relaunches_as_kernel();
+    let doc = q::read(&records, "me").expect("move stays queued");
+    assert!(!q::is_fresh_start(&doc) && !doc.contains_key(q::QUIET_AT) && !doc.contains_key(q::TAKEN_BACK));
+    assert!(doc["args"].as_array().unwrap().windows(2).any(|p| p[0] == "--cwd" && p[1] == json!(to)));
+    assert!(env.events().is_empty() && env.old_alive());
+    let got = told.lock().unwrap();
+    assert_eq!(got.iter().filter(|(who, _)| who == "lead-a").count(), 1, "{got:?} {said:?}");
+    assert!(got.iter().any(|(who, text)| who == "lead-a" && text.contains("me") && text.contains("held")));
+}

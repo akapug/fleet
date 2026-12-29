@@ -1,12 +1,12 @@
 //! A unit `systemd-run` started with no name lands in the user manager's default slice,
-//! `tierguard.from_slice` (the desktop). This sweep moves that unit's processes into one
-//! scope under a capped ancestor in `tierguard.to_slice`. The manager call is the `run`
+//! `app.slice` (the desktop). This sweep moves that unit's processes into one
+//! scope under a capped ancestor in `agents-tools.slice`. The manager call is the `run`
 //! argument: the tooth records it and never makes it.
 //!
 //! A move does not transfer memory already charged. The lines are a limit on what may be
 //! charged in the destination from then on.
 //!
-//! The inotify watch is not this sweep. `tierguard.sweep_s` is the backstop, and it is the
+//! The inotify watch is not this sweep. The 5s sweep is the backstop, and it is the
 //! look the tooth calls.
 
 use fleetd_store::settings::val;
@@ -21,6 +21,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PIECE: &str = "slice-limits";
+const TO_SLICE: &str = "agents-tools.slice";
+/// Seconds between two full looks at `app.slice`, the backstop to the inotify watch.
+pub const SWEEP_S: f64 = 5.0;
+/// Unit-name prefix for escaped processes moved into `agents-tools.slice` (matches Go `ownkey.MovedScope`).
+const UNIT_PREFIX: &str = "fleet-escape-";
 const ENV_PIDS: usize = 3;
 const FREEZE_WAIT: Duration = Duration::from_millis(50);
 const MOVE_WAIT: Duration = Duration::from_millis(500);
@@ -37,8 +42,6 @@ pub struct Guard {
     moved: u64,
     /// Named scopes judged clean, so a later look with the same processes does not re-read them.
     clean: BTreeMap<String, (u64, u64, BTreeSet<u32>)>,
-    /// Last `tierguard.agent_env` key set `clean` was evaluated against; any change clears `clean`.
-    last_marks: BTreeSet<String>,
     rounds: BTreeMap<String, u32>,
     started: f64,
 }
@@ -57,7 +60,6 @@ impl Guard {
             proc_root: proc_root.into(),
             moved: 0,
             clean: BTreeMap::new(),
-            last_marks: BTreeSet::new(),
             rounds: BTreeMap::new(),
             started: crate::unix_now_f64(),
         }
@@ -90,12 +92,9 @@ impl Guard {
                 .collect::<Vec<_>>(),
             Err(_) => return 0,
         };
+        const AGENT_ENV: &[&str] = &["FLEET_CHAT_NAME", "CLAUDECODE"];
         let prefixes = self.prefixes();
-        let marks: BTreeSet<String> = self.words("tierguard.agent_env").into_iter().collect();
-        if marks != self.last_marks {
-            self.clean.clear();
-            self.last_marks = marks.clone();
-        }
+        let marks: BTreeSet<String> = AGENT_ENV.iter().map(|s| (*s).to_owned()).collect();
         let live: BTreeSet<&str> = names.iter().map(String::as_str).collect();
         self.clean.retain(|name, _| live.contains(name.as_str()));
         self.rounds.retain(|name, _| live.contains(name.as_str()));
@@ -121,18 +120,18 @@ impl Guard {
     pub fn save(&self) {
         let doc = json!({
             "moved": self.moved,
-            "from": self.text("tierguard.from_slice"),
-            "to": self.text("tierguard.to_slice"),
+            "from": "app.slice",
+            "to": TO_SLICE,
             "last_pass": crate::unix_now_f64(),
             "since": self.started,
-            "every": self.number("tierguard.sweep_s"),
+            "every": SWEEP_S,
         });
         let path = self.global_dir.join(".state").join("tierguard.json");
         let _ = crate::atomic_write_bytes(&path, &fleetd_infra::json::encode(&doc).unwrap_or_default());
     }
 
     fn watched_dir(&self) -> PathBuf {
-        self.manager.join(slice_path(&self.text("tierguard.from_slice")))
+        self.manager.join(slice_path("app.slice"))
     }
 
     pub fn from_fold(fold: &fleetd_store::SettingsDuty) -> SettingsRef {
@@ -140,19 +139,8 @@ impl Guard {
         Arc::new(move |key: &str| product.lookup(key, None).map(|(v, _)| v))
     }
 
-    fn text(&self, key: &str) -> String {
-        match (self.settings)(key) {
-            Some(v) => v.as_str().unwrap_or("").to_owned(),
-            None => String::new(),
-        }
-    }
-
     fn int(&self, key: &str) -> i64 {
         (self.settings)(key).and_then(|v| val::as_i64(&v)).unwrap_or(0)
-    }
-
-    fn number(&self, key: &str) -> f64 {
-        (self.settings)(key).and_then(|v| val::as_f64(&v)).unwrap_or(0.0)
     }
 
     fn words(&self, key: &str) -> Vec<String> {
@@ -188,7 +176,8 @@ impl Guard {
     }
 
     fn prefixes(&self) -> Vec<String> {
-        self.words("tierguard.prefixes").into_iter().filter(|p| !p.is_empty()).collect()
+        const PREFIXES: &[&str] = &["run-"];
+        PREFIXES.iter().map(|p| (*p).to_owned()).collect()
     }
 
     fn wanted_with(
@@ -244,14 +233,14 @@ impl Guard {
     /// True moved, false failed, None nothing to move.
     fn adopt(&mut self, name: &str, run: &mut dyn FnMut(&[String]) -> (i32, String)) -> Option<bool> {
         let path = self.watched_dir().join(name);
-        let stem = format!("{}{}", self.text("tierguard.unit_prefix"), name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name));
-        let to_slice = self.text("tierguard.to_slice");
+        let stem = format!("{UNIT_PREFIX}{}", name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name));
+        let to_slice = TO_SLICE;
         let mut result: Option<bool> = None;
         let frozen = freeze(&path, true);
-        let max_rounds = self.int("tierguard.max_rounds").max(1) as u32;
+        let max_rounds: u32 = 8;
         // The capped slice goes in the call that puts the first scope in it. Asked for alone it is an empty slice, and
         // the manager stopped 4 in 5 of them before the scope's call came: the unit stayed, and every look tried again.
-        let parent = ancestor_name(&stem, &to_slice);
+        let parent = ancestor_name(&stem, to_slice);
         let mut lines = Some(carried(&path));
         for _ in 0..max_rounds {
             let pids = members(&path);

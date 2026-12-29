@@ -294,18 +294,47 @@ func TestCarrierWaitsOnlyForJobsSomebodyFollows(t *testing.T) {
 	}
 }
 
-// A fabd that ends the carrier's stream (a restart) costs the follows one new channel, not one each, and none its answer.
 func TestCarrierComesBackAfterFabdDropsIt(t *testing.T) {
 	d := newCarrierDoor(t, 1)
-	var dropped atomic.Bool
+	var restart, dropped atomic.Bool
 	d.mu.Lock()
-	d.cut = func() bool { return d.asked(carrierJob(3)) > 1 && dropped.CompareAndSwap(false, true) }
+	d.cut = func() bool { return restart.Load() && dropped.CompareAndSwap(false, true) }
 	d.mu.Unlock()
 	jobs := []string{carrierJob(1), carrierJob(2), carrierJob(3)}
-	wait := followAll(t, d, jobs)
-	until(t, "the stream was dropped and opened again", func() bool { return dropped.Load() && d.bridges.Load() == 2 })
+	// A failure below still ends the follows, and with them the carrier this test's end waits for.
+	end := func(wait func()) { t.Cleanup(func() { d.finish(jobs...); wait() }) }
+	wait := followAll(t, d, jobs[:2])
+	end(wait)
+	until(t, "the first two jobs are held", func() bool { return d.asked(jobs[0]) > 1 && d.asked(jobs[1]) > 1 })
+	late, err := net.Dial("unix", carrierPath(d.binding, carrierExe()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Close()
+	late.SetDeadline(time.Now().Add(20 * time.Second))
+	say := func(doc map[string]any) map[string]any {
+		t.Helper()
+		var reply map[string]any
+		if err := proto.WriteFrame(late, doc); err != nil {
+			t.Fatalf("a follower that was still opening: %v", err)
+		}
+		if err := proto.ReadFrame(late, &reply); err != nil {
+			t.Fatalf("a follower that was still opening: %v", err)
+		}
+		return reply
+	}
+	say(map[string]any{"op": "hello"})
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "gone")) // the one that started the carrier has ended, and its folder with it
+	restart.Store(true)
+	last := followAll(t, d, jobs[2:]) // its first wait meets the restart
+	end(last)
+	until(t, "the stream was dropped and opened again", func() bool { return dropped.Load() && d.bridges.Load() >= 2 })
+	if reply := say(map[string]any{"op": waitMuxOp, "project": "proj"}); reply["ok"] != true {
+		t.Fatalf("a follower that was still opening was answered %v", reply)
+	}
 	d.finish(jobs...)
 	wait()
+	last()
 	if got := d.bridges.Load(); got != 2 {
 		t.Fatalf("%d door bridges over one restart, want 2", got)
 	}
@@ -529,6 +558,7 @@ func TestTheCarrierClosesADescriptorItsCallerHeld(t *testing.T) {
 	}
 	path := filepath.Join(control, fmt.Sprintf("wait-carrier-task-15882-%d", os.Getpid())) // the control directory is shared: one carrier per path, so a second run at once is refused
 	defer os.Remove(path)
+	defer os.Remove(path + ".lock") // the carrier also leaves this; it runs after the defers that kill and wait, so the lock is free by then
 	spec, err := json.Marshal(carrierSpec{Project: "proj", Door: &Door{Tuned: map[string]int64{"wait_carrier_s": 60}}})
 	if err != nil {
 		t.Fatal(err)

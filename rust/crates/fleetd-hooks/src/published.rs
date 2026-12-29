@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use fleetd_infra::heap::{peek, HeapSize, Reading, Skip};
 use fleetd_infra::tail::StatKey;
 use serde_json::Value;
 
@@ -23,11 +22,6 @@ struct Entry {
     doc: Arc<Value>,
 }
 
-impl HeapSize for Entry {
-    fn heap_bytes(&self) -> usize {
-        self.doc.heap_bytes()
-    }
-}
 
 struct BookEntry {
     sig: StatKey,
@@ -160,26 +154,6 @@ pub(crate) fn tracks_path(path: &Path) -> bool {
     }
     DOCS.get()
         .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).contains_key(path))
-}
-
-/// Non-blocking snapshot of every tracked book handle for the heap census.
-pub(crate) fn books_snapshot() -> Result<Vec<Arc<RwLock<crate::hubcost::book::Book>>>, Skip> {
-    let Some(books) = BOOKS.get() else {
-        return Ok(Vec::new());
-    };
-    let held = peek(books)?;
-    Ok(held.values().map(|e| Arc::clone(&e.book)).collect())
-}
-
-/// Heap census reading for [`DOCS`] (`hooks.published.docs`).
-/// [`BOOKS`] holds shared `Arc<RwLock<Book>>` handles counted once under `hooks.hubcost.book`.
-pub(crate) fn census() -> Vec<Reading> {
-    let reading = Reading::new("hooks.published.docs", "published.rs:DOCS", "PUBLISHED_MAX")
-        .bound(PUBLISHED_MAX);
-    let Some(docs) = DOCS.get() else {
-        return vec![reading.entries(0).bytes(0)];
-    };
-    vec![reading.read(docs, |r, held| r.of(held.len(), held))]
 }
 
 #[cfg(test)]

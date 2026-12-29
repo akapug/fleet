@@ -411,9 +411,6 @@ impl MeterSettings {
             let over = [(REVERT.to_owned(), keys.clone())].into_iter().collect();
             s.auto_revert_keys = fleetd_infra::settings_read::ShippedSettings::with(over).words(REVERT);
         }
-        if let Some(n) = int("land.meter.fix_due_h", 1, 720) {
-            s.fix_due_h = n;
-        }
         if let Some(t) = text("land.meter.seat") {
             s.seat = t.trim().to_owned();
         }
@@ -433,24 +430,6 @@ static STATE_CACHE: Mutex<BTreeMap<PathBuf, StateCacheEntry>> = Mutex::new(BTree
 /// Parsed release-lag reading from `follow-state.json` cached by `(path, StatKey)` so unchanged passes read 0 bytes.
 type FollowLagCacheEntry = (StatKey, Result<Arc<FollowLag>, String>);
 static FOLLOW_STATE_CACHE: Mutex<BTreeMap<PathBuf, FollowLagCacheEntry>> = Mutex::new(BTreeMap::new());
-
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{peek, Reading};
-    let mut out = Vec::new();
-    let r = Reading::new("gates.meter.state_cache", "land/meter.rs:STATE_CACHE", "FOLLOWED_MAX")
-        .bound(FOLLOWED_MAX);
-    out.push(match peek(&STATE_CACHE) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    let r = Reading::new("gates.meter.follow_state_cache", "land/meter.rs:FOLLOW_STATE_CACHE", "FOLLOWED_MAX")
-        .bound(FOLLOWED_MAX);
-    out.push(match peek(&FOLLOW_STATE_CACHE) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    out
-}
 
 #[derive(Default)]
 struct FollowLag {
@@ -1353,10 +1332,10 @@ mod tests {
         let fleet = root.join("fleet");
         let fab = root.join("fab");
         for home in [&fleet, &fab] { std::fs::create_dir_all(home.join("_global")).unwrap(); }
-        std::fs::write(fab.join("_global/settings.json"), r#"{"land.meter.fix_due_h":11,"land.meter.band_rows_kept":41}"#).unwrap();
-        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.fix_due_h":17}"#).unwrap();
+        std::fs::write(fab.join("_global/settings.json"), r#"{"land.meter.history_min_samples":11,"land.meter.band_rows_kept":41}"#).unwrap();
+        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.history_min_samples":17}"#).unwrap();
         let conf = MeterSettings::read(&fleet, &fab, 100.0);
-        assert_eq!((conf.fix_due_h, conf.band_rows_kept), (17, 41));
+        assert_eq!((conf.history_min_samples, conf.band_rows_kept), (17, 41));
         assert_eq!((conf.git_probe_s, conf.git_read_s), (10, 30));
         std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.auto_revert_keys":{"add":["land.x"]}}"#).unwrap();
         assert_eq!(MeterSettings::read(&fleet, &fab, 200.0).auto_revert_keys, ["land.x"]);

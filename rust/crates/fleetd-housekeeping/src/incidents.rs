@@ -549,6 +549,9 @@ pub struct IncidentSeams {
     pub vitals_reading: Option<VitalsReadingFn>,
     pub login_cred_paths: Option<LoginCredPathsFn>,
     pub hog_candidates: Option<HogCandidatesFn>,
+    pub cursor_bytes: Option<u64>,
+    pub scheduler_floor_s: Option<f64>,
+    pub signing_wake_min_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -793,10 +796,13 @@ impl IncidentEngine {
     }
 
     fn entry_cadence_s(&self, spec: &IncidentSpec, settings: &Settings) -> f64 {
-        let floor = settings.int("incidents.scheduler_floor_s").max(1) as f64;
+        const SCHEDULER_FLOOR_S: f64 = 1.0;
+        const SIGNING_WAKE_MIN_S: f64 = 60.0;
+        let floor = self.seams.scheduler_floor_s.unwrap_or(SCHEDULER_FLOOR_S).max(1.0);
         let default_every = (settings.int("incidents.every_s").max(1) as f64).max(floor);
-        let red_reprobe = (settings.int("incidents.red_reprobe_s").max(1) as f64).max(floor);
-        let signing_min = settings.int("incidents.signing_wake_min_s").max(0) as f64;
+        const RED_REPROBE_S: f64 = 30.0;
+        let red_reprobe = RED_REPROBE_S.max(floor);
+        let signing_min = self.seams.signing_wake_min_s.unwrap_or(SIGNING_WAKE_MIN_S).max(0.0);
         let mut base = spec.every_s.unwrap_or(default_every).max(floor);
         if spec.id == "chat-signing-gap" {
             base = base.max(signing_min);
@@ -812,11 +818,13 @@ impl IncidentEngine {
     }
 
     /// Earliest next wake delay across all selected incidents honoring per-incident cadences,
-    /// `incidents.scheduler_floor_s`, `incidents.reprobe_s`, and `incidents.flip_reprobe_s`.
+    /// scheduler floor, `incidents.reprobe_s`, and `incidents.flip_reprobe_s`.
     pub fn next_wake_s(&self, settings: &Settings, now: f64) -> f64 {
-        let floor = settings.int("incidents.scheduler_floor_s").max(1) as f64;
+        const SCHEDULER_FLOOR_S: f64 = 1.0;
+        let floor = self.seams.scheduler_floor_s.unwrap_or(SCHEDULER_FLOOR_S).max(1.0);
         let default_every = (settings.int("incidents.every_s").max(1) as f64).max(floor);
-        let self_probe_grace_s = settings.int("incidents.self_probe_grace_s").max(0) as f64;
+        const SELF_PROBE_GRACE_S: f64 = 120.0;
+        let self_probe_grace_s = SELF_PROBE_GRACE_S;
         let mut min_wait = default_every;
         for spec in ENTRIES {
             if let Some(only) = &self.seams.only_ids {
@@ -958,8 +966,7 @@ impl IncidentEngine {
             },
             "baseload-switch-log" => {
                 const FILE_TAIL_BYTES: u64 = 4096;
-                let fname = settings.text("autoswitch.log_file");
-                let path = self.state_root.join(if fname.is_empty() { "autoswitch.log" } else { &fname });
+                let path = self.state_root.join("autoswitch.log");
                 probe_baseload_switch_log(&path, FILE_TAIL_BYTES)
             }
             "hub-power-on-ac" => {
@@ -973,8 +980,7 @@ impl IncidentEngine {
                 }
             }
             "paused-past-due" => {
-                let fname = settings.text("pause.registry_file");
-                let path = self.state_root.join(if fname.is_empty() { "pauses.jsonl" } else { &fname });
+                let path = self.state_root.join("pauses.jsonl");
                 let fenced = crate::incidents_probes::fenced_legacy_units(settings);
                 let loaded = pass_units.pause_registry(&path);
                 crate::incidents_probes::probe_paused_past_due_live_loaded(loaded, now, &fenced, timeout)
@@ -992,7 +998,8 @@ impl IncidentEngine {
             }
             "chat-signing-gap" => match &self.seams.chat_dir {
                 Some(cd) => {
-                    let exempt = settings.words("incidents.signing_exempt");
+                    const SIGNING_EXEMPT: &[&str] = &["journal", "tuning"];
+                    let exempt: Vec<String> = SIGNING_EXEMPT.iter().map(|s| (*s).to_owned()).collect();
                     // The front's own store: its state root (keys, admin key) and the fleet global as settings root.
                     let chat_state_root = self
                         .seams
@@ -1000,8 +1007,9 @@ impl IncidentEngine {
                         .as_deref()
                         .unwrap_or(&self.state_root);
                     const CURSOR_PROOF_BYTES: usize = 256;
+                    const CURSOR_BYTES: u64 = 1_048_576;
                     let proof_bytes = CURSOR_PROOF_BYTES;
-                    let cursor_bytes = settings.int("incidents.cursor_bytes").max(1) as u64;
+                    let cursor_bytes = self.seams.cursor_bytes.unwrap_or(CURSOR_BYTES).max(1);
                     crate::incidents_probes::probe_chat_signing_gap_incremental(
                         cd,
                         chat_state_root,
@@ -1018,11 +1026,7 @@ impl IncidentEngine {
             },
             "timer-failed" => match &self.seams.chat_dir {
                 Some(_) => {
-                    let fname = settings.text("pause.registry_file");
-                    let pause_path = self
-                        .global
-                        .join(".state")
-                        .join(if fname.is_empty() { "pauses.jsonl" } else { &fname });
+                    let pause_path = self.global.join(".state").join("pauses.jsonl");
                     let (units, pauses) = pass_units.timer_failed_inputs(&pause_path);
                     let limits = crate::incidents_probes::TimerCensusLimits::from_settings(settings);
                     crate::incidents_probes::probe_timer_failed_live_with_pauses(
@@ -1203,10 +1207,13 @@ impl IncidentEngine {
         const EPISODE_MAX_BYTES: usize = 65_536;
         const REMEDY_TRIES: usize = 3;
         const EPISODE_FILE: &str = "incident-episodes.json";
+        const CLEAR_AFTER_S: f64 = 1800.0;
+        const REMEDY_RETRY_S: f64 = 1800.0;
         let episode_max_bytes = EPISODE_MAX_BYTES;
-        let clear_after_s = settings.int("incidents.clear_after_s").max(0) as f64;
-        let self_probe_grace_s = settings.int("incidents.self_probe_grace_s").max(0) as f64;
-        let remedy_retry_s = settings.int("incidents.remedy_retry_s").max(0) as f64;
+        let clear_after_s = CLEAR_AFTER_S;
+        const SELF_PROBE_GRACE_S: f64 = 120.0;
+        let self_probe_grace_s = SELF_PROBE_GRACE_S;
+        let remedy_retry_s = REMEDY_RETRY_S;
         let cfg_tries = REMEDY_TRIES;
         // Rule 4: hard cap of 2 tries in 6 hours (or lower if operator explicitly sets remedy_tries < 2).
         let max_tries = TRY_LIMIT_IN_WINDOW.min(cfg_tries);
@@ -1216,7 +1223,7 @@ impl IncidentEngine {
             self.load_episodes(wanted_ep_file);
         }
 
-        let dark_path = dark_file_path(&self.global, Some(&settings.text("incidents.dark_file")));
+        let dark_path = dark_file_path(&self.global, None);
         let darks = dark_live(&dark_path, now).unwrap_or_default();
 
         let specs: Vec<&IncidentSpec> = ENTRIES
@@ -1706,11 +1713,8 @@ impl IncidentEngine {
             rows,
         };
 
-        // Atomically publish `<global>/<incidents.status_file>`.
-        let status_file = settings.text("incidents.status_file");
-        let status_path = self
-            .global
-            .join(if status_file.trim().is_empty() { "incident-status.json" } else { &status_file });
+        // Atomically publish `<global>/incident-status.json`.
+        let status_path = self.global.join("incident-status.json");
         if let Ok(bytes) = serde_json::to_vec_pretty(&status_json(&snap)) {
             let _ = atomic_write_bytes(&status_path, &bytes);
         }

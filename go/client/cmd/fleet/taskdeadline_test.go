@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,10 @@ func delayedTaskFront(t *testing.T, root string, delay time.Duration) func() {
 	}()
 	return func() { close(stop); ln.Close(); <-done }
 }
+
+// sizeHeldRegexp matches the part of the slow read's line that names what held it: the answer's size and the rate
+// it arrived at ("... answered after 150ms with 45 B (300.0 B/s)"), never a bare "0 B".
+var sizeHeldRegexp = regexp.MustCompile(`answered after .* with [1-9][0-9]*(\.[0-9]+)? (B|KiB|MiB) \([1-9][0-9]*(\.[0-9]+)? (B|KiB|MiB)/s\)`)
 
 func taskDeadlineTable(writeMS int) map[string]any {
 	table := testTable("new")
@@ -198,6 +203,10 @@ func TestSlowReadIsAskedOnceMoreWithALongerDeadlineAndWriteIsNeverSentTwice(t *t
 	}
 	if !strings.Contains(stderr, "ran past its") || !strings.Contains(stderr, "task list") {
 		t.Fatalf("a read answered on the one longer ask must say in one line what held it: %q", stderr)
+	}
+	if !sizeHeldRegexp.MatchString(stderr) {
+		t.Fatalf("the slow read's line must name what held it (the answer's size and the rate), not only how long it "+
+			"waited: %q", stderr)
 	}
 	// No ledger row: the second ask answered, so this was never a true no-answer.
 	if _, err := os.Stat(ledger); !os.IsNotExist(err) {

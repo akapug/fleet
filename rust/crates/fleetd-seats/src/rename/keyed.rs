@@ -13,8 +13,8 @@ use std::io::ErrorKind;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The setting that lists the files, relative to `<global>/.state`.
-pub(super) const FILES_SETTING: &str = "seats.rename_keyed_state_files";
+/// Seat-keyed state files under `<global>/.state` updated during rename/backfill.
+const KEYED_STATE_FILES: &[&str] = &["powercompact/optin-seats.json"];
 
 struct Edit {
     path: PathBuf,
@@ -59,24 +59,11 @@ fn moved_noting(doc: &Value, old: &str, new: &str) -> Option<(Value, bool)> {
     }
 }
 
-fn paths(global: &Path) -> Result<Vec<String>, String> {
-    // No seat state root is read by this key: the global stands in for the duty's own.
-    let settings = crate::duty::DutyHostSettings { global, state_root: global };
-    match crate::host::Settings::get(&settings, FILES_SETTING)? {
-        Value::Array(items) => Ok(items.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
-        other => Err(format!("{FILES_SETTING} is not a list ({other})")),
-    }
-}
-
 impl Keyed {
     pub(super) fn plan(global: &Path, old: &str, new: &str) -> Result<Self, String> {
         let state = global.join(".state");
         let mut edits = Vec::new();
-        for rel in paths(global)? {
-            let rel = Path::new(&rel);
-            if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-                return Err(format!("{FILES_SETTING}: {} is not a path under .state", rel.display()));
-            }
+        for &rel in KEYED_STATE_FILES {
             let path = state.join(rel);
             let Some(original) = Image::optional(&path)? else { continue };
             // An unreadable document is not this rename's to repair: the file is left as it is.
@@ -98,12 +85,8 @@ impl Keyed {
         let state = global.join(".state");
         let mut lines = Vec::new();
         let mut edits = Vec::new();
-        for rel in paths(global)? {
-            let rel_path = Path::new(&rel);
-            if !rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-                return Err(format!("{FILES_SETTING}: {rel} is not a path under .state"));
-            }
-            let path = state.join(rel_path);
+        for &rel in KEYED_STATE_FILES {
+            let path = state.join(rel);
             let Some(original) = Image::optional(&path)? else { continue };
             let Ok(mut doc) = serde_json::from_slice::<Value>(&original.bytes) else {
                 lines.push(format!("  {rel}: not JSON, left as it is"));

@@ -127,13 +127,6 @@ pub struct PinnedSource {
 }
 
 impl PinnedSource {
-    /// The pinned lanes held per store lens read, for the heap census: one entry per lens, each lane's corpus counted
-    /// (main holds the built lane, not its fenced rows, so its bytes read UNKNOWN).
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("hooks.pinned_rows", "pinnedlane.rs:PinnedSource::rows", "store lenses read").read(&self.rows, |r, held| {
-            r.entries(held.iter().filter_map(|h| h.lane.as_ref()).map(|l| l.corpus.len()).sum())
-        })
-    }
 
     pub(crate) fn new(
         entries: Vec<PinnedEntry>,
@@ -403,7 +396,6 @@ mod hot25_round4_tests {
     use crate::facts::{CallFactHost, FactCaps, LiveFactContext, Scalars};
     use crate::host::FactHost;
     use crate::prompt_lanes::reflex_lane;
-    use crate::settle::stopreads::ReadsRec;
     use crate::Event;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -547,7 +539,7 @@ mod hot25_round4_tests {
     }
 
     #[test]
-    fn r4_stop_context_reads_roster_once_across_inbox_beacon_and_stop_reads() {
+    fn r4_stop_context_reads_roster_once_across_inbox_and_beacon() {
         let dir = scratch("stop-context-roster");
         let chat_dir = dir.join("chat");
         fs::create_dir_all(&chat_dir).expect("create chat_dir");
@@ -572,7 +564,6 @@ mod hot25_round4_tests {
         fs::write(chat_dir.join(".roster.json"), &roster_text).expect("write roster");
 
         let mut settings = BTreeMap::new();
-        settings.insert("stop_guard.reads_ledger".into(), json!(true));
         settings.insert("stop_guard.inbox_seats".into(), json!(["seat-0001=off"]));
         settings.insert("stop_guard.beacon_seats".into(), json!(["neon-seat=off"]));
         let mut environ = BTreeMap::new();
@@ -584,7 +575,6 @@ mod hot25_round4_tests {
         payload.insert("session_id".into(), json!("sess-neon"));
         payload.insert("last_assistant_message".into(), json!("done"));
         let scalars = Scalars::from_payload_with_seat(Event::Stop, &payload, payload.get("seat").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()));
-        let rec = ReadsRec::begin(&settings).expect("stop reads rec");
         let ctx = LiveFactContext::new(
             dir.clone(),
             dir.clone(),
@@ -594,8 +584,7 @@ mod hot25_round4_tests {
             Arc::new(settings),
             Arc::new(FactCaps::default()),
             None,
-        )
-        .with_stop_reads(Some(rec));
+        );
 
         let mut host = CallFactHost::with_live_readers(Arc::new(ctx));
         let before = thread_rchar();

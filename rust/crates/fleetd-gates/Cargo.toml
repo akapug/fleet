@@ -18,8 +18,6 @@ test = false
 
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
-# The Judge, and the object ids its receipts and the train door share.
-fleetd-judge = { path = "../fleetd-judge" }
 # The new landing system; its commands are words of `fleet land`.
 fleetd-land = { path = "../fleetd-land" }
 # Duty 5's clock: the trunk keeper's watches are bodies this duty owns on it (src/watch.rs).

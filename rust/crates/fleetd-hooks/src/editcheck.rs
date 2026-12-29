@@ -42,12 +42,11 @@ pub const MAXRUN_KEY: &str = "edit_check.max_running";
 pub const TIMEOUT_KEY: &str = "edit_check.timeout_s";
 pub const AGAIN_S_KEY: &str = "edit_check.ask_again_s";
 pub const AGAIN_MAX_KEY: &str = "edit_check.ask_again_max";
-pub const WAIT_MAX_KEY: &str = "edit_check.wait_max";
-pub const FINAL_GAPS_KEY: &str = "edit_check.final_gaps";
 pub const SUITE_HINT_KEY: &str = "edit_check.suite_hint";
 pub const HINT_KINDS_KEY: &str = "edit_check.hint_kinds";
-pub const SWEEP_MAX_KEY: &str = "edit_check.sweep_max";
-pub const SWEEP_AGE_KEY: &str = "edit_check.sweep_age_s";
+const DEFAULT_WAIT_MAX: u32 = 60;
+const DEFAULT_SWEEP_AGE_S: f64 = 86_400.0;
+const SWEEP_MAX: usize = 100;
 /// Seconds an unchecked file rests before being asked again.
 const REST_S: f64 = 3600.0;
 pub const CHECK_SLICE_KEY: &str = "fleetd.check_slice";
@@ -316,21 +315,6 @@ fn file_matches_meta(path: &Path, expected_mtime: SystemTime, expected_len: u64)
         .is_ok_and(|(m, l)| m == expected_mtime && l == expected_len)
 }
 
-fn editcheck_cache_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    vec![
-        Reading::new(
-            "hooks.editcheck.content_cache",
-            "editcheck.rs:WorkerState::content_checked",
-            "bounded LRU file-check verdicts keyed by (command, path, sha256)",
-        )
-        .bound(CHECKED_CACHE_CAP)
-        .bound_bytes(CONTENT_CACHE_MAX_BYTES as u64)
-        .entries(CONTENT_CACHE_ENTRIES.load(Ordering::Relaxed))
-        .bytes(CONTENT_CACHE_BYTES.load(Ordering::Relaxed) as u64),
-    ]
-}
-
 #[derive(Clone)]
 struct Knobs {
     command: String,
@@ -364,7 +348,13 @@ struct Knobs {
     rest: Duration,
 }
 
-fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EditCheckOverrides {
+    pub wait_max: Option<u32>,
+    pub sweep_age_s: Option<f64>,
+}
+
+fn knobs(settings: &BTreeMap<String, Value>, overrides: EditCheckOverrides) -> Option<Knobs> {
     let command = settings.get(COMMAND_KEY).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let suite_hint = settings.get(SUITE_HINT_KEY).and_then(Value::as_str).unwrap_or("").trim().to_string();
     if command.is_empty() && suite_hint.is_empty() {
@@ -397,17 +387,6 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|k| HINT_KINDS.contains(&k.as_str()))
         .collect();
-    let gap_words = |key: &str, default: &[&str]| -> BTreeSet<String> {
-        match settings.get(key).and_then(Value::as_array) {
-            Some(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            None => default.iter().map(|s| (*s).to_string()).collect(),
-        }
-    };
     Some(Knobs {
         command,
         suite_hint,
@@ -421,8 +400,8 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
         timeout: fleetd_infra::time::safe_duration_secs(secs(TIMEOUT_KEY, 120.0).min(3600.0)),
         ask_again: fleetd_infra::time::safe_duration_secs(secs(AGAIN_S_KEY, 30.0).min(3600.0)),
         ask_again_max: settings.get(AGAIN_MAX_KEY).and_then(Value::as_u64).unwrap_or(12).min(100) as u32,
-        wait_max: settings.get(WAIT_MAX_KEY).and_then(Value::as_u64).unwrap_or(60).min(100) as u32,
-        final_gaps: gap_words(FINAL_GAPS_KEY, DEFAULT_FINAL_GAPS),
+        wait_max: overrides.wait_max.unwrap_or(DEFAULT_WAIT_MAX).min(100),
+        final_gaps: DEFAULT_FINAL_GAPS.iter().map(|s| (*s).to_string()).collect(),
         once_more_gaps: DEFAULT_ONCE_MORE_GAPS.iter().map(|s| (*s).to_string()).collect(),
         check_slice: settings
             .get(CHECK_SLICE_KEY)
@@ -433,12 +412,11 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
         check_slice_policy: fleetd_infra::child::CheckSlicePolicy::from_options(None, None, None, None),
         hint_kinds,
         skip_roots: DEFAULT_SKIP_ROOTS.iter().map(|s| (*s).to_string()).collect(),
-        sweep_max: settings
-            .get(SWEEP_MAX_KEY)
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .min(1000) as usize,
-        sweep_age_s: secs(SWEEP_AGE_KEY, 86_400.0),
+        sweep_max: SWEEP_MAX,
+        sweep_age_s: overrides
+            .sweep_age_s
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(DEFAULT_SWEEP_AGE_S),
         rest: fleetd_infra::time::safe_duration_secs(REST_S),
     })
 }
@@ -769,7 +747,6 @@ static WORKER: OnceLock<Worker> = OnceLock::new();
 
 fn worker() -> &'static Worker {
     WORKER.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(editcheck_cache_census()));
         let (tx, rx) = channel::<Msg>();
         let tx_done = tx.clone();
         let _ = std::thread::Builder::new().name("editcheck".into()).spawn(move || run(rx, tx_done));
@@ -928,7 +905,6 @@ pub fn forget_verdict(command: &str, path: &Path, sha256: &str) {
     });
 }
 
-
 mod deliver;
 mod hints;
 mod output;
@@ -943,6 +919,7 @@ use sweep::*;
 pub use deliver::{deliver, settle_stop, spend, spend_hint};
 pub use hints::{case_window, mount_beat, BeatPass, BEAT_EVERY_S, BEAT_JOB, BEAT_MIN_RUNS, BEAT_WINDOW_S};
 pub use sweep::{flush, note_tool_failure, note_tool_start, observe, sweep};
+pub(crate) use sweep::{observe_with, sweep_with};
 
 #[cfg(test)]
 mod tests;

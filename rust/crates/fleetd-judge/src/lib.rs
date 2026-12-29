@@ -1,4 +1,4 @@
-//! Git object ID and artifact tree primitives shared by fab and gates.
+//! The Git object ID that fab checks a tree, a blob or a tip against.
 
 use fleetd_infra::crypto::hex_decode_lower;
 
@@ -25,7 +25,3 @@ impl GitOid {
         Some(Self(oid))
     }
 }
-
-/// The artifact evaluated by the gate, which may be a prospective merge tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArtifactTree(pub GitOid);

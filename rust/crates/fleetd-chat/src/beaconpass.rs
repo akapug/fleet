@@ -32,6 +32,9 @@ pub const PANE_UNREAD: &str = "beacons-pane-unread.json";
 /// The last attended pass's cost by part under `<global>/.state` ([Parts::publish]).
 pub const PARTS_STATE: &str = "beacon-pass-parts.json";
 
+/// How fleet's line to an agent on another computer begins after its name (duty 8's lane-fill writes it).
+pub const READY_ON: &str = "[fleet] ready on ";
+
 pub type Status = Option<(&'static str, String)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +96,7 @@ impl Default for PaneHeld {
             last_attention: BTreeMap::new(),
             box_since: BTreeMap::new(),
             box_told: BTreeSet::new(),
-            origin: Instant::now(),
+            origin: fleetd_infra::time::instant_now(),
         }
     }
 }
@@ -418,13 +421,14 @@ impl Beacons {
 
     fn put(&self, side: &dyn PaneSide, p: &Put<'_>) -> Status {
         let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let at = held.origin.elapsed().as_secs_f64();
+        let at = fleetd_infra::time::instant_now().saturating_duration_since(held.origin).as_secs_f64();
         if let Some(rid) = p.row_id {
             if self.ledger_of(p.seat).typed(rid) {
                 return Some(("already", format!("row {rid} was already typed into its pane")));
             }
         }
-        let window = setting_num(side, "chat.wake_beaconless_window_s");
+        const WAKE_BEACONLESS_WINDOW_S: f64 = 600.0;
+        let window = WAKE_BEACONLESS_WINDOW_S;
         if let Some(prev) = held.last_attention.get(p.seat).filter(|_| p.beaconless || p.respect_attention) {
             if at - prev < window {
                 return Some(("cooldown", format!("a line naming its inbox went in {}s ago", (at - prev).max(0.0) as i64)));
@@ -480,8 +484,9 @@ impl Beacons {
         let rearm = !self.seats.guest(seat) && !self.seats.hookless(&record);
         let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
         let line = offer_wake_line(seat, row, room, arm.as_deref(), true)?;
-        if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
-            return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
+        const WAKE_BEACONLESS: bool = true;
+        if rearm && !WAKE_BEACONLESS {
+            return Some(("skipped", "wake disabled".to_owned()));
         }
         if let Some(why) = side.no_agent(seat) {
             return Some(("skipped", why));
@@ -527,8 +532,9 @@ impl Beacons {
         self.store.fleet_global().join(".state").join(name)
     }
 
+    /// The room the pass posts in (default `seats`).
     fn room(&self) -> String {
-        self.settings.foreign("seatevents.room").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()).unwrap_or_else(|| "seats".to_owned())
+        "seats".to_owned()
     }
 
     /// One keyed machine row in the pass's room -> delivered.
@@ -823,11 +829,12 @@ impl Beacons {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.insert(seat.to_owned(), newest);
     }
 
-    /// WHICH ROW MAY START A GUEST'S SESSION (each costs one of the few its person's machine gives a day): one in its own
-    /// project's room, from another seat of that project or the project's lead, never a machine's and never an [FYI]. Any
-    /// other row that names it waits in its inbox, which its next session reads.
     pub(crate) fn guest_row(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> bool {
         let text = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let ready = format!("@{seat} {READY_ON}");
+        if text(row, "from").as_deref() == Some("bones") && text(row, "text").is_some_and(|t| t.contains(&ready)) {
+            return self.seats.guest_on_our_key(seat);
+        }
         let guest = self.seats.record(seat);
         let (Some(own), Some(project), Some(from)) = (text(&guest, "room"), text(&guest, "project"), text(row, "from")) else { return false };
         if room != Some(own.as_str()) || from.eq_ignore_ascii_case(seat) || crate::wait::is_service_sender(&self.settings, row)

@@ -25,7 +25,6 @@ const RETRY_DEFAULT_S: u64 = 300;
 const QUIET_DEFAULT_S: u64 = 30;
 const MAX_WAIT_DEFAULT_S: u64 = 300;
 const PUSH_NAMED_DEFAULT: u64 = 6;
-const CALL_QUIET_DEFAULT_MIN: u64 = 10;
 
 struct Knobs {
     decisions_file: String,
@@ -44,9 +43,7 @@ impl Knobs {
         let push_quiet_s = count(v, "decide.push_quiet_s", QUIET_DEFAULT_S, 0, 3_600).unwrap_or(QUIET_DEFAULT_S) as f64;
         let push_max_wait_s = MAX_WAIT_DEFAULT_S as f64;
         let push_named = PUSH_NAMED_DEFAULT as usize;
-        // 0 is "a call never hangs up by itself": a forgotten one must still not count as open for ever.
-        let call_min = count(v, "console.voice_quiet_end_min", CALL_QUIET_DEFAULT_MIN, 0, 240).ok().filter(|&m| m > 0);
-        let call_quiet_s = call_min.unwrap_or(CALL_QUIET_DEFAULT_MIN) * 60;
+        let call_quiet_s = fleetd_infra::oncall::unclosed_min(count(v, "console.voice_quiet_end_min", 0, 0, 240).ok()) * 60;
         Self {
             call_quiet_s,
             decisions_file,

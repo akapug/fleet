@@ -12,9 +12,9 @@ use crate::settle::{atomic_write_no_sync, record::Env, session_dir, Settlement};
 
 const HELD: &str = "turn-note-held.json";
 
-/// The state-dir key a payload's held notes belong to: the session alone for the seat's own turns (byte-identical
-/// to `session_dir(sid)`), and `sid/agents/<agent>` for a subagent, whose notes are its own to hear.
-fn owner_key(sid: &str, agent: &str) -> String {
+/// The state-dir key a payload's held notes or findings belong to: the session alone for the seat's own turns (byte-identical
+/// to `session_dir(sid)`), and `sid/agents/<agent>` for a subagent, whose notes or findings are its own to hear.
+pub(crate) fn owner_key(sid: &str, agent: &str) -> String {
     if agent.is_empty() {
         sid.to_string()
     } else {

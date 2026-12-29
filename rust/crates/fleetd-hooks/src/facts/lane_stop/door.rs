@@ -64,8 +64,8 @@ pub(super) fn read_stop_reply_data(ctx: &LiveFactContext, _: &Value) -> Result<V
     };
     Ok(json!({
         "status": "ok", "entries": entries, "df": Value::Object(df), "census": census,
-        "max_chars": ctx.settings.get("stop_guard.reply_max_chars").and_then(Value::as_i64).filter(|&n| n > 0).unwrap_or(8000),
-        "rank_multi": ctx.settings.get("whisper.rank_multi_over_single").and_then(Value::as_bool).unwrap_or(true),
+        "max_chars": fleetd_store::store_resolve::REPLY_MAX_CHARS,
+        "rank_multi": fleetd_store::store_resolve::RANK_MULTI,
         "latched_digest": latched, "latched_trigger": latched_trigger, "latched_counted": latched_counted,
         "reply_digest": digest, "latch_path": latch_path,
     }))

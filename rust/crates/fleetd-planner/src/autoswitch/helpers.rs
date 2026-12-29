@@ -121,18 +121,6 @@ type FirstStampEntry = (fleetd_infra::filecache::FileStamp, Option<f64>);
 fn first_stamp_cache() -> &'static std::sync::Mutex<BTreeMap<PathBuf, FirstStampEntry>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, FirstStampEntry>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "planner.autoswitch.first_stamp",
-                "autoswitch/helpers.rs:FIRST_STAMP_CACHE",
-                "stat-keyed helper transcript first-line timestamp cache",
-            )
-            .bound(FIRST_STAMP_CACHE_MAX);
-            Some(vec![r.read(first_stamp_cache(), |r, c| {
-                let bytes: usize = c.keys().map(|p| p.as_os_str().len() + 96).sum();
-                r.entries(c.len()).bytes(bytes as u64)
-            })])
-        });
         std::sync::Mutex::new(BTreeMap::new())
     })
 }
@@ -287,7 +275,7 @@ pub(super) fn tell(p: &Pass, old: Option<&Path>) -> Vec<String> {
         }
         let episode = dead.iter().map(|d| format!("{}@{}", d.id, d.at)).collect::<Vec<_>>().join(",");
         let key = format!("autoswitch/helpers/{seat}/{}", &fleetd_infra::crypto::sha256_hex(episode.as_bytes())[..16]);
-        lines.push(match p.seams.say(&p.s.text("autoswitch.chat_room"), &text, Some(seat), Some(&key)) {
+        lines.push(match p.seams.say(super::CHAT_ROOM, &text, Some(seat), Some(&key)) {
             Ok(()) => format!("helpers {seat}: told of {n} that ended on a limit and are not running ({})", ids.join(", ")),
             Err(e) => {
                 let undone = record(&p.root, &p.s, seat, &ids, None, p.now).map_or_else(|why| format!("; that it was not told did not write ({why})"), |()| String::new());
@@ -376,7 +364,7 @@ pub(super) fn follow_copy(p: &Pass, seat: &str, rec: &Value, now_on: &str, row: 
         text.push_str(&format!(" The transcript of these did not come along, so if SendMessage is refused, start each anew on its branch: {}.", lost.iter().map(say).collect::<Vec<_>>().join(", ")));
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match p.seams.say(&p.s.text("autoswitch.chat_room"), &text, Some(seat), Some(&format!("autoswitch/helpers-copy/{seat}/{now_on}"))) {
+    match p.seams.say(super::CHAT_ROOM, &text, Some(seat), Some(&format!("autoswitch/helpers-copy/{seat}/{now_on}"))) {
         Ok(()) => {
             let ids: Vec<String> = ran.iter().filter_map(|h| h["id"].as_str().map(str::to_owned)).collect();
             lines.push(format!("helpers {seat}: told of {} that ran before the copy ({})", ids.len(), ids.join(", ")));

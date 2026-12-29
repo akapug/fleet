@@ -9,11 +9,14 @@
 //! floor are somebody's to go through.
 //! Remote names go only from a remote whose URL `work.gc_names_remotes` lists, so a shared or public repository's never do.
 //!
-//! WHAT MUST HOLD, EACH TIME: the name is `lane/*`; the trunk holds its tip, here and on the remote (one side ahead is a
-//! lane still at work, and both stay); no worktree has it checked out; no live lease
-//! names it. Commits only its reflog names (an amend, a reset) are pinned under `work.gc_rescue_namespace` first, as a
-//! room's are, since the reflog goes with the name. Each deletion names the tip it was judged at, so a name that moved in
-//! between stays: `update-ref` compares it here, `--force-with-lease` on the remote. An answer that does not read keeps all.
+//! WHAT MUST HOLD, EACH TIME: the name is `lane/*`; no worktree has it checked out; no live lease
+//! names it; and one of three proofs: this pass took its room, or its holder filed it superseded (then the name goes
+//! whatever the trunk holds — a room that is gone holds nothing, and a superseded lane's tip is by definition not on the
+//! trunk, so waiting for that keeps the name for ever), or the trunk holds its tip, here and on the remote (one side
+//! ahead is a lane still at work, and both stay). A roomless name takes no remote name with it: the rescue pin is local.
+//! Commits only its reflog names (an amend, a reset) are pinned under `work.gc_rescue_namespace` first, as a room's are,
+//! since the reflog goes with the name. Each deletion names the tip it was judged at, so a name that moved in between
+//! stays: `update-ref` compares it here, `--force-with-lease` on the remote. An answer that does not read keeps all.
 //!
 //! Before a push, one merge-base of the tip with the trunk answers it (the cached reader of
 //! `fleetd_infra::revlist_cache::merge_base_oid`, batched for free across lanes): with no common commit the push is
@@ -159,7 +162,7 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
     // The tips a pass has already said are a history of their own (the said-once file, read for a preview too).
     // A file that does not read keeps every lane pushed as today and is never overwritten.
     let said_path = common.join(ORPHAN_SAID_FILE);
-    let (mut said, said_readable) = match OrphanSaid::read(&said_path) {
+    let (said, said_readable) = match OrphanSaid::read(&said_path) {
         Ok(s) => (s, true),
         Err(why) => {
             out.failed.push(format!("the orphan-said record did not read: {why}"));
@@ -197,7 +200,8 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
         let seat = gc.call(root, &["log", "-1", "--format=%(trailers:key=Fleet-Seat,valueonly)", tip], None);
         seat.out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned()
     };
-    let mut said_new = false;
+    let mut said_added: BTreeMap<String, Value> = BTreeMap::new();
+    let mut said_removed: BTreeSet<String> = BTreeSet::new();
     let mut said_tips: BTreeSet<&str> = BTreeSet::new();
     let mut pushed_count = 0usize;
     for (r, branch, tip, _) in ready.into_iter().filter(|t| {
@@ -215,8 +219,7 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
                 if apply {
                     let seat = seat_of(tip);
                     out.rows.push(json!({"branch": branch, "path": r.path.display().to_string(), "seat": seat, "orphan": true}));
-                    said.tips.insert(tip.to_owned(), json!({"at": now_s, "branch": branch, "seat": seat}));
-                    said_new = true;
+                    said_added.insert(tip.to_owned(), json!({"at": now_s, "branch": branch, "seat": seat}));
                 }
             }
             continue;
@@ -239,18 +242,30 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
         out.lines.push(format!("  PUSH    {branch}  {}: its commits are on {remote}/{branch} now", r.path.display()));
         out.rows.push(json!({"branch": branch, "path": r.path.display().to_string(), "seat": seat}));
         // The push holds: what the remote holds of this tip is no longer a question for the orphan look.
-        if said.tips.remove(tip).is_some() {
-            said_new = true;
+        if said.tips.contains_key(tip) {
+            said_removed.insert(tip.to_owned());
         }
     }
     // The file is written only by an applying pass when the existing file read cleanly (never clobber corrupt state).
-    if apply && said_readable && said_new {
-        let lock_os = format!("{}.lock", said_path.display());
-        let lock_path = PathBuf::from(lock_os);
-        if let Err(e) = fleetd_infra::fs::LockGuard::exclusive_until(&lock_path, std::time::Instant::now() + std::time::Duration::from_secs(30), std::time::Duration::from_millis(10)) {
-            out.failed.push(format!("the work-gc orphan-said lock {} failed: {e}", lock_path.display()));
-        } else if let Err(e) = said.write(&said_path) {
-            out.failed.push(e);
+    // Re-read and merge under the exclusive lock so concurrent passes never lose each other's updates.
+    if apply && said_readable && (!said_added.is_empty() || !said_removed.is_empty()) {
+        let lock_path = PathBuf::from(format!("{}.lock", said_path.display()));
+        match fleetd_infra::fs::LockGuard::exclusive_until(&lock_path, std::time::Instant::now() + std::time::Duration::from_secs(30), std::time::Duration::from_millis(10)) {
+            Err(e) => out.failed.push(format!("the work-gc orphan-said lock {} failed: {e}", lock_path.display())),
+            Ok(_lock) => match OrphanSaid::read(&said_path) {
+                Err(why) => out.failed.push(format!("the orphan-said record did not read: {why}")),
+                Ok(mut fresh) => {
+                    for tip in &said_removed {
+                        fresh.tips.remove(tip);
+                    }
+                    for (tip, entry) in said_added {
+                        fresh.tips.entry(tip).or_insert(entry);
+                    }
+                    if let Err(e) = fresh.write(&said_path) {
+                        out.failed.push(e);
+                    }
+                }
+            },
         }
     }
     out
@@ -313,6 +328,35 @@ fn refs(gc: &GcGit, root: &Path, prefix: &str) -> Option<BTreeMap<String, String
     ran.out.lines().map(|l| l.split_once(' ').filter(|(o, _)| is_oid(o)).map(|(o, n)| (n.to_owned(), o.to_owned()))).collect()
 }
 
+/// The roomless lanes this host filed as SUPERSEDED (`fab work release <lane> --superseded REASON`, whose receipt
+/// [`crate::retire::file_superseded`] writes): (lane, tip), by the seat its branch's own `fabLeaseHolder` names. A
+/// lane whose holder git does not record, or whose receipt does not read, is named by nobody and stays.
+fn superseded_here(state_root: &Path, root: &Path, common: &Path, gc: &GcGit, now_s: i64, lanes: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let got = gc.call(root, &["config", "--get-regexp", r"^branch\.lane/.*\.fableaseholder$"], None);
+    // An absent key set is git's own answer for none (rc 1); a failed read names nobody, as every other read here does.
+    if !got.ok() && got.code != 1 { return BTreeSet::new(); }
+    // The reader keys a row by the WHOLE lane name — the receipt's `snapshot.branch` once its `refs/heads/` prefix is
+    // taken — as `crate::work::old::superseded` already builds them. The key here is `branch.lane/<name>`, so the
+    // `lane/` prefix is put back once, here.
+    let mut by_seat: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    for line in got.out.lines() {
+        let Some((key, seat)) = line.split_once(' ') else { continue };
+        let Some(name) = key.strip_prefix("branch.lane/").and_then(|k| k.strip_suffix(".fableaseholder")) else { continue };
+        if let Some(tip) = lanes.get(&format!("refs/heads/lane/{name}")) {
+            by_seat.entry(seat.trim()).or_default().push((format!("lane/{name}"), tip.clone()));
+        }
+    }
+    // The receipt must postdate nothing the pass has not judged: a pass run at a fixed past instant takes no receipt
+    // filed after that instant, even where wall clock has moved on past it.
+    let now = crate::clock::now().min(now_s as f64);
+    by_seat.into_iter().flat_map(|(seat, rows)| {
+        let rows: BTreeMap<(&str, &str), i64> = rows.iter().map(|(l, t)| ((l.as_str(), t.as_str()), 0)).collect();
+        crate::retire::superseded_tips(state_root, common, seat, &rows, now).into_iter()
+            .filter(|(lane, _, _)| lanes.contains_key(&format!("refs/heads/{lane}")))
+            .map(|(lane, _, _)| lane)
+    }).collect()
+}
+
 /// Every branch a worktree has checked out, or is rebasing or bisecting; None when git did not answer.
 fn in_use(gc: &GcGit, root: &Path) -> Option<BTreeSet<String>> {
     let ran = gc.call(root, &["for-each-ref", "--format=%(worktreepath)%09%(refname)", "refs/heads/lane/"], None);
@@ -339,8 +383,9 @@ impl Busy {
     }
 }
 
-/// Take the landed names (see the module's rules). `ended` are the `lane/*` branches whose rooms this pass removed; in a dry
-/// pass those whose rooms it would remove, with the leases that would end with them (`ending`), so it names what would go.
+/// Take the names a finished lane leaves (see the module's rules). `ended` are the `lane/*` branches whose rooms this pass
+/// removed, and in a dry pass those whose rooms it would remove: each is a proof on its own, for a room that is gone holds
+/// nothing. `ending` are the leases that end with them, so a dry pass names what would go.
 #[allow(clippy::too_many_arguments)] // the pass's own readings
 pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trunk: Option<&str>, settings: &Settings, gc: &GcGit,
                      ended: &BTreeSet<String>, ending: &BTreeSet<String>, now_s: i64, apply: bool) -> Names {
@@ -394,8 +439,13 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
     let aged = |name: &str| reflog(common, name, cap)
         .is_some_and(|(made, moved, _)| made as f64 >= since && now_s - moved >= settings.gc_landed_idle_s);
     let any_age = settings.gc_names_any_age;
+    let lanes: BTreeMap<String, String> = local.iter()
+        .filter(|(n, _)| !busy.used.contains(n.as_str()))
+        .map(|(n, tip)| (n.clone(), tip.clone()))
+        .collect();
+    let superseded = if lanes.is_empty() { BTreeSet::new() } else { superseded_here(state_root, root, common, gc, now_s, &lanes) };
     let here: Vec<(String, String)> = local.iter().filter_map(|(n, tip)| Some((n.strip_prefix("refs/heads/")?.to_owned(), tip.clone())))
-        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || any_age || aged(&format!("refs/heads/{lane}")))).collect();
+        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || superseded.contains(lane) || any_age || aged(&format!("refs/heads/{lane}")))).collect();
     let listed = listed(gc, root, remote, settings);
     let there: Vec<(String, String)> = far.iter().filter(|_| listed).filter_map(|(n, tip)| Some((n.strip_prefix(&tracked)?.to_owned(), tip.clone())))
         .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || here.iter().any(|(l, _)| l == lane) || any_age || aged(&format!("{tracked}{lane}")))).collect();
@@ -407,8 +457,19 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         keep(&mut out, "whether the trunk holds their tips is UNKNOWN");
         return out;
     };
-    let landed = |mut v: Vec<(String, String)>| { v.retain(|(lane, _)| sides(lane).all(|tip| !off.contains(&tip))); v };
-    let (mut here, mut there) = (landed(here), landed(there));
+    // A lane whose room ENDED in this pass has no room left to hold its tip, so `ended` is the proof on its own and its
+    // LOCAL name goes whatever the trunk holds: a superseded lane was never landed, so waiting for the trunk to hold its
+    // tip keeps the name for ever. So does a lane whose holder FILED it superseded and left no room to end with. Its own
+    // tip is pinned first, whatever its reflog says, so nothing goes that the room did not carry. A name with NO room and
+    // no receipt needs the trunk to hold every side's tip whole, or its work is still somebody's. The remote side keeps
+    // only that ancestry proof: a rescue pin is local, so taking a remote name away would leave its commits unreachable
+    // there with nothing here holding them.
+    let mut here = here.into_iter()
+        .filter(|(lane, _)| ended.contains(lane) || superseded.contains(lane) || sides(lane).all(|tip| !off.contains(&tip)))
+        .collect::<Vec<_>>();
+    let mut there = there.into_iter()
+        .filter(|(lane, _)| sides(lane).all(|tip| !off.contains(&tip)))
+        .collect::<Vec<_>>();
     // A name whose reflog does not read stays, is said, and takes none of the PER_PASS places from the names behind it.
     let mut unread = Vec::new();
     here.retain(|(lane, _)| own_commits(common, lane, cap).map_err(|why| unread.push(format!("{lane} ({why})"))).is_ok());
@@ -499,7 +560,14 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         !stay.contains(l.as_str()) && !(listed && far.contains_key(&format!("{tracked}{l}")) && !there_names.contains(l.as_str()))
     }).collect();
     if !apply {
-        for (lane, _) in going { out.lines.push(format!("  NAME    {lane}  landed, no room and no lease: its local name would go")); }
+        for (lane, tip) in &going {
+            // What is true of THIS name: the room it belongs to ended, its holder filed it superseded, or the trunk
+            // holds its tip whole.
+            let why = if ended.contains(lane.as_str()) { "its room ended and no lease holds it" }
+                else if superseded.contains(lane.as_str()) { "filed superseded, no room and no lease" }
+                else { "landed, no room and no lease" };
+            out.lines.push(format!("  NAME    {lane}  {why} (at {}): its local name would go", &tip[..tip.len().min(12)]));
+        }
         for (lane, _) in &there { out.lines.push(format!("  NAME    {remote}/{lane}  landed, no room and no lease: its remote name would go")); }
         return out;
     }
@@ -510,7 +578,8 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         }
     }
     if !out.retired.is_empty() {
-        out.lines.push(format!("fab work gc: {} landed name(s) retired: {}", out.retired.len(), out.retired.join(", ")));
+        let local = out.retired.iter().filter(|n| !n.starts_with(&format!("{remote}/"))).count();
+        out.lines.push(format!("fab work gc: {} name(s) retired ({local} local, {} on {remote}): {}", out.retired.len(), out.retired.len() - local, out.retired.join(", ")));
     }
     out
 }
@@ -519,9 +588,12 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
 /// `look` says who is on a lane, asked after every slow read and right before the transaction; answers the names that went.
 fn take_local(root: &Path, common: &Path, trunk: &str, settings: &Settings, gc: &GcGit, mut going: Vec<&(String, String)>, look: &dyn Fn() -> Option<Busy>) -> Result<Vec<String>, String> {
     let mut own: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for (lane, _) in &going {
+    for (lane, tip) in &going {
         // Read again here, right before the deletion: one that stopped reading since the look above fails closed.
-        let tips = own_commits(common, lane, settings.retire.output_bytes).map_err(|why| format!("the reflog of {lane} did not read ({why})"))?;
+        let mut tips = own_commits(common, lane, settings.retire.output_bytes).map_err(|why| format!("the reflog of {lane} did not read ({why})"))?;
+        // The tip judged here is pinned whatever the reflog says: git empties a reflog file when its lines expire, so a
+        // name whose reflog no longer names this tip would otherwise go with nothing holding it.
+        tips.insert(tip.clone());
         own.push((lane.clone(), tips));
     }
     let all: BTreeSet<String> = own.iter().flat_map(|(_, t)| t.iter().cloned()).collect();

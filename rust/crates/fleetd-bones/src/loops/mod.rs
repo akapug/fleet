@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 
 /// One raw event produced by a source before the bus numbers it.
@@ -603,6 +603,14 @@ impl LatchPoller {
 }
 
 
+fn owed_now(id: &str, h: &crate::kernel::Held, now: SystemTime) -> bool {
+    if id.starts_with("row-first-commit/") {
+        h.state != crate::kernel::State::Discharged && h.deadline <= now
+    } else {
+        h.state == crate::kernel::State::Open
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PulseInput {
     pub main_clause: Option<String>,
@@ -679,11 +687,16 @@ impl Pulse {
         let mood_cb = hold(&self.mood).clone();
         let mood_clause = mood_cb.and_then(|said| said(seat, now));
         let held = hold(&self.kernel.held);
-        let open: Vec<_> = held.iter().filter(|(_, h)| h.state == State::Open).collect();
-        let seat_obligations = seat.map_or(0, |s| open.iter().filter(|(_, h)| h.owner == s).count());
+        let clock_now = now_system_time();
+        let open: Vec<_> = held.iter().filter(|(_, h)| h.state != State::Discharged).collect();
+        let seat_obligations = seat.map_or(0, |s| {
+            open.iter()
+                .filter(|(id, h)| h.owner == s && owed_now(id, h, clock_now))
+                .count()
+        });
         let seat_oldest = seat.and_then(|s| {
             open.iter()
-                .filter(|(_, h)| h.owner == s)
+                .filter(|(id, h)| h.owner == s && owed_now(id, h, clock_now))
                 .min_by(|(ia, ha), (ib, hb)| ha.opened_at.cmp(&hb.opened_at).then_with(|| ia.cmp(ib)))
                 .map(|(id, h)| (id.to_string(), secs(h.opened_at)))
         });
@@ -705,8 +718,12 @@ impl Body for Pulse {
         let line = self.render(None);
         let owners = {
             let held = hold(&self.kernel.held);
+            let now = now_system_time();
             let mut per_owner: BTreeMap<String, (usize, String, f64)> = BTreeMap::new();
-            for (id, h) in held.iter().filter(|(_, h)| h.state == State::Open) {
+            for (id, h) in held.iter() {
+                if h.state == State::Discharged || !owed_now(id, h, now) {
+                    continue;
+                }
                 let since = secs(h.opened_at);
                 let entry = per_owner.entry(h.owner.clone()).or_insert((0, String::new(), f64::MAX));
                 entry.0 += 1;

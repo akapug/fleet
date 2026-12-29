@@ -110,7 +110,7 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
     let mut projection = read_layer(projection_path)?;
     let auth = read_layer(authored_path)?;
     // The projection's own row is a base for the record only at this path: at another one it is judged by the merged view
-    // below, where a forgotten row is gone though the file still holds it until the next publish.
+    // below, where a forgotten row is gone though an older forget left it in the file.
     let prior = object_at(&projection, "projects")
         .and_then(|p| p.get(name))
         .filter(|r| r.get("path").and_then(PyJson::as_str) == Some(path))
@@ -795,13 +795,40 @@ fn set_aside(forgotten: &mut PyJson, name: &str, newer: &str) {
     forgotten.set(&key, row);
 }
 
-/// `name` now stands for `path`: a forgotten name of the same folder leaves the projection in the same write. The build
-/// client reads that file alone, takes the first name it finds for a folder, and knows nothing of what is forgotten.
+/// `name` now stands for `path`, or nothing does (""): a forgotten name of that folder leaves the projection in the same
+/// write. The build client, the teams and the tasks read that file alone, and know nothing of what is forgotten. A name whose
+/// tombstone stands for another folder is a live project again, and stays.
 fn drop_replaced(projection: &mut PyJson, auth: &PyJson, name: &str, path: &str) {
-    let Some(gone) = auth.get("forgotten_projects") else { return };
     if let Some(PyJson::Object(rows)) = projection_object_mut(projection, "projects") {
-        rows.retain(|(key, row)| key == name || gone.get(key).is_none() || row.get("path").and_then(PyJson::as_str) != Some(path));
+        rows.retain(|(key, row)| key == name || row.get("path").and_then(PyJson::as_str) != Some(path) || forgotten_path(auth, key) != Some(path));
     }
+}
+
+/// Where a tombstone keeps the authored entry as it stood.
+const ARCHIVED_ENTRY: &str = "authored_entry";
+
+/// The authored entry of `name`, forgotten at `path`, moves into its tombstone whole: the teams are read from the authored
+/// projects alone, and one that stays there has a lead for a project nobody knows. Whether one stood.
+fn take_entry(auth: &mut PyJson, name: &str, path: &str) -> Result<bool, String> {
+    let mut stood = false;
+    while let (Some(key), Some(entry)) = authority_record(auth, name, Some(path), &mut Resolutions::default())? {
+        let entry = entry.clone();
+        let Some(row) = projection_object_mut(auth, "forgotten_projects").and_then(|f| projection_object_mut(f, name)) else { break };
+        row.set(ARCHIVED_ENTRY, entry);
+        if let Some(projects) = projection_object_mut(auth, "projects") { remove(projects, &key); }
+        stood = true;
+    }
+    Ok(stood)
+}
+
+/// Where the folder is gone the row stays: by it the sweep asks fabd again for rights it could not take back
+/// (gc_work.rs `forget_gone`).
+fn drop_forgotten(projection: &Path, auth: &PyJson, path: &str) -> Result<(), Refusal> {
+    let was = read_layer(projection)?;
+    let mut now = was.clone();
+    drop_replaced(&mut now, auth, "", path);
+    if py_equal(&was, &now) { return Ok(()); }
+    write_json(projection, &now).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))
 }
 
 pub fn forget(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration) -> Result<String, Refusal> {
@@ -821,6 +848,11 @@ fn archive(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wai
     forgotten(&auth).map_err(unknown)?;
     if let Some(path) = forgotten_path(&auth, name).filter(|_| !listed(&reg, name)) {
         if apply {
+            let path = &path.to_string();
+            if take_entry(&mut auth, name, path).map_err(unknown)? {
+                write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
+            }
+            if standing { drop_forgotten(projection, &auth, path)?; }
             return Err(Refusal::Unchanged(format!("fleet projects forget {name}: already forgotten ({path}): {UNCHANGED_TAIL}")));
         }
         return Ok(path.to_string());
@@ -867,7 +899,9 @@ fn archive(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wai
             set_aside(fp, name, &path);
             fp.set(name, row);
         }
+        take_entry(&mut auth, name, &path).map_err(unknown)?;
         write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
+        if standing { drop_forgotten(projection, &auth, &path)?; }
     }
     Ok(path)
 }
@@ -920,7 +954,7 @@ pub fn restore(projection: &Path, authored: &Path, name: &str, apply: bool, lock
         }
     }
     let (_key, entry) = authority_record(&auth, name, Some(&rec_path), &mut Resolutions::default()).map_err(unknown)?;
-    let entry = entry.filter(|e| matches!(e, PyJson::Object(_))).cloned();
+    let entry = entry.or_else(|| row.get(ARCHIVED_ENTRY)).filter(|e| matches!(e, PyJson::Object(_))).cloned();
     let marked: Vec<&str> = match row.get(ARCHIVED_AUTHORED_KEY) {
         Some(PyJson::Array(items)) => items.iter().filter_map(PyJson::as_str).collect(),
         _ => Vec::new(),
@@ -967,7 +1001,7 @@ pub fn restore(projection: &Path, authored: &Path, name: &str, apply: bool, lock
         }
         drop_replaced(&mut reg, &auth, name, &rec_path);
         write_json(projection, &reg).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
-        if !keep.is_empty() {
+        if !keep.is_empty() || entry.is_some() {
             let slot = authority_slot(&auth, name, &rec_path);
             let mut updated = entry.unwrap_or_else(|| PyJson::Object(Vec::new()));
             for (key, value) in &keep {
@@ -994,6 +1028,20 @@ pub struct Unregistered {
     pub scan_made: Vec<String>,
 }
 
+/// A registered parent checks clone layout before the caller's own check. Keep that failure
+/// distinct so both checks can report the same category without parsing private diagnostics.
+#[derive(Debug)]
+pub enum CloneRefusal {
+    NotAClone(Refusal),
+    Registry(Refusal),
+}
+
+impl From<Refusal> for CloneRefusal {
+    fn from(reason: Refusal) -> Self {
+        Self::Registry(reason)
+    }
+}
+
 /// Remove a standalone clone's projection entries from `registry.json` under the shared registry lock. Somebody's registration
 /// refuses: it ends by `forget` or an authored `retired`. A row that a scan of the disk made ends here, when nothing names the
 /// project: no authored record (team, light, gate), binding, session, land setting (`land`: the words of land.next.*), and
@@ -1012,7 +1060,7 @@ pub fn unregister_clone(
     used: &dyn Fn(&str) -> Result<Option<String>, String>,
     apply: bool,
     lock_wait: Duration,
-) -> Result<Unregistered, Refusal> {
+) -> Result<Unregistered, CloneRefusal> {
     let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
     let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
     let mut proj = read_layer(projection)?;
@@ -1050,7 +1098,7 @@ pub fn unregister_clone(
                         "target {} contains registered project '{name}' ({})",
                         real_path.display(),
                         entry_path.display()
-                    )));
+                    )).into());
                 }
                 continue;
             }
@@ -1079,7 +1127,7 @@ pub fn unregister_clone(
                 return Err(Refusal::ValueError(format!(
                     "'{name}' is a registered project at {} ({why}); unregister it first with `fleet projects forget {name} --apply`",
                     real_path.display()
-                )));
+                )).into());
             }
         }
     }
@@ -1105,7 +1153,7 @@ pub fn unregister_clone(
     Ok(out)
 }
 
-fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: &Path) -> Result<(), Refusal> {
+fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: &Path) -> Result<(), CloneRefusal> {
     let refuse = |detail: &str| {
         Refusal::ValueError(format!(
             "target {} is inside registered project '{name}' ({}): {detail}",
@@ -1114,12 +1162,12 @@ fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: 
         ))
     };
     let Ok(rel) = real_path.strip_prefix(entry_path) else {
-        return Err(refuse("cannot resolve relative path under registered parent"));
+        return Err(refuse("cannot resolve relative path under registered parent").into());
     };
     if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == ".git") {
-        return Err(refuse("target sits inside parent's .git directory"));
+        return Err(refuse("target sits inside parent's .git directory").into());
     }
-    standalone_git(at).map_err(|e| refuse(&e))?;
+    standalone_git(at).map_err(|e| CloneRefusal::NotAClone(refuse(&e)))?;
     check_not_owned_by_repo(entry_path, real_path, &refuse)?;
     if let Some(parent) = real_path.parent().filter(|p| *p != entry_path) {
         check_not_owned_by_repo(parent, real_path, &refuse)?;

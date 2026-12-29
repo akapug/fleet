@@ -16,7 +16,7 @@ A culture is the named, installable data a crew behaves by: rules, skills, roles
   show [NAME]          one culture's manifest and what each part holds (default: the selected one)\n\
   check [NAME] [--json] prove culture is data: no code file, every data file parses, the manifest names only parts it holds; exit 1 when any fault. Bare: every culture in this release and every installed one. A NOTE names each door rule id whose text the culture's own store does not carry\n\
   use NAME             select a culture: checks it, then sets `fleet.culture` through `fleet settings set`\n\
-  install PATH|NAME    copy a culture directory into this fleet home after its check passes (a shipped NAME is checked only); a replaced install moves to the install dir's .trash\n\
+  install PATH|NAME    not available yet; use NAME selects a shipped culture\n\
   export --plugin DIR  write the selected (or --name) culture as an installable harness plugin: Claude Code and Codex manifests, skills, agents, a SessionStart hook that reads `fleet reflex` when fleet is present and the culture's rules when not, and AGENTS.md for any harness that reads one\n\
   style list           the team styles that carry a style.json (own ones first); * marks the one `fleet.team_style` selects\n\
   style show NAME      one style's words: the posts it names for places and areas\n\

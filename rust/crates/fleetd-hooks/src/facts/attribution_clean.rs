@@ -63,36 +63,6 @@ fn state() -> std::sync::MutexGuard<'static, CleanState> {
     S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The heap census reading: (tips held, tips bound, pushes held not clean, not_clean bound, revlist entries, revlist bound, bound entries, bound max, bound bytes).
-pub fn census() -> (usize, usize, usize, usize, usize, usize, usize, usize, u64) {
-    let (tips, not_clean, revlist) = {
-        let st = state();
-        (
-            st.tips.values().map(|(_, q)| q.len()).sum(),
-            st.not_clean.len(),
-            st.revlist_counts.len(),
-        )
-    };
-    let (bound_entries, bound_bytes) = BOUND_CACHE.get().map_or((0, 0), |c| {
-        let g = c.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            g.entries.len(),
-            fleetd_infra::heap::HeapSize::heap_bytes(&g.entries) as u64,
-        )
-    });
-    (
-        tips,
-        TIPS_PER_REPO * REPOS_MAX,
-        not_clean,
-        NOT_CLEAN_MAX,
-        revlist,
-        REVLIST_CACHE_MAX,
-        bound_entries,
-        BOUND_CACHE_MAX,
-        bound_bytes,
-    )
-}
-
 fn revlist_key(common: &str, srcs: &[String], held: &[String]) -> RevListKey {
     let mut s = srcs.to_vec();
     s.sort();

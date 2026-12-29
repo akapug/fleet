@@ -10,7 +10,6 @@ use fleetd_infra::curlcfg::curl_quote;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::{read_no_follow, read_no_follow_meta};
-use fleetd_infra::heap::{HeapSize, Reading};
 use fleetd_infra::json::py_eq_int;
 use fleetd_infra::time::{days_from_civil, UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
@@ -42,7 +41,7 @@ const RECORD_MAX_BYTES: u64 = 1 << 20;
 const DAY_S: i64 = 86_400;
 const DEVIN_FREE_WINDOW_S: i64 = 3600;
 /// A settings file that does not read is retried on this cadence: slower than the worker poll so a corrupt file
-/// cannot spin the pass, faster than moneyread.interval_s so a repaired file is noticed within a minute. A failure
+/// cannot spin the pass, faster than `MONEYREAD_INTERVAL_S` so a repaired file is noticed within a minute. A failure
 /// cadence inside the pass, not an operator dial.
 const SETTINGS_RETRY: Duration = Duration::from_secs(60);
 /// The shortest a reported devin free-limit window reads: under it the window would claim to have closed while the
@@ -346,11 +345,6 @@ struct GzCacheEntry {
     last_used: u64,
 }
 
-impl HeapSize for GzCacheEntry {
-    fn heap_bytes(&self) -> usize {
-        0
-    }
-}
 
 #[derive(Default)]
 struct GzCache {
@@ -391,16 +385,6 @@ static GZ_CACHE: OnceLock<Mutex<GzCache>> = OnceLock::new();
 
 fn gz_cache() -> &'static Mutex<GzCache> {
     GZ_CACHE.get_or_init(|| Mutex::new(GzCache::default()))
-}
-
-/// Heap census reading for the stat-keyed `.log.gz` refusal scan cache.
-pub(crate) fn gz_cache_census() -> Reading {
-    let reading = Reading::new("planner.moneyread.gz_cache", "moneyread.rs:GZ_CACHE", "GZ_CACHE_MAX")
-        .bound(GZ_CACHE_MAX);
-    match GZ_CACHE.get() {
-        Some(cache) => reading.read(cache, |r, held| r.of(held.entries.len(), &held.entries)),
-        None => reading.entries(0).bytes(0),
-    }
 }
 
 fn log_tail(path: &Path) -> Option<Vec<String>> {
@@ -957,10 +941,8 @@ impl Pass {
     }
 }
 
-fn safe_interval(s: &Settings) -> Duration {
-    let raw = s.number("moneyread.interval_s").unwrap_or(1800.0);
-    let secs = if raw.is_finite() { raw.clamp(1.0, 86_400.0) } else { 1800.0 };
-    fleetd_infra::time::safe_duration_secs(secs)
+fn safe_interval(_s: &Settings) -> Duration {
+    fleetd_infra::time::safe_duration_secs(fleetd_infra::MONEYREAD_INTERVAL_S)
 }
 
 /// The worker poll cadence: how soon a pass looks again while a probe is in flight or was just spawned.
@@ -1084,11 +1066,10 @@ mod hardening_w2_tests {
         let dir = std::env::temp_dir().join(format!("g5-w2-moneyread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = json!({"moneyread.enabled": false, "moneyread.interval_s": 1e30});
+        let cfg = json!({"moneyread.enabled": false});
         std::fs::write(dir.join(crate::settings::OVERRIDES), cfg.to_string()).unwrap();
 
         let loaded = Settings::load(&dir).expect("load the fixture settings");
-        assert!(loaded.number("moneyread.interval_s").is_some_and(|secs| secs > u64::MAX as f64));
         assert!(!loaded.flag("moneyread.enabled"));
 
         let bones = fleetd_bones::Bones::start_in(&dir, &|_| None).expect("start the clock");
@@ -1110,7 +1091,7 @@ mod hardening_w2_tests {
         let ok = rx.recv_timeout(Duration::from_secs(10)).expect("probe ran");
         bones.stop();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(ok, "moneyread Pass::run must not panic on huge moneyread.interval_s");
+        assert!(ok, "moneyread Pass::run must not probe when disabled");
     }
 
     #[test]
@@ -1170,9 +1151,6 @@ mod hardening_w2_tests {
         assert!(first.is_some());
         let second = gz_scan_cached(&real_path, 1_800_000_001.0).expect("cached gz scan");
         assert_eq!(first, second);
-        let census = crate::census_row::of("planner.moneyread.gz_cache", || vec![gz_cache_census()]);
-        assert_eq!(census.bound, Some(GZ_CACHE_MAX));
-        assert!(census.entries >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

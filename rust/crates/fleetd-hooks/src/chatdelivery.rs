@@ -1131,6 +1131,13 @@ pub fn own_call(chat_dir: &Path, global_dir: &Path, payload: &Map<String, Value>
     Some(delivery::own_call_prefix(session))
 }
 
+fn hands_in(command: &str, cwd: Option<&str>) -> bool {
+    command.contains("land")
+        && crate::shellread::read_with_config(&command.replace("\\\n", ""), cwd, &BTreeMap::new(), crate::shellread::ShellReadConfig::default()).is_ok_and(|read| {
+            read.commands.iter().any(|c| FLEET_PROGRAMS.contains(&c.program()) && c.args().iter().take(2).map(|w| w.text.as_str()).eq(["land", "enter"]))
+        })
+}
+
 pub fn helper_call(payload: &Map<String, Value>, approved: bool) -> Option<String> {
     if !(approved || payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions")) {
         return None;
@@ -1141,7 +1148,8 @@ pub fn helper_call(payload: &Map<String, Value>, approved: bool) -> Option<Strin
         .map(str::trim)
         .filter(|s| delivery::valid_helper_id(s))?;
     let command = payload_command(payload)?;
-    if !runs_chat_inner(command, payload.get("cwd").and_then(Value::as_str), true, |v| matches!(v, "dm" | "post" | "reply")) {
+    let cwd = payload.get("cwd").and_then(Value::as_str);
+    if !runs_chat_inner(command, cwd, true, |v| matches!(v, "dm" | "post" | "reply")) && !hands_in(command, cwd) {
         return None;
     }
     Some(delivery::helper_call_prefix(agent))
@@ -1245,7 +1253,7 @@ fn named_rooms(store: &ChatStore, words: &[String], text: &str, own: &str, seat:
         }
     }
     if found.is_empty() { found.insert(own.to_string()); }
-    found.into_iter().filter(|n| !n.is_empty() && store.room_path(n).exists()).collect()
+    found.into_iter().map(|n| fleetd_chat::roomname::key_at(store.settings_root(), &n)).filter(|n| !n.is_empty() && store.room_path(n).exists()).collect()
 }
 
 fn shown_ids(text: &str) -> BTreeSet<String> {
@@ -1342,7 +1350,7 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
     let store = ChatStore::new(seam.0.chat_dir(), root).with_settings_root(global_dir);
     let settings = store.settings();
     if !settings.flag("pull_delivery.hook_shown")
-        || (text.len() + stderr.len()) as i64 > settings.int("pull_delivery.hook_shown_bytes")
+        || (text.len() + stderr.len()) as i64 > 10_240
     {
         return false;
     }
@@ -1431,6 +1439,16 @@ mod tests {
             BoundaryPass { outcome: BoundaryOutcome::Quiet, seen: self.seen(ask.seat), moves: Vec::new(), quiet_until: None }
         }
         fn spend(&self, _: &[Value]) -> Result<(), String> { Ok(()) }
+    }
+
+    #[test]
+    fn a_helpers_hand_in_carries_its_id() {
+        let call = |command: &str| {
+            let payload = json!({"agent_id": "h1", "tool_name": "Bash", "tool_input": {"command": command}});
+            helper_call(payload.as_object().unwrap(), true)
+        };
+        assert_eq!(call("cd /l && timeout 590 fleet land enter 2>&1 | tail -3").as_deref(), Some("export FLEET_CHAT_HELPER=h1; "));
+        assert_eq!((call("fleet land heads fleet"), call("echo 'fleet land enter'")), (None, None));
     }
 
     #[test]
@@ -1703,7 +1721,7 @@ mod d6_chat_delivery_quiet {
         chain.environ.insert("FLEET_CHAT_NAME".into(), SEAT.into());
         chain.environ.insert("FLEET_CHAT_DIR".into(), e.store.chat_dir.to_string_lossy().into_owned());
         chain.chat = Some(ChatSeam(Arc::new(CountingChatSeam {
-            store: ChatStore::new(&e.store.chat_dir, &e.root),
+            store: e.store.clone(),
             pass_calls: Arc::clone(&pass_calls),
         })));
         (HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap(), pass_calls)
@@ -1906,7 +1924,7 @@ mod d6_chat_delivery_quiet {
         }
         devin_store(&e);
         let (duty, _) = open_duty(&e);
-        let bound = |s: u64| fs::write(e.root.join("settings.json"), json!({"chat.wake_coalesce_s": 0, "hooks.devin_unplaced_max_s": s}).to_string()).unwrap();
+        let bound = |s: u64| duty.set_devin_unplaced_max_s(s);
         let row = |text: &str, id: &str| append_row(&e.store, &dm_room(SEAT), "bob", text, id, Some(SEAT));
         let call = |id: &str| {
             let answer = hook_post(&duty, &e, "devin:PostToolUse", id).unwrap();
@@ -1953,7 +1971,7 @@ mod d6_chat_delivery_quiet {
         append_row(&e.store, &dm_room(SEAT), "bob", "are you there", "aaaabbbbcccc", Some(SEAT));
         let (duty, _) = open_duty(&e);
         for (bound, says) in [(3600, false), (0, true)] {
-            fs::write(e.root.join("settings.json"), json!({"chat.wake_coalesce_s": 0, "hooks.devin_unplaced_max_s": bound}).to_string()).unwrap();
+            duty.set_devin_unplaced_max_s(bound);
             let answer = hook_post(&duty, &e, "devin:PostToolUse", "").unwrap();
             settle(&duty, &answer);
             let said = additional_context(&answer).unwrap_or_default();
@@ -2067,10 +2085,11 @@ mod d6_chat_delivery_quiet {
 
     #[test]
     fn partial_rotation_never_false_quiets_while_unread_room_unscanned() {
-        let e = estate(
+        let mut e = estate(
             "partial-rotation",
-            json!({"chat.wake_coalesce_s": 0, "chat.boundary_rotate_rooms": 2}),
+            json!({"chat.wake_coalesce_s": 0}),
         );
+        e.store.boundary_rotate_rooms = 2;
         init_empty_room_at_eof(&e.store, "main");
         init_empty_room_at_eof(&e.store, "ops");
         for name in ["rot-01", "rot-02", "rot-03", "rot-04"] {

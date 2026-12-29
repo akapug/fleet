@@ -1027,7 +1027,7 @@ pub fn blocked(screen: &str, prompt: &Prompt) -> String {
         return said;
     }
     let next = match &prompt.answer {
-        Some(_) => format!("a start's watch or the seat-health sensor answers it `{}` once per dialog appearance (seats.blocking_prompts, seats.blocking_prompt_repeat_s)", prompt.spelled),
+        Some(_) => format!("a start's watch or the seat-health sensor answers it `{}` once per dialog appearance (seats.blocking_prompts)", prompt.spelled),
         None => "no row answers it (seats.blocking_prompts): a person answers it in its pane".to_owned(),
     };
     format!("blocked at a CLI prompt: {:?}; {next}", prompt.text)

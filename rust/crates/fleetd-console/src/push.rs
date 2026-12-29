@@ -147,25 +147,11 @@ impl PushHub {
         }
     }
 
-    /// The VAPID `sub` contact: `console.push_subject` when it is a `mailto:` or `https:` URI, else the shipped
-    /// catalog's default for the key (the project's public page), else a documentation address. Never the
-    /// console's own address: the claim goes to Apple, Google and Mozilla in clear.
+    /// The VAPID `sub` contact (the project's public page). Never the console's own address:
+    /// the claim goes to Apple, Google and Mozilla in clear.
     fn subject(&self) -> String {
-        const DOC: &str = "mailto:owner@example.invalid";
-        let contact = |s: &str| {
-            let s = s.trim();
-            ((s.starts_with("mailto:") || s.starts_with("https:")) && s.len() <= 512).then(|| s.to_owned())
-        };
-        self.live_settings()
-            .ok()
-            .and_then(|map| map.get("console.push_subject").and_then(Value::as_str).and_then(contact))
-            .or_else(|| {
-                let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
-                    .default_of("console.push_subject")
-                    .map(fleetd_store::settings::val::to_serde);
-                shipped.as_ref().and_then(|v| v.as_str()).and_then(contact)
-            })
-            .unwrap_or_else(|| DOC.to_owned())
+        const PUSH_SUBJECT: &str = "https://github.com/akapug/fleet";
+        PUSH_SUBJECT.to_owned()
     }
 
     // -- the subscription table -------------------------------------------------------------
@@ -326,7 +312,7 @@ impl PushHub {
             .into_iter()
             .find(|r| r.device == device && r.endpoint == endpoint)
         else {
-            return (404, json!({"error": "this device has no such subscription"}));
+            return (404, json!({"error": "fleet can no longer reach this device. Switch Messages on this device off and on again."}));
         };
         // Its id is on record like any push's, so the device's "shown" of it counts.
         let id = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default();
@@ -335,9 +321,9 @@ impl PushHub {
             Ok(status) if (200..300).contains(&status) => (200, json!({"ok": true})),
             Ok(status) if status == 404 || status == 410 => {
                 let _ = self.update_rows(|rows| rows.retain(|r| r.endpoint != endpoint));
-                (502, json!({"error": format!("the push service no longer knows this subscription ({status})")}))
+                (502, json!({"error": format!("fleet can no longer reach this device. Switch Messages on this device off and on again. ({status})")}))
             }
-            Ok(status) => (502, json!({"error": format!("the push service answered {status}")})),
+            Ok(status) => (502, json!({"error": format!("the message service of this phone answered {status}. Try again in a few minutes.")})),
             Err(why) => (502, json!({"error": why})),
         }
     }
@@ -728,6 +714,7 @@ mod tests {
         assert_eq!(hub.handle_post("owner/phone", false, &fields(json!({"action":"remove","endpoint":ep}))).0, 200);
         assert!(hub.read_rows().is_empty());
         assert_eq!(hub.handle_post("owner/phone", false, &fields(json!({"action":"renew","endpoint":ep}))).1["known"], json!(false));
+        assert!(hub.handle_post("owner/phone", false, &fields(json!({"action":"test","endpoint":ep}))).1["error"].as_str().unwrap().contains("off and on again"));
     }
 
     #[test]
@@ -782,37 +769,20 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"torn");
     }
 
-    /// The shipped catalog's `console.push_subject` default — `subject()`'s middle fallback.
-    fn shipped_subject() -> String {
-        fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
-            .default_of("console.push_subject")
-            .map(fleetd_store::settings::val::to_serde)
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default()
-    }
-
     #[test]
     fn the_contact_is_the_setting_and_never_this_machines_address() {
         let (_s, global, hub) = hub();
-        let set = |v: Value| fs::write(global.0.join("settings.json"), v.to_string()).unwrap();
-        set(json!({"console.tailnet_bind": "100.64.0.0", "console.tls_port": 7443}));
-        // No console.push_subject: the shipped public page, never this machine's address and
-        // never the documentation placeholder a push service may refuse.
-        let shipped = shipped_subject();
-        assert!(!shipped.contains("example.invalid"));
-        assert_eq!(hub.subject(), shipped);
-        set(json!({"console.push_subject": "https://example.com/fleet"}));
-        assert_eq!(hub.subject(), "https://example.com/fleet");
+        fs::write(global.0.join("settings.json"), json!({"console.tailnet_bind": "100.64.0.0", "console.tls_port": 7443}).to_string()).unwrap();
+        // Always the shipped public page, never this machine's address and never the documentation placeholder.
+        let sub = hub.subject();
+        assert!(!sub.contains("example.invalid") && !sub.contains("100.64.0.0"));
+        assert_eq!(sub, "https://github.com/akapug/fleet");
     }
 
     #[test]
     fn the_contact_is_the_shipped_public_page_not_the_placeholder() {
-        assert_eq!(shipped_subject(), "https://github.com/akapug/fleet");
         let (_s, global, hub) = hub();
         fs::write(global.0.join("settings.json"), br#"{"console.push_enabled":true}"#).unwrap();
-        assert_eq!(hub.subject(), "https://github.com/akapug/fleet");
-        // A set-but-unusable value takes the shipped page too, never the placeholder.
-        fs::write(global.0.join("settings.json"), br#"{"console.push_subject":"localhost"}"#).unwrap();
         assert_eq!(hub.subject(), "https://github.com/akapug/fleet");
     }
 

@@ -7,9 +7,6 @@ use std::fmt;
 
 pub const FIELDS: &[&str] = &[
     "priority",
-    "control",
-    "cache_results",
-    "rerun_since",
     "focus",
     "push_qualification",
 ];
@@ -212,10 +209,7 @@ pub fn validate(request: &Value, kind: Option<&str>) -> Result<(), TestOptionsRe
     };
     if let Some(pq) = obj.get("push_qualification") {
         push_context(pq)?;
-        if ["control", "rerun_since", "focus"]
-            .iter()
-            .any(|k| truthy_opt(obj.get(*k)))
-        {
+        if truthy_opt(obj.get("focus")) {
             return Err(TestOptionsRefusal::invalid(
                 "push qualification derives its own full plan, without selection overrides",
             ));
@@ -228,32 +222,9 @@ pub fn validate(request: &Value, kind: Option<&str>) -> Result<(), TestOptionsRe
             ));
         }
     }
-    for name in ["focus", "cache_results"] {
-        if let Some(v) = obj.get(name) {
-            if !v.is_boolean() {
-                return Err(TestOptionsRefusal::invalid(format!(
-                    "{name} must be boolean"
-                )));
-            }
-        }
-    }
-    match obj.get("control") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) if s == "main" => {}
-        _ => {
-            return Err(TestOptionsRefusal::invalid(
-                "control must be main (the configured land target, not a guessed branch)",
-            ));
-        }
-    }
-    if let Some(since) = obj.get("rerun_since") {
-        if !since.is_null() {
-            let valid = since.as_str().is_some_and(is_hex40);
-            if !valid {
-                return Err(TestOptionsRefusal::invalid(
-                    "rerun_since must name a full uploaded commit",
-                ));
-            }
+    if let Some(v) = obj.get("focus") {
+        if !v.is_boolean() {
+            return Err(TestOptionsRefusal::invalid("focus must be boolean"));
         }
     }
     if let Some(k) = kind {
@@ -264,7 +235,7 @@ pub fn validate(request: &Value, kind: Option<&str>) -> Result<(), TestOptionsRe
                 .any(|&f| truthy_opt(obj.get(f)))
         {
             return Err(TestOptionsRefusal::invalid(
-                "control/cache_results/rerun_since/focus apply only to TEST",
+                "focus/push_qualification apply only to TEST",
             ));
         }
     }

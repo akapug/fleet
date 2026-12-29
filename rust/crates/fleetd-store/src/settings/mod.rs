@@ -457,7 +457,7 @@ mod tests {
                    Some((Some("seat-a".to_owned()), "runnext.move_seats".to_owned())));
         assert_eq!(asked("settings.cli_write", &["set", "runnext.move_seats", "seat-free", "--because", "x"]),
                    Some((None, "runnext.move_seats".to_owned())));
-        assert_eq!(asked("settings.cli_read", &["explain", "runnext.move_rows"]), None);
+        assert_eq!(asked("settings.cli_read", &["explain", "runnext.tick_s"]), None);
         assert_eq!(asked("settings.cli_read", &["get", "runnext.move_seats"]), None);
     }
 
@@ -472,7 +472,7 @@ mod tests {
         let b1 = d1.fold().fab.as_ref().expect("fab product");
         let b2 = d2.fold().fab.as_ref().expect("fab product");
         assert!(Arc::ptr_eq(&b1.cat, &b2.cat), "SettingsDuty::new must share cached fab catalog");
-        assert!(f1.lookup("notify.vault_timeout_s", None).is_some());
+        assert!(f1.lookup("notify.phone_kinds", None).is_some());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! state/cursor, which moves the directory's mtime and no verdict. Of a directory other writers share, only the names a
 //! finder reads. Of the live sessions, only those a cursor or a latch here names. The roster by its seats and the sessions
 //! each remembers (the file is rewritten at every presence beat), the retired index by stamp, a budgeted file by whether
-//! it is over its bound. A verdict that moves with the clock alone waits at most `gcloop.max_skip_s`.
+//! it is over its bound. A verdict that moves with the clock alone waits at most 6 h (`MAX_SKIP_S`).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -107,11 +107,15 @@ fn retention(ctx: &Ctx) -> Option<Value> {
         .iter()
         .map(|(k, v)| ((*k).to_owned(), json!(v)))
         .collect();
+    let age_budgets: serde_json::Map<String, Value> = crate::gc_retain::AGE_BUDGETS
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), json!(v)))
+        .collect();
     let count_budgets: serde_json::Map<String, Value> = crate::gc_retain::COUNT_BUDGETS
         .iter()
         .map(|(k, v)| ((*k).to_owned(), json!(v)))
         .collect();
-    let budgets = [Value::Object(size_budgets), ctx.setting("gcloop.age_budgets"), Value::Object(count_budgets)];
+    let budgets = [Value::Object(size_budgets), Value::Object(age_budgets), Value::Object(count_budgets)];
     let bound = |stream: &str| budgets[0].get(stream).and_then(Value::as_u64);
     let sized: Vec<Value> = [
         ("inject-ledger", ctx.state(&["inject-ledger.jsonl"])), ("coinages", ctx.state(&["coinages.json"])),

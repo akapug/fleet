@@ -58,7 +58,63 @@ function mark() {
   button.style.top = keep(at.bottom + 8, innerHeight - button.offsetHeight);
 }
 
-// A picture: each is kept as a file and its address goes where the cursor is, so he sees it and can take it out.
+// A picture: each is kept as a file and waits as a small picture above the box, where he can take it out. Its address, which
+// the agent opens, goes behind his words as they are sent; what the console refuses comes back as he had it.
+const ADDRESS = /\s*\[image ([^\]]*\/chat-images\/[0-9a-f]{64}\.(?:png|jpg|webp))\]/g, SEATS = location.pathname === "/seats";
+const place = () => "fleet.pics." + location.pathname + (SEATS ? ":" + lane()?.dataset.seat : "");
+let waiting = {};
+const held = () => { try { return JSON.parse(localStorage[place()] || "[]"); } catch { return waiting[place()] || []; } };
+function hold(paths) {
+  waiting[place()] = paths;
+  try { if (paths.length) localStorage[place()] = JSON.stringify(paths); else delete localStorage[place()]; } catch {}
+  strip();
+}
+function strip() {
+  document.querySelector(".pics")?.remove();
+  const paths = box() ? held() : [];
+  if (!paths.length) return;
+  const row = document.createElement("div");
+  row.className = "pics";
+  row.append(...paths.map((path, at) => {
+    const one = document.createElement("span"), off = document.createElement("button");
+    one.append(Object.assign(document.createElement("button"), {type: "button", className: "pic", textContent: "Picture"}), off);
+    one.firstChild.dataset.pic = path.split("/").pop();
+    Object.assign(off, {type: "button", className: "button", textContent: "✕", title: "Take this picture out", onclick: () => { hold(held().filter((_, i) => i !== at)); box().focus(); }});
+    return one;
+  }));
+  box().form.before(row);
+  paint();
+}
+function lift() {
+  const b = box(), found = b ? [...b.value.matchAll(ADDRESS)].map(m => m[1]) : [];
+  if (found.length) { b.value = b.value.replace(ADDRESS, ""); hold([...held(), ...found]); }
+  else strip();
+}
+function fold() {
+  const b = box(), paths = held();
+  if (!paths.length) return;
+  b.value = [b.value.trim(), ...paths.map(path => "[image " + path + "]")].filter(Boolean).join(" ");
+  hold([]);
+}
+// Both before the page's own script reads the box.
+document.addEventListener("submit", ev => { if (box() && ev.target === box().form) fold(); }, true);
+document.addEventListener("click", ev => { if (box() && ev.target.closest?.("[data-act=dm]")?.form === box().form) fold(); }, true);
+document.addEventListener("fleet:back", lift);
+
+// The pictures of the rows and of the box. Fetched, since an approved window shows what it is by a header.
+const got = new Map();
+function paint() {
+  for (const b of document.querySelectorAll("[data-pic]:not([data-on])")) {
+    const name = b.dataset.pic;
+    b.dataset.on = "";
+    if (!got.has(name)) got.set(name, fetch("/chat-image/" + name, {headers: win?.headers()}).then(r => r.ok ? r.blob() : Promise.reject(r.status)).then(URL.createObjectURL));
+    got.get(name).then(src => b.append(Object.assign(new Image(), {src, alt: ""})), () => { got.delete(name); b.disabled = true; });
+  }
+}
+document.addEventListener("click", ev => ev.target.closest?.(".pic")?.classList.toggle("open"));
+document.addEventListener("fleet:chat-drawn", paint);
+document.addEventListener("swapped", lift);
+
 const MOST_BYTES = 4e6, LONGEST_SIDE = 2048;
 // A camera's photo is larger than console.chat_image_max_bytes, and some phones keep a kind no agent opens: such a one is
 // drawn again as a JPEG. One that cannot be drawn goes as it is, and the console says what is wrong with it.
@@ -87,11 +143,10 @@ async function add(files) {
     try {
       const body = await fit(file);
       const resp = await fetch("/api/owner/chat/image", {method: "POST", headers: {"Content-Type": body.type, "X-Fleet-Page": document.body.dataset.key, ...win?.headers()}, body});
-      got = await resp.json().catch(() => ({error: "the console answered " + resp.status}));
-    } catch { got = {error: "no answer from the console"}; }
+      got = await resp.json().catch(() => ({error: "the answer was cut off. Add it again."}));
+    } catch { got = {error: "no answer from fleet. Add it again when you are connected."}; }
     if (got.error) return say("Picture not added: " + got.error, true);
-    const b = box();
-    b?.setRangeText("[image " + got.path + "] ", b.selectionStart, b.selectionEnd, "end");
+    hold([...held(), got.path]);
     say(got.said);
   }
   box()?.focus();
@@ -155,6 +210,12 @@ function below(words) {
   b.setSelectionRange(b.value.length, b.value.length);
   b.scrollTop = b.scrollHeight;
 }
+// The agent's lane is not drawn again under his finger: a line made anew between press and release gives no click. The room's
+// script draws what waited when the selection changes, so the release says that it did. The browser's menu keeps the release.
+for (const kind of ["pointerdown", "pointerup", "pointercancel", "contextmenu"]) document.addEventListener(kind, () => {
+  window.finger = kind === "pointerdown";
+  if (!window.finger) document.dispatchEvent(new Event("selectionchange"));
+}, true);
 let marked = "", typing = false;
 document.addEventListener("pointerdown", ev => {
   const element = ev.target.closest?.(SAID), held = getSelection();
@@ -183,6 +244,8 @@ document.addEventListener("submit", ev => {
 }, true);
 try { quote(localStorage[KEPT] || ""); } catch {}
 
+lift();
+paint();
 document.onselectionchange = mark;
 document.addEventListener("paste", ev => {
   const files = [...ev.clipboardData.files].filter(f => f.type.startsWith("image/"));

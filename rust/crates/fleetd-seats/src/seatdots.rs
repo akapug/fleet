@@ -54,7 +54,7 @@ const DAY_S: f64 = 86_400.0;
 /// What stands before the reason in a reading a setting holds back (crate::harnessver).
 const HELD: &str = "not asked: ";
 /// How a seat with no face gets one.
-const FACE_COMMAND: &str = "`fleet seat face <glyph>`";
+const FACE_COMMAND: &str = "`fleet seat face '<glyph>'`";
 /// The states of a live seat, gate 10's culture reading's and this pass's.
 pub const LIVE_SEAT_STATES: [&str; 8] = ["Listening", "Working", "Paused", "Unattended", "Frozen", "Not listening", "Stuck", "Cut off"];
 /// The states of a seat at work. Paused, Frozen and Cut off are a rest or a wall; every other state is a seat that does not run.

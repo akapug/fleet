@@ -51,14 +51,17 @@ pub(super) fn draw(rows: &[AgentRow<'_>], project: &str, press: bool, reads: &Se
         form(ROUTE, &format!("team-{what}:{project}"), &fixed)
     };
     let option = |value: &str, words: &str, on: bool| format!(r#"<option value="{}"{}>{}</option>"#, esc(value), if on { " selected" } else { "" }, esc(words));
+    let (mut last, mut back) = (String::new(), String::new());
     if let (Some(before), true) = (said.get("before").and_then(Value::as_array), ["by", "reason"].map(|k| said.get(k).and_then(Value::as_str)) == [Some(reads.owner), Some(WHY)]) {
         let at = local_time_html(said.get("ts").and_then(Value::as_i64).unwrap_or_default(), zone);
-        let _ = write!(out, r#"{}<p>You {} at {at}. <button>Take it back</button></p>{END}"#, open("back", serde_json::json!({"take_back": true})), esc(&did(before, &members)));
+        last = format!("<small> · You {} at {at}</small>", esc(&did(before, &members)));
+        back = format!("{}<button>Take it back</button>{END}", open("back", serde_json::json!({"take_back": true})));
     }
     let (leads, others): (Vec<&Value>, Vec<&Value>) = members.iter().partition(|m| role(m) == "lead");
     let plain = roles.iter().find(|r| *r == "builder").or_else(|| roles.iter().find(|r| *r != "lead")).map_or("", String::as_str);
     // Closed: he mostly reads this page. A press leaves it open (console.js keeps an open fold open over its refresh).
-    out.push_str(r#"<details class="tm-r"><summary>Change this team</summary><div class="presses">"#);
+    // What he changed last stands in the line, behind the words that fold is found again by.
+    let _ = write!(out, r#"<details class="tm-r"><summary>Change this team{last}</summary>{back}<div class="presses">"#);
     if !others.is_empty() {
         // One write moves both: the old lead takes the role of the new one, so the team never has two leads or none.
         let picks: String = others.iter().map(|m| {

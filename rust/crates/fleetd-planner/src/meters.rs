@@ -417,20 +417,19 @@ pub fn expand(path: &str) -> PathBuf {
 }
 
 /// One reader's bounds: (max age of a fresh reading, seconds; probe period, seconds or None).
-fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
-    let number = |key: &str, fallback: f64| s.number(key).unwrap_or(fallback);
+fn bounds(_s: &Settings, reader: &str) -> (f64, Option<f64>) {
     match reader {
         "money" => {
-            let period = number("moneyread.interval_s", 1800.0);
+            let period = fleetd_infra::MONEYREAD_INTERVAL_S;
             (2.0 * period, Some(period))
         }
         "vendor" => (
-            number("vendorread.max_age_s", 2400.0),
+            crate::vendorread::MAX_AGE_S,
             Some(600.0),
         ),
         "usage" => (
-            number("orcaread.max_age_s", 1200.0),
-            Some(number("usageread.interval_s", 600.0)),
+            crate::orcaread::MAX_AGE_S,
+            Some(crate::usageread::DEFAULT_INTERVAL_S),
         ),
         "capboard" => (crate::keybudget::AXES_MAX_AGE_S, None),
         _ => (3600.0, None),

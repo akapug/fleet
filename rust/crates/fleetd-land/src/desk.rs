@@ -9,6 +9,7 @@ use crate::log::{Entry, Event, Log, Rows};
 use crate::readers::{self, is_unknown, ReadSince, Reader};
 use crate::right;
 use crate::seams::{Enter, Time};
+use crate::unread::Said;
 use crate::words;
 use fleetd_infra::child::{self, QUIET_GIT};
 use fleetd_infra::fabhome;
@@ -133,6 +134,8 @@ struct Book {
     back: BTreeMap<Oid, String>,
     /// By commit: chosen tests that said themselves they could not tell and stay due behind main.
     could_not_tell: BTreeMap<Oid, String>,
+    /// By commit: the files it puts back to an older main.
+    put_back: BTreeMap<Oid, String>,
     inside: BTreeSet<String>,
     /// By change: when it was refused, while no ask by hand has been given that refusal. Kept in memory only.
     unheard: BTreeMap<ChangeId, u64>,
@@ -290,20 +293,36 @@ impl Desk {
         let judged = book.judged.get(&change.tip).cloned();
         let read_as = book.read_as.get(&change.tip).filter(|_| landed).cloned();
         let could_not_tell = book.could_not_tell.get(&change.tip).filter(|_| landed).cloned();
+        let put_back = book.put_back.get(&change.tip).cloned();
         let past = book.past.get(&change.tip).into_iter().flatten().cloned();
         let no_hand = if !landed {
             book.last.get(branch_of(&change.id)).and_then(|(c, st)| match st {
                 State::Refused(why @ Refusal::NotAllowed(said)) if c.tip == change.tip && words::is_no(why) => book
                     .hand
                     .get(&change.tip)
-                    .or_else(|| book.no_refusal_hand.get(said))
+                    .or_else(|| {
+                        // The refusal may go on behind the words of the no: the longest no it begins with is its own.
+                        let own = book.no_refusal_hand.iter().filter(|(no, _)| said.starts_with(no.as_str()));
+                        own.max_by_key(|(no, _)| no.len()).map(|(_, holder)| holder)
+                    })
                     .map(|holder| words::say_finding_hand(holder, !holder.eq_ignore_ascii_case(seat_of(&change.author)))),
                 _ => None,
             })
         } else {
             None
         };
-        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(could_not_tell).chain(past).chain(no_hand).collect())
+        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(could_not_tell).chain(put_back).chain(past).chain(no_hand).collect())
+    }
+
+    /// The end of an ask to read this commit: what the look names of files it puts back to an older main, or nothing.
+    pub fn put_back(&self, project: &str, tip: &Oid) -> String {
+        let read = || -> Result<Option<String>, Fault> {
+            let room = self.room(project)?;
+            let mut book = held(&room.book);
+            book.read(&room.log)?;
+            Ok(book.put_back.get(tip).cloned())
+        };
+        read().ok().flatten().map_or_else(String::new, |said| format!(" — {said}")) // fail-open-allow: the ask goes out without it
     }
 
     /// The change of this commit, if it was refused only for want of a reader and has been read since.
@@ -449,39 +468,88 @@ impl Desk {
 
     /// Writes down that `by` has read a commit, and answers what that means. One that is not handed in yet is named in full,
     /// and the door finds the word when it comes. `family_of` knows a seat's family, or not.
-    ///
-    /// The second says that the commit is on main already, so that nobody need enter it.
-    pub fn read(&self, project: &Project, tip: &str, by: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
+    pub fn read(&self, project: &Project, tip: &str, by: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time, evidence: (Option<Said>, Option<String>)) -> Result<(Vec<String>, bool), Fault> {
         let room = self.room(&project.name)?;
-        let (tip, said) = Self::reads(&room, project, tip, by, family_of, time)?;
+        let (tip, line) = Self::reads(&room, project, tip, by, family_of, time, evidence)?;
         let part = held(&room.enter).as_ref().map(|(_, part)| Arc::clone(part));
         // fail-open-allow: a commit that is not here yet is on no main; the read counts, and this only adds a word to it
-        let Some(l) = part.and_then(|p| p.brought(&tip).ok().flatten()) else { return Ok((vec![said], false)) };
+        let Some(part) = part else { return Ok((vec![line], false)) };
+        let brought = part.brought(&tip).ok().flatten();
+        let over = Self::handed_over(&room, part.as_ref(), &tip, brought.as_ref())?;
+        let family = family_of(by).filter(|f| !is_unknown(f) && f != readers::PERSON).unwrap_or_else(|| readers::UNKNOWN.into());
+        if let Some((c, same)) = &over {
+            // Never handed in itself: the door asks for the tip over it, and what is said here is about that tip.
+            let (lane, x) = (&c.id.0, &c.tip);
+            let start = format!("{by} ({family}) has read {tip}, an ancestor of tip {x} ({lane})");
+            let theirs = family_of_author(project, c, family_of);
+            let (said, settled) = match (&brought, same) {
+                (Some(l), _) => (format!("{start}, landed on {} as {}: your read is kept for {tip} alone, not for that tip. Next: to read what landed, fleet land read {x} WORDS", project.trunk, l.place.commit), true),
+                (None, Some(true)) if readers::counts(by, &family, &c.author, &theirs) => (format!("{start}, which makes the same change: your read is recorded on {tip}, and the door decides whether it counts for {x}. To read that tip itself: fleet land read {x} WORDS"), false),
+                (None, Some(true)) => (format!("{start}, which makes the same change, and waits for a reader of another family: yours is not counted for it"), true),
+                (None, _) => (format!("{start}, which changes more than it: your read is not kept for {x}. Next: fleet land read {x} WORDS"), true),
+            };
+            return Ok((vec![said], settled));
+        }
+        let Some(l) = brought else { return Ok((vec![line], false)) };
         let at_ms = {
             let mut book = held(&room.book);
             book.read(&room.log)?;
             book.landed_commit_at_ms.get(&l.place.commit).copied().unwrap_or(l.asked_at_ms)
         };
-        Ok((vec![said, format!("it is on {} since {} min as {} ({}): nothing to enter", project.trunk, time.now_ms().saturating_sub(at_ms) / 60_000, l.place.commit, l.change.0)], true))
+        let min = time.now_ms().saturating_sub(at_ms) / 60_000;
+        let theirs = project.family_of(&l.author, &family_of(&l.author).unwrap_or_else(|| readers::UNKNOWN.into()));
+        let done = readers::enough(&l.author, &theirs, held(&room.book).reads.of(&tip));
+        let settled = if done { "its read is done" } else { "it still waits for a read by another family" };
+        Ok((vec![format!("{by} ({family}) has read {tip}, on {} since {min} min as {} ({}): {settled}, nothing to enter", project.trunk, l.place.commit, l.change.0)], true))
+    }
+
+    /// The handed-in change whose tip holds `tip`, where `tip` itself was never handed in: of the landing that brought it,
+    /// else the newest of those that main does not have yet. With it, what [Enter::under_tip] says of the two.
+    fn handed_over(room: &Room, part: &dyn Enter, tip: &Oid, brought: Option<&Landed>) -> Result<Option<(Change, Option<bool>)>, Fault> {
+        let mut handed: Vec<Change> = {
+            let mut book = held(&room.book);
+            book.read(&room.log)?;
+            if book.last.values().any(|(c, _)| c.tip == *tip) {
+                return Ok(None);
+            }
+            book.last.values().map(|(c, _)| c.clone()).collect()
+        };
+        if let Some(l) = brought {
+            // The commit handed in for that landing: the name may have been handed in again since.
+            let rows = room.log.after(0, usize::MAX)?;
+            handed = rows.iter().rev().find_map(|e| match &e.event {
+                Event::Asked(c) if c.id == l.change && c.asked_at_ms == l.asked_at_ms => Some(c.clone()),
+                _ => None,
+            }).into_iter().collect();
+        }
+        handed.sort_by_key(|c| std::cmp::Reverse(c.asked_at_ms));
+        for c in handed.into_iter().take(HANDED_LOOKED_AT) {
+            // fail-open-allow: a tip nobody can look into holds nothing that can be said of it, and the answer is as without
+            match part.under_tip(tip, &c.tip).ok().flatten() {
+                Some(same) if brought.is_some() || same.is_some() => return Ok(Some((c, same))),
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Writes down that `by` said yes to this exact commit, for a project where no second family can read it first. Who may
     /// say it, the caller has asked.
     pub fn yes(&self, project: &Project, tip: &Oid, by: &str, time: &dyn Time) -> Result<(), Fault> {
         let room = self.room(&project.name)?;
-        room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: readers::PERSON.into() }).map(drop)
+        room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: readers::PERSON.into() , said: None, why: None }).map(drop)
     }
 
     /// Who said yes to this commit.
     pub fn said_yes(&self, project: &Project, tip: &Oid) -> Result<Option<String>, Fault> {
         let rows = self.room(&project.name)?.log.after(0, usize::MAX)?;
         Ok(rows.iter().rev().find_map(|e| match &e.event {
-            Event::Read { tip: of, by, family } if of == tip && family == readers::PERSON => Some(by.clone()),
+            Event::Read { tip: of, by, family , said: None, .. } if of == tip && family == readers::PERSON => Some(by.clone()),
             _ => None,
         }))
     }
 
-    fn reads(room: &Room, project: &Project, tip: &str, by: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Oid, String), Fault> {
+    fn reads(room: &Room, project: &Project, tip: &str, by: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time, (said, why): (Option<Said>, Option<String>)) -> Result<(Oid, String), Fault> {
         let mut book = held(&room.book);
         book.read(&room.log)?;
         let sha = is_sha(tip);
@@ -497,7 +565,16 @@ impl Desk {
             return Err(two_fit(tip, &tips));
         }
         let Some(change) = found.cloned() else {
-            if let Some(tip) = Oid::try_from(tip.to_owned()).ok().filter(|_| sha) {
+            // A short name of a landing commit is read as its full one, so the answer below says at once that it is the merge.
+            let whole = Oid::try_from(tip.to_owned()).ok().filter(|_| sha).or_else(|| {
+                let rows = room.log.after(0, usize::MAX).ok()?;
+                let mut fit = fits(tip, rows.iter().filter_map(|e| match &e.event {
+                    Event::Landed(l) if l.undoes.is_none() => Some(&l.place.commit),
+                    _ => None,
+                })).into_iter();
+                fit.next().filter(|_| fit.next().is_none())
+            });
+            if let Some(tip) = whole {
                 drop(book);
                 let landed = room.log.after(0, usize::MAX).ok().and_then(|rows| {
                     rows.iter().rev().find_map(|e| match &e.event {
@@ -530,9 +607,9 @@ impl Desk {
                                     if !readers::counts(by, &own, &author, &theirs) {
                                         return Err(Fault(format!("{} is {author}'s ({theirs}) and {by} is {own}. Next: a seat of another family reads it", change.0)));
                                     }
-                                    let said = format!("{by} ({own}) has read {tip}, the squash merge commit that landed {}: recorded", change.0);
-                                    room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: own })?;
-                                    return Ok((tip, said));
+                                    let line = format!("{by} ({own}) has read {tip}, the squash merge commit that landed {}: recorded", change.0);
+                                    room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: own.clone(), said: said.clone(), why: why.clone() })?;
+                                    return Ok((tip, line));
                                 }
                                 Ok(_) | Err(_) => return Err(Fault(format!(
                                     "{tip} is the merge commit on {} that landed {}: this is the merge, and the lane tip is not in the log. Next: type the commit handed in for that change",
@@ -543,9 +620,9 @@ impl Desk {
                     }
                 }
                 let own = family(by)?;
-                let said = format!("{by} ({own}) has read {tip}, which is not handed in yet: the door finds this when it comes from another family");
-                room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: own })?;
-                return Ok((tip, said));
+                let line = format!("{by} ({own}) has read {tip}, which is not handed in yet: the door finds this when it comes from another family");
+                room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: own.clone(), said: said.clone(), why})?;
+                return Ok((tip, line));
             }
             return Err(Fault(format!("{tip} is not the newest commit of one change handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
         };
@@ -553,20 +630,21 @@ impl Desk {
         if !readers::counts(by, &own, &change.author, &theirs) {
             return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}. Next: a seat of another family reads it", change.id.0, change.author)));
         }
-        let mut said = format!("{by} has read {} ({}) of {}", change.id.0, change.tip, change.author);
+        let mut line = format!("{by} has read {} ({}) of {}", change.id.0, change.tip, change.author);
         let all = [book.reads.of(&change.tip), &[(by.to_owned(), own.clone())]].concat();
         if !readers::enough(&change.author, &theirs, &all) {
-            said += &format!(". No record names the model family of {}, so one more seat, of another family than {own}, reads it too", change.author);
+            line += &format!(". No record names the model family of {}, so one more seat, of another family than {own}, reads it too", change.author);
         }
-        room.log.append(time.now_ms(), Event::Read { tip: change.tip.clone(), by: by.to_owned(), family: own })?;
-        Ok((change.tip.clone(), said))
+        room.log.append(time.now_ms(), Event::Read { tip: change.tip.clone(), by: by.to_owned(), family: own, said, why})?;
+        Ok((change.tip.clone(), line))
     }
 
     /// Writes down that `by` says no to a commit, and answers what that means. The second says that it holds
     /// (or, on an already-landed flagged change, was recorded as a finding): an ordinary landing already on main
     /// is not held, writes no row, and points the reader to a child commit or `fleet land unread fix`.
     /// Every recorded finding names its cure hand: the reader by default (or `requested_hand` when given), unless
-    /// another seat — such as the author — already holds the hand on this change.
+    /// another seat — such as the author — already holds the hand on this change. The seat that holds it gives it on
+    /// when it is itself the caller and `requested_hand` names another seat.
     #[allow(clippy::too_many_arguments)]
     pub fn no(
         &self,
@@ -625,11 +703,19 @@ impl Desk {
         };
         let pick_hand = |existing: Option<&str>| -> (String, String) {
             let caller = seat_of(by);
+            let requested = requested_hand.map(seat_of).filter(|s| !s.is_empty());
             if let Some(holder) = existing {
+                // The seat that holds the hand may give it on to the seat --hand names.
+                if holder.eq_ignore_ascii_case(caller) {
+                    if let Some(other) = requested.filter(|s| !s.eq_ignore_ascii_case(caller)) {
+                        let line = words::say_finding_hand(other, false);
+                        return (other.to_owned(), line);
+                    }
+                }
                 let already = !holder.eq_ignore_ascii_case(caller);
                 (holder.to_owned(), words::say_finding_hand(holder, already))
             } else {
-                let holder = requested_hand.map(seat_of).filter(|s| !s.is_empty()).unwrap_or(caller);
+                let holder = requested.unwrap_or(caller);
                 (holder.to_owned(), words::say_finding_hand(holder, false))
             }
         };
@@ -656,7 +742,7 @@ impl Desk {
             }
             let (holder, hand_line) = pick_hand(existing_hand.as_deref());
             let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned(), hand: Some(holder) };
-            room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
+            room.log.append(time.now_ms(), Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
             return Ok(flagged_on(&l, &no, hand_line));
         }
         let own = family(by)?;
@@ -668,7 +754,7 @@ impl Desk {
         }
         let (holder, hand_line) = pick_hand(existing_hand.as_deref());
         let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned(), hand: Some(holder) };
-        room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
+        room.log.append(time.now_ms(), Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
         // It can have gone to main while this was asked.
         if let Some(l) = on_main()? {
             return Ok(if is_flagged(&l) { flagged_on(&l, &no, hand_line) } else { unflagged_on(&l, existing_hand.as_deref()) });
@@ -703,7 +789,7 @@ impl Desk {
             return Ok((vec![format!("hand: {holder} cures findings on {label}")], true));
         }
         let claim = words::Hand { tip: tip.clone(), by: by.to_owned() };
-        room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_hand(&claim), ended: None })?;
+        room.log.append(time.now_ms(), Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_hand(&claim), ended: None })?;
         Ok((vec![format!("hand: {caller} cures findings on {label}")], true))
     }
 
@@ -849,7 +935,8 @@ fn change_oids(rows: &[Entry], tip: &Oid, asked: Option<&Change>, landed: Option
     oids
 }
 
-/// Active cure holder for `oids` in log order: first `words::Hand` or `words::No` wins; a pre-land clean `Event::Read`
+/// Active cure holder for `oids` in log order: first `words::Hand` or `words::No` wins, and a later `words::No` moves it
+/// only when its seat IS the holder and gives it on; a pre-land clean `Event::Read`
 /// clears a pre-land hold, and a post-land `Event::ReadAfter` with `fix: Some(_)` closes the finding hand.
 fn hand_of_change(rows: &[Entry], oids: &HashSet<Oid>) -> Option<String> {
     let mut holder: Option<String> = None;
@@ -865,12 +952,16 @@ fn hand_of_change(rows: &[Entry], oids: &HashSet<Oid>) -> Option<String> {
                         holder = Some(seat_of(&h.by).to_owned());
                     }
                 } else if let Some(no) = words::no(did) {
-                    if oids.contains(&no.tip) && holder.is_none() {
-                        holder = Some(no.holder().to_owned());
+                    if oids.contains(&no.tip) {
+                        let seat = seat_of(&no.by).to_owned();
+                        // Only the first no fixes a hand; the seat that holds it may then give it on.
+                        if holder.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(&seat)) {
+                            holder = Some(no.holder().to_owned());
+                        }
                     }
                 }
             }
-            Event::Read { tip, .. } if oids.contains(tip) && !landed_seen => {
+            Event::Read { tip,.. } if oids.contains(tip) && !landed_seen => {
                 holder = None;
             }
             Event::ReadAfter { change, commits, fix: Some(_), .. }
@@ -1061,7 +1152,7 @@ pub fn giveup(log: &dyn Log, lane: &str, by: &str, is_lead: bool, why: &str, now
         return Err(Fault(format!("{branch} is {author}'s, and only its author or the project's lead may give it up. Next: ask {author}")));
     }
     let record = words::GivenUp { lane: branch.clone(), by: by.to_owned(), why: why.to_owned() };
-    log.append(now_ms, Event::Beat { part: "enter".into(), round: 0, did: words::say_giveup(&record), ended: None })?;
+    log.append(now_ms, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_giveup(&record), ended: None })?;
     Ok(format!("given up: {branch} (by {by}): {why}"))
 }
 
@@ -1139,7 +1230,7 @@ impl Book {
                         continue;
                     }
                 }
-                Event::Read { tip, .. } => {
+                Event::Read { tip,.. } => {
                     if !self.landed_tips.contains(tip) {
                         self.hand.remove(tip);
                     }
@@ -1186,6 +1277,9 @@ impl Book {
                     if let Some((tip, words)) = words::read_as(did) {
                         self.read_as.insert(tip, words.to_owned());
                     }
+                    if let Some((tip, words)) = words::put_back(did) {
+                        self.put_back.insert(tip, words);
+                    }
                     if let Some((tip, words)) = words::could_not_tell(did) {
                         self.could_not_tell.insert(tip, words.to_owned());
                     }
@@ -1196,7 +1290,11 @@ impl Book {
                         let holder = no.holder().to_owned();
                         self.no_refusal_hand.insert(no.refusal(), holder.clone());
                         self.no_refusal_hand.insert(no.refusal_before(), holder.clone());
-                        self.hand.entry(no.tip).or_insert(holder);
+                        // As in hand_of_change: only the seat that holds the hand gives it on.
+                        let hand = self.hand.entry(no.tip).or_insert_with(|| holder.clone());
+                        if hand.eq_ignore_ascii_case(seat_of(&no.by)) {
+                            *hand = holder;
+                        }
                     }
                     continue;
                 }
@@ -1293,7 +1391,7 @@ pub fn read_since(log: &[Entry]) -> Vec<(u64, Change)> {
     all
 }
 
-fn is_sha(name: &str) -> bool {
+pub(crate) fn is_sha(name: &str) -> bool {
     name.len() >= 7 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1302,7 +1400,7 @@ fn fits<'a>(name: &str, tips: impl Iterator<Item = &'a Oid>) -> BTreeSet<Oid> {
     tips.filter(|t| is_sha(name) && t.as_str().starts_with(name)).cloned().collect()
 }
 
-fn two_fit(name: &str, tips: &BTreeSet<Oid>) -> Fault {
+pub(crate) fn two_fit(name: &str, tips: &BTreeSet<Oid>) -> Fault {
     let all: Vec<&str> = tips.iter().map(Oid::as_str).collect();
     Fault(format!("{name} fits {} commits that were handed in: {}. Next: name the one that is meant", all.len(), all.join(", ")))
 }
@@ -1521,6 +1619,9 @@ fn parent_count(store: &Path, commit: &Oid) -> Result<usize, Fault> {
     Ok(parts.len().saturating_sub(1))
 }
 
+/// So many of the newest handed-in tips are asked whether they hold a commit that somebody read and nobody handed in.
+const HANDED_LOOKED_AT: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1594,6 +1695,7 @@ mod tests {
             trunk: "main".into(),
             secrets: Vec::new(),
             secrets_files: Vec::new(),
+            tests_whole_on: vec![],
             types: Vec::new(),
             lints: Vec::new(),
             test: Vec::new(),
@@ -1735,19 +1837,30 @@ mod tests {
         let family = |seat: &str| match seat {
             "ann" => Some("claude".into()),
             "bob" => Some("gemini".into()),
+            "carl" => Some("openai".into()),
             _ => None,
         };
-        let (lines, on_main) = desk.read(&project, oid('a').as_str(), "bob", &family, &FixedTime(360_000)).unwrap();
+        let (lines, on_main) = desk.read(&project, oid('a').as_str(), "bob", &family, &FixedTime(360_000), (None, None)).unwrap();
         assert!(on_main);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("since 5 min"), "expected 5 min from first landed at 60_000, got: {}", lines[1]);
+        let s = &lines[0];
+        assert!(s.starts_with("bob (gemini) has read "), "missing reader: {s}");
+        assert!(s.contains(oid('a').as_str()), "missing tip: {s}");
+        assert!(s.contains("on main since 5 min as "), "expected 5 min from first landed at 60_000, got: {s}");
+        assert!(s.contains(oid('2').as_str()), "missing landed commit: {s}");
+        assert!(s.contains("(lane/a)"), "missing branch: {s}");
+        assert!(s.ends_with(": its read is done, nothing to enter") || s.ends_with(": it still waits for a read by another family, nothing to enter"), "missing settled answer: {s}");
         // Desk::read appends Event::Read at last_seq + 1 and then refreshes room.book for at_ms.
         assert_eq!(held(&room.book).read_to, last_seq + 1, "Desk::read must refresh room.book incrementally instead of scanning log from 0");
+        let (lines, _) = desk.read(&project, oid('a').as_str(), "carl", &family, &FixedTime(370_000), (None, Some("the row is proved".into()))).unwrap();
+        assert!(!lines.is_empty(), "a reading of a commit on main says something: {lines:?}");
+        let row = room.log.after(0, usize::MAX).unwrap().iter().rev()
+            .find_map(|e| match &e.event { Event::Read { by, why: Some(w), .. } if by.starts_with("carl") => Some(w.clone()), _ => None });
+        assert_eq!(row.as_deref(), Some("the row is proved"), "the words of the reading stand beside its row");
         room.log.append(200_000, Event::Landed(sample_landed("lane/a", '3', 1_000, None))).unwrap();
         // The name handed in again with another commit, after it landed: the answer still names the one that landed.
         room.log.append(210_000, Event::Asked(sample_change("lane/a", 'c', 205_000, None))).unwrap();
         let before = room.log.after(0, usize::MAX).unwrap().len();
-        let why = desk.read(&project, oid('3').as_str(), "bob", &family, &FixedTime(360_000)).unwrap_err().0;
+        let why = desk.read(&project, oid('3').as_str(), "bob", &family, &FixedTime(360_000), (None, None)).unwrap_err().0;
         assert!(why.contains("this is the merge") && why.contains("lane/a") && why.contains(&format!("Next: type that: fleet land read {} WORDS", oid('a').as_str())), "{why}");
         assert_eq!(room.log.after(0, usize::MAX).unwrap().len(), before, "a merge commit's read writes nothing");
 
@@ -1828,22 +1941,22 @@ mod tests {
 
         // Nobody of the author's own family stamps it, the author least.
         for own in ["ann", "cat"] {
-            let why = desk.read(&project, squash.as_str(), own, &family, &FixedTime(2_500)).unwrap_err().0;
+            let why = desk.read(&project, squash.as_str(), own, &family, &FixedTime(2_500), (None, None)).unwrap_err().0;
             assert!(why.contains("a seat of another family reads it"), "{why}");
         }
 
         // Without the author's family, one reader cannot clear the squash landing.
         let bob_only = |seat: &str| (seat == "bob").then(|| "gemini".to_owned());
-        let why = desk.read(&project, squash.as_str(), "bob", &bob_only, &FixedTime(2_750)).unwrap_err().0;
+        let why = desk.read(&project, squash.as_str(), "bob", &bob_only, &FixedTime(2_750), (None, None)).unwrap_err().0;
         assert!(why.contains("fleet seat set ann --family NAME"), "{why}");
-        assert!(!room.log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Read { tip, .. } if tip == &squash)));
+        assert!(!room.log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Read { tip,.. } if tip == &squash)));
 
         // Squash commit (one parent): stamped read.
-        let (said, _) = desk.read(&project, squash.as_str(), "bob", &family, &FixedTime(3_000)).unwrap();
+        let (said, _) = desk.read(&project, squash.as_str(), "bob", &family, &FixedTime(3_000), (None, None)).unwrap();
         assert!(said[0].contains("the squash merge commit"), "{:?}", said);
 
         // True merge (two parents): keeps the refusal.
-        let why = desk.read(&project, merge.as_str(), "bob", &family, &FixedTime(4_000)).unwrap_err().0;
+        let why = desk.read(&project, merge.as_str(), "bob", &family, &FixedTime(4_000), (None, None)).unwrap_err().0;
         assert!(why.contains("this is the merge") && why.contains("lane tip is not in the log"), "{why}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1860,7 +1973,7 @@ mod tests {
             room.log.append(at, Event::Asked(c)).unwrap();
         };
         let family = |seat: &str| Some(if seat == "bob" { "gpt" } else { "claude" }.to_owned());
-        let read = |tip: &str| desk.read(&project, tip, "bob", &family, &FixedTime(9_000));
+        let read = |tip: &str| desk.read(&project, tip, "bob", &family, &FixedTime(9_000), (None, None));
         let tip = Oid::try_from("ab".repeat(20)).unwrap();
         ask("lane/one", &tip, 1_000);
         ask("lane/one-again", &tip, 2_000);
@@ -1899,17 +2012,17 @@ mod tests {
         // 1. ReadFirst refusal + same-family read (case-insensitive) ignored + other-family read activates.
         room.log.append(1_000, Event::Asked(c1.clone())).unwrap();
         room.log.append(1_010, Event::Refused { change: c1.id.clone(), author: "ann".into(), why: read_first(), legs: vec![] }).unwrap();
-        room.log.append(1_020, Event::Read { tip: c1.tip.clone(), by: "ann2".into(), family: "CLAUDE".into() }).unwrap();
+        room.log.append(1_020, Event::Read { tip: c1.tip.clone(), by: "ann2".into(), family: "CLAUDE".into() , said: None, why: None }).unwrap();
         assert_eq!(desk.read_since("p", oid('a').as_str()).unwrap(), None);
         assert_matches(&oid('a').as_str()[..8]);
 
-        room.log.append(1_030, Event::Read { tip: c1.tip.clone(), by: "bob".into(), family: "gemini".into() }).unwrap();
+        room.log.append(1_030, Event::Read { tip: c1.tip.clone(), by: "bob".into(), family: "gemini".into() , said: None, why: None }).unwrap();
         assert_eq!(desk.read_since("p", &oid('a').as_str()[..8]).unwrap(), Some(c1.clone()));
         assert_matches(&oid('a').as_str()[..8]);
 
         room.log.append(1_040, Event::Asked(c5.clone())).unwrap();
         room.log.append(1_050, Event::Refused { change: c5.id.clone(), author: "ann".into(), why: read_first(), legs: vec![] }).unwrap();
-        room.log.append(1_060, Event::Read { tip: c5.tip.clone(), by: "carl".into(), family: "openai".into() }).unwrap();
+        room.log.append(1_060, Event::Read { tip: c5.tip.clone(), by: "carl".into(), family: "openai".into() , said: None, why: None }).unwrap();
         assert_eq!(desk.read_since("p", oid('a').as_str()).unwrap(), Some(c1.clone()));
         assert_matches(oid('a').as_str());
 
@@ -1924,7 +2037,7 @@ mod tests {
         // 2. Read BEFORE Refused(ReadFirst) still activates once Refused(ReadFirst) arrives,
         // and a subsequent non-ReadFirst refusal clears it.
         room.log.append(2_000, Event::Asked(c2.clone())).unwrap();
-        room.log.append(2_010, Event::Read { tip: c2.tip.clone(), by: "bob".into(), family: "gemini".into() }).unwrap();
+        room.log.append(2_010, Event::Read { tip: c2.tip.clone(), by: "bob".into(), family: "gemini".into() , said: None, why: None }).unwrap();
         assert_eq!(desk.read_since("p", oid('b').as_str()).unwrap(), None);
         room.log.append(2_020, Event::Refused { change: c2.id.clone(), author: "ann".into(), why: read_first(), legs: vec![] }).unwrap();
         assert_eq!(desk.read_since("p", oid('b').as_str()).unwrap(), Some(c2.clone()));
@@ -1936,20 +2049,53 @@ mod tests {
         // 3. Change with through.is_some() is ignored even if refused + read.
         room.log.append(3_000, Event::Asked(c3.clone())).unwrap();
         room.log.append(3_010, Event::Refused { change: c3.id.clone(), author: "ann".into(), why: read_first(), legs: vec![] }).unwrap();
-        room.log.append(3_020, Event::Read { tip: c3.tip.clone(), by: "bob".into(), family: "gemini".into() }).unwrap();
+        room.log.append(3_020, Event::Read { tip: c3.tip.clone(), by: "bob".into(), family: "gemini".into() , said: None, why: None }).unwrap();
         assert_eq!(desk.read_since("p", oid('c').as_str()).unwrap(), None);
         assert_matches(oid('c').as_str());
 
         // 4. Re-asking same ChangeId with a new tip resets prior refused/read state.
         room.log.append(4_000, Event::Asked(c4.clone())).unwrap();
         room.log.append(4_010, Event::Refused { change: c4.id.clone(), author: "ann".into(), why: read_first(), legs: vec![] }).unwrap();
-        room.log.append(4_020, Event::Read { tip: c4.tip.clone(), by: "bob".into(), family: "gemini".into() }).unwrap();
+        room.log.append(4_020, Event::Read { tip: c4.tip.clone(), by: "bob".into(), family: "gemini".into() , said: None, why: None }).unwrap();
         assert_eq!(desk.read_since("p", oid('d').as_str()).unwrap(), Some(c4.clone()));
         let c4_new = sample_change("lane/d", 'e', 4_030, None);
         let last_seq = room.log.append(4_030, Event::Asked(c4_new)).unwrap();
         assert_eq!(desk.read_since("p", oid('d').as_str()).unwrap(), None);
         assert_matches(oid('d').as_str());
         assert_eq!(held(&room.book).read_to, last_seq);
+        // 5. A --no of another family stands on the commit: a bare yes does not let it in, a yes with words of its own does.
+        let c6 = sample_change("lane/f", 'f', 5_000, None);
+        room.log.append(5_000, Event::Asked(c6.clone())).unwrap();
+        room.log.append(5_010, Event::Refused { change: c6.id.clone(), author: "ann".into(), why: Refusal::ReadFirst(BTreeSet::from([Danger::Guard])), legs: vec![] }).unwrap();
+        let no = words::No { tip: c6.tip.clone(), by: "eve".into(), family: "blue".into(), why: "it loses a row".into(), hand: None };
+        room.log.append(5_020, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no), ended: None }).unwrap();
+        room.log.append(5_030, Event::Read { tip: c6.tip.clone(), by: "bob".into(), family: "gemini".into(), said: None, why: None }).unwrap();
+        assert_eq!(desk.read_since("p", oid('f').as_str()).unwrap(), None, "a bare yes does not lift a no of another family");
+        assert_matches(oid('f').as_str());
+        room.log.append(5_040, Event::Read { tip: c6.tip.clone(), by: "bob".into(), family: "gemini".into(), said: None, why: Some("the row is proved".into()) }).unwrap();
+        assert_eq!(desk.read_since("p", oid('f').as_str()).unwrap(), Some(c6.clone()), "a yes with words of its own lifts it");
+        assert_matches(oid('f').as_str());
+        // The very seat that said the no takes it back with a bare yes, as it does at the door.
+        let c7 = sample_change("lane/g", '7', 6_000, None);
+        room.log.append(6_000, Event::Asked(c7.clone())).unwrap();
+        room.log.append(6_010, Event::Refused { change: c7.id.clone(), author: "ann".into(), why: read_first(), legs: vec![] }).unwrap();
+        let no2 = words::No { tip: c7.tip.clone(), by: "eve".into(), family: "blue".into(), why: "it loses a row".into(), hand: None };
+        room.log.append(6_020, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no2), ended: None }).unwrap();
+        room.log.append(6_030, Event::Read { tip: c7.tip.clone(), by: "eve".into(), family: "blue".into(), said: None, why: None }).unwrap();
+        assert_eq!(desk.read_since("p", oid('7').as_str()).unwrap(), Some(c7.clone()), "a bare yes of the seat that said the no takes it back");
+        assert_matches(oid('7').as_str());
+
+        // A fresh pair of refusals: a bare retraction only answers its own seat.
+        let other = words::No { by: "bob".into(), family: "gemini".into(), ..no2.clone() };
+        room.log.append(6_040, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&other), ended: None }).unwrap();
+        room.log.append(6_050, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no2), ended: None }).unwrap();
+        room.log.append(6_060, Event::Refused { change: c7.id.clone(), author: "ann".into(), why: Refusal::NotAllowed(no2.refusal_of(&c7.tip)), legs: vec![] }).unwrap();
+        room.log.append(6_070, Event::Read { tip: c7.tip.clone(), by: "eve".into(), family: "blue".into(), said: None, why: None }).unwrap();
+        assert_eq!(desk.read_since("p", c7.tip.as_str()).unwrap(), None, "the other seat's no still stands");
+        assert_matches(c7.tip.as_str());
+        room.log.append(6_080, Event::Read { tip: c7.tip.clone(), by: "bob".into(), family: "gemini".into(), said: None, why: None }).unwrap();
+        assert_eq!(desk.read_since("p", c7.tip.as_str()).unwrap(), Some(c7.clone()), "both seats took back their own no");
+        assert_matches(c7.tip.as_str());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2050,7 +2196,7 @@ mod tests {
         let r1 = words::No { tip: oid('a'), by: "bob".into(), family: "gemini".into(), why: "breaks".into(), hand: Some("bob".into()) }.refusal();
         room.log.append(1_300, Event::Refused { change: c1.id.clone(), author: "ann".into(), why: Refusal::NotAllowed(r1), legs: vec![] }).unwrap();
         assert!(desk.beside(&c1, false).unwrap().iter().any(|x| x == "hand: bob already has this finding"));
-        room.log.append(1_400, Event::Read { tip: oid('a'), by: "bob".into(), family: "gemini".into() }).unwrap();
+        room.log.append(1_400, Event::Read { tip: oid('a'), by: "bob".into(), family: "gemini".into() , said: None, why: None }).unwrap();
         assert!(desk.hand(&project, oid('a').as_str(), "carl", &FixedTime(1_500)).unwrap().1);
 
         // 2. Author-first: ann claims --hand before bob posts --no -> ann keeps hand; blocking refusal names ann.
@@ -2075,13 +2221,42 @@ mod tests {
 
         let (mut l4, mut l5) = (sample_landed("lane/ca", '5', 4_000, None), sample_landed("lane/cb", '6', 5_000, None));
         (l4.author, l5.author) = ("bob".into(), "carl".into());
-        l4.touched.paths.insert("src/a.rs".into());
-        l5.touched.paths.insert("src/a.rs".into());
+        l4.touched.paths = ["src/a.rs".into()].into();
+        l5.touched.paths = ["src/a.rs".into()].into();
         room.log.append(4_000, Event::Landed(l4)).unwrap();
         room.log.append(4_500, Event::Landed(l5)).unwrap();
         assert!(desk.no(&project, oid('b').as_str(), "carl", "dup", None, &family, &FixedTime(4_600)).unwrap().1);
         let d = words::finding_doubles_in_week(&room.log.after(0, usize::MAX).unwrap(), 5_000);
         assert_eq!((d.findings, d.double_findings, d.double_cures), (4, 1, 1), "{d:?}");
+
+        // 4. The hand may be given on: the holder passing --hand SEAT hands it to that seat and the log follows, the very
+        //    holder handing it back takes it, and a seat that does not hold it hands it to nobody.
+        let c4 = sample_change("lane/hand", 'e', 5_000, None);
+        room.log.append(5_000, Event::Asked(c4.clone())).unwrap();
+        assert!(desk.hand(&project, oid('e').as_str(), "bob", &FixedTime(5_100)).unwrap().1);
+        let (l, ok) = desk.no(&project, oid('e').as_str(), "bob", "gives on", Some("carl"), &family, &FixedTime(5_200)).unwrap();
+        assert!(ok && l.iter().any(|x| x == "hand: carl cures this finding"), "the holder gives it on: {l:?}");
+        assert!(desk.hand(&project, oid('e').as_str(), "carl", &FixedTime(5_300)).unwrap().1, "carl holds what bob gave on");
+        let r4 = words::No { tip: oid('e'), by: "bob".into(), family: "gemini".into(), why: "gives on".into(), hand: Some("carl".into()) }.refusal();
+        room.log.append(5_350, Event::Refused { change: c4.id.clone(), author: "ann".into(), why: Refusal::NotAllowed(r4), legs: vec![] }).unwrap();
+        let l = desk.beside(&c4, false).unwrap();
+        assert!(l.iter().any(|x| x == "hand: carl already has this finding"), "the author is told who has it now: {l:?}");
+        let (l, ok) = desk.no(&project, oid('e').as_str(), "carl", "takes it back", Some("bob"), &family, &FixedTime(5_400)).unwrap();
+        assert!(ok && l.iter().any(|x| x == "hand: bob cures this finding"), "the holder takes it back: {l:?}");
+        assert!(!desk.hand(&project, oid('e').as_str(), "carl", &FixedTime(5_500)).unwrap().1, "bob holds it again");
+        let (l, _) = desk.no(&project, oid('e').as_str(), "carl", "not the holder", Some("ann"), &family, &FixedTime(5_600)).unwrap();
+        assert!(l.iter().any(|x| x == "hand: bob already has this finding"), "a seat that is not the holder gives it on to nobody: {l:?}");
+        assert!(desk.hand(&project, oid('e').as_str(), "bob", &FixedTime(5_700)).unwrap().1, "bob still holds");
+        assert!(!desk.hand(&project, oid('e').as_str(), "ann", &FixedTime(5_800)).unwrap().1, "ann never held it");
+
+        // 5. The no was said of an older commit, and the refusal goes on behind its words: the author still hears whose it is.
+        let c5 = sample_change("lane/hand", 'f', 6_000, None);
+        room.log.append(6_000, Event::Asked(c5.clone())).unwrap();
+        let r5 = words::No { tip: oid('e'), by: "bob".into(), family: "gemini".into(), why: "gives on".into(), hand: None }.refusal_of(&c5.tip);
+        let why = Refusal::NotAllowed(format!("{r5} (the reason names web/gone.rs, which this tip does not hold)"));
+        room.log.append(6_100, Event::Refused { change: c5.id.clone(), author: "ann".into(), why, legs: vec![] }).unwrap();
+        let l = desk.beside(&c5, false).unwrap();
+        assert!(l.iter().any(|x| x == "hand: carl already has this finding"), "{l:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -104,7 +104,6 @@ const CAPS: &[(i64, &str, &str)] = &[
     (350, "the operator digest", "B"),
 ];
 
-
 /// The estate `fleet loop` reads: the fleet's `_global` dir (its settings, the seats' records beside it), the chat store
 /// whose roster names the seats, and the folds the front holds across calls.
 pub struct LoopEstate {
@@ -174,23 +173,8 @@ impl Default for LoopMount {
 }
 
 impl LoopMount {
-    /// The heap census's reading of what the folds hold now: (runners, ids, id_at, ups) summed over the held folds. A
-    /// slot whose fold is busy (a read holds it) is skipped rather than waited on.
-    pub fn census_counts(&self) -> (usize, usize, usize, usize) {
-        let runners = relock(&self.runners).len();
-        let slots: Vec<Arc<Slot>> = relock(&self.slots).iter().map(|(_, s)| Arc::clone(s)).collect();
-        let (mut ids, mut id_at, mut ups) = (0, 0, 0);
-        for slot in slots {
-            if let Ok(held) = slot.fold.try_lock() {
-                if let Some(f) = held.as_ref() {
-                    ids += f.ids.len();
-                    id_at += f.id_at.len();
-                    ups += f.ups.len();
-                }
-            }
-        }
-        (runners, ids, id_at, ups)
-    }
+    #[cfg(test)]
+    fn runners_held(&self) -> usize { relock(&self.runners).len() }
 
     pub fn new() -> Self {
         Self { slots: Mutex::new(Vec::new()), runners: Mutex::new(HashMap::new()) }
@@ -409,7 +393,7 @@ mod tests {
         let slot1 = mount.slot(&t1, 1);
         let hold = relock(&slot1.fold);
         assert!(matches!(mount.read_within(&t1, 0.0, 1, "/home/u".to_owned()), Within::Folding(_, _)));
-        assert_eq!(mount.census_counts().0, 1);
+        assert_eq!(mount.runners_held(), 1);
 
         let runner = Arc::clone(relock(&mount.runners).get(&t1).expect("in-flight runner"));
         let weak_runner = Arc::downgrade(&runner);
@@ -423,7 +407,7 @@ mod tests {
             }
         }
         drop(runner);
-        assert_eq!(mount.census_counts().0, 0);
+        assert_eq!(mount.runners_held(), 0);
         while weak_runner.strong_count() > 0 {
             std::thread::yield_now();
         }
@@ -436,7 +420,7 @@ mod tests {
         drop(slot2);
         let held: Vec<PathBuf> = relock(&mount.slots).iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(held, vec![t2]);
-        assert_eq!(mount.census_counts().0, 0);
+        assert_eq!(mount.runners_held(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -447,12 +431,12 @@ mod tests {
         let path = PathBuf::from("/nonexistent/panic-transcript.jsonl");
         let runner = Arc::new(Runner::default());
         relock(&mount.runners).insert(path.clone(), Arc::clone(&runner));
-        assert_eq!(mount.census_counts().0, 1);
+        assert_eq!(mount.runners_held(), 1);
 
         let guard = RunnerGuard { mount: Arc::clone(&mount), path, runner: Some(Arc::clone(&runner)) };
         drop(guard);
 
-        assert_eq!(mount.census_counts().0, 0);
+        assert_eq!(mount.runners_held(), 0);
         assert!(matches!(*relock(&runner.done), Some(Err(_))));
     }
 }

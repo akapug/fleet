@@ -39,7 +39,7 @@ struct CachedReleaseUnits {
 static RELEASE_UNITS_CACHE: OnceLock<Mutex<Vec<CachedReleaseUnits>>> = OnceLock::new();
 
 fn release_units_cache() -> &'static Mutex<Vec<CachedReleaseUnits>> {
-    crate::settings::file_cache(&RELEASE_UNITS_CACHE, ["housekeeping.incidents.release_units_cache", "incidents_probes.rs:RELEASE_UNITS_CACHE", "stat-keyed release routes.json and unit_duties.json cache"], INCIDENT_CACHE_MAX_ENTRIES)
+    RELEASE_UNITS_CACHE.get_or_init(Default::default)
 }
 
 fn load_release_units_cached(root: &Path) -> (Vec<String>, BTreeSet<String>) {
@@ -115,7 +115,7 @@ struct CachedSeatRecords {
 static ACTIVE_SEAT_RECORDS_CACHE: OnceLock<Mutex<Vec<CachedSeatRecords>>> = OnceLock::new();
 
 fn active_seat_records_cache() -> &'static Mutex<Vec<CachedSeatRecords>> {
-    crate::settings::file_cache(&ACTIVE_SEAT_RECORDS_CACHE, ["housekeeping.incidents.active_seat_records_cache", "incidents_probes.rs:ACTIVE_SEAT_RECORDS_CACHE", "stat-keyed active seat records cache for incidents probes"], INCIDENT_CACHE_MAX_ENTRIES)
+    ACTIVE_SEAT_RECORDS_CACHE.get_or_init(Default::default)
 }
 
 use fleetd_infra::fs::{read_no_follow, read_regular};
@@ -316,7 +316,7 @@ struct CachedHookDrift {
 static HOOK_DRIFT_CACHE: OnceLock<Mutex<Vec<CachedHookDrift>>> = OnceLock::new();
 
 fn hook_drift_cache() -> &'static Mutex<Vec<CachedHookDrift>> {
-    crate::settings::file_cache(&HOOK_DRIFT_CACHE, ["housekeeping.incidents.hook_drift_cache", "incidents_probes.rs:HOOK_DRIFT_CACHE", "stat-keyed hook home settings.json drift cache"], HOOK_DRIFT_CACHE_CAP)
+    HOOK_DRIFT_CACHE.get_or_init(Default::default)
 }
 
 /// Probe `door.hook_homes` `settings.json` files for hook commands an old fleet left there, by fleet's own paths; a hook
@@ -560,10 +560,10 @@ struct CachedBaseloadLog {
 static BASELOAD_LOG_CACHE: OnceLock<Mutex<Vec<CachedBaseloadLog>>> = OnceLock::new();
 
 fn baseload_log_cache() -> &'static Mutex<Vec<CachedBaseloadLog>> {
-    crate::settings::file_cache(&BASELOAD_LOG_CACHE, ["housekeeping.incidents.baseload_log_cache", "incidents_probes.rs:BASELOAD_LOG_CACHE", "stat-keyed autoswitch.log tail cache"], BASELOAD_LOG_CACHE_CAP)
+    BASELOAD_LOG_CACHE.get_or_init(Default::default)
 }
 
-/// Bounded tail probe for `baseload-switch-log` (`<state>/<autoswitch.log_file>`).
+/// Bounded tail probe for `baseload-switch-log` (`<state>/autoswitch.log`).
 pub fn probe_baseload_switch_log(path: &Path, tail_bytes: u64) -> ProbeReading {
     const BAD_NEEDLES: [&str; 4] = [
         "nothing was switched",
@@ -800,7 +800,7 @@ struct CachedPauseRegistry {
 static PAUSE_REGISTRY_CACHE: OnceLock<Mutex<Vec<CachedPauseRegistry>>> = OnceLock::new();
 
 fn pause_registry_cache() -> &'static Mutex<Vec<CachedPauseRegistry>> {
-    crate::settings::file_cache(&PAUSE_REGISTRY_CACHE, ["housekeeping.incidents.pause_registry_cache", "incidents_probes.rs:PAUSE_REGISTRY_CACHE", "stat-keyed pauses.jsonl cache"], INCIDENT_CACHE_MAX_ENTRIES)
+    PAUSE_REGISTRY_CACHE.get_or_init(Default::default)
 }
 
 pub fn load_pause_registry(path: &Path) -> PauseRegistryLoad {
@@ -1024,7 +1024,7 @@ struct CachedLoginExpiry {
 static LOGIN_EXPIRY_CACHE: OnceLock<Mutex<Vec<CachedLoginExpiry>>> = OnceLock::new();
 
 fn login_expiry_cache() -> &'static Mutex<Vec<CachedLoginExpiry>> {
-    crate::settings::file_cache(&LOGIN_EXPIRY_CACHE, ["housekeeping.incidents.login_expiry_cache", "incidents_probes.rs:LOGIN_EXPIRY_CACHE", "stat-keyed non-secret credential expiry metadata cache"], LOGIN_EXPIRY_CACHE_CAP)
+    LOGIN_EXPIRY_CACHE.get_or_init(Default::default)
 }
 
 fn read_cred_meta_cached(path: &Path) -> Option<CachedCredMeta> {
@@ -1290,7 +1290,7 @@ pub fn probe_dead_lead(leads: &[LeadSample]) -> ProbeReading {
 }
 
 /// It goes quiet by itself: the reading is recomputed every pass from the live count, so a project that ends what it
-/// opened reads GREEN and its episode closes on `incidents.clear_after_s` with no hand on it.
+/// opened reads GREEN and its episode closes after 1800 s continuous GREEN with no hand on it.
 pub fn probe_tasks_growing(growth: &[ProjectGrowth], window_s: f64, bar: usize) -> ProbeReading {
     if growth.is_empty() {
         return ProbeReading::unknown("not read: no project's task-list count was read");
@@ -1709,7 +1709,7 @@ pub(crate) fn probe_timer_failed_live_with_pauses(
     let pauses = match shared_pauses {
         Some(loaded) => loaded,
         None => {
-            let pause_path = global.join(".state").join(settings.text("pause.registry_file"));
+            let pause_path = global.join(".state").join("pauses.jsonl");
             owned_pauses = load_pause_registry(&pause_path);
             &owned_pauses
         }
@@ -2159,13 +2159,6 @@ fn parse_proc_stat(bytes: &[u8]) -> Option<(String, u32, f64, f64, f64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn dev_major_minor(dev: u64) -> (u64, u64) {
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    (major, minor)
-}
-
-#[cfg(target_os = "linux")]
 fn path_is_cgroup2_cached(dev: u64) -> bool {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Option<(u64, bool)>>> = OnceLock::new();
@@ -2177,7 +2170,7 @@ fn path_is_cgroup2_cached(dev: u64) -> bool {
             }
         }
     }
-    let (major, minor) = dev_major_minor(dev);
+    let (major, minor) = fleetd_bones::pressure::dev_major_minor(dev);
     let want = format!("{major}:{minor}");
     let is_cg2 = match read_no_follow(Path::new("/proc/self/mountinfo"), 256 * 1024, false) {
         Ok((bytes, _)) => String::from_utf8_lossy(&bytes).lines().any(|line| {
@@ -2193,12 +2186,6 @@ fn path_is_cgroup2_cached(dev: u64) -> bool {
         *guard = Some((dev, is_cg2));
     }
     is_cg2
-}
-
-#[cfg(target_os = "linux")]
-fn is_slice_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
-    name.and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".slice"))
 }
 
 #[cfg(target_os = "linux")]
@@ -2222,7 +2209,7 @@ fn live_agents_slice(proc_root: &Path) -> Option<(PathBuf, bool)> {
 fn collect_cgroup_slice_pids(slice: &Path, cgroup2: bool) -> Result<Vec<(u32, bool)>, String> {
     use std::os::unix::fs::MetadataExt;
     let root_has_subdirs = fs::symlink_metadata(slice).is_ok_and(|m| m.nlink() != 2);
-    let root_is_slice = cgroup2 && is_slice_dir_name(slice.file_name());
+    let root_is_slice = cgroup2 && fleetd_bones::pressure::is_slice_dir_name(slice.file_name());
     let mut folders = vec![(slice.to_path_buf(), root_has_subdirs, root_is_slice)];
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut pids: Vec<(u32, bool)> = Vec::new();
@@ -2232,7 +2219,7 @@ fn collect_cgroup_slice_pids(slice: &Path, cgroup2: bool) -> Result<Vec<(u32, bo
                 for entry in entries.flatten() {
                     if entry.file_type().is_ok_and(|t| t.is_dir()) {
                         let sub_has_subdirs = entry.metadata().map(|m| m.nlink() != 2).unwrap_or(true);
-                        let sub_is_slice = cgroup2 && is_slice_dir_name(Some(entry.file_name().as_os_str()));
+                        let sub_is_slice = cgroup2 && fleetd_bones::pressure::is_slice_dir_name(Some(entry.file_name().as_os_str()));
                         if !sub_has_subdirs && sub_is_slice {
                             continue;
                         }
@@ -2487,7 +2474,7 @@ mod timer_census_limit_tests {
     }
 
     #[test]
-    fn incidents_caches_hit_invalidate_on_change_and_register_with_heap() {
+    fn incidents_caches_hit_and_invalidate_on_change() {
         let root = std::env::temp_dir().join(format!(
             "fleet-inc-caches-{}",
             std::process::id()
@@ -2531,25 +2518,9 @@ mod timer_census_limit_tests {
         let (t2, _) = load_release_units_cached(&rel);
         assert_eq!(t2, vec!["fleet-b.timer"], "updated routes.json must invalidate cache");
 
-        // Verify both bounded incident caches are registered with fleetd_infra::heap.
-        let names: Vec<String> = fleetd_infra::heap::registered()
-            .into_iter()
-            .map(|r| r.owner.to_string())
-            .collect();
-        for want in [
-            "housekeeping.incidents.active_seat_records_cache",
-            "housekeeping.incidents.release_units_cache",
-        ] {
-            assert!(
-                names.iter().any(|n| n == want),
-                "{want} must be registered with fleetd_infra::heap; got {names:?}"
-            );
-        }
-
         let _ = fs::remove_dir_all(&root);
     }
 }
-
 
 #[cfg(test)]
 mod live_register_tests {

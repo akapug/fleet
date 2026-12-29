@@ -679,6 +679,7 @@ impl BackingStore {
                 // Each seat's land share over the window (crate::land_share), read once for every row from the ledger
                 // Landed reads; a seat with no decided ticket carries no field.
                 let lands = crate::land_share::read_shares(self);
+                let teams = books.as_ref().map(|(global, _, _)| team_projects(global)).unwrap_or_default();
                 let mut rows = Vec::with_capacity(named.len());
                 for (i, (seat, map)) in named.iter().enumerate() {
                     let mut row = match serde_json::from_value::<SeatRecord>(Value::Object(map.clone())) {
@@ -691,6 +692,10 @@ impl BackingStore {
                     if let Some(obj) = row.as_object_mut() {
                         obj.insert("seat".into(), Value::String(seat.clone()));
                         obj.extend(fleetd_seats::seatwords::five_words(seat, map));
+                        // Its record may name no project while a team lists it (`team set --add`, or opened in the checkout).
+                        if map.get("project").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
+                            if let Some(Some(project)) = teams.get(&seat.to_ascii_lowercase()) { obj.insert("team_project".into(), project.as_str().into()); }
+                        }
                         if !show_claimed_faces { obj.remove("face"); }
                         if let Ok((policy, shares)) = &lands {
                             if let Some(share) = shares.get(seat).filter(|s| s.decided() > 0) {
@@ -705,6 +710,15 @@ impl BackingStore {
                                 None => (state.clone(), reason.clone()),
                             };
                             walked_state = Some(state.clone());
+                            let (state, reason) = if fleetd_seats::record::added_never_started(&state, map) {
+                                let held = books.as_ref().and_then(|(global, _, now)| fleetd_seats::wake::policy::standing_rest(
+                                    &fleetd_seats::wake::read::rest_record(global, seat), seat, *now, false, &fleetd_seats::wake::rest::owner_names(global),
+                                ));
+                                (fleetd_seats::state::NOT_STARTED.to_owned(), match held {
+                                    Some(why) => format!("Added and never started. {why}"),
+                                    None => format!("Added and never started. `fleet seat spawn {seat}` starts it."),
+                                })
+                            } else { (state, reason) };
                             obj.insert("state".into(), Value::String(state));
                             obj.insert("reason".into(), Value::String(reason));
                         }
@@ -744,6 +758,9 @@ impl BackingStore {
                                 walked_state.as_deref(),
                                 host_isolation,
                             );
+                            if let (Some(project), Some(badges)) = (obj.get("team_project").cloned(), traits.as_object_mut()) {
+                                badges.insert("project".into(), crate::seat_card::badge("green", project.as_str().unwrap_or_default()));
+                            }
                             if let (Some((v, now)), Some(badges)) = (&versions, traits.as_object_mut()) {
                                 badges.insert("harness".into(), crate::seat_card::eval_harness(seat, v, *now));
                             }
@@ -824,6 +841,9 @@ impl BackingStore {
 
     /// The exchanges of the agent whose lane is open (crate::sensors::lane_said).
     pub(crate) fn lane_said(&self, seat: &str) -> Value { crate::sensors::lane_said(seat, &self.root, &self.global_dir(), &self.limits) }
+
+    /// What each agent answered to the words he last typed to it (crate::sensors::answers).
+    pub(crate) fn answers(&self, wrote: &std::collections::HashMap<String, crate::chat::Wrote>, days: f64) -> std::collections::HashMap<String, Value> { crate::sensors::answers(wrote, days, &self.root, &self.global_dir(), &self.limits) }
 
     /// The transcript behind an open lane, followed from `at` (crate::sensors::follow).
     pub(crate) fn follow(&self, lane: &str, at: u64) -> Option<crate::sensors::Follow> { crate::sensors::follow(lane, at, &self.root, &self.global_dir(), &self.limits) }
@@ -1051,8 +1071,7 @@ pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
 
 /// Bounded, symlink-safe, racy-clean (2 s) stat-keyed cache for console backing reads
 /// (`read_json_document`, `read_json_dir_named`, `read_bounded_text`, `read_jsonl_tail`,
-/// `roster`, `seat_card`, `sensors`, `estate_readers`, and `owner_reads`). Registered once in
-/// `fleetd_infra::heap::register`. Sized to hold the live estate working set (seat records,
+/// `roster`, `seat_card`, `sensors`, `estate_readers`, and `owner_reads`). Sized to hold the live estate working set (seat records,
 /// harness-sessions, fire trajectories, sensor ledgers, and loop tails) without LRU thrashing.
 const FILE_CACHE_MAX_ENTRIES: usize = 4096;
 const FILE_CACHE_MAX_BYTES: usize = 64 << 20;
@@ -1171,25 +1190,8 @@ static FILE_CACHE: OnceLock<Mutex<StatFileCache>> = OnceLock::new();
 
 fn file_cache() -> &'static Mutex<StatFileCache> {
     FILE_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![file_cache_census()]));
         Mutex::new(StatFileCache::default())
     })
-}
-
-/// Heap-census reading for `backing.rs:FILE_CACHE` (reported via `fleetd_infra::heap::registered`).
-pub fn file_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "console.backing.file_cache",
-        "backing.rs:FILE_CACHE",
-        "console stat-keyed file cache",
-    )
-    .bound(FILE_CACHE_MAX_ENTRIES)
-    .bound_bytes(FILE_CACHE_MAX_BYTES as u64);
-    let Some(cache) = FILE_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
 }
 
 /// Stat-keyed, symlink-safe bounded whole-file read returning shared bytes (`Arc<[u8]>`).
@@ -1613,6 +1615,18 @@ pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> Result<(String
     Ok((text, len))
 }
 
+/// Each team member's project, by its name in small letters; None for one two teams list, and empty where no team reads.
+fn team_projects(global: &Path) -> std::collections::HashMap<String, Option<String>> {
+    let mut of = std::collections::HashMap::new();
+    let Some(file) = fleetd_infra::fs::read_regular(&fleetd_seats::team::authored_path(global)).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) else { return of };
+    for (key, project) in file["projects"].as_object().into_iter().flatten() {
+        for seat in project["team"]["members"].as_array().into_iter().flatten().filter_map(|m| m["seat"].as_str()) {
+            of.entry(seat.to_ascii_lowercase()).and_modify(|held: &mut Option<String>| if held.as_deref() != Some(key.as_str()) { *held = None }).or_insert_with(|| Some(key.clone()));
+        }
+    }
+    of
+}
+
 fn map_io(err: std::io::Error) -> ReadError {
     if err.kind() == std::io::ErrorKind::NotFound {
         ReadError::NotFound
@@ -1947,7 +1961,7 @@ mod p3_read_rate_tests {
     }
 
     #[test]
-    fn p3_console_file_cache_drops_steady_state_rchar_and_preserves_edit_symlink_and_census_invariants() {
+    fn p3_console_file_cache_drops_steady_state_rchar_and_preserves_edit_and_symlink_invariants() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("g5-console-rr-p3-{}-{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2014,22 +2028,6 @@ mod p3_read_rate_tests {
         fs::remove_file(&link_seat).unwrap();
         symlink(&target, &link_seat).unwrap();
         assert!(read_json_document(&link_seat, 1 << 20).is_err(), "symlink must fail closed");
-
-        // Control 3: heap_census reports bounded owner in both direct reading and fleetd_infra::heap::registered().
-        // file_cache_census uses try_lock() so a concurrent test holding FILE_CACHE returns skipped with entries == 0;
-        // look again on lock contention so this assertion measures cache state rather than try_lock timing.
-        let reading = crate::testwait::until("a census that finds the file cache's lock free", || {
-            Some(file_cache_census()).filter(|r| r.skipped.is_none())
-        });
-        assert_eq!(reading.owner, "console.backing.file_cache");
-        assert!(reading.entries >= 49, "expected >= 49 cached entries, got {} (skipped={:?})", reading.entries, reading.skipped);
-        assert_eq!(reading.bound, Some(FILE_CACHE_MAX_ENTRIES));
-        assert_eq!(reading.bound_bytes, Some(FILE_CACHE_MAX_BYTES as u64));
-        assert!(reading.bytes.unwrap_or(0) > 0);
-        assert!(
-            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.backing.file_cache"),
-            "console.backing.file_cache must be registered in fleetd_infra::heap::registered()"
-        );
 
         let _ = fs::remove_dir_all(&root);
     }

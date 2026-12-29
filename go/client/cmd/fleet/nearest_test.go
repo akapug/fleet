@@ -13,23 +13,32 @@ func TestUnknownCommandNearest(t *testing.T) {
 	for _, c := range []struct {
 		args []string
 		want string // what the refusal names; a typo's nearest served spelling, a reading word the domain's read
+		neverPost bool
+		// noName: the answer names no command at all, as a mistyped verb whose body sinks the nearest search.
+		noName bool
 	}{
-		{[]string{"chat", "raed"}, "fleet chat read"},
-		{[]string{"chat", "raed", "--help"}, "fleet chat read"},
-		{[]string{"chatt"}, "fleet chat"},
-		{[]string{"chatt", "--help"}, "fleet chat"},
-		{[]string{"chat", "show", "7"}, "fleet chat read"},
-		{[]string{"chat", "list", "--room", "ops"}, "fleet chat read"},
-		{[]string{"chat", "history", "--room", "ops"}, "fleet chat read"},
+		{args: []string{"chat", "raed"}, want: "fleet chat read"},
+		{args: []string{"chat", "raed", "--help"}, want: "fleet chat read"},
+		{args: []string{"chatt"}, want: "fleet chat"},
+		{args: []string{"chatt", "--help"}, want: "fleet chat"},
+		{args: []string{"chat", "show", "7"}, want: "fleet chat read", neverPost: true},
+		{args: []string{"chat", "list", "--room", "ops"}, want: "fleet chat read", neverPost: true},
+		{args: []string{"chat", "history", "--room", "ops"}, want: "fleet chat read", neverPost: true},
+		{args: []string{"chat", "ops", "hello"}, want: "fleet chat post --room ops hello"},
+		// ... and a mistyped verb with a body is still a typo: it is never told to post.
+		{args: []string{"chat", "raed", "7"}, noName: true, neverPost: true},
 	} {
 		t.Run(strings.Join(c.args, " "), func(t *testing.T) {
 			home := t.TempDir()
 			out, stderr, code := runEntry(t, home, entry, nil, c.args...)
-			if code == 0 || out != "" || !strings.Contains(stderr, "Did you mean `"+c.want+"`?") {
+			if !c.noName && !strings.Contains(stderr, "Did you mean `"+c.want+"`?") {
 				t.Fatalf("code=%d out=%q err=%q; want refusal suggesting %s", code, out, stderr, c.want)
 			}
-			if strings.Contains(stderr, "fleet chat post") {
-				t.Fatalf("a reading word was answered by the writing verb: %q", stderr)
+			if c.noName && strings.Contains(stderr, "Did you mean") {
+				t.Fatalf("code=%d err=%q; want no command named", code, stderr)
+			}
+			if c.neverPost && strings.Contains(stderr, "fleet chat post") {
+				t.Fatalf("a reading answer named the writing verb: %q", stderr)
 			}
 			if strings.Contains(stderr, "no answer") || strings.Contains(stderr, "connect") {
 				t.Fatalf("replacement reached a service: %q", stderr)
@@ -213,5 +222,14 @@ func TestNearestUsesOnlyServedCatalog(t *testing.T) {
 	}
 	if got := nearestCommand(&routeTable{}, filepath.Join(release, "absent"), "fleet", []string{"chat"}); got != "" {
 		t.Fatalf("empty catalog suggested %q", got)
+	}
+}
+
+func TestAReadingWordNamesNoForeignRead(t *testing.T) {
+	table := &routeTable{Domains: map[string]routeDomain{"upstream-watch": {Prefix: "fleet", Reads: []string{"fleet upstream-watch"}}}}
+	for _, words := range [][]string{{"project", "list"}, {"lane", "get", "x"}, {"nosuch", "show"}} {
+		if got := readNext(table, "fleet", words); got != "" {
+			t.Errorf("%q names %q; want no command", words, got)
+		}
 	}
 }

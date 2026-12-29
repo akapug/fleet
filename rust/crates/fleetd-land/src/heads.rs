@@ -1,11 +1,12 @@
 //! `fleet land heads [PROJECT|LOG]`: what the landing system knows now of one project, read from its log.
 
+use crate::answered::{One, State};
 use crate::areas::Areas;
 use crate::bad::Bad;
 use crate::behind;
-use crate::clocks::Clocks;
+use crate::clocks::{Clocks, Mark};
 use crate::joined::Builds;
-use crate::kinds::{TestsBehind, Answer, Change, ChangeId, Check, Fault, Landed, Oid, Proof, Refusal, TestId, Through};
+use crate::kinds::{TestsBehind, Answer, Change, ChangeId, Check, Fault, Landed, Oid, Proof, Refusal, TestId};
 use crate::log::{self, Catalog, Ended, Ending, Entry, Event, IncrementalCache, Strange};
 use crate::names::Names;
 use crate::project::Kept;
@@ -70,12 +71,6 @@ struct CachedHeads {
     verdicts: Vec<Verdict>,
     lands: crate::lands::Lands,
     areas: Areas,
-    /// Every commit that landed, oldest first, once each: the undo landings `lands` does not keep too.
-    order: Vec<Oid>,
-    seen: HashSet<Oid>,
-    /// Of a head, whether its last whole round of tests answered all of them with none red
-    /// ([`behind::Tally::whole`]): the record `fleet land heads --whole-green` reads.
-    rounds: BTreeMap<Oid, bool>,
     lifecycle: Vec<Entry>,
     /// The answers that said red: with `lifecycle`, the rows a red is told from.
     failed: Vec<Entry>,
@@ -113,9 +108,6 @@ impl Default for CachedHeads {
             verdicts: Vec::new(),
             lands: crate::lands::Lands::default(),
             areas: Areas::default(),
-            order: Vec::new(),
-            seen: HashSet::new(),
-            rounds: BTreeMap::new(),
             lifecycle: Vec::new(),
             failed: Vec::new(),
             pace: crate::pace::PaceState::default(),
@@ -124,7 +116,7 @@ impl Default for CachedHeads {
 }
 
 /// Slim watch-only fold kept in [`watch_cache`]: retains only the fields [`show_watch`] reads, avoiding
-/// duplicating `lifecycle`, `failed`, `verdicts`, `order`/`seen`/`rounds`, `builds`, `scans`, `names`,
+/// duplicating `lifecycle`, `failed`, `verdicts`, `builds`, `scans`, `names`,
 /// `areas`, `unanswered`, `pace`, and `open` beside [`heads_cache`].
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WatchHeads {
@@ -216,17 +208,29 @@ impl Default for WatchHeads {
     }
 }
 
+struct FoldThrough<'a> {
+    asked_by_id: &'a HashMap<ChangeId, Change>,
+    first_landed_by_commit: &'a HashMap<Oid, ChangeId>,
+}
+
+impl log::ThroughFacts for FoldThrough<'_> {
+    fn asked(&self, change: &ChangeId) -> Option<&Change> {
+        self.asked_by_id.get(change)
+    }
+    fn landed_by(&self, commit: &Oid) -> Option<&ChangeId> {
+        self.first_landed_by_commit.get(commit)
+    }
+}
+
 impl WatchHeads {
     #[allow(clippy::cast_precision_loss, reason = "milliseconds since 1970 fit")]
     fn take(&mut self, mut entry: Entry) {
-        // Fold `left` before `Event::Through` is rewritten to `Event::Asked(through: Some)` so refusal clearance matches `watch::left`.
+        // Fold `left` before `Event::Through` is rewritten to `Event::Asked(through: Some)` so refusal clearance matches `watch::LeftState`.
         self.left.take(&entry);
         if let Event::Through { change, commit } = &entry.event {
-            if let (Some(asked), Some(by)) = (self.asked_by_id.get(change), self.first_landed_by_commit.get(commit)) {
-                entry.event = Event::Asked(Change {
-                    through: Some(Through { change: by.clone(), commit: commit.clone() }),
-                    ..asked.clone()
-                });
+            let facts = FoldThrough { asked_by_id: &self.asked_by_id, first_landed_by_commit: &self.first_landed_by_commit };
+            if let Some(said) = log::through_as_asked(&facts, change, commit) {
+                entry.event = said;
             }
         }
         if let Event::Asked(c) = &entry.event {
@@ -243,7 +247,7 @@ impl WatchHeads {
             }
         }
         self.last_at_ms = Some(entry.at_ms);
-        if let Event::Beat { part, round, did, ended, .. } = &entry.event {
+        if let Event::Beat { part, round, did, ended, tally, .. } = &entry.event {
             if part == behind::PART {
                 if did == behind::OWN || did == behind::OWN_BEFORE {
                     self.behind_own = true;
@@ -251,14 +255,14 @@ impl WatchHeads {
                     self.behind_own = false;
                 }
                 if let Some(ended) = ended {
-                    if let Some(t) = behind::tally(did) {
+                    if let Some(t) = tally.clone().or_else(|| behind::tally(did)) {
                         // A round that was cut continues the streak: it answered fewer tests than it asked.
                         // `due` is not that: a round that answered all it asked can still hold `due` tests (reds
                         // waiting for their green, what became due meanwhile), and saying "time limit" there is false.
                         self.behind_due_streak = if ended.answered < ended.asked { self.behind_due_streak.saturating_add(1) } else { 0 };
                         let whole = t.whole();
                         self.behind_round = Some((entry.at_ms, t, *ended));
-                        if whole && self.behind_parts_incomplete.as_ref().is_none_or(|held| *round > held.round) {
+                        if whole && self.behind_parts_incomplete.as_ref().is_none_or(|held| *round != held.round) {
                             self.behind_parts_incomplete = None;
                         }
                     }
@@ -326,33 +330,14 @@ impl WatchHeads {
         RoundLag { since, landings, first_untested_ms, own_tests: self.behind_own }
     }
 
-    fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64
-            + self.catalog.approx_bytes()
-            + (self.asked_by_id.capacity() * std::mem::size_of::<(ChangeId, Change)>()) as u64
-            + (self.first_landed_by_commit.capacity() * std::mem::size_of::<(Oid, ChangeId)>()) as u64
-            + self.silent.approx_bytes()
-            + self.reds.approx_bytes()
-            + self.lands.approx_bytes()
-            + (self.landed_pos.capacity() * std::mem::size_of::<(Oid, usize)>()) as u64
-            + (self.quiet.capacity() * std::mem::size_of::<(u64, u64)>()) as u64
-            + self.lints.approx_bytes()
-            + self.now.approx_bytes()
-            + self.left.approx_bytes()
-            + (self.past_pushes.capacity() * std::mem::size_of::<PastPush>()) as u64
-            + self.behind_wait.as_ref().map_or(0, |s| s.capacity() as u64)
-            + self.speed.approx_bytes()
-    }
 }
 
 impl CachedHeads {
     fn take(&mut self, mut entry: Entry) {
         if let Event::Through { change, commit } = &entry.event {
-            if let (Some(asked), Some(by)) = (self.asked_by_id.get(change), self.first_landed_by_commit.get(commit)) {
-                entry.event = Event::Asked(Change {
-                    through: Some(Through { change: by.clone(), commit: commit.clone() }),
-                    ..asked.clone()
-                });
+            let facts = FoldThrough { asked_by_id: &self.asked_by_id, first_landed_by_commit: &self.first_landed_by_commit };
+            if let Some(said) = log::through_as_asked(&facts, change, commit) {
+                entry.event = said;
             }
         }
         if let Event::Asked(c) = &entry.event {
@@ -408,9 +393,6 @@ impl CachedHeads {
                     self.had_flagged = true;
                 }
                 self.head = Some((entry.seq, l.place.commit.clone()));
-                if self.seen.insert(l.place.commit.clone()) {
-                    self.order.push(l.place.commit.clone());
-                }
             }
             Event::Refused { .. } => self.refused += 1,
             Event::Beat { did, .. } if let Some((_, end, _)) = crate::words::proof_again(did) => {
@@ -425,20 +407,9 @@ impl CachedHeads {
                 } else if !did.starts_with("begins") {
                     self.own_since = None;
                 }
-                if let Some(t) = behind::tally(did) {
-                    let whole = t.whole();
-                    self.rounds.insert(t.head, whole);
-                }
             }
             _ => {}
         }
-    }
-
-    /// The newest head of main whose last whole round answered every test it asked and found no red
-    /// (`fleet land heads --whole-green`): the commit a script may take as proven. None while no head's
-    /// last round stands so — a newer head with tests still out or a red does not hide an older one.
-    fn whole_green(&self) -> Option<Oid> {
-        self.order.iter().rev().find(|c| self.rounds.get(*c) == Some(&true)).cloned()
     }
 
     fn record_verdict(&mut self, entry: &Entry) {
@@ -545,27 +516,6 @@ impl CachedHeads {
         out
     }
 
-    fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64
-            + self.catalog.approx_bytes()
-            + (self.asked_by_id.capacity() * std::mem::size_of::<(ChangeId, Change)>()) as u64
-            + (self.first_landed_by_commit.capacity() * std::mem::size_of::<(Oid, ChangeId)>()) as u64
-            + (self.open.len() * std::mem::size_of::<(ChangeId, Change)>()) as u64
-            + self.names.approx_bytes()
-            + self.silent.approx_bytes()
-            + self.reds.approx_bytes()
-            + self.scans.approx_bytes()
-            + (self.builds.line.capacity() * std::mem::size_of::<crate::log::LandedRef>()) as u64
-            + (self.verdict_landed.len() * std::mem::size_of::<(Oid, u64)>()) as u64
-            + (self.verdicts.capacity() * std::mem::size_of::<Verdict>()) as u64
-            + self.lands.approx_bytes()
-            + (self.order.capacity() * std::mem::size_of::<Oid>()) as u64
-            + (self.seen.capacity() * std::mem::size_of::<Oid>()) as u64
-            + (self.rounds.len() * std::mem::size_of::<(Oid, bool)>()) as u64
-            + (self.lifecycle.capacity() * std::mem::size_of::<Entry>()) as u64
-            + (self.failed.capacity() * std::mem::size_of::<Entry>()) as u64
-            + self.pace.approx_bytes()
-    }
 }
 
 trait FoldDelta {
@@ -599,13 +549,13 @@ impl FoldDelta for WatchHeads {
 
 fn heads_cache() -> &'static IncrementalCache<CachedHeads> {
     static CACHE: OnceLock<IncrementalCache<CachedHeads>> = OnceLock::new();
-    CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP, "land.heads.cache", "heads.rs:HEADS_CACHE", "heads.rs:HEADS_CACHE_CAP", CachedHeads::approx_bytes))
+    CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP))
 }
 
 /// Land-watch's own slim reading of the same logs. A reading is held while it is filled, and the watch waits for no reader.
 fn watch_cache() -> &'static IncrementalCache<WatchHeads> {
     static CACHE: OnceLock<IncrementalCache<WatchHeads>> = OnceLock::new();
-    CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP, "land.heads.watch", "heads.rs:WATCH_CACHE", "heads.rs:HEADS_CACHE_CAP", WatchHeads::approx_bytes))
+    CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP))
 }
 
 fn scan_delta<S: FoldDelta>(path: &Path, file: &mut File, read_to: &mut u64, state: &mut S) -> Result<(), Fault> {
@@ -648,11 +598,10 @@ fn scan_delta<S: FoldDelta>(path: &Path, file: &mut File, read_to: &mut u64, sta
     Ok(())
 }
 
-/// The first line of a watch scan checkpoint's payload: the byte probes that prove the log's prefix at the offset the folded state below was read through, and `built`, the build whose fold rules made that state.
+/// The first line of a watch scan checkpoint's payload: the byte probes that prove the log's prefix at the offset the folded state below was read through.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WatchCkptHead {
     v: u32,
-    built: String,
     head: Vec<u8>,
     tail: Vec<u8>,
 }
@@ -661,17 +610,17 @@ const WATCH_CKPT_MIN: u64 = 16 << 20;
 
 /// The folded watch state `path`'s checkpoint beside it holds for a cold start, when the checkpoint's cursor still names the file and its probes still prove the prefix the state was folded through — the same proof [`IncrementalCache`] demands of its own cursor.
 fn load_watch_ckpt(path: &Path, file: &mut File) -> Option<(u64, WatchHeads)> {
-    let (offset, payload) = log::scan_ckpt_at(&log::watch_checkpoint(path), path, file)?;
+    let (offset, payload) = log::scan_ckpt_at(&log::watch_checkpoint(path), path, file, &log::fold_stamp("heads::watch"))?;
     let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
     let head: WatchCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
-    if head.v != 1 || head.built != crate::engine::built_from() || head.built == "unknown" {
+    if head.v != 1 {
         return None;
     }
     let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
     if head.head != probes_head || head.tail != probes_tail {
         return None;
     }
-    let mut state: WatchHeads = serde_json::from_slice(rest).ok()?;
+    let mut state: WatchHeads = log::landings_once(|| serde_json::from_slice(rest)).ok()?;
     if !state.passed.is_empty() || state.next_seq == 0 {
         return None;
     }
@@ -691,9 +640,9 @@ fn save_watch_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut Watch
     state.ckpt_to = read_to;
     let written = (|| -> Result<(), String> {
         let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
-        let head = WatchCkptHead { v: 1, built: crate::engine::built_from(), head: probes_head, tail: probes_tail };
-        let payload = log::scan_ckpt_payload(&head, std::slice::from_ref(state))?;
-        log::save_scan_ckpt_at(&log::watch_checkpoint(path), path, file, read_to, "fleetd-land::heads::watch", &payload)
+        let head = WatchCkptHead { v: 1, head: probes_head, tail: probes_tail };
+        let payload = log::landings_once(|| log::scan_ckpt_payload(&head, std::slice::from_ref(state)))?;
+        log::save_scan_ckpt_at(&log::watch_checkpoint(path), path, file, read_to, &log::fold_stamp("heads::watch"), &payload)
     })();
     if let Err(why) = written {
         eprintln!("{}: its scan checkpoint is not written: {why}", path.display());
@@ -715,7 +664,7 @@ fn scan_watch(path: &Path, file: &mut File, read_to: &mut u64, state: &mut Watch
     Ok(())
 }
 
-pub const USAGE: &str = "usage: fleet land heads [--whole-green] [PROJECT|LOG|SETTINGS.json]\nThe head; who was named to go out and is still on main; the changes asked and not answered; every red test with the changes that can be behind it. PROJECT is this folder's when none is named; SETTINGS.json is the standing runner's: it names the log. --whole-green prints only the full sha of the newest head whose last round of tests answered all of them with none red, and exits 1 when no head's last round stands so. Reads only.";
+pub const USAGE: &str = "usage: fleet land heads [--whole-green | --at SHA | --at newest] [PROJECT|LOG|SETTINGS.json]\nThe head; who was named to go out and is still on main; the changes asked and not answered; every red test with the changes that can be behind it. PROJECT is this folder's when none is named; SETTINGS.json is the standing runner's: it names the log. --at SHA says as one line of JSON how that exact commit stands: \"state\" green, red, unfinished, not_listed, not_landed, too_old, unknown_project, log_unreadable or engine_not_running; how many tests ran on it, how many were carried and from which commits, each red by name, what has no answer, by part. It exits 0 for green alone, 1 red, 3 when an answer may still come, 4 when nobody can say. The rounds stop at the newest heads, so most commits are not_listed: --at newest answers for the newest green one, and --whole-green prints only its full sha, or exits 1. Reads only.";
 
 /// What `fleet land heads` reads where nothing is named: the settings of a project there, else its log alone.
 pub fn of(dir: &Path, project: &str) -> PathBuf {
@@ -766,7 +715,7 @@ pub fn say(from: &Path, now_ms: u64) -> Result<Vec<String>, Fault> {
 pub struct MainSnapshot {
     pub last_at_ms: Option<u64>,
     pub verdicts: Vec<Verdict>,
-    pub landed: Vec<crate::lands::Land>,
+    pub landed: Vec<Arc<crate::lands::Land>>,
 }
 
 /// The whole log folded once, for the reads that are not the paged heads answer. Fails closed on an
@@ -807,25 +756,27 @@ pub fn main_snapshot(log: &Path) -> Result<MainSnapshot, Fault> {
     )?
 }
 
-/// The newest main head whose last round of tests answered all of them with none red — what
-/// `fleet land heads --whole-green` prints for a script: the full sha, or `None` when no head's last
-/// round stands so. Reads the same log [`say`] does and fails closed on an unknown kind, like
-/// [`main_snapshot`]: a script that takes the sha must not be handed one read off a torn log.
+/// The newest listed head of main that has every answer and none red, as `fleet land heads --whole-green` prints it for a script:
+/// the full sha, or `None`. The judge is the one of [`at`], so the two never name different heads.
 pub fn whole_green(from: &Path) -> Result<Option<Oid>, Fault> {
-    let (log, _) = kept_log(from)?;
-    if log.extension().is_some_and(|x| x == "zst") {
-        return Ok(folded(&log)?.whole_green());
+    let (log, kept) = kept_log(from)?;
+    crate::answered::newest_green(&log, kept.as_ref().map(|k| &k.project))
+}
+
+/// `fleet land heads PROJECT --at SHA`: what the log says of this exact commit, or with None of the newest green one.
+/// `from` is the project's settings; a log alone does not say what its project asks of a commit.
+pub fn at(from: &Path, commit: Option<&Oid>, now_ms: u64) -> One {
+    let name = from.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let named = commit.map_or("", Oid::as_str);
+    let not = |state: State, why: String| One::not(name, named, state, why, now_ms);
+    if !from.is_file() || from.extension().is_none_or(|x| x != "json") {
+        return not(State::UnknownProject, format!("no settings of the landing system at {}", from.display()));
     }
-    heads_cache().read(
-        &log,
-        |file, read_to, state| scan_delta(&log, file, read_to, state),
-        |state| {
-            if let Some(said) = log::say(&state.passed) {
-                return Err(Fault(format!("{}: {said}", log.display())));
-            }
-            Ok(state.whole_green())
-        },
-    )?
+    match kept_log(from) {
+        Ok((log, Some(kept))) => crate::answered::one(&log, &kept.project, commit, now_ms),
+        Ok((_, None)) => not(State::UnknownProject, format!("no settings in {}", from.display())),
+        Err(why) => not(State::LogUnreadable, why.0),
+    }
 }
 
 /// Number of landing log paths currently held in the shared incremental cache.
@@ -913,7 +864,7 @@ pub struct WatchShown {
     pub beats: crate::engine::Still,
     pub reds: Shown,
     pub red_lint: Option<crate::lints::RedOwned>,
-    pub landed: Vec<crate::lands::Land>,
+    pub landed: Vec<Arc<crate::lands::Land>>,
     pub waits: Vec<(String, u64)>,
     pub past: Vec<PastPush>,
     pub from: Option<u64>,
@@ -1000,6 +951,23 @@ pub fn open_reds_of(log: &Path) -> Result<Vec<OpenRed>, Fault> {
     )
 }
 
+/// What each test last answered green on main, and when. A test with no green here is left out: no answer of its own is
+/// not a green, and a row that asks for one keeps its ask.
+pub fn greens_of(log: &Path) -> Result<HashMap<TestId, Mark>, Fault> {
+    watch_cache().read(
+        log,
+        |file, read_to, state| scan_watch(log, file, read_to, state),
+        |state| {
+            state
+                .reds
+                .clocks
+                .all()
+                .filter_map(|(test, clock)| clock.green_head().map(|g| (test.clone(), g.clone())))
+                .collect()
+        },
+    )
+}
+
 /// The rows the unread count reads: who has a change in hand, who read what, what landed and what a reader found clean.
 #[derive(Default)]
 struct CachedUnread {
@@ -1023,9 +991,7 @@ const UNREAD_PASSES: [&str; 15] = [
 fn unread_cache() -> &'static IncrementalCache<CachedUnread> {
     static CACHE: OnceLock<IncrementalCache<CachedUnread>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        IncrementalCache::new(HEADS_CACHE_CAP, "land.heads.unread", "heads.rs:UNREAD_CACHE", "heads.rs:HEADS_CACHE_CAP", |s| {
-            (std::mem::size_of::<CachedUnread>() + s.rows.capacity() * std::mem::size_of::<Entry>()) as u64
-        })
+        IncrementalCache::new(HEADS_CACHE_CAP)
     })
 }
 
@@ -1121,12 +1087,14 @@ fn wanted_unread(event: &Event) -> bool {
     }
 }
 
-/// The first line of an unread scan checkpoint's payload: the byte probes that prove the log's head, `built`, the build whose row selection made the state below, and the counts the scan had reached.
+/// The first line of an unread scan checkpoint's payload: the byte probes that prove the log's head, and the counts the scan had reached. The wanted rows
+/// follow it, one entry a line, as the log writes them. `passed` is always empty in a checkpoint that was
+/// written: the kinds a scan cannot name are this version's verdict, and a checkpoint must not carry that
+/// verdict past an upgrade that may know them. The selection itself, `wanted_unread`/`UNREAD_PASSES`, is held to
+/// the same by the checkpoint's stamp ([`log::fold_stamp`]).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct UnreadCkptHead {
     v: u32,
-    #[serde(default)]
-    built: String,
     head: Vec<u8>,
     tail: Vec<u8>,
     lines: u64,
@@ -1147,10 +1115,10 @@ struct UnreadCkpt {
 /// newer binary may know those kinds, so only a whole scan can say. Anything else is no checkpoint, and the
 /// scan reads the log whole: a cache miss, never a wrong count.
 fn load_unread_ckpt(path: &Path, file: &mut File) -> Option<UnreadCkpt> {
-    let (offset, payload) = log::scan_ckpt(path, file)?;
+    let (offset, payload) = log::scan_ckpt(path, file, &log::fold_stamp("heads::unread"))?;
     let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
     let head: UnreadCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
-    if head.v != 1 || head.built != crate::engine::built_from() || head.built == "unknown" || !head.passed.is_empty() {
+    if head.v != 1 || !head.passed.is_empty() {
         return None;
     }
     let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
@@ -1186,9 +1154,9 @@ fn save_unread_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut Cach
     state.ckpt_to = read_to;
     let written = (|| -> Result<(), String> {
         let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
-        let head = UnreadCkptHead { v: 1, built: crate::engine::built_from(), head: probes_head, tail: probes_tail, lines: state.lines, decoded: state.decoded, passed: state.passed.clone() };
+        let head = UnreadCkptHead { v: 1, head: probes_head, tail: probes_tail, lines: state.lines, decoded: state.decoded, passed: state.passed.clone() };
         let payload = log::scan_ckpt_payload(&head, &state.rows)?;
-        log::save_scan_ckpt(path, file, read_to, "fleetd-land::heads::unread", &payload)
+        log::save_scan_ckpt(path, file, read_to, &log::fold_stamp("heads::unread"), &payload)
     })();
     if let Err(why) = written {
         eprintln!("{}: its scan checkpoint is not written: {why}", path.display());
@@ -1491,18 +1459,6 @@ impl Reds {
         &self.clocks
     }
 
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (self.ends.len() * std::mem::size_of::<((TestId, Oid), (Ending, u64))>()
-            + self.guilty.len() * std::mem::size_of::<((TestId, Oid), ChangeId)>()
-            + self.kept_by.len() * std::mem::size_of::<((TestId, Oid), String)>()
-            + self.jobs.len() * std::mem::size_of::<((TestId, Oid), String)>()
-            + self.landed.capacity() * std::mem::size_of::<(u64, Oid, ChangeId)>()
-            + self.judged.len() * std::mem::size_of::<Oid>()
-            + self.red.len() * std::mem::size_of::<(TestId, u64)>()
-            + self.last_first_red.len() * std::mem::size_of::<(TestId, u64)>()
-            + self.mended.capacity() * std::mem::size_of::<(u64, u64)>()) as u64
-    }
-
     pub fn open(&self) -> Vec<OpenRed> {
         let mut red_ids: Vec<&TestId> = self.clocks.red_tests().iter().collect();
         red_ids.sort();
@@ -1735,10 +1691,413 @@ fn short(o: &Oid) -> &str {
     o.as_str().get(..10).unwrap_or_default()
 }
 
+/// The first row's time; rows are a second apart, with one quiet gap [`SAMPLE_QUIET_MS`] wide past
+/// [`SAMPLE_GAP_AT`] so the watch fold's quiet list gets a row too.
+const SAMPLE_AT: u64 = 1_700_000_000_000;
+const SAMPLE_GAP_AT: usize = 30;
+const SAMPLE_QUIET_MS: u64 = 700_000;
+
+fn sample_at(i: usize) -> u64 {
+    SAMPLE_AT + i as u64 * 1000 + if i >= SAMPLE_GAP_AT { SAMPLE_QUIET_MS } else { 0 }
+}
+
+fn sample_oid(n: u64) -> Oid {
+    Oid::try_from(format!("{n:040x}")).expect("a sample oid is lower-case hex")
+}
+
+fn sample_place(commit: u64, parent: u64) -> crate::kinds::Place {
+    crate::kinds::Place { commit: sample_oid(commit), tree: sample_oid(commit + 1_000), parent: sample_oid(parent) }
+}
+
+fn sample_test(name: &str) -> TestId {
+    TestId::try_from(["crate-a".to_owned(), "prog".to_owned(), name.to_owned()]).expect("a sample test")
+}
+
+fn sample_names(names: &[&str]) -> crate::kinds::Names {
+    crate::kinds::Names::from(names.iter().map(|n| n.to_string()).collect::<std::collections::BTreeSet<_>>())
+}
+
+fn sample_digest(s: &str) -> crate::kinds::Digest {
+    crate::kinds::Digest::from(s.to_owned())
+}
+
+fn sample_change(id: &str, tip: u64, base: u64) -> Change {
+    Change {
+        id: ChangeId(id.to_owned()),
+        project: "demo".to_owned(),
+        author: "seat-a".to_owned(),
+        author_family: "fam-a".to_owned(),
+        tip: sample_oid(tip),
+        base: sample_oid(base),
+        asked_at_ms: SAMPLE_AT,
+        read: None,
+        through: None,
+        message: None,
+        because: None,
+        request: None,
+        read_first: false,
+    }
+}
+
+fn sample_proof(check: Check, place: crate::kinds::Place, answer: Answer, inputs: Option<crate::kinds::Digest>, job: &str, ended_ms: u64) -> Proof {
+    Proof { check, place, answer, inputs, runner: "fab".to_owned(), job: job.to_owned(), started_ms: ended_ms - 500, ended_ms, core_ms: 10, tests_ms: 0 }
+}
+
+fn sample_landed(change: &str, author: &str, commit: u64, parent: u64) -> Landed {
+    let mut l = Landed::plain(ChangeId(change.to_owned()), author.to_owned(), sample_place(commit, parent), SAMPLE_AT);
+    l.touched.paths = sample_names(&["src/main.rs"]);
+    l.touched.parts = sample_names(&["crate-a"]);
+    l
+}
+
+/// The rows the checkpoint stamp's sample folds: every kind the two checkpointed folds — the watch's
+/// ([`WatchHeads`]) and the unread's ([`CachedUnread`]'s selection) — tell apart, with the branches of their
+/// `take`s the rows reach: asks with and without a first read, landings plain, by hand, undoing another and
+/// flagged unread, a take-out, a stay, a through that rewrites to an asked-with-through, reads of every shape,
+/// refusals, the answers a round leaves (single, batched, secrets, types, lints, not answered, and one whose
+/// commit lands after it), listings with reads, guards and gone, hunts and their ends, beats of every part and
+/// word the folds parse (round tallies whole and cut, a parts-listing spell begun and ended, a wait, the
+/// own-tests words, an awaited hunt, a clean word, new words, a give-up), engine heads of the old line, and —
+/// written beside them in [`sample_lines`] — one kind this version does not know. Fixed ids and times, so the
+/// fold's answer is the same in every process; a change to what any of it makes of these rows moves
+/// [`crate::log::fold_stamp`], as a change to the fold's own files does.
+fn sample_events() -> Vec<Event> {
+    let t1 = sample_test("one");
+    let t2 = sample_test("two");
+    let t3 = sample_test("three");
+    let t4 = sample_test("four");
+    let t5 = sample_test("five");
+    let t6 = sample_test("six");
+    let t7 = sample_test("seven");
+    let mut alpha = sample_change("lane/alpha", 11, 1);
+    alpha.read = Some(crate::kinds::ReadFirst { family: "fam-a".to_owned(), tip: sample_oid(11) });
+    let alpha_landed = {
+        let mut l = sample_landed("lane/alpha", "seat-a", 31, 30);
+        l.touched.dangers = BTreeSet::from([crate::kinds::Danger::Money]);
+        l.touched.danger_where = BTreeMap::from([(crate::kinds::Danger::Money, "src/main.rs:9".to_owned())]);
+        l.chosen = vec![t1.clone()];
+        l.waited = vec![crate::kinds::Waited { on: crate::kinds::WaitedOn::Secrets, ms: 120, take_out_ms: 0 }];
+        l.lines = Some(crate::kinds::LineCounts { tests: (3, 1), code: (10, 2) });
+        l.reader_ms = 50;
+        l
+    };
+    let beta_landed = {
+        let mut l = sample_landed("lane/beta", "seat-d", 34, 31);
+        l.chosen = vec![t1.clone()];
+        l
+    };
+    let zeta_landed = {
+        let mut l = sample_landed("lane/zeta", "seat-e", 41, 40);
+        l.chosen = vec![t2.clone()];
+        l.undoes = Some(ChangeId("lane/beta".to_owned()));
+        l
+    };
+    let by_hand = {
+        let mut l = Landed::plain(ChangeId(sample_oid(35).to_string()), "seat-e".to_owned(), sample_place(35, 34), SAMPLE_AT);
+        l.none_owed = Some(crate::kinds::NoneOwed::NoTest);
+        l
+    };
+    let epsilon_landed = {
+        let mut l = sample_landed("lane/epsilon", "seat-g", 40, 39);
+        l.chosen = vec![t5.clone()];
+        l
+    };
+    let no = crate::words::No { tip: sample_oid(31), by: "seat-b".to_owned(), family: "fam-b".to_owned(), why: "the guard is gone".to_owned(), hand: None };
+    let giveup = crate::words::GivenUp { lane: "lane/beta".to_owned(), by: "seat-d".to_owned(), why: "not worth it".to_owned() };
+    vec![
+        Event::Asked(alpha),
+        Event::Asked(sample_change("lane/beta", 12, 1)),
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("begins, built from {}", sample_oid(1)), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 0, did: "its tests are not run here: this project runs them itself after each landing".to_owned(), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 0, did: "tests: the project's own".to_owned(), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 1, did: format!("begins, built from {}", sample_oid(1)), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 1, did: format!("head {}: 9 passed, 0 carried, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red", sample_oid(21)), ended: Some(Ended { asked: 9, answered: 9 }) },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 2, did: format!("parts listing incomplete on {} (job ended early); falling back", sample_oid(22)), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 2, did: "next round at the earliest 2026-01-02T03:04:05Z, nothing is red".to_owned(), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 3, did: format!("head {}: 8 passed, 0 carried, 1 failed, 0 not answered in 10 core s; 1 due, 0 late, 0 red", sample_oid(23)), ended: Some(Ended { asked: 9, answered: 5 }) },
+        Event::Beat { tally: None, part: watch::TAKE_OUT.to_owned(), round: 0, did: format!("{}: 2 jobs", watch::AWAITED), ended: None },
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("{} {}: connection refused", watch::NOT_READ, sample_oid(24)), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 4, did: format!("head {}: still asking, no answer yet", sample_oid(25)), ended: None },
+        Event::Beat { tally: None, part: watch::LINTS.to_owned(), round: 0, did: format!("begins, built from {}", sample_oid(1)), ended: None },
+        Event::Landed(alpha_landed),
+        Event::Answered(sample_proof(Check::Test(t1.clone()), sample_place(31, 30), Answer::Passed, Some(sample_digest("d1")), "job-1", SAMPLE_AT + 2_000)),
+        Event::Answered(sample_proof(Check::Test(t1.clone()), sample_place(31, 30), Answer::Failed, Some(sample_digest("d1")), "job-1", SAMPLE_AT + 3_000)),
+        Event::Answered(sample_proof(Check::Secrets, sample_place(31, 30), Answer::Passed, None, "job-1", SAMPLE_AT + 3_500)),
+        Event::Answered(sample_proof(Check::Types(sample_names(&["crate-a"])), sample_place(31, 30), Answer::NotAnswered("the box was lost".to_owned()), None, "job-1", SAMPLE_AT + 3_800)),
+        Event::PassedBatch(log::PassedBatch {
+            place: sample_place(31, 30),
+            runner: "fab".to_owned(),
+            job: "job-2".to_owned(),
+            started_ms: SAMPLE_AT + 4_000,
+            ended_ms: SAMPLE_AT + 5_000,
+            core_ms: 50,
+            tests: vec![
+                log::PassedTest { test: t2.clone(), inputs: Some(sample_digest("d2")), core_ms: None },
+                log::PassedTest { test: t3.clone(), inputs: None, core_ms: Some(7) },
+            ],
+        }),
+        Event::Listed { place: sample_place(31, 30), reads: vec![(t1.clone(), Some(sample_digest("d1"))), (t2.clone(), Some(sample_digest("d2"))), (t3.clone(), None)], guards: vec![(t1.clone(), true), (t2.clone(), false)], gone: vec![t4.clone()] },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 4, did: format!("head {}: 3 passed, 0 carried, 0 failed, 0 not answered in 5 core s; 0 due, 0 late, 0 red", sample_oid(26)), ended: Some(Ended { asked: 3, answered: 3 }) },
+        Event::Read { tip: sample_oid(31), by: "seat-b".to_owned(), family: "fam-b".to_owned(), said: Some(crate::unread::Said { room: "demo".to_owned(), file: true }), why: Some("read the diff".to_owned()) },
+        Event::ReadAfter { change: sample_oid(31), commits: vec![sample_oid(32)], by: "seat-c".to_owned(), family: "fam-c".to_owned(), fix: Some(sample_oid(33)), why: "found a bug".to_owned() },
+        Event::Refused { change: ChangeId("lane/beta".to_owned()), author: "seat-d".to_owned(), why: Refusal::ReadFirst(BTreeSet::from([crate::kinds::Danger::Money])), legs: vec!["types".to_owned()] },
+        Event::Landed(beta_landed),
+        Event::TakenOut { change: ChangeId("lane/beta".to_owned()), commit: sample_oid(34), because: crate::kinds::Because::Test(t1.clone()), reds: vec![t1.clone()] },
+        Event::Stays { change: ChangeId("lane/alpha".to_owned()), by: "seat-b".to_owned(), since_ms: SAMPLE_AT + 5_000, why: "still on main after its round".to_owned(), read_first: false },
+        Event::Landed(zeta_landed),
+        Event::Landed(by_hand),
+        Event::Asked(sample_change("lane/delta", 13, 1)),
+        Event::Through { change: ChangeId("lane/delta".to_owned()), commit: sample_oid(31) },
+        Event::Hunted { test: t1.clone(), first_red: sample_oid(31), end: Ending::Held, guilty: Some(ChangeId("lane/alpha".to_owned())), why: Some(format!("it has never been green on {}", sample_oid(31))) },
+        Event::Hunted { test: t2.clone(), first_red: sample_oid(31), end: Ending::Cured, guilty: None, why: Some(format!("green once on {}", sample_oid(31))) },
+        Event::Shaky { test: t3.clone(), commit: sample_oid(31) },
+        Event::Line(log::Line::Made { place: sample_place(37, 36), of: sample_oid(36), left_out: vec![log::LeftOut { change: ChangeId("lane/alpha".to_owned()), landed: sample_oid(31), why: log::Why::Goes }] }),
+        Event::Line(log::Line::Dropped { commit: sample_oid(38), why: "the step built nothing".to_owned() }),
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 5, did: format!("no: {}", serde_json::to_string(&no).expect("a sample no")), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 6, did: format!("given up: {}", serde_json::to_string(&giveup).expect("a sample give-up")), ended: None },
+        Event::Beat { tally: None, part: "behind".to_owned(), round: 7, did: format!("new words: {}", serde_json::json!([t1, sample_oid(31), "the test was renamed"])), ended: None },
+        Event::Asked(sample_change("lane/epsilon", 14, 1)),
+        Event::Answered(sample_proof(Check::Test(t5.clone()), sample_place(40, 39), Answer::Passed, None, "job-3", SAMPLE_AT + 41_000)),
+        Event::Landed(epsilon_landed),
+        Event::Reread { area: "src".to_owned(), commit: sample_oid(31), by: "seat-h".to_owned() },
+        Event::Found { change: ChangeId("lane/alpha".to_owned()), landed: sample_oid(31), test: t1.clone() },
+        Event::Judged { change: ChangeId("lane/alpha".to_owned()), landed: sample_oid(31), by: "seat-i".to_owned(), right: true, why: "the red was its own".to_owned() },
+        Event::LiveMayFollow { commit: sample_oid(42) },
+        Event::Reading { change: sample_oid(31), by: "seat-b".to_owned(), family: "fam-b".to_owned(), until_ms: SAMPLE_AT + 999_999 },
+        Event::ReadingOver { change: sample_oid(31), by: "seat-b".to_owned() },
+        // The engine's still-unread tally: beats close together keep the first's since and count up
+        // (the `kept` arm of `Still::take`), a landing by the door clears it, a landing by hand does
+        // not, and a part begun twice keeps the first begin (`goes_on`).
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("{} {}: connection refused", watch::NOT_READ, sample_oid(43)), ended: None },
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("{} {}", watch::NOT_IN, sample_oid(44)), ended: None },
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("{} {}: connection refused", watch::NOT_READ, sample_oid(45)), ended: None },
+        Event::Asked(sample_change("lane/gamma", 15, 1)),
+        Event::Landed(sample_landed("lane/gamma", "seat-j", 43, 42)),
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("{} {}: connection refused", watch::NOT_READ, sample_oid(46)), ended: None },
+        Event::Landed(Landed::plain(ChangeId(sample_oid(47).to_string()), "seat-k".to_owned(), sample_place(47, 46), SAMPLE_AT)),
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("begins, built from {}", sample_oid(1)), ended: None },
+        Event::Beat { tally: None, part: "engine".to_owned(), round: 0, did: format!("begins, built from {}", sample_oid(2)), ended: None },
+        // Words the fold compares by value, written out so a changed constant cannot follow the sample:
+        // the machine's own names (never a person's word), a take-out by hand, a refusal that lands
+        // nothing, and every reason a hunt may end having said all there is.
+        Event::Stays { change: ChangeId("lane/alpha".to_owned()), by: "the type check of main".to_owned(), since_ms: SAMPLE_AT + 6_000, why: "the machine names it".to_owned(), read_first: false },
+        Event::Stays { change: ChangeId("lane/alpha".to_owned()), by: "the landing system".to_owned(), since_ms: SAMPLE_AT + 7_000, why: "withdrawn by the landing system: the tests passed".to_owned(), read_first: false },
+        Event::Refused { change: ChangeId("lane/gamma".to_owned()), author: "seat-j".to_owned(), why: Refusal::NotAllowed("it brings nothing that main lacks, so nothing was landed".to_owned()), legs: vec![] },
+        Event::Read { tip: sample_oid(31), by: "seat-j (by hand, the name is not proved)".to_owned(), family: "fam-j".to_owned(), said: None, why: None },
+        Event::Answered(sample_proof(Check::Types(sample_names(&["crate-b"])), sample_place(43, 42), Answer::NotAnswered("the project has no command for this check".to_owned()), None, "job-9", SAMPLE_AT + 50_000)),
+        Event::Hunted { test: t3.clone(), first_red: sample_oid(31), end: Ending::Held, guilty: None, why: Some("it goes out only by somebody's word; the tests disagree".to_owned()) },
+        Event::Hunted { test: t4.clone(), first_red: sample_oid(31), end: Ending::Held, guilty: None, why: Some("red for a reason nobody named".to_owned()) },
+        Event::Hunted { test: t6.clone(), first_red: sample_oid(31), end: Ending::Held, guilty: None, why: Some(format!("main does not build without it on {}", sample_oid(31))) },
+        Event::Hunted { test: t7.clone(), first_red: sample_oid(31), end: Ending::Held, guilty: None, why: Some(format!("main was red for another reason before on {}", sample_oid(31))) },
+        Event::Hunted { test: t5.clone(), first_red: sample_oid(40), end: Ending::Cured, guilty: None, why: Some(format!("green once on {}; one red with {}", sample_oid(99), "the renamed test")) },
+    ]
+}
+
+/// The sample's rows as the log would hold them, one JSON row a line, seqs from 1 — plus one kind this
+/// version does not know, which both folds count as strange and pass over.
+fn sample_lines() -> Vec<String> {
+    let rows = sample_events();
+    let n = rows.len();
+    let mut lines: Vec<String> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| serde_json::to_string(&Entry::new(i as u64 + 1, sample_at(i), e)).expect("a sample row"))
+        .collect();
+    let strange = serde_json::json!({ "seq": n + 1, "at_ms": sample_at(n), "event": { "mystery_kind": { "x": 1 } } });
+    lines.push(String::from_utf8(fleetd_infra::json::encode(&strange).expect("a sample row")).expect("a sample row is utf8"));
+    lines
+}
+
+/// [`scan_delta`] over the sample's lines, starting cold as a checkpoint miss does.
+fn sample_watch(lines: &[String]) -> WatchHeads {
+    let mut state = WatchHeads::default();
+    for line in lines {
+        let n = state.next_seq();
+        let mut saw_strange = false;
+        let (catalog, passed) = state.catalog_and_passed_mut();
+        let (seq, entry) = log::whole(line.as_bytes(), catalog, &mut |kind| {
+            saw_strange = true;
+            log::pass(passed, kind)
+        })
+        .expect("a sample line decodes");
+        assert_eq!(seq, n, "a sample line's seq is its place");
+        if saw_strange {
+            state.note_strange(seq);
+        }
+        if let Some(entry) = entry {
+            if let Event::Listed { reads, gone, .. } = &entry.event {
+                state.catalog_mut().observe_listed(reads, gone);
+            }
+            state.take_entry(entry);
+        }
+        state.bump_seq();
+    }
+    state.flush_reds();
+    state
+}
+
+/// [`scan_unread`]'s selection over the sample's lines: the same head sniff, the same passes, the same
+/// wanted rows — without a file, a checkpoint or a cursor.
+fn sample_unread(lines: &[String]) -> (Vec<Entry>, u64, u64, Strange) {
+    let (mut rows, mut decoded, mut passed) = (Vec::new(), 0, Strange::new());
+    let none = Catalog::default();
+    for (i, line) in lines.iter().enumerate() {
+        let n = i as u64 + 1;
+        let head = head_of(line.as_bytes()).filter(|_| !line.as_bytes().contains(&0));
+        let (seq, entry) = match head {
+            Some((seq, kind)) if UNREAD_PASSES.contains(&kind) => (seq, None),
+            _ => {
+                decoded += 1;
+                match head {
+                    Some((_, "landed")) => landed_of(line.as_bytes()),
+                    _ => log::whole(line.as_bytes(), &none, &mut |kind| log::pass(&mut passed, kind)),
+                }
+                .expect("a sample line decodes")
+            }
+        };
+        assert_eq!(seq, n, "a sample line's seq is its place");
+        rows.extend(entry.filter(|e| wanted_unread(&e.event)));
+    }
+    (rows, lines.len() as u64, decoded, passed)
+}
+
+/// `v` as one canonical text: `to_value` then a sorted compact encode, so no `HashMap` or `HashSet` order —
+/// and no map's own spelling — can move it.
+fn canonical<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v).ok().and_then(|v| fleetd_infra::json::encode_compact_sorted(&v).ok()).unwrap_or_default()
+}
+
+/// What the checkpointed folds make of [`sample_lines`], as one canonical text: the watch state and the
+/// unread selection, each through [`canonical`], so no `HashMap` or `HashSet` order can move it
+/// ([`crate::log::fold_code`] digests this beside the fold's own files). Two runs of it in one process
+/// already differ if any unordered collection leaks into the serialization.
+pub(crate) fn sample_fold() -> String {
+    let lines = sample_lines();
+    let watch = canonical(&sample_watch(&lines));
+    let (rows, n, decoded, passed) = sample_unread(&lines);
+    let unread = canonical(&serde_json::json!({ "rows": rows, "lines": n, "decoded": decoded, "passed": passed }));
+    format!("{watch}\n{unread}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kinds::{Landed, Place, Touched};
+
+    /// The stamp's sample is the same text every time it is folded: two runs in one process already order a
+    /// `HashMap` or `HashSet` differently, so an unordered collection leaking into the fold's serialization
+    /// shows here before it can move a checkpoint's stamp.
+    #[test]
+    fn fold_stamp_sample_is_deterministic() {
+        assert_eq!(sample_fold(), sample_fold(), "the sample fold moved between two runs of one process");
+        assert!(log::fold_stamp("heads::watch").starts_with("fleetd-land::heads::watch "));
+        assert_eq!(log::fold_stamp("heads::watch"), log::fold_stamp("heads::watch"));
+        assert_ne!(log::fold_stamp("heads::watch"), log::fold_stamp("heads::unread"));
+    }
+
+    /// The sample is not a second implementation of the scans: it is the same lines through the same
+    /// per-line steps, so what it holds is what a cold scan of them holds. A change to `scan_delta` or
+    /// `scan_unread`'s selection that the sample does not mirror fails here.
+    #[test]
+    fn sample_fold_matches_the_scans_it_mirrors() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("heads-sample-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            for line in sample_lines() {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        let lines = sample_lines();
+
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let mut read_to = 0u64;
+        let mut state = WatchHeads::default();
+        scan_delta(&log_path, &mut file, &mut read_to, &mut state).unwrap();
+        state.flush_reds();
+        assert_eq!(canonical(&state), canonical(&sample_watch(&lines)), "sample_watch is not scan_delta over the same rows");
+
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let mut read_to = 0u64;
+        let mut unread = CachedUnread::default();
+        scan_unread(&log_path, &mut file, &mut read_to, &mut unread).unwrap();
+        let real = serde_json::json!({ "rows": unread.rows, "lines": unread.lines, "decoded": unread.decoded, "passed": unread.passed });
+        let (rows, n, decoded, passed) = sample_unread(&lines);
+        let sample = serde_json::json!({ "rows": rows, "lines": n, "decoded": decoded, "passed": passed });
+        assert_eq!(canonical(&real), canonical(&sample), "sample_unread is not scan_unread over the same rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_through_rewrites_the_same_for_every_reader() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("heads-through-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        let rows = vec![
+            Entry::new(1, 1_000, Event::Asked(sample_change("lane/x", 11, 1))),
+            Entry::new(2, 2_000, Event::Landed(sample_landed("lane/y", "seat-a", 31, 30))),
+            Entry::new(3, 3_000, Event::Through { change: ChangeId("lane/x".to_owned()), commit: sample_oid(31) }),
+            Entry::new(4, 4_000, Event::Through { change: ChangeId("lane/ghost".to_owned()), commit: sample_oid(31) }),
+            Entry::new(5, 5_000, Event::Through { change: ChangeId("lane/x".to_owned()), commit: sample_oid(99) }),
+        ];
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            for e in &rows {
+                writeln!(f, "{}", serde_json::to_string(e).unwrap()).unwrap();
+            }
+        }
+
+        let events = |rows: &[Entry]| rows.iter().map(|e| e.event.clone()).collect::<Vec<_>>();
+        let full = events(&log::read(&log_path).unwrap());
+        let mut life = log::Lifecycle::default();
+        let kept = events(life.read(&log_path, true).unwrap());
+        let via_heads = with_lifecycle(&log_path, true, |rows| events(rows)).unwrap();
+
+        assert_eq!(full, via_heads, "the full read and the heads fold disagree on a through");
+        assert_eq!(full, kept, "the full read and the Lifecycle fold disagree on a through");
+        let Event::Asked(said) = &full[2] else { panic!("the through with its facts rewrites to an asked: {:?}", full[2]) };
+        assert_eq!(said.id, ChangeId("lane/x".to_owned()));
+        let through = said.through.as_ref().expect("the rewrite names who landed the commit");
+        assert_eq!(through.change, ChangeId("lane/y".to_owned()));
+        assert_eq!(through.commit, sample_oid(31));
+        assert!(matches!(&full[3], Event::Through { change, .. } if *change == ChangeId("lane/ghost".to_owned())), "no asked, stays a through: {:?}", full[3]);
+        assert!(matches!(&full[4], Event::Through { commit, .. } if *commit == sample_oid(99)), "no landed, stays a through: {:?}", full[4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_beats_tally_is_kept_as_written_and_old_words_still_read() {
+        let mut heads = WatchHeads::default();
+        let typed = behind::Tally { head: sample_oid(8), passed: 4, carried: 1, failed: 0, unanswered: 0, due: 0, late: 0, red: 0, skipped: 0, unread: 0 };
+        // Words that would read as something else entirely: the numbers ride the beat, not the sentence.
+        heads.take(Entry::new(1, 1_000, Event::Beat {
+            part: behind::PART.into(),
+            round: 1,
+            did: "the round ended in its own good time".into(),
+            ended: Some(Ended { asked: 5, answered: 5 }),
+            tally: Some(typed.clone()),
+        }));
+        let (_, kept, _) = heads.behind_round.clone().expect("an ended behind beat is a round");
+        assert_eq!(kept, typed);
+        assert!(kept.whole());
+        // A row from before the field has none: its words are read as they always were.
+        heads.take(Entry::new(2, 2_000, Event::Beat {
+            part: behind::PART.into(),
+            round: 2,
+            did: format!("head {}: 7 passed, 2 carried, 1 failed, 0 not answered in 3 core s; 1 due, 0 late, 0 red twice, 0 failed once, 9 not read at this head", sample_oid(9)),
+            ended: Some(Ended { asked: 10, answered: 10 }),
+            tally: None,
+        }));
+        let (_, kept, _) = heads.behind_round.clone().unwrap();
+        assert_eq!(kept.head, sample_oid(9));
+        assert_eq!((kept.passed, kept.carried, kept.failed, kept.unanswered, kept.due, kept.late, kept.red, kept.skipped, kept.unread), (7, 2, 1, 0, 1, 0, 0, 0, 9));
+        assert!(!kept.whole());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1783,7 +2142,7 @@ mod tests {
                     serde_json::to_string(&Entry::new(
                         seq,
                         1_798_000_000_000 + seq * 1000,
-                        Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None },
+                        Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None },
                     ))
                     .unwrap()
                 )
@@ -1933,7 +2292,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let words = "crate: fleetd-front\n---- refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts stdout ----\n\nthread 'refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts' (17118) panicked at crates/fleetd-front/tests/refusals_teach_live_commands.rs:194:5:\na refusal teaches a command its verb refuses:\n/tmp/fab-sccache/src/rust/crates/fleetd-front/../../../rust/crates/fleetd-gates/src/commitguard/hooks.rs: `fab work install-guard --apply here, then $fab_way`: exit Some(2): fab work install-guard: here, is not a word of this verb, REFUSED rather than dropped\n\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\ntest result: FAILED. 13 passed; 1 failed\n";
+        let words = "crate: fleetd-front\n---- refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts stdout ----\n\nthread 'refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts' (17118) panicked at crates/fleetd-front/tests/refusals_teach_live_commands.rs:194:5:\na refusal teaches a command its verb refuses:\n/tmp/fab-checkout/src/rust/crates/fleetd-front/../../../rust/crates/fleetd-gates/src/commitguard/hooks.rs: `fab work install-guard --apply here, then $fab_way`: exit Some(2): fab work install-guard: here, is not a word of this verb, REFUSED rather than dropped\n\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\ntest result: FAILED. 13 passed; 1 failed\n";
         let said = red_says(words, &Green::default(), &test).expect("the red says its line");
         let line = said.line;
         assert!(line.contains("a refusal teaches a command its verb refuses:") && line.contains("commitguard/hooks.rs"), "{line}");
@@ -1942,7 +2301,7 @@ mod tests {
         // says words of the heading, so the heading alone cannot pick one.
         let oid = |n: u8| Oid::try_from(format!("{n:02x}").repeat(20)).unwrap();
         let parent = Oid::try_from("a".repeat(40)).unwrap();
-        let suspect = |lane: &str, n: u8, path: &str| Landed { touched: Touched { paths: BTreeSet::from([path.to_owned()]), ..Touched::default() }, ..Landed::plain(ChangeId(lane.into()), "seat".into(), Place { commit: oid(n), tree: oid(n), parent: parent.clone() }, 0) };
+        let suspect = |lane: &str, n: u8, path: &str| Landed { touched: Touched { paths: [path.to_owned()].into(), ..Touched::default() }, ..Landed::plain(ChangeId(lane.into()), "seat".into(), Place { commit: oid(n), tree: oid(n), parent: parent.clone() }, 0) };
         let suspects = vec![
             suspect("lane/one", 1, "rust/crates/fleetd-land/src/one.rs"),
             suspect("lane/two", 2, "rust/crates/fleetd-land/src/two.rs"),
@@ -1978,82 +2337,6 @@ mod tests {
         ]));
         let n_refs: Vec<&Landed> = n_suspects.iter().collect();
         assert_eq!(named_by(&rw.line, &rw.diff, &n_refs, &n_trees, 6), vec![2]);
-    }
-
-    /// danger: false-green: a deploy script that takes this sha as proven would ship a head whose
-    /// tests never all answered, or one a red stands on.
-    /// `fleet land heads --whole-green`: the newest head whose last round answered all it asked with
-    /// none red. A newer head with tests still out or a red does not hide an older proven one, and a
-    /// head whose round ended red is never named.
-    #[test]
-    fn whole_green_names_the_newest_head_whose_last_round_stood_clean() {
-        use crate::kinds::{ChangeId, Landed, Place};
-        use std::io::Write as _;
-
-        let dir = std::env::temp_dir().join(format!("g5-heads-whole-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("proj.jsonl");
-
-        let oid = |s: String| Oid::try_from(s).unwrap();
-        let hx = |n: u8| oid(format!("{n:040x}"));
-        let tree = oid("e".repeat(40));
-        let place = |commit: &Oid, parent: &Oid| Place { commit: commit.clone(), tree: tree.clone(), parent: parent.clone() };
-        let land = |seq: u64, at: u64, commit: &Oid, parent: &Oid| {
-            Entry::new(seq, at, Event::Landed(Landed::plain(ChangeId(format!("lane/{}", &commit.as_str()[..8])), "a".into(), place(commit, parent), at - 1)))
-        };
-        let beat = |seq: u64, at: u64, did: String| {
-            Entry::new(seq, at, Event::Beat { part: "behind".into(), round: seq, did, ended: Some(crate::log::Ended { asked: 9, answered: 9 }) })
-        };
-        let did = |commit: &Oid, asked: &str, end: &str| format!("head {}: {asked}; {end}", commit.as_str());
-        let clean = |commit: &Oid| did(commit, "9 passed, 0 failed, 0 not answered in 3 core s", "0 due, 0 late, 0 red");
-        let partial = |commit: &Oid| did(commit, "4 passed, 0 failed, 3 not answered in 2 core s", "3 due, 0 late, 0 red");
-        let red = |commit: &Oid| did(commit, "8 passed, 1 failed, 0 not answered in 4 core s", "0 due, 0 late, 1 red");
-        let (c1, c2, c3, c4, p) = (hx(1), hx(2), hx(3), hx(4), hx(9));
-
-        {
-            let mut f = std::fs::File::create(&log_path).unwrap();
-            let rows = vec![
-                land(1, 1000, &c1, &p),
-                beat(2, 2000, clean(&c1)),
-                land(3, 3000, &c2, &c1),
-                beat(4, 4000, clean(&c2)),
-                beat(5, 5000, red(&c2)),
-                land(6, 6000, &c3, &c2),
-                beat(7, 7000, partial(&c3)),
-                land(8, 8000, &c4, &c3),
-            ];
-            for e in &rows {
-                writeln!(f, "{}", serde_json::to_string(e).unwrap()).unwrap();
-            }
-        }
-        // c4 never had a round, c3's left tests due, c2's last round ended red: c1 is the newest proven.
-        assert_eq!(whole_green(&log_path).unwrap().map(|o| o.to_string()), Some(c1.to_string()));
-        assert_eq!(whole_green(&log_path).unwrap().unwrap().as_str().len(), 40, "the full sha, not an abbreviation");
-
-        // A later whole round on c4 makes it the answer; a red one after takes it back to c1.
-        {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-            writeln!(f, "{}", serde_json::to_string(&beat(9, 9000, clean(&c4))).unwrap()).unwrap();
-        }
-        assert_eq!(whole_green(&log_path).unwrap().map(|o| o.to_string()), Some(c4.to_string()));
-        {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-            writeln!(f, "{}", serde_json::to_string(&beat(10, 10_000, red(&c4))).unwrap()).unwrap();
-        }
-        assert_eq!(whole_green(&log_path).unwrap().map(|o| o.to_string()), Some(c1.to_string()));
-
-        // No head's last round stands clean: nothing, and the caller exits 1.
-        let bare = dir.join("bare.jsonl");
-        {
-            let mut f = std::fs::File::create(&bare).unwrap();
-            for e in [land(1, 1000, &c1, &p), land(2, 2000, &c2, &c1), beat(3, 3000, partial(&c2))] {
-                writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
-            }
-        }
-        assert_eq!(whole_green(&bare).unwrap(), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// danger: stuck: warming heads::say then reading pace::Reader must share one incremental log scan instead of rescanning the entire multi-MB landing log twice.
@@ -2096,6 +2379,7 @@ mod tests {
             let pad = "p".repeat(1024);
             for seq in 3..=1500u64 {
                 let beat = Entry::new(seq, now_ms + seq * 10, Event::Beat {
+                    tally: None,
                     part: "behind".into(),
                     round: seq,
                     did: pad.clone(),
@@ -2186,7 +2470,7 @@ mod tests {
         let (dir, path) = scratch("decodes");
         let landed = a_long_log(&path);
         assert_eq!(counted(&path), (landed, landed));
-        let read = Entry::new(107_801, 9, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "bob".into(), family: "b".into() });
+        let read = Entry::new(107_801, 9, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "bob".into(), family: "b".into() , said: None , why: None});
         writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", serde_json::to_string(&read).unwrap()).unwrap();
         assert_eq!(counted(&path), (landed + 1, landed + 1), "a second count reads what is new");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2196,7 +2480,7 @@ mod tests {
     #[test]
     fn the_watch_waits_for_no_reader() {
         let (dir, path) = scratch("watch");
-        log::Log::append(&log::Rows::open(&path).unwrap(), 1, Event::Beat { part: "behind".into(), round: 1, did: "begins".into(), ended: None }).unwrap();
+        log::Log::append(&log::Rows::open(&path).unwrap(), 1, Event::Beat { tally: None, part: "behind".into(), round: 1, did: "begins".into(), ended: None }).unwrap();
         // A reader holds the shared reading for as long as its closure runs.
         with_lifecycle(&path, false, |_| {
             let (done, waited) = std::sync::mpsc::channel();
@@ -2326,7 +2610,7 @@ mod tests {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
             for seq in 2..=21u64 {
-                let beat = Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::Beat { part: "engine".into(), round: seq, did: "tick".into(), ended: None });
+                let beat = Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::Beat { tally: None, part: "engine".into(), round: seq, did: "tick".into(), ended: None });
                 writeln!(f, "{}", serde_json::to_string(&beat).unwrap()).unwrap();
             }
         }
@@ -2354,7 +2638,7 @@ mod tests {
 
     /// A `Read` entry as the unread-count tests write them.
     fn unread_read(seq: u64, tip: u64) -> Entry {
-        Entry::new(seq, seq, Event::Read { tip: Oid::try_from(format!("{tip:040x}")).unwrap(), by: "ann".into(), family: "f".into() })
+        Entry::new(seq, seq, Event::Read { tip: Oid::try_from(format!("{tip:040x}")).unwrap(), by: "ann".into(), family: "f".into(), said: None , why: None})
     }
 
     /// Past UNREAD_CKPT_MIN of rows no reader wants, two reads among them (seq 100 and 2000).
@@ -2366,7 +2650,7 @@ mod tests {
             let e = match seq {
                 100 => unread_read(seq, 100),
                 2000 => unread_read(seq, 200),
-                _ => Entry::new(seq, seq, Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None }),
+                _ => Entry::new(seq, seq, Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None }),
             };
             writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
         }
@@ -2382,8 +2666,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("proj.jsonl");
-
-        crate::engine::set_built_from(Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
 
         write_unread_log(&log_path);
         assert!(std::fs::metadata(&log_path).unwrap().len() > UNREAD_CKPT_MIN);
@@ -2411,7 +2693,6 @@ mod tests {
         // fails closed on the line it cannot read.
         std::fs::write(&log_path, "not the log it checkpointed\n").unwrap();
         assert!(unread_entries(&log_path).is_err());
-        crate::engine::set_built_from(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2431,7 +2712,7 @@ mod tests {
                 let line = if seq == 7 {
                     serde_json::json!({"seq": seq, "at_ms": seq, "event": {"mystery_kind": {"x": 1}}}).to_string()
                 } else {
-                    serde_json::to_string(&Entry::new(seq, seq, Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None })).unwrap()
+                    serde_json::to_string(&Entry::new(seq, seq, Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None })).unwrap()
                 };
                 writeln!(f, "{line}").unwrap();
             }
@@ -2448,7 +2729,6 @@ mod tests {
         let (probes_head, probes_tail) = log::read_probes(&mut file, read_to).unwrap();
         let head = UnreadCkptHead {
             v: 1,
-            built: crate::engine::built_from(),
             head: probes_head,
             tail: probes_tail,
             lines: 3200,
@@ -2456,14 +2736,13 @@ mod tests {
             passed: log::Strange::from([("mystery_kind".to_string(), 1)]),
         };
         let payload = log::scan_ckpt_payload(&head, &Vec::<Entry>::new()).unwrap();
-        log::save_scan_ckpt(&log_path, &mut file, read_to, "test", &payload).unwrap();
+        log::save_scan_ckpt(&log_path, &mut file, read_to, &log::fold_stamp("heads::unread"), &payload).unwrap();
         assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint carrying strange kinds loaded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     // danger: lost-data: an unread checkpoint resumed under another build would keep that build's row
-    // selection — `wanted_unread`/`UNREAD_PASSES` are version-dependent — and two builds that cannot name
-    // themselves compare equal, so "unknown" is refused too
+    // selection — `wanted_unread`/`UNREAD_PASSES` are version-dependent — so one of other sources is refused
     #[test]
     fn unread_ckpt_names_its_build() {
         let dir = std::env::temp_dir().join(format!("heads-unread-ckpt-built-{}", std::process::id()));
@@ -2471,44 +2750,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("proj.jsonl");
 
-        // This process stands in for a named build, so the checkpoint it writes names one too.
-        crate::engine::set_built_from(Some("cccccccccccccccccccccccccccccccccccccccc"));
         write_unread_log(&log_path);
         assert!(std::fs::metadata(&log_path).unwrap().len() > UNREAD_CKPT_MIN);
         let whole = unread_entries(&log_path).unwrap();
         assert_eq!(whole.len(), 2);
         assert!(log::scan_checkpoint(&log_path).is_file(), "the scan wrote no checkpoint");
 
-        // Rewrite the checkpoint's head to name `built`, keeping its rows: as a buggy or older build might write.
+        // The same checkpoint under the stamp of other sources is refused, and the whole read lands on the same rows.
         let mut file = std::fs::File::open(&log_path).unwrap();
-        let forge = |file: &mut std::fs::File, built: &str| {
-            let (offset, payload) = log::scan_ckpt(&log_path, file).unwrap();
-            let eol = payload.iter().position(|b| *b == b'\n').unwrap();
-            let mut head: UnreadCkptHead = serde_json::from_slice(&payload[..eol]).unwrap();
-            head.built = built.into();
-            let mut forged = serde_json::to_vec(&head).unwrap();
-            forged.push(b'\n');
-            forged.extend_from_slice(&payload[eol + 1..]);
-            log::save_scan_ckpt(&log_path, file, offset, "test", &forged).unwrap();
-        };
-        // A checkpoint whose head names another build is refused, and the whole read lands on the same rows.
-        forge(&mut file, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
-        assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint of another build's rows loaded");
+        let (offset, payload) = log::scan_ckpt(&log_path, &mut file, &log::fold_stamp("heads::unread")).unwrap();
+        log::save_scan_ckpt(&log_path, &mut file, offset, "fleetd-land::heads::unread 0123456789abcdef", &payload).unwrap();
+        assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint of another program's rows loaded");
         let mut cold = 0;
         let mut rescan = CachedUnread::default();
         scan_unread(&log_path, &mut file, &mut cold, &mut rescan).unwrap();
         assert_eq!(rescan.rows, whole, "a refused checkpoint's whole read differs");
-
-        // An unknown build cannot vouch for a selection either: two that cannot name themselves compare
-        // equal, so a checkpoint whose build is "unknown" is never taken — even under an unknown reader.
-        crate::engine::set_built_from(Some("unknown"));
-        forge(&mut file, "unknown");
-        assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint whose build is unknown was taken");
-        let mut cold = 0;
-        let mut rescan = CachedUnread::default();
-        scan_unread(&log_path, &mut file, &mut cold, &mut rescan).unwrap();
-        assert_eq!(rescan.rows, whole, "an unknown build's whole read differs");
-        crate::engine::set_built_from(None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2563,15 +2819,11 @@ mod tests {
                     8001 => write_ans(&mut f, seq, seq * 1000, c2, c1, Answer::Failed),
                     11000 => write_land(&mut f, seq, seq * 1000, "lane/c", c3, c2),
                     11001 => write_ans(&mut f, seq, seq * 1000, c3, c2, Answer::Failed),
-                    _ => writeln!(f, "{}", serde_json::to_string(&Entry::new(seq, seq * 1000, Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None })).unwrap()).unwrap(),
+                    _ => writeln!(f, "{}", serde_json::to_string(&Entry::new(seq, seq * 1000, Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None })).unwrap()).unwrap(),
                 }
             }
         }
         assert!(std::fs::metadata(&log_path).unwrap().len() > WATCH_CKPT_MIN, "fixture too small");
-
-        // This process stands in for a named build, so its checkpoint is taken the way a release's is; an
-        // unknown build's never is (below).
-        crate::engine::set_built_from(Some("ffffffffffffffffffffffffffffffffffffffff"));
 
         // The cold read folds the whole log and leaves its checkpoint beside it, its fold ending RED: the
         // newest head's test failed and nothing has passed it since.
@@ -2651,35 +2903,65 @@ mod tests {
         assert_eq!(resumed, whole_fp(&mut file), "the checkpoint's fold differs from a whole scan's");
 
         let ckpt = log::watch_checkpoint(&log_path);
-        let (offset, payload) = log::scan_ckpt_at(&ckpt, &log_path, &mut file).unwrap();
-        let eol = payload.iter().position(|b| *b == b'\n').unwrap();
-        let mut head: WatchCkptHead = serde_json::from_slice(&payload[..eol]).unwrap();
-        head.built = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into();
-        let mut forged = serde_json::to_vec(&head).unwrap();
-        forged.push(b'\n');
-        forged.extend_from_slice(&payload[eol + 1..]);
-        log::save_scan_ckpt_at(&ckpt, &log_path, &mut file, offset, "test", &forged).unwrap();
-        assert!(load_watch_ckpt(&log_path, &mut file).is_none(), "a checkpoint of another build's fold loaded");
+        let (offset, mut payload) = log::scan_ckpt_at(&ckpt, &log_path, &mut file, &log::fold_stamp("heads::watch")).unwrap();
+        let row: &[u8] = br#""event":{"landed":{"change":"lane/a""#;
+        assert_eq!(payload.windows(row.len()).filter(|w| *w == row).count(), 1, "a landing's row is written once");
+        payload.resize(payload.len() + (4 << 20), b' ');
+        log::save_scan_ckpt_at(&ckpt, &log_path, &mut file, offset, "fleetd-land::heads::watch 0123456789abcdef", &payload).unwrap();
+        assert!(std::fs::metadata(&ckpt).unwrap().len() > 4 << 20);
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert!(load_watch_ckpt(&log_path, &mut file).is_none(), "a checkpoint of another program's fold loaded");
+        let spent = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(spent < 64 * 1024, "a refused checkpoint of 4 MiB was read: {spent} B");
         let mut cold = 0;
         let mut whole = WatchHeads::default();
         scan_watch(&log_path, &mut file, &mut cold, &mut whole).unwrap();
         assert_eq!(whole.lands.landed.len(), 4, "a refused checkpoint still folds the whole log");
 
-        // An unknown build cannot vouch for a fold either: two that cannot name themselves compare equal, so
-        // a checkpoint whose build is "unknown" is never taken and every cold read is the whole log's.
-        crate::engine::set_built_from(Some("unknown"));
-        let mut cold = 0;
-        let mut unknown = WatchHeads::default();
-        scan_watch(&log_path, &mut file, &mut cold, &mut unknown).unwrap();
-        assert_eq!(unknown.lands.landed.len(), 4, "an unknown build's whole read lost landings");
-        assert!(load_watch_ckpt(&log_path, &mut file).is_none(), "a checkpoint whose build is unknown was taken");
-        let mut cold = 0;
-        let mut again = WatchHeads::default();
-        scan_watch(&log_path, &mut file, &mut cold, &mut again).unwrap();
-        assert_eq!(fp(&again), fp(&unknown), "an unknown build's whole reads differ");
-        crate::engine::set_built_from(None);
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_whole_round_of_a_new_resident_ends_the_spell() {
+        use crate::log::Log as _;
+        let dir = std::env::temp_dir().join(format!("g5-heads-new-resident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.jsonl");
+        let log = crate::log::Rows::open(&path).unwrap();
+        let head = "b".repeat(40);
+        let bad = format!("{}{head} (job ended early); falling back", behind::INCOMPLETE);
+        log.append(1, Event::Beat { tally: None, part: behind::PART.into(), round: 500, did: bad, ended: None }).unwrap();
+        // The resident is restarted: its rounds count from 0 again, and this one lists and ends whole.
+        let did = format!("head {head}: 9 passed, 0 carried, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red");
+        log.append(2, Event::Beat { tally: None, part: behind::PART.into(), round: 1, did, ended: Some(crate::log::Ended { asked: 9, answered: 9 }) }).unwrap();
+        drop(log);
+        let mut shown = WatchShown::default();
+        show_watch(&path, &mut shown, 3, false, 1, None).unwrap();
+        assert!(shown.round.is_some(), "the whole round was read");
+        assert_eq!(shown.round_parts_incomplete, None, "the old spell stands over a whole round");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_round_that_wrote_the_incomplete_beat_does_not_end_its_own_spell() {
+        use crate::log::Log as _;
+        let dir = std::env::temp_dir().join(format!("g5-heads-own-round-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.jsonl");
+        let log = crate::log::Rows::open(&path).unwrap();
+        let head = "b".repeat(40);
+        let bad = format!("{}{head} (job ended early); falling back", behind::INCOMPLETE);
+        // The round that could not list its parts falls back, lists and ends whole inside itself.
+        let did = format!("head {head}: 9 passed, 0 carried, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red");
+        log.append(1, Event::Beat { tally: None, part: behind::PART.into(), round: 5, did: bad, ended: None }).unwrap();
+        log.append(2, Event::Beat { tally: None, part: behind::PART.into(), round: 5, did, ended: Some(crate::log::Ended { asked: 9, answered: 9 }) }).unwrap();
+        drop(log);
+        let mut shown = WatchShown::default();
+        show_watch(&path, &mut shown, 3, false, 1, None).unwrap();
+        assert!(shown.round.is_some(), "the whole round was read");
+        assert_eq!(shown.round_parts_incomplete, Some((1, 1, format!("parts listing incomplete on {head} (job ended early); falling back"))), "the spell's own round does not end its spell");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

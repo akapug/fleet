@@ -116,13 +116,15 @@ pub struct Elder {
     global: PathBuf,
     settings: fleetd_store::SettingsDuty,
     registry: fleetd_store::ProjectLens,
+    /// Test override for the `cv rewind` timeout (`None` uses the 300s constant).
+    pub cv_timeout_s: Option<f64>,
 }
 
 impl Elder {
     /// Over the fleet global dir (its parent is the fleet home `door.hook_homes` expands against).
     pub fn new(global: &Path) -> Elder {
         Elder { global: global.to_path_buf(), settings: fleetd_store::SettingsDuty::new(global),
-                registry: fleetd_store::ProjectLens::new(global) }
+                registry: fleetd_store::ProjectLens::new(global), cv_timeout_s: None }
     }
 
     fn setting(&self, key: &str) -> Value {
@@ -302,7 +304,8 @@ impl Elder {
             Ok(Err(why)) => return Err(no("cv-missing", format!("{why}; elder open needs cv rewind"))),
             Err(_) => return Err(no("cv-missing", format!("{}: elder open needs cv rewind; nothing ran", fleetd_infra::cv::NO_CV_HERE))),
         };
-        let got = run(program, &argv, &env, self.setting("history.cv_timeout_s").as_f64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("history.cv_timeout_s"))).map_err(|e| match e {
+        const CV_TIMEOUT_S: f64 = 300.0;
+        let got = run(program, &argv, &env, self.cv_timeout_s.unwrap_or(CV_TIMEOUT_S)).map_err(|e| match e {
             "missing" => no("cv-missing", format!("{}; elder open needs cv rewind", fleetd_infra::cv::CV_CLAUSE)),
             "overflow" => no("receipt-unreadable", "cv rewind output exceeded size limit — the rewound copy may already exist; NOT retrying would be safe, a blind retry double-mints"),
             _ => no("cv-timeout", "cv rewind timed out; its copy may exist; do not blindly retry"),

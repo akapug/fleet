@@ -44,16 +44,36 @@ type testTree struct {
 	has       map[string]bool
 	crates    map[string]*crateTargets
 	unmounted []string // why a .rs file under tests/ has no target
+
+	// Each search reads the whole tree, so one call runs each once, for all its words.
+	names  []string // what the words may call a test
+	found  *hits
+	all    map[string][]string // index(), once built
+	bodies map[string]string   // show(), by file
+	tested map[string]bool     // which .rs files hold a test attribute, once searched
 }
 
+// hits are the lines that define a searched name, by that name, in git grep's order.
+type hits struct{ rust, golang, python map[string][]hit }
+
+type hit struct{ file, text string }
+
 func (t *testTree) git(args ...string) []string {
+	cmd := exec.Command("git", append([]string{"-C", t.repo}, args...)...)
+	// The patterns and names are ASCII, and a UTF-8 locale makes git's regex several times dearer.
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	// Exit 1 is git grep's "no match".
-	out, _ := exec.Command("git", append([]string{"-C", t.repo}, args...)...).Output()
+	out, _ := cmd.Output()
 	return strings.Split(strings.TrimRight(string(out), "\n"), "\n")
 }
 
 func (t *testTree) show(file string) string {
-	return strings.Join(t.git("show", t.tip+":"+file), "\n")
+	body, ok := t.bodies[file]
+	if !ok {
+		body = strings.Join(t.git("show", t.tip+":"+file), "\n")
+		t.bodies[file] = body
+	}
+	return body
 }
 
 func (t *testTree) above(file, marker string) (string, bool) {
@@ -343,39 +363,123 @@ func (t *testTree) named(word, prefix string) []string {
 	return out
 }
 
-// defined is every test function called name: Rust under a test attribute, Go Test funcs, Python test methods.
-func (t *testTree) defined(name string) []testRun {
-	var out []testRun
-	if !regexp.MustCompile(`^\w+$`).MatchString(name) {
-		return nil
+// rustTested reads one search of the tree for every .rs file that holds a test attribute. The pattern has no bracket
+// class: git's own ERE drops a match where a class follows a repetition (`#\[[A-Za-z_]+test[]]` finds nothing), so
+// testAttr, which reads the attribute, weighs each line the grep returns.
+func (t *testTree) rustTested() map[string]bool {
+	if t.tested == nil {
+		t.tested = map[string]bool{}
+		for _, line := range t.git("grep", "-n", `#\[[A-Za-z_:]*test`, t.tip, "--", "*.rs") {
+			file, sep, text := t.grepLine(line)
+			if sep == ':' && testAttr.MatchString(text) {
+				t.tested[file] = true
+			}
+		}
 	}
+	return t.tested
+}
+
+func (t *testTree) places(found []testRun, word string) ([]testRun, string) {
+	if len(found) < 2 {
+		return found, ""
+	}
+	tested := t.rustTested()
+	kept, left := []testRun{}, []string{}
+	for _, run := range found {
+		// A source file that declares modules may hold tests read in from beside it: fleetd-hooks/src/duty.rs says
+		// `mod tests;` and duty/tests.rs holds six. Its place stays, as does every place of a file that holds one.
+		if strings.HasSuffix(run.file, ".rs") && !tested[run.file] && !t.declaresModules(run.file) {
+			left = append(left, run.file)
+		} else {
+			kept = append(kept, run)
+		}
+	}
+	if len(kept) == 0 || len(left) == 0 {
+		return found, "" // none holds a test, or all do: each place stays, red or green as it runs
+	}
+	return kept, fmt.Sprintf("left out %s: a place of %s that holds no test", strings.Join(left, ", "), word)
+}
+
+// declaresModules reads a file for the modules it declares: such a file is where tests are mounted from.
+func (t *testTree) declaresModules(file string) bool {
+	for _, line := range strings.Split(t.show(file), "\n") {
+		if modDecl.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	identifier = regexp.MustCompile(`^\w+$`)
+	testAttr   = regexp.MustCompile(`^\s*#\[([\w:]*::)?test[\]\(]`)
+	rustFn     = regexp.MustCompile(`^[[:space:]]*(?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)[[:space:]]*[(<]`)
+	goTestFn   = regexp.MustCompile(`^func (\w+)\(`)
+	pyDef      = regexp.MustCompile(`^[[:space:]]*(?:(?:async )?def (\w+)\(|class (\w+))`)
+	pyClass    = regexp.MustCompile(`(?m)^class (\w+)`)
+	grepSep    = regexp.MustCompile(`([:-])\d+([:-])`)
+)
+
+// search greps once per language for every name of the call.
+func (t *testTree) search() *hits {
+	if t.found != nil {
+		return t.found
+	}
+	t.found = &hits{rust: map[string][]hit{}, golang: map[string][]hit{}, python: map[string][]hit{}}
+	one := "(" + strings.Join(t.names, "|") + ")"
 	attr := false
-	for _, line := range t.git("grep", "-n", "-B6", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?(async )?fn `+name+`[[:space:]]*[(<]`, t.tip, "--", "*.rs") {
-		file, sep, text := grepLine(line, t.tip)
+	for _, line := range t.git("grep", "-n", "-B6", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?(async )?fn `+one+`[[:space:]]*[(<]`, t.tip, "--", "*.rs") {
+		file, sep, text := t.grepLine(line)
 		switch {
 		case line == "--":
 			attr = false
-		case sep == '-' && regexp.MustCompile(`^\s*#\[([\w:]*::)?test[\]\(]`).MatchString(text):
+		case sep == '-' && testAttr.MatchString(text):
 			attr = true
 		case sep == '-' && (strings.Contains(text, "fn ") || strings.HasSuffix(text, "}") || strings.HasSuffix(text, ";")):
 			attr = false // the attribute above belonged to that item
 		case sep == ':':
-			if attr {
-				if run, ok := t.rustRun(file, name); ok {
-					run.file = file
-					out = append(out, run)
-				}
+			if m := rustFn.FindStringSubmatch(text); m != nil && attr {
+				t.found.rust[m[1]] = append(t.found.rust[m[1]], hit{file, text})
 			}
 			attr = false
 		}
 	}
+	if slices.ContainsFunc(t.names, func(n string) bool { return strings.HasPrefix(n, "Test") }) {
+		for _, line := range t.git("grep", "-n", "-E", "^func "+one+`\(`, t.tip, "--", "*_test.go") {
+			file, sep, text := t.grepLine(line)
+			if m := goTestFn.FindStringSubmatch(text); m != nil && sep == ':' {
+				t.found.golang[m[1]] = append(t.found.golang[m[1]], hit{file, text})
+			}
+		}
+	}
+	for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*((async )?def `+one+`\(|class `+one+`\b)`, t.tip, "--", "*.py") {
+		file, sep, text := t.grepLine(line)
+		if m := pyDef.FindStringSubmatch(text); m != nil && sep == ':' && pyTest.MatchString(path.Base(file)) {
+			name := cmp.Or(m[1], m[2])
+			t.found.python[name] = append(t.found.python[name], hit{file, text})
+		}
+	}
+	return t.found
+}
+
+// defined is every test function called name: Rust under a test attribute, Go Test funcs, Python test methods.
+func (t *testTree) defined(name string) []testRun {
+	var out []testRun
+	if !identifier.MatchString(name) {
+		return nil
+	}
+	found := t.search()
+	for _, h := range found.rust[name] {
+		if run, ok := t.rustRun(h.file, name); ok {
+			run.file = h.file
+			out = append(out, run)
+		}
+	}
 	if strings.HasPrefix(name, "Test") {
-		for _, line := range t.git("grep", "-n", "-E", "^func "+name+`\(`, t.tip, "--", "*_test.go") {
-			if file, sep, _ := grepLine(line, t.tip); sep == ':' {
-				if run, ok := t.goRun(file, []string{name}); ok {
-					run.file = file
-					out = append(out, run)
-				}
+		for _, h := range found.golang[name] {
+			if run, ok := t.goRun(h.file, []string{name}); ok {
+				run.file = h.file
+				out = append(out, run)
 			}
 		}
 	}
@@ -384,39 +488,47 @@ func (t *testTree) defined(name string) []testRun {
 		run.file = file
 		out = append(out, run)
 	}
-	for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*((async )?def `+name+`\(|class `+name+`\b)`, t.tip, "--", "*.py") {
-		file, sep, text := grepLine(line, t.tip)
-		if sep != ':' || !pyTest.MatchString(path.Base(file)) {
-			continue
-		}
+	for _, h := range found.python[name] {
 		switch {
-		case strings.HasPrefix(strings.TrimSpace(text), "class "):
-			python(file, name, "")
+		case strings.HasPrefix(strings.TrimSpace(h.text), "class "):
+			python(h.file, name, "")
 		case strings.HasPrefix(name, "test"):
 			within := ""
-			before, _, _ := strings.Cut(t.show(file), strings.TrimRight(text, "\n"))
-			if text != strings.TrimLeft(text, " \t") {
-				if all := regexp.MustCompile(`(?m)^class (\w+)`).FindAllStringSubmatch(before, -1); all != nil {
+			before, _, _ := strings.Cut(t.show(h.file), strings.TrimRight(h.text, "\n"))
+			if h.text != strings.TrimLeft(h.text, " \t") {
+				if all := pyClass.FindAllStringSubmatch(before, -1); all != nil {
 					within = all[len(all)-1][1]
 				}
 			}
-			python(file, within, name)
+			python(h.file, within, name)
 		}
 	}
 	return out
 }
 
-// grepLine splits `tip:file:N:text` (a match) or `tip-file-N-text` (context).
-func grepLine(line, tip string) (string, byte, string) {
-	if len(line) <= len(tip)+1 {
+// grepLine splits `tip:file:N:text` (a match) or `tip:file-N-text` (context), matching against t.has so filenames like x-2-y.rs do not split on `-2-`.
+func (t *testTree) grepLine(line string) (string, byte, string) {
+	if len(line) <= len(t.tip)+1 {
 		return "", 0, ""
 	}
-	rest := line[len(tip)+1:]
-	m := regexp.MustCompile(`^(.*?)([:-])\d+[:-](.*)$`).FindStringSubmatch(rest)
-	if m == nil {
-		return "", 0, ""
+	rest := line[len(t.tip)+1:]
+	for _, loc := range grepSep.FindAllStringSubmatchIndex(rest, -1) {
+		if rest[loc[2]] == rest[loc[4]] && t.has[rest[:loc[0]]] {
+			return rest[:loc[0]], rest[loc[2]], rest[loc[1]:]
+		}
 	}
-	return m[1], m[2][0], m[3]
+	return "", 0, ""
+}
+
+// split is a word's head and the name it may call a test by.
+func split(whole string) (head, name string) {
+	if i := strings.LastIndex(whole, "::"); i >= 0 {
+		return whole[:i], whole[i+2:]
+	}
+	if i := strings.LastIndex(whole, "."); i >= 0 {
+		return whole[:i], whole[i+1:]
+	}
+	return "", whole
 }
 
 // resolve turns one word into runner starts: a file, a test name, `module::`, `Class.test` or `file::name`.
@@ -425,18 +537,14 @@ func (t *testTree) resolve(word, prefix string) []testRun {
 	whole := strings.TrimSuffix(word, "::")
 	for _, file := range t.named(whole, prefix) {
 		if run, ok := t.fileRun(file); ok {
+			run.file = file
 			out = append(out, run)
 		}
 	}
 	if len(out) > 0 {
 		return out
 	}
-	head, name := "", whole
-	if i := strings.LastIndex(whole, "::"); i >= 0 {
-		head, name = whole[:i], whole[i+2:]
-	} else if i := strings.LastIndex(whole, "."); i >= 0 {
-		head, name = whole[:i], whole[i+1:]
-	}
+	head, name := split(whole)
 	class := head[strings.LastIndexAny(head, ".:")+1:]
 	found := t.defined(name)
 	if head == "" && len(found) == 0 {
@@ -465,10 +573,14 @@ var definition = regexp.MustCompile(`(?:\bfn|\bdef|^func) (\w+)`)
 
 // index is every test function's name, with the files that hold one.
 func (t *testTree) index() map[string][]string {
+	if t.all != nil {
+		return t.all
+	}
 	all := map[string][]string{}
+	t.all = all
 	test := false
 	for _, line := range t.git("grep", "-n", "-A3", "-E", `#\[([A-Za-z_]+::)*test[](]`, t.tip, "--", "*.rs") {
-		file, _, text := grepLine(line, t.tip)
+		file, _, text := t.grepLine(line)
 		if strings.Contains(text, "#[") && strings.Contains(text, "test") {
 			test = true
 		}
@@ -477,7 +589,7 @@ func (t *testTree) index() map[string][]string {
 		}
 	}
 	for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*(async )?def test|^func Test`, t.tip, "--", "*.py", "*_test.go") {
-		file, _, text := grepLine(line, t.tip)
+		file, _, text := t.grepLine(line)
 		if m := definition.FindStringSubmatch(text); m != nil {
 			all[m[1]] = append(all[m[1]], file)
 		}
@@ -502,7 +614,7 @@ func holds(name, part string) bool {
 
 // parts runs a word the way cargo's and go's own filters read it: every Rust or Go test with it in its name.
 func (t *testTree) parts(word string) []testRun {
-	if len(word) < 4 || !regexp.MustCompile(`^\w+$`).MatchString(word) {
+	if len(word) < 4 || !identifier.MatchString(word) {
 		return nil
 	}
 	var files []string
@@ -587,7 +699,14 @@ const manyPlaces = 8
 // Command is the job's command for the words and the lines it will run, or why there is none (no job is sent then).
 // tip is the commit that will run, so a test that comes with --patch or --ref is found.
 func Command(repo, tip, prefix string, words []string) ([]string, []string, error) {
-	t := &testTree{repo: repo, tip: tip, has: map[string]bool{}, crates: map[string]*crateTargets{}}
+	t := &testTree{repo: repo, tip: tip, has: map[string]bool{}, crates: map[string]*crateTargets{}, bodies: map[string]string{}}
+	for _, word := range words {
+		if _, name := split(strings.TrimSuffix(word, "::")); identifier.MatchString(name) {
+			t.names = append(t.names, name)
+		}
+	}
+	slices.Sort(t.names)
+	t.names = slices.Compact(t.names)
 	t.files = t.git("ls-tree", "-r", "--name-only", "--full-tree", tip)
 	for _, f := range t.files {
 		t.has[f] = true
@@ -596,7 +715,7 @@ func Command(repo, tip, prefix string, words []string) ([]string, []string, erro
 	var said []string
 	for _, word := range words {
 		t.unmounted = nil
-		found := t.resolve(word, prefix)
+		found, note := t.places(t.resolve(word, prefix), word)
 		var lines []string
 		for i := range found {
 			found[i].label = word
@@ -624,6 +743,9 @@ func Command(repo, tip, prefix string, words []string) ([]string, []string, erro
 			return nil, nil, fmt.Errorf("fab test: %s is in %d places; name the file too (FILE::%s):\n  %s", word, len(lines), word, strings.Join(lines, "\n  "))
 		}
 		said = append(said, lines...)
+		if note != "" {
+			said = append(said, note)
+		}
 	}
 	return []string{"bash", "-c", jobScript(runs)}, said, nil
 }

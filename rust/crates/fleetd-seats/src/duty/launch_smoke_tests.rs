@@ -94,7 +94,7 @@ impl Estate {
         fs::write(cultures.join("arc/seat-guides/devin.md"), "# devin guide\n\n- smoke line devin\n").unwrap();
         fs::create_dir_all(cultures.join("plain")).unwrap();
         fs::write(cultures.join("plain/rules.md"), "# plain\n").unwrap();
-        fs::write(global.join("settings.json"), json!({"fleet.culture": culture, "seats.start_confirm_s": 0,
+        fs::write(global.join("settings.json"), json!({"fleet.culture": culture,
             "seats.blocking_prompt_watch_s": 0, "ram.work_tmp": ""}).to_string()).unwrap();
 
         let (w, dcfg, acfg) = (wt.to_string_lossy().into_owned(), devin_cli.join("config"), agy.join(".config"));
@@ -108,6 +108,7 @@ impl Estate {
         ];
         let census = crate::census::Census::default();
         let mut duty = SeatsDuty::new(&global, &state, None).with_runtime(user.join("proc"), Arc::new(move |_| census.clone()), Arc::new(|| Ok(vec![])));
+        duty.timings.start_confirm_s = Some(0.0);
         let host = Recorder::default();
         let built = host.clone();
         duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
@@ -254,7 +255,7 @@ fn seed_keeps_the_import_when_the_old_guide_is_replaced() {
 #[test]
 fn seed_fills_an_existing_empty_lite_file_without_imports() {
     let e = Estate::new("arc");
-    fs::write(e.global.join("settings.json"), json!({"fleet.culture":"arc", "seats.start_confirm_s":0, "ram.work_tmp":"",
+    fs::write(e.global.join("settings.json"), json!({"fleet.culture":"arc", "ram.work_tmp":"",
         "seat.rules_imports_skip_families":["codex"]}).to_string()).unwrap();
     let path = e.global.join("seats/codex/claude/CLAUDE.md");
     fs::write(&path, "").unwrap();
@@ -308,7 +309,7 @@ fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     assert_eq!((stamp(&fresh), stamp(&kept)), before, "a second launch writes nothing");
 
     let s = Estate::new("arc");
-    fs::write(s.global.join("settings.json"), json!({"fleet.culture": "arc", "seats.start_confirm_s": 0, "ram.work_tmp": "",
+    fs::write(s.global.join("settings.json"), json!({"fleet.culture": "arc", "ram.work_tmp": "",
         "seat.rules_imports_skip_families": ["claude"]}).to_string()).unwrap();
     let skip = s.global.join("seats/seed-skip/claude");
     fs::create_dir_all(&skip).unwrap();
@@ -814,7 +815,7 @@ fn spawn_of_a_hookless_seat_on_another_node_asks_for_its_public_half() {
 #[test]
 fn spawn_with_an_empty_key_dir_goes_on_as_today() {
     let e = Estate::new("arc");
-    fs::write(e.global.join("settings.json"), json!({"fleet.culture": "arc", "seats.start_confirm_s": 0, "ram.work_tmp": "", "seats.key_dir": ""}).to_string()).unwrap();
+    fs::write(e.global.join("settings.json"), json!({"fleet.culture": "arc", "ram.work_tmp": "", "seats.key_dir": ""}).to_string()).unwrap();
     let (rc, text) = e.words(&["seat", "spawn", "vendor-devin-a", "--no-first-turn"]);
     assert_eq!(rc, 0, "an empty key dir is no refusal: {text}");
     assert_eq!(e.host.starts.lock().unwrap().len(), 1, "one pane was started: {text}");
@@ -919,7 +920,6 @@ fn paid_refusal_gates_served_seat_start_paths() {
     };
     write_settings(json!({
         "fleet.culture": "plain",
-        "seats.start_confirm_s": 0,
         "seats.blocking_prompt_watch_s": 0,
         "ram.work_tmp": "",
         "seat.metered_families": ["vendor-devin-a", "claude"],
@@ -974,7 +974,6 @@ fn paid_refusal_gates_served_seat_start_paths() {
     // 6. Once the owner admits `vendor-devin-a` in `seat.paid_families_allowed`, it starts.
     write_settings(json!({
         "fleet.culture": "plain",
-        "seats.start_confirm_s": 0,
         "seats.blocking_prompt_watch_s": 0,
         "ram.work_tmp": "",
         "seat.metered_families": ["vendor-devin-a", "claude"],
@@ -987,7 +986,6 @@ fn paid_refusal_gates_served_seat_start_paths() {
     // 7. A corrupt `seat.metered_families` fails closed instead of silently admitting starts.
     write_settings(json!({
         "fleet.culture": "plain",
-        "seats.start_confirm_s": 0,
         "seats.blocking_prompt_watch_s": 0,
         "ram.work_tmp": "",
         "seat.metered_families": 42

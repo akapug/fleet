@@ -697,30 +697,4 @@ impl SayBook {
             .unwrap_or_default()
     }
 
-    /// Heap census reading for `Kernel::census`.
-    pub fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("bones.kernel.say", "say.rs:SayBook", "active say episodes").read(
-            &self.0.cache,
-            |r, c| {
-                let entries: usize = c.doc.episodes.values().map(BTreeMap::len).sum();
-                let bytes: usize = c
-                    .doc
-                    .episodes
-                    .iter()
-                    .map(|(k, m)| {
-                        k.capacity()
-                            + m.iter()
-                                .map(|(a, ep)| {
-                                    a.capacity()
-                                        + std::mem::size_of::<Episode>()
-                                        + ep.named.keys().map(String::capacity).sum::<usize>()
-                                        + ep.told_up.iter().map(String::capacity).sum::<usize>()
-                                })
-                                .sum::<usize>()
-                    })
-                    .sum();
-                r.entries(entries).bytes(bytes as u64)
-            },
-        )
-    }
 }

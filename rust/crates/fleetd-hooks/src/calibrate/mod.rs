@@ -4,7 +4,7 @@ mod propose;
 mod scan;
 
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, replace_atomic, ReplaceOptions};
-use fleetd_infra::time::{UtcTimestamp, Zone};
+use fleetd_infra::time::Zone;
 use fleetd_store::settings::{catalog::Catalog, products::Product, val};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -28,11 +28,10 @@ pub(crate) const MAX_TWEAKS_PER_RUN: usize = 15;
 /// Default morning report path template (`%s` expands to local `YYYY-MM-DD`).
 const MORNING_FILE_TEMPLATE: &str = "{fleet}/arc/plans/rule-calibration-%s.md";
 
-const USAGE: &str = "usage: calibrate [-h] [--hours HOURS] [--compare END_A END_B] [--json] [--state-root STATE_ROOT] [--days DAYS] [--dry] [--out OUT] {scan,propose,run,undo,fires,relabel} [arg]";
+const USAGE: &str = "usage: calibrate [-h] [--state-root STATE_ROOT] [--days DAYS] [--dry] [--out OUT] {scan,propose,run,undo} [arg]";
 
 pub(crate) fn jstr<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 pub(crate) fn jbool(v: &Value, k: &str) -> bool { v.get(k).and_then(Value::as_bool).unwrap_or(false) }
-pub(crate) fn ju64(v: &Value, k: &str) -> u64 { v.get(k).and_then(Value::as_u64).unwrap_or(0) }
 pub(crate) fn jf64(v: &Value, k: &str) -> Option<f64> {
     v.get(k).and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|n| n as f64)))
 }
@@ -73,10 +72,6 @@ impl Cfg {
 
 pub(crate) use fleetd_infra::time::now_epoch as now_epoch_f64;
 pub(crate) fn sha256_hex(text: &str) -> String { fleetd_infra::crypto::sha256_hex(text.as_bytes()) }
-pub(crate) fn epoch_iso(epoch: i64) -> String {
-    UtcTimestamp::from_unix_parts(epoch, 0).map(|t| t.format_utc_seconds()).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
-}
-pub(crate) fn strict_iso_epoch(ts: &str) -> Option<i64> { fleetd_infra::time::strict_ts_epoch(ts).map(|e| e as i64) }
 pub(crate) fn read_json_or(path: &Path, default: Value) -> Value {
     match read_regular(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(default),
@@ -227,42 +222,36 @@ pub(crate) fn morning(rows: &[Value], proposals: &[Value], receipts: &[Value], d
 }
 
 struct CliArgs {
-    verb: String, arg: Option<String>, hours: Option<f64>, compare: Option<(String, String)>,
-    as_json: bool, state_root: Option<PathBuf>, days: Option<f64>, dry: bool, out: Option<PathBuf>,
+    verb: String, arg: Option<String>,
+    state_root: Option<PathBuf>, days: Option<f64>, dry: bool, out: Option<PathBuf>,
 }
 
 fn cli_err(msg: &str) -> (i32, String) { (2, format!("{USAGE}\ncalibrate: error: {msg}\n")) }
 
 fn parse_cli(args: &[String]) -> Result<CliArgs, (i32, String)> {
-    let (mut verb, mut arg, mut hours, mut compare) = (None, None, None, None);
-    let (mut as_json, mut state_root, mut days, mut dry, mut out) = (false, None, None, false, None);
+    let (mut verb, mut arg) = (None, None);
+    let (mut state_root, mut days, mut dry, mut out) = (None, None, false, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Err((0, format!("{USAGE}\n"))),
-            "--json" => as_json = true,
             "--dry" => dry = true,
-            a @ ("--hours" | "--days" | "--state-root" | "--out") => {
+            a @ ("--days" | "--state-root" | "--out") => {
                 let Some(v) = args.get(i + 1) else { return Err(cli_err(&format!("argument {a}: expected one argument"))); };
                 match a {
-                    "--hours" | "--days" => {
+                    "--days" => {
                         let f = v.parse::<f64>().map_err(|_| cli_err(&format!("argument {a}: invalid float value: '{v}'")))?;
-                        if a == "--hours" { hours = Some(f); } else { days = Some(f); }
+                        days = Some(f);
                     }
                     "--state-root" => state_root = Some(PathBuf::from(v)),
                     _ => out = Some(PathBuf::from(v)),
                 }
                 i += 2; continue;
             }
-            "--compare" => {
-                let (Some(a1), Some(a2)) = (args.get(i + 1), args.get(i + 2)) else { return Err(cli_err("argument --compare: expected 2 arguments")); };
-                compare = Some((a1.clone(), a2.clone()));
-                i += 3; continue;
-            }
             s if s.starts_with('-') => return Err(cli_err(&format!("unrecognized arguments: {s}"))),
             s if verb.is_none() => {
-                if !matches!(s, "scan" | "propose" | "run" | "undo" | "fires" | "relabel") {
-                    return Err(cli_err(&format!("argument verb: invalid choice: '{s}' (choose from 'scan', 'propose', 'run', 'undo', 'fires', 'relabel')")));
+                if !matches!(s, "scan" | "propose" | "run" | "undo") {
+                    return Err(cli_err(&format!("argument verb: invalid choice: '{s}' (choose from 'scan', 'propose', 'run', 'undo')")));
                 }
                 verb = Some(s.to_string());
             }
@@ -272,7 +261,7 @@ fn parse_cli(args: &[String]) -> Result<CliArgs, (i32, String)> {
         i += 1;
     }
     let Some(verb) = verb else { return Err(cli_err("the following arguments are required: verb")); };
-    Ok(CliArgs { verb, arg, hours, compare, as_json, state_root, days, dry, out })
+    Ok(CliArgs { verb, arg, state_root, days, dry, out })
 }
 
 pub fn tick_main<F>(args: &[String], default_global: Option<PathBuf>, out: &mut dyn Write, err: &mut dyn Write, post_room: F) -> i32
@@ -290,31 +279,17 @@ where
     };
     let (cfg, now) = (Cfg::new(global), now_epoch_f64());
 
-    match cli.verb.as_str() {
-        "undo" => {
-            let Some(id) = cli.arg.as_deref() else { let _ = writeln!(out, "not undone: no receipt id given"); return 1; };
-            let (ok, why) = propose::undo(&cfg, id);
-            let _ = writeln!(out, "{}{why}", if ok { "undone: " } else { "not undone: " });
-            return if ok { 0 } else { 1 };
-        }
-        "fires" => return fires::fires_cli(&cfg, cli.hours, cli.compare.as_ref(), cli.as_json, now, out),
-        "relabel" => {
-            let report = scan::relabel(&cfg, cli.days, Some(now), None, !cli.dry);
-            let _ = writeln!(out, "{}", fleetd_infra::pyjson::dumps_value(&report, None, true));
-            return 0;
-        }
-        _ => {}
+    if cli.verb == "undo" {
+        let Some(id) = cli.arg.as_deref() else { let _ = writeln!(out, "not undone: no receipt id given"); return 1; };
+        let (ok, why) = propose::undo(&cfg, id);
+        let _ = writeln!(out, "{}{why}", if ok { "undone: " } else { "not undone: " });
+        return if ok { 0 } else { 1 };
     }
 
     let (days, t0) = (cli.days.unwrap_or(DEFAULT_DAYS), now_epoch_f64());
     let new = if cli.verb == "scan" || cli.verb == "run" { scan::scan(&cfg, None, Some(days), Some(now), None) } else { Vec::new() };
     let rows = scan::read_labels(&cfg, now_epoch_f64() - days * 86400.0);
     let _ = writeln!(out, "calibrate: {} new labels, {} in the window, {:.1} s", new.len(), rows.len(), (now_epoch_f64() - t0).max(0.0));
-    if cli.verb == "scan" || cli.verb == "run" {
-        let recs = fires::record_fires(&cfg, Some(now), None);
-        let complete = recs.iter().filter(|r| jbool(r, "complete")).count();
-        let _ = writeln!(out, "{}: {} interval(s) recorded, {complete} complete", fires::FIRES_V, recs.len());
-    }
     let per_day = scan::corrections_per_day(&cfg);
     if !per_day.is_empty() {
         let total: usize = per_day.iter().filter_map(|d| d.get("count").and_then(Value::as_u64)).map(|n| n as usize).sum();

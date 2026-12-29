@@ -244,24 +244,26 @@ impl Books {
         counts
     }
 
-    pub(super) fn install(&self, global: &Path, old: &str, new: &str, done: &mut Undos) -> Result<(), String> {
-        if &Self::plan(global, old, new)? != self { return Err("state changed since preview".into()); }
-        for book in &self.files {
+    /// `mood`: the mood files alone, once the lineage stands. Shown before it, the lead heard each standing blocker
+    /// again from an agent it did not know.
+    pub(super) fn install(&self, global: &Path, old: &str, new: &str, mood: bool, done: &mut Undos) -> Result<(), String> {
+        if !mood && &Self::plan(global, old, new)? != self { return Err("state changed since preview".into()); }
+        for book in self.files.iter().filter(|book| (book.place == "seat-mood") == mood) {
             let path = book.target.clone();
             let installed = publish(&path, &book.output, book.original.mode).map_err(|e| format!("{}: {e}", path.display()))?;
             done.push((if book.rest { "destination rest" } else { "state" },
                 Box::new(move || remove(&path, &installed).map_err(Error::refused))));
         }
-        self.verify()
+        self.verify(mood)
     }
 
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self, mood: bool) -> Result<(), String> {
         for path in &self.absent {
             if Image::optional(path)?.is_some() { return Err(format!("{} appeared during rename", path.display())); }
         }
         for book in &self.files {
             book.original.verify(&book.source)?;
-            if Image::optional(&book.target)?.is_none_or(|i| i.bytes != book.output) {
+            if (mood || book.place != "seat-mood") && Image::optional(&book.target)?.is_none_or(|i| i.bytes != book.output) {
                 return Err(format!("{} changed during rename", book.target.display()));
             }
         }
@@ -269,7 +271,7 @@ impl Books {
     }
 
     pub(super) fn retire(&self, done: &mut Undos) -> Result<(), String> {
-        self.verify()?;
+        self.verify(true)?;
         // Rest was installed first, so its source is retired last.
         for book in self.files.iter().rev() {
             remove(&book.source, &book.original)?;

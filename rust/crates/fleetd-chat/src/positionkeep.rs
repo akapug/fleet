@@ -1,6 +1,6 @@
 
 use crate::store::ChatStore;
-use fleetd_infra::heap::{shallow_hash, Reading};
+use fleetd_infra::heap::shallow_hash;
 use fleetd_infra::wait::{Signal, Waiter};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
@@ -145,13 +145,6 @@ type Held = HashMap<Box<str>, Kept>;
 
 static KEPT_FILES: AtomicUsize = AtomicUsize::new(0);
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// The resident keeper's copy, as its last changing pass measured it.
-pub(crate) fn census() -> Vec<Reading> {
-    vec![Reading::new("chat.positions.kept", "positionkeep.rs:Keeper::held", "one per kept file")
-        .entries(KEPT_FILES.load(Ordering::Relaxed))
-        .bytes(KEPT_BYTES.load(Ordering::Relaxed))]
-}
 
 struct WatchedDir {
     path: PathBuf,
@@ -1426,10 +1419,6 @@ mod tests {
             let c = match i { 0 => 'b', 1..=60 => 'c', _ => 'a' };
             assert_eq!(doc["families"]["cursor"][format!("r.cursor.s{i}")], text(i, c), "position {i}");
         }
-        // Its own reading (no lock, so never busy), and the crate's census carries it.
-        let kept = census().remove(0);
-        assert!(crate::heap_census().iter().any(|r| r.owner == kept.owner));
-        assert!(kept.skipped.is_none() && kept.owner == "chat.positions.kept" && kept.bytes.unwrap() > 0);
         assert!(keeper.heap_bytes() < 40_000, "100 KB of position text is not held: {} B", keeper.heap_bytes());
     }
 

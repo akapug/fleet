@@ -915,17 +915,6 @@ const FORGOT: &str = "The change behind this red was made on purpose, and it sta
 a second list, table or place that has to know the new thing too, the client's own copy, a caller, a recorded answer, or a test whose date or text is from before the change. \
 Cure every such place, not only the one the red names; look with grep: for the new name first. ";
 
-/// A no of a red of main, asked for once more. A race and a box are taken at the first word; "person" and "run"
-/// were said of three reds of 11 whose cure stood in the no itself.
-const PRESS: &str = "That names a cause, and no other lane is there to cure it: if a change of a file cures it, make that change now, in whatever file it is. \
-Only if none does, answer NO: with race, box, person or run as its first word.";
-
-/// Whether a no of a red of main stands at once.
-fn stands(no: &str) -> bool {
-    let word = no.trim_start_matches(|c: char| !c.is_alphanumeric()).split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
-    ["race", "box"].iter().any(|w| word.eq_ignore_ascii_case(w))
-}
-
 /// The form of an answer that asks for a look: the last ask does not offer it.
 const LOOK_FORM: &str = "2) A look at the repository at the tip: one line need_files: [\"path\", \"path:120-260\", \"grep:words@folder\"] with at most \
 four looks (a file, a range of its lines, or the lines git grep finds for a basic regular expression), and you are asked again with what they show. \
@@ -1637,9 +1626,6 @@ const MANY_ERRORS: usize = 8;
 /// fleetd-front's contextloop.rs uses, low enough that code and logs are not under-priced.
 const CHARS_PER_TOKEN: f64 = 2.7;
 
-/// The ledger kind of the one time a red proof goes back to the model.
-const AGAIN: &str = "again";
-
 /// The ledger kind of a cure's one model request, written before it is sent.
 const REQUEST: &str = "request";
 
@@ -1771,10 +1757,7 @@ fn lines_of(text: &str, from: usize, to: usize, most: usize) -> String {
     format!("(lines {from} to {last} of {})\n{out}", lines.len())
 }
 
-/// The most a proof's red adds to the request, but for the patch itself: what the run said, then the lines it names.
-const PROOF_SAYS_CHARS: usize = 12_000;
-
-/// The tree of the tip with `patch` in: a proof's red counts its lines there.
+/// The tree of the tip with `patch` in.
 pub(crate) fn patched(repo: &Path, tip: &str, patch: &Path, dir: &Path) -> Result<String, String> {
     let index = dir.join("proof.index");
     let _ = std::fs::remove_file(&index);
@@ -1887,37 +1870,6 @@ fn broken_json(repo: &Path, tip: &str, patch: &str, dir: &Path) -> Option<String
         let (text, e) = fault(&tree, path).filter(|_| fault(tip, path).is_none())?;
         Some(format!("with the patch in, {path} is no json: {e}\n{}", window(&text, Some(e.line()), 6)))
     })
-}
-
-/// What a red proof tells the model: the run's own words, the lines it names and those the patch changed, as they stand with the
-/// patch in, and where the change that brought the red speaks of a name the first red did not have.
-fn proof_says(red: &LandRed, repo: &Path, ctx: &Context, (patch, tree): (&str, &str), log: &str) -> String {
-    let found = failures(log, &red.ids);
-    let said = message(&found, Some(log));
-    let words = if found.iter().all(|f| f.rank == 3) { shown(&[], log) } else { shown(&found, log) };
-    let holds = |p: &str| git(repo, &["cat-file", "-e", &format!("{tree}:{p}")], &[]).is_ok();
-    let mut asked: Vec<String> = Vec::new();
-    let mut path = "";
-    for line in patch.lines() {
-        if line.starts_with("diff --git ") || line == "+++ /dev/null" {
-            path = "";
-        } else if let Some(p) = line.strip_prefix("+++ b/") {
-            path = p.trim_end();
-        } else if !path.is_empty() {
-            if let Some(from) = line.strip_prefix("@@ ").and_then(|l| l.split('+').nth(1)?.split([',', ' ']).next()?.parse::<usize>().ok()) {
-                asked.push(format!("{path}:{}-{}", from.saturating_sub(8).max(1), from.saturating_add(20)));
-            }
-        }
-    }
-    asked.truncate(WINDOWS);
-    let named = named_paths(&[], &said, &ctx.changed, &holds);
-    asked.extend(named.iter().take(WINDOWS).filter_map(|(p, line)| line.map(|l| format!("{p}:{}-{}", l.saturating_sub(12).max(1), l + 6))));
-    for name in names_in(&said).iter().filter(|n| !ctx.names.contains(n)).take(3) {
-        asked.extend(ctx.near.iter().filter(|p| !is_test_path(p)).take(2).map(|p| format!("grep:{name}@{p}")));
-    }
-    let errors = error_places(log, PROOF_SAYS_CHARS / 2, &|p| git(repo, &["show", &format!("{tree}:{p}")], &[]).ok());
-    let shown = if errors.is_empty() { looks(repo, tree, ctx, &asked.iter().collect::<Vec<_>>()) } else { errors };
-    format!("{words}\n\nThe lines it names, with your patch in:\n{}", cap(&shown, PROOF_SAYS_CHARS))
 }
 
 /// One round of looks at the tip, as the model asked them (a file, a range of its lines, a
@@ -2180,14 +2132,12 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     // What the model said when it last asked for a look, and every look it had: the same look again shows nothing new.
     let mut first: Option<String> = None;
     let mut seen: Vec<String> = Vec::new();
-    // What stays for the proof; once one ran, what that one took.
-    let proof_s = std::cell::Cell::new(PROOF_S);
     let mut round = 1;
     // Many places of one cause are more to write than to think: at "low" three answers of nine went whole to thinking,
     // 60 to 130 s each, and the proof of a right patch ran out of time; at "none" it was right in 59 s.
     let mut effort = usize::from(ctx.many);
     let mut refused = false;
-    let (of_main, mut pressed, mut took) = (red.lane.starts_with(crate::resident::MAIN), false, false);
+    let of_main = red.lane.starts_with(crate::resident::MAIN);
     // The form asked for: a diff, or edits once a diff did not apply.
     let mut by_edits = false;
     let mut longest = if ctx.many { LONG_ANSWER_TOKENS } else { MAX_ANSWER_TOKENS };
@@ -2200,353 +2150,306 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         first = at["no"].as_str().map(str::to_owned);
     }
     // Off or a restart cut this cure after its answer: the patch is in hand, and Fab's keys name the same proofs.
-    let mut in_hand = kept("patch.diff");
-    loop {
-        let (patch, reason) = if let Some(patch) = in_hand.take() { (patch, kept("reason.txt").unwrap_or_default()) } else { loop {
-            if let Some(stopped) = hold(if first.is_some() { "look" } else { REQUEST }, &prompt, (round, effort), first.as_deref()) {
-                return stopped;
+    let (patch, reason) = if let Some(patch) = kept("patch.diff") { (patch, kept("reason.txt").unwrap_or_default()) } else { loop {
+        if let Some(stopped) = hold(if first.is_some() { "look" } else { REQUEST }, &prompt, (round, effort), first.as_deref()) {
+            return stopped;
+        }
+        // A look that cannot be answered leaves the last no standing, never a box's fault in its place.
+        let kept = |why: String, first: &Option<String>| first.as_ref().map(|no| Verdict::No(format!("the model says no: {no} (no further look: {why})")));
+        let most = match admit(home, id, &env.cfg, &door.model, &prompt, (round > 1, longest)) {
+            Ok(most) => most,
+            Err(refused) => {
+                let (Verdict::No(why) | Verdict::Unready(why)) = &refused else { return refused };
+                return kept(why.clone(), &first).unwrap_or(refused);
             }
-            // A look that cannot be answered leaves the last no standing, never a box's fault in its place.
-            let kept = |why: String, first: &Option<String>| first.as_ref().map(|no| Verdict::No(format!("the model says no: {no} (no further look: {why})")));
-            let most = match admit(home, id, &env.cfg, &door.model, &prompt, (round > 1, longest)) {
-                Ok(most) => most,
-                Err(refused) => {
-                    let (Verdict::No(why) | Verdict::Unready(why)) = &refused else { return refused };
-                    return kept(why.clone(), &first).unwrap_or(refused);
-                }
-            };
-            let within = left(if last || refused { proof_s.get() } else { proof_s.get() + LAST_S });
-            // With no more time than that it answers from what it thought before.
-            let effort_now = if last && left(proof_s.get()) < LAST_S + LOOK_S { EFFORTS.len() - 1 } else { effort };
-            if left(proof_s.get()) < 10 {
-                let why = first.unwrap_or_else(|| "a restart cut it".into());
-                return Verdict::No(format!("no patch in the time this cure has. Its last word: {why}"));
-            }
-            let answered = match step(&bridge, door, (&system(last, by_edits, of_main), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
-                Ok(a) => a,
-                Err(why) => {
-                    note(home, id, "step", json!({"failure": why}));
-                    // A look's request ran into the time of the last ask: that one is made now.
-                    if !(last || refused) && (LOOK_S..=LAST_S).contains(&left(proof_s.get())) {
-                        last = true;
-                        round += 1;
-                        prompt.push_str(NO_LOOK);
-                        first = first.or(Some("it had no answer yet".into()));
-                        continue;
-                    }
-                    if left(proof_s.get()) < 10 {
-                        return Verdict::No(format!("the model had no answer in the time this cure has. Its last word: {}", first.as_deref().unwrap_or("none")));
-                    }
-                    return kept(why.clone(), &first).unwrap_or_else(|| Verdict::Unready(format!("the model step failed: {why}")));
-                }
-            };
-            let text = answered.get("answer").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let named = |what: &str| if round == 1 { format!("{what}.txt") } else { format!("{what}-{round}.txt") };
-            let _ = crate::atomic_write(&files.join(named("answer")), text.as_bytes(), true);
-            // `model` is the endpoint's own word for what answered (null when it named none), `asked` what the request named.
-            note(home, id, "step", json!({
-                "model": answered.get("model"), "asked": door.model, "prompt_tokens": answered.get("prompt_tokens"),
-                "completion_tokens": answered.get("completion_tokens"), "ms": answered.get("ms"), "finish": answered.get("finish"),
-                "effort": EFFORTS[effort_now],
-            }));
-            // The whole answer went to thinking (4 of the first 13 replays): it answers at the next effort, from where it had got to.
-            if effort_now + 1 < EFFORTS.len() && text.trim().is_empty() && answered.get("finish").and_then(Value::as_str) == Some("length") {
-                let thought = answered.get("thought").and_then(Value::as_str).unwrap_or_default();
-                prompt.push_str(&format!("\n\nYou ran out of room while thinking. The end of your thinking was:\n{thought}\nAnswer now in one of the three forms."));
-                effort += 1;
-                round += 1;
-                first = Some("its whole answer went to thinking".into());
-                continue;
-            }
-            // Half a patch is none, whatever it reads as.
-            if !refused && !text.trim().is_empty() && text.matches(FENCE).count() < 2 && left(proof_s.get()) >= LAST_S && answered.get("finish").and_then(Value::as_str) == Some("length") {
-                refused = true;
-                longest = LONG_ANSWER_TOKENS;
-                round += 1;
-                prompt.push_str("\n\nYour last answer was cut off: it was longer than an answer may be. Give the whole diff again, one line of context above and below each change, and one line saying why.");
-                first = Some("its answer was longer than one may be".into());
-                continue;
-            }
-            let (answer, unfit) = match of_edits(&repo, &red.tip, &text, &files) {
-                Some(Ok(p)) => (Answer::Patch(p), None),
-                Some(Err(why)) => (Answer::Patch(String::new()), Some(why)),
-                None => (parse_answer(&text), None),
-            };
-            match answer {
-                Answer::Patch(p) => {
-                    let reason = prose(&text);
-                    if let Some(why) = weakens_a_test(&p) {
-                        let why = format!("the model's patch is refused: {why}. {reason}");
-                        if refused || left(proof_s.get()) < LAST_S {
-                            return Verdict::No(why);
-                        }
-                        refused = true;
-                        prompt.push_str(&format!("\n\nYour last answer was:\n{text}\n{why}\nCure it without that. An assertion's line stays as it is. If it has to change, answer NO: and say what it should be."));
-                        round += 1;
-                        first = Some(why);
-                        continue;
-                    }
-                    let whole = unfit.map_or_else(|| canonical_patch(&repo, &red.tip, &p, &files), Err);
-                    match whole.and_then(|p| broken_json(&repo, &red.tip, &p, &files).map_or(Ok(p), Err)) {
-                        Ok(p) => {
-                            // Once, and before its proof: a second one like it is proven, and told as what it is.
-                            let ask = of_main && !took && left(proof_s.get()) >= LAST_S;
-                            let takes = if ask { crate::cure_land::finding(&repo, red, &p).filter(|f| f.takes) } else { None };
-                            let Some(f) = takes else { break (p, reason) };
-                            took = true;
-                            // What was forgotten stands elsewhere: one more look, while there is time for it and the answer after it.
-                            if left(proof_s.get()) >= 2 * LAST_S {
-                                (last, looked) = (false, LOOKS - 1);
-                            }
-                            let look = if last { "" } else { ", with a look" };
-                            round += 1;
-                            prompt.push_str(&format!("\n\nYour last answer was:\n{text}\nIt was not run: {}.\n{FORGOT}\nAnswer with another diff{look}, or with NO: person, if its author has to choose.", f.why));
-                            note(home, id, "took_back", json!({"why": f.why, "patch": p}));
-                            first = Some(f.why);
-                        }
-                        // Git's own words go back to the model once more, while there is time for an answer, with the lines it meant.
-                        Err(why) => {
-                            let why = format!("{why}. {reason}");
-                            if refused || left(proof_s.get()) < LAST_S {
-                                return Verdict::No(why);
-                            }
-                            refused = true;
-                            let there = crate::cure_edits::true_lines(&p, &|path| text_at(&repo, &red.tip, path));
-                            let ask = crate::cure_edits::ASK;
-                            prompt.push_str(&format!("\n\nYour last answer was:\n{text}\nIt was not proven: {why}\nThe tip has these lines there (the number before each is no part of it):\n{there}{ask}"));
-                            by_edits = true;
-                            round += 1;
-                            first = Some(why);
-                        }
-                    }
-                }
-                Answer::No(why, need) => {
-                    let fresh: Vec<&String> = need.iter().filter(|n| !seen.contains(n)).take(4).collect();
-                    // The files the last ask still names are given, once, while there is time to read them.
-                    let give = last && !given && !fresh.is_empty() && left(proof_s.get()) >= LAST_S + LOOK_S;
-                    given |= give;
-                    if of_main && !pressed && need.is_empty() && !stands(&why) && left(proof_s.get()) >= LAST_S {
-                        pressed = true;
-                        round += 1;
-                        prompt.push_str(&format!("\n\nYour last answer was:\nNO: {why}\n{PRESS}"));
-                        note(home, id, "pressed", json!({"no": why}));
-                        first = Some(why);
-                        continue;
-                    }
-                    if !give && (last || fresh.is_empty() || left(proof_s.get()) < LAST_S + LOOK_S) {
-                        // Asking for a look is no answer to an author: with no look left it says what it has, once.
-                        if need.is_empty() || last || left(proof_s.get()) < LOOK_S {
-                            return Verdict::No(format!("the model says no: {why}"));
-                        }
-                        last = true;
-                        round += 1;
-                        prompt.push_str(NO_LOOK);
-                        first = Some(why);
-                        continue;
-                    }
-                    let shown = looks(&repo, &red.tip, &ctx, &fresh);
-                    looked += 1;
-                    last |= looked >= LOOKS;
-                    prompt.push_str(&format!("\n\nYou asked to look at {}. At the tip:\n{shown}", fresh.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")));
-                    if give {
-                        prompt.push_str(NO_LOOK);
-                    } else if last {
-                        // What nearly every cure needs, asked for or not: where the red is, and what the change did.
-                        let own = looks(&repo, &red.tip, &ctx, &ctx.places.iter().collect::<Vec<_>>());
-                        let did = lane_diff(&repo, &ctx.merge_base, &red.tip, &ctx.near, LOOK_CHARS);
-                        prompt.push_str(&format!("The places the reds name:\n{own}The change, nearest the red first:\n{did}{NO_LOOK}"));
-                    } else {
-                        prompt.push_str("Answer with the diff, another need_files: line, or NO: and the reason.");
-                    }
+        };
+        let within = left(if last || refused { PROOF_S } else { PROOF_S + LAST_S });
+        // With no more time than that it answers from what it thought before.
+        let effort_now = if last && left(PROOF_S) < LAST_S + LOOK_S { EFFORTS.len() - 1 } else { effort };
+        if left(PROOF_S) < 10 {
+            let why = first.unwrap_or_else(|| "a restart cut it".into());
+            return Verdict::No(format!("no patch in the time this cure has. Its last word: {why}"));
+        }
+        let answered = match step(&bridge, door, (&system(last, by_edits, of_main), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
+            Ok(a) => a,
+            Err(why) => {
+                note(home, id, "step", json!({"failure": why}));
+                // A look's request ran into the time of the last ask: that one is made now.
+                if !(last || refused) && (LOOK_S..=LAST_S).contains(&left(PROOF_S)) {
+                    last = true;
                     round += 1;
-                    let _ = crate::atomic_write(&files.join(format!("context-{round}.txt")), prompt.as_bytes(), true);
-                    note(home, id, "look", json!({"asked": fresh, "chars": prompt.len() + SYSTEM.len()}));
-                    seen.extend(fresh.into_iter().cloned());
-                    first = Some(why);
+                    prompt.push_str(NO_LOOK);
+                    first = first.or(Some("it had no answer yet".into()));
+                    continue;
                 }
-                Answer::Neither(said) => {
-                    let why = format!("the model answered neither a patch nor a no: {said}");
-                    if refused || left(proof_s.get()) < LAST_S {
+                if left(PROOF_S) < 10 {
+                    return Verdict::No(format!("the model had no answer in the time this cure has. Its last word: {}", first.as_deref().unwrap_or("none")));
+                }
+                return kept(why.clone(), &first).unwrap_or_else(|| Verdict::Unready(format!("the model step failed: {why}")));
+            }
+        };
+        let text = answered.get("answer").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let named = |what: &str| if round == 1 { format!("{what}.txt") } else { format!("{what}-{round}.txt") };
+        let _ = crate::atomic_write(&files.join(named("answer")), text.as_bytes(), true);
+        // `model` is the endpoint's own word for what answered (null when it named none), `asked` what the request named.
+        note(home, id, "step", json!({
+            "model": answered.get("model"), "asked": door.model, "prompt_tokens": answered.get("prompt_tokens"),
+            "completion_tokens": answered.get("completion_tokens"), "ms": answered.get("ms"), "finish": answered.get("finish"),
+            "effort": EFFORTS[effort_now],
+        }));
+        // The whole answer went to thinking (4 of the first 13 replays): it answers at the next effort, from where it had got to.
+        if effort_now + 1 < EFFORTS.len() && text.trim().is_empty() && answered.get("finish").and_then(Value::as_str) == Some("length") {
+            let thought = answered.get("thought").and_then(Value::as_str).unwrap_or_default();
+            prompt.push_str(&format!("\n\nYou ran out of room while thinking. The end of your thinking was:\n{thought}\nAnswer now in one of the three forms."));
+            effort += 1;
+            round += 1;
+            first = Some("its whole answer went to thinking".into());
+            continue;
+        }
+        // Half a patch is none, whatever it reads as.
+        if !refused && !text.trim().is_empty() && text.matches(FENCE).count() < 2 && left(PROOF_S) >= LAST_S && answered.get("finish").and_then(Value::as_str) == Some("length") {
+            refused = true;
+            longest = LONG_ANSWER_TOKENS;
+            round += 1;
+            prompt.push_str("\n\nYour last answer was cut off: it was longer than an answer may be. Give the whole diff again, one line of context above and below each change, and one line saying why.");
+            first = Some("its answer was longer than one may be".into());
+            continue;
+        }
+        let (answer, unfit) = match of_edits(&repo, &red.tip, &text, &files) {
+            Some(Ok(p)) => (Answer::Patch(p), None),
+            Some(Err(why)) => (Answer::Patch(String::new()), Some(why)),
+            None => (parse_answer(&text), None),
+        };
+        match answer {
+            Answer::Patch(p) => {
+                let reason = prose(&text);
+                if let Some(why) = weakens_a_test(&p) {
+                    let why = format!("the model's patch is refused: {why}. {reason}");
+                    if refused || left(PROOF_S) < LAST_S {
                         return Verdict::No(why);
                     }
                     refused = true;
+                    prompt.push_str(&format!("\n\nYour last answer was:\n{text}\n{why}\nCure it without that. An assertion's line stays as it is. If it has to change, answer NO: and say what it should be."));
                     round += 1;
-                    let how = if text.contains("@@ ") {
-                        "It names no file. Give the same diff in one fenced block, its first lines --- a/PATH and +++ b/PATH with the file's path from the repository's root, then the hunks."
-                    } else {
-                        "Answer in one of them."
-                    };
-                    prompt.push_str(&format!("\n\nYour last answer was in none of the three forms:\n{}\n{how}", cap(&text, 4000)));
                     first = Some(why);
+                    continue;
+                }
+                let whole = unfit.map_or_else(|| canonical_patch(&repo, &red.tip, &p, &files), Err);
+                match whole.and_then(|p| broken_json(&repo, &red.tip, &p, &files).map_or(Ok(p), Err)) {
+                    Ok(p) => break (p, reason),
+                    // Git's own words go back to the model once more, while there is time for an answer, with the lines it meant.
+                    Err(why) => {
+                        let why = format!("{why}. {reason}");
+                        if refused || left(PROOF_S) < LAST_S {
+                            return Verdict::No(why);
+                        }
+                        refused = true;
+                        let there = crate::cure_edits::true_lines(&p, &|path| text_at(&repo, &red.tip, path));
+                        let ask = crate::cure_edits::ASK;
+                        prompt.push_str(&format!("\n\nYour last answer was:\n{text}\nIt was not proven: {why}\nThe tip has these lines there (the number before each is no part of it):\n{there}{ask}"));
+                        by_edits = true;
+                        round += 1;
+                        first = Some(why);
+                    }
                 }
             }
-        } };
-        if let Some(why) = weakens_a_test(&patch) {
-            return Verdict::No(format!("the model's patch is refused: {why}"));
-        }
-        // A written patch is worth more time than its answer had.
-        let wait = || Duration::from_secs(promised.get_or_init(|| (env.begin)()).saturating_add(LATE_S - 5).saturating_sub(crate::now_secs()));
-        let prove = |ask: &ProofAsk<'_>| or_late(left(0), env.late, || env.fab.prove(ask));
-        let patch = match with_lock(patch, &files, |patch, key, argv| {
-            let lock_wait = Duration::from_secs(left(5));
-            if lock_wait.is_zero() {
-                return Err("its cure's time is over before cargo could update Cargo.lock".into());
-            }
-            let ask = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(patch), key: format!("fire-{id}-{key}"), argv, since: red.at, small: true, fast: "", wait: lock_wait };
-            let ran = env.fab.prove(&ask);
-            note(home, id, "lock", json!({"job": ran.job, "exit": ran.exit, "said": ran.said}));
-            let log = env.fab.log(&ran.job).unwrap_or_default();
-            if ran.exit == Some(0) { Ok(log) } else { Err(format!("Fab job {}: {}", ran.job, failures(&log, &[]).first().map_or(ran.said, |f| f.text.clone()))) }
-        }, |patch| canonical_patch(&repo, &red.tip, patch, &files)) {
-            Ok(patch) => patch,
-            Err(why) => return Verdict::No(format!("the patch changes a Cargo.toml and cargo wrote no Cargo.lock for it: {why}. {reason}")),
-        };
-        let patch_file = files.join("patch.diff");
-        let _ = crate::atomic_write(&files.join("reason.txt"), reason.as_bytes(), true);
-        if let Err(e) = crate::atomic_write(&patch_file, patch.as_bytes(), true) {
-            return Verdict::Unready(format!("the patch did not write: {e}"));
-        }
-        if let Some(stopped) = hold("proof", &prompt, (round, effort), None) {
-            return stopped;
-        }
-        if (env.over)() {
-            return Verdict::No(TOO_LATE.into());
-        }
-        // The patch on the tip, then on main as it is now: that is what its author lands.
-        let on_tip = match patched(&repo, &red.tip, &patch_file, &files).and_then(|tree| made(&repo, &tree, &red.tip)) {
-            Ok(commit) => commit,
-            Err(why) => return Verdict::Unready(format!("the patch made no commit: {why}")),
-        };
-        let (stands, on) = match on_main(red, judged.is_some(), (&repo, &on_tip), (env.main)(), OsStr::new("git")) {
-            Ok(Some(there)) => there,
-            Ok(None) => (on_tip, String::new()),
-            Err(why) => return Verdict::No(format!("main moved: {why}. The patch fits the tip it was made on and is UNPROVEN: {}. {reason}", patch_file.display())),
-        };
-        let with = if on.is_empty() { "the tip plus the patch".to_owned() } else { format!("{on} with your change and the patch") };
-        let types = judged.is_some() && !red.ids.is_empty() && red.ids.iter().all(|i| i.starts_with("types:"));
-        let says = |it: fn(&str) -> bool| log.as_deref().is_some_and(|l| l.lines().any(it));
-        let sure = types && says(short_error);
-        let beyond = types && !sure && says(|l| l.trim_start().starts_with("Finished `"));
-        let argv = log.as_deref().filter(|_| sure).and_then(|log| compiled_alone(red, log, &patch)).unwrap_or_else(|| argv.clone());
-        // What the change itself is for: its own tests run beside the reds, and a patch that takes that back turns them.
-        let own = if small && !types { crate::cure_beside::own_tests(&repo, red, &patch) } else { Vec::new() };
-        let with_own = |ids: Vec<String>| reds_alone(&LandRed { ids, ..red.clone() }).filter(|_| !own.is_empty());
-        let argv_cured = with_own([&red.ids[..], &own].concat()).unwrap_or_else(|| argv.clone());
-        let sha = fleetd_infra::crypto::sha256_hex(patch.as_bytes());
-        // A key names one payload for ever, so it holds what is run: a cure begun again by a newer release asks another thing.
-        let asked = fleetd_infra::crypto::sha256_hex(format!("{}\n{}", red.tip, argv_cured.join("\n")).as_bytes());
-        let key = |what: &str| format!("fire-{id}-{what}-{}", &asked[..8]);
-        let begun = crate::now_secs();
-        let room = |commit: &str| {
-            let asked = crate::now_secs();
-            let said = in_a_room(red, &repo, commit, env, left(5));
-            note(home, id, "room", json!({"s": crate::now_secs().saturating_sub(asked), "patched": commit != red.tip, "said": said.as_ref().map_or_else(Clone::clone, |p| p.said.clone())}));
-            said
-        };
-        let roomed = ((sure || beyond) && env.rooms && !wait().is_zero()).then(|| room(&stands));
-        // Green there with the patch says something only if the same is red there without it.
-        let alone_there = roomed.as_ref().filter(|r| beyond && r.as_ref().is_ok_and(|r| r.exit == Some(0))).map(|_| room(&red.tip));
-        let unproven = |why: Option<&String>| Proved { said: format!("what failed is not Rust, so only the landing engine can run it again: {}", why.map_or("it is not asked here", String::as_str)), ..Proved::default() };
-        let missed = beyond.then(|| unproven(roomed.as_ref().and_then(|r| r.as_ref().err())));
-        let roomed = roomed.and_then(Result::ok).or(missed);
-        let proof_wait = wait();
-        let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, fast: &env.fast, wait: proof_wait };
-        // With main known the commit holds the patch, and is in the proof's name; else Fab lays the patch on the tip.
-        let named = if on.is_empty() { &sha[..12] } else { &stands[..12] };
-        let cured = ProofAsk { repo: &repo, tip: if on.is_empty() { &red.tip } else { &stands }, patch: on.is_empty().then_some(patch_file.as_path()), key: key(&format!("cure-{named}")), argv: &argv_cured, since: red.at, small, fast: &env.fast, wait: proof_wait };
-        let (red_run, mut cure_run) = if roomed.is_none() && proof_wait.is_zero() {
-            let expired = || Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
-            (expired(), expired())
-        } else {
-            or_late(left(0), env.late, || std::thread::scope(|s| {
-                let a = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-alone", || match (red.there, sure || beyond) {
-                    (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into() },
-                    _ if alone_there.is_some() => alone_there.clone().map(|r| r.unwrap_or_else(|why| unproven(Some(&why)))).unwrap_or_default(),
-                    (_, true) => Proved { job: red.job.clone(), exit: Some(1), said: "the engine's own run of this tree".into() },
-                    _ => env.fab.prove(&alone),
-                }));
-                let b = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-cured", || roomed.clone().unwrap_or_else(|| env.fab.prove(&cured))));
-                (a.join().unwrap_or_default(), b.join().unwrap_or_default())
-            }))
-        };
-        // Only tests of the change are red with the patch: it is the patch's doing where they are green without it.
-        let (mut lost, mut all): (Vec<String>, String) = Default::default();
-        if !own.is_empty() && cure_run.exit.is_some_and(|c| c != 0) {
-            let log = env.fab.log(&cure_run.job).unwrap_or_default(); // fail-open-allow: with no red named the run stands as it is, red
-            let red_now = crate::cure_beside::failed_in(&log);
-            let of = |ids: &[String]| ids.iter().filter(|id| red_now.contains(crate::cure_beside::name_of(id))).cloned().collect::<Vec<_>>();
-            lost = if of(&red.ids).is_empty() { of(&own) } else { Vec::new() };
-            if let Some(theirs) = with_own(lost.clone()).filter(|_| !lost.is_empty() && !wait().is_zero()) {
-                let tells = |run: &Proved| run.exit.is_some();
-                let before = prove(&ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key(&format!("own-{}", &fleetd_infra::crypto::sha256_hex(theirs.join("\n").as_bytes())[..8])), argv: &theirs, since: red.at, small, fast: &env.fast, wait: wait() });
-                let log = env.fab.log(&before.job).unwrap_or_default(); // fail-open-allow: as above
-                let had = crate::cure_beside::failed_in(&log);
-                lost.retain(|id| tells(&before) && !had.contains(crate::cure_beside::name_of(id)));
-                // All of it was red before: then the reds are asked alone, and that run's own exit is the answer. That a red is not
-                // among the failed names says nothing: its crate may not compile with the patch, or the run ended before its list.
-                if lost.is_empty() && tells(&before) && !wait().is_zero() {
-                    all = std::mem::take(&mut cure_run.job);
-                    cure_run = prove(&ProofAsk { argv: &argv, key: key(&format!("reds-{named}")), wait: wait(), ..cured });
+            Answer::No(why, need) => {
+                let fresh: Vec<&String> = need.iter().filter(|n| !seen.contains(n)).take(4).collect();
+                // The files the last ask still names are given, once, while there is time to read them.
+                let give = last && !given && !fresh.is_empty() && left(PROOF_S) >= LAST_S + LOOK_S;
+                given |= give;
+                if !give && (last || fresh.is_empty() || left(PROOF_S) < LAST_S + LOOK_S) {
+                    // Asking for a look is no answer to an author: with no look left it says what it has, once.
+                    if need.is_empty() || last || left(PROOF_S) < LOOK_S {
+                        return Verdict::No(format!("the model says no: {why}"));
+                    }
+                    last = true;
+                    round += 1;
+                    prompt.push_str(NO_LOOK);
+                    first = Some(why);
+                    continue;
                 }
-            } else {
-                lost.clear();
-            }
-        }
-        note(home, id, "proof", json!({
-            "beside": own, "lost": lost, "all": all,
-            "on": on,
-            "tip_alone": {"job": red_run.job, "exit": red_run.exit, "said": red_run.said},
-            "with_patch": {"job": cure_run.job, "exit": cure_run.exit, "said": cure_run.said},
-        }));
-        let green = red_run.exit.is_some_and(|c| c != 0) && cure_run.exit == Some(0);
-        let once = || home.log_ledger(id).verify_and_read().is_ok_and(|events| !events.iter().any(|e| e.kind == AGAIN));
-        proof_s.set((2 * crate::now_secs().saturating_sub(begun) + 10).min(PROOF_S));
-        if red_run.exit.is_some_and(|c| c != 0) && cure_run.exit.is_some_and(|c| c != 0) && left(proof_s.get()) >= LAST_S && once() {
-            if let Some(log) = env.fab.log(&cure_run.job) {
-                let _ = std::fs::remove_file(&patch_file);
-                let _ = crate::atomic_write(&files.join("patch-1.diff"), patch.as_bytes(), true);
-                let says = proof_says(red, &repo, &ctx, (&patch, &stands), &log);
-                prompt.push_str(&format!(
-                    "\n\nYour patch, on the tip:\n{FENCE}diff\n{patch}{FENCE}\n{} That run says:\n{says}\n\
-                 If the first cause is gone and this is the next one, keep your patch and add what is missing. Answer now with the whole diff against the tip, which does not hold your patch, or with NO: and the reason.",
-                    if lost.is_empty() { format!("The reds ran on {with}, and they are still red.") } else { format!("On {with} these are red now, which the change behind the red brought or edited: {}. The patch takes back what the change is for: cure the red and leave that.", lost.join(", ")) }
-                ));
-                note(home, id, AGAIN, json!({"job": cure_run.job, "chars": prompt.len() + SYSTEM.len()}));
+                let shown = looks(&repo, &red.tip, &ctx, &fresh);
+                looked += 1;
+                last |= looked >= LOOKS;
+                prompt.push_str(&format!("\n\nYou asked to look at {}. At the tip:\n{shown}", fresh.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")));
+                if give {
+                    prompt.push_str(NO_LOOK);
+                } else if last {
+                    // What nearly every cure needs, asked for or not: where the red is, and what the change did.
+                    let own = looks(&repo, &red.tip, &ctx, &ctx.places.iter().collect::<Vec<_>>());
+                    let did = lane_diff(&repo, &ctx.merge_base, &red.tip, &ctx.near, LOOK_CHARS);
+                    prompt.push_str(&format!("The places the reds name:\n{own}The change, nearest the red first:\n{did}{NO_LOOK}"));
+                } else {
+                    prompt.push_str("Answer with the diff, another need_files: line, or NO: and the reason.");
+                }
                 round += 1;
                 let _ = crate::atomic_write(&files.join(format!("context-{round}.txt")), prompt.as_bytes(), true);
-                first = Some(format!("its patch left the reds red ({}). {reason}", run_name(&cure_run.job)));
-                (refused, by_edits, last, given, looked, longest) = (false, false, true, false, LOOKS, LONG_ANSWER_TOKENS);
-                continue;
+                note(home, id, "look", json!({"asked": fresh, "chars": prompt.len() + SYSTEM.len()}));
+                seen.extend(fresh.into_iter().cloned());
+                first = Some(why);
+            }
+            Answer::Neither(said) => {
+                let why = format!("the model answered neither a patch nor a no: {said}");
+                if refused || left(PROOF_S) < LAST_S {
+                    return Verdict::No(why);
+                }
+                refused = true;
+                round += 1;
+                let how = if text.contains("@@ ") {
+                    "It names no file. Give the same diff in one fenced block, its first lines --- a/PATH and +++ b/PATH with the file's path from the repository's root, then the hunks."
+                } else {
+                    "Answer in one of them."
+                };
+                prompt.push_str(&format!("\n\nYour last answer was in none of the three forms:\n{}\n{how}", cap(&text, 4000)));
+                first = Some(why);
             }
         }
-        return match (red_run.exit, cure_run.exit) {
-            (Some(0), _) => Verdict::No(format!(
-                "the red does not reproduce: {what} exits 0 on {place} alone ({}), so it is {}; re-cut onto main and queue again",
-                run_name(&red_run.job),
-                if judged.is_some() { "a flake or the node's" } else { "the merge's red or a flake" }
-            )),
-            (_, None) => Verdict::No(format!(
-                "a patch was written, but its proof gave no verdict in the time this cure has ({}: {}), so it is UNPROVEN: {}. {reason}",
-                run_name(&cure_run.job), cure_run.said, patch_file.display()
-            )),
-            (None, _) => Verdict::No(format!("the tip-alone run gave no verdict ({}: {})", run_name(&red_run.job), red_run.said)),
-            _ if green => Verdict::Patch {
-                patch,
-                job: cure_run.job,
-                red_job: red_run.job,
-                on,
-            },
-            (_, Some(_)) if !lost.is_empty() => Verdict::No(format!(
-                "the model's patch takes back what the change behind it is for: {} went red on {with} ({}), and is green without the patch. {reason}",
-                lost.join(", "), run_name(&cure_run.job)
-            )),
-            (_, Some(exit)) => Verdict::No(format!(
-                "the model's patch did not turn the red green: {what} exits {exit} on {with} ({}; the tip alone was red in {}).{} {reason}",
-                run_name(&cure_run.job),
-                run_name(&red_run.job),
-                if on.is_empty() { "" } else { " Something main has now may be what is red there: the patch was not run on your tip alone." }
-            )),
-        };
+    } };
+    if let Some(why) = weakens_a_test(&patch) {
+        return Verdict::No(format!("the model's patch is refused: {why}"));
+    }
+    // A written patch is worth more time than its answer had.
+    let wait = || Duration::from_secs(promised.get_or_init(|| (env.begin)()).saturating_add(LATE_S - 5).saturating_sub(crate::now_secs()));
+    let prove = |ask: &ProofAsk<'_>| or_late(left(0), env.late, || env.fab.prove(ask));
+    let patch = match with_lock(patch, &files, |patch, key, argv| {
+        let lock_wait = Duration::from_secs(left(5));
+        if lock_wait.is_zero() {
+            return Err("its cure's time is over before cargo could update Cargo.lock".into());
+        }
+        let ask = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(patch), key: format!("fire-{id}-{key}"), argv, since: red.at, small: true, fast: "", wait: lock_wait };
+        let ran = env.fab.prove(&ask);
+        note(home, id, "lock", json!({"job": ran.job, "exit": ran.exit, "said": ran.said}));
+        let log = env.fab.log(&ran.job).unwrap_or_default();
+        if ran.exit == Some(0) { Ok(log) } else { Err(format!("Fab job {}: {}", ran.job, failures(&log, &[]).first().map_or(ran.said, |f| f.text.clone()))) }
+    }, |patch| canonical_patch(&repo, &red.tip, patch, &files)) {
+        Ok(patch) => patch,
+        Err(why) => return Verdict::No(format!("the patch changes a Cargo.toml and cargo wrote no Cargo.lock for it: {why}. {reason}")),
+    };
+    let patch_file = files.join("patch.diff");
+    let _ = crate::atomic_write(&files.join("reason.txt"), reason.as_bytes(), true);
+    if let Err(e) = crate::atomic_write(&patch_file, patch.as_bytes(), true) {
+        return Verdict::Unready(format!("the patch did not write: {e}"));
+    }
+    if let Some(stopped) = hold("proof", &prompt, (round, effort), None) {
+        return stopped;
+    }
+    if (env.over)() {
+        return Verdict::No(TOO_LATE.into());
+    }
+    // The patch on the tip, then on main as it is now: that is what its author lands.
+    let on_tip = match patched(&repo, &red.tip, &patch_file, &files).and_then(|tree| made(&repo, &tree, &red.tip)) {
+        Ok(commit) => commit,
+        Err(why) => return Verdict::Unready(format!("the patch made no commit: {why}")),
+    };
+    let (stands, on) = match on_main(red, judged.is_some(), (&repo, &on_tip), (env.main)(), OsStr::new("git")) {
+        Ok(Some(there)) => there,
+        Ok(None) => (on_tip, String::new()),
+        Err(why) => return Verdict::No(format!("main moved: {why}. The patch fits the tip it was made on and is UNPROVEN: {}. {reason}", patch_file.display())),
+    };
+    let with = if on.is_empty() { "the tip plus the patch".to_owned() } else { format!("{on} with your change and the patch") };
+    let types = judged.is_some() && !red.ids.is_empty() && red.ids.iter().all(|i| i.starts_with("types:"));
+    let says = |it: fn(&str) -> bool| log.as_deref().is_some_and(|l| l.lines().any(it));
+    let sure = types && says(short_error);
+    let beyond = types && !sure && says(|l| l.trim_start().starts_with("Finished `"));
+    let argv = log.as_deref().filter(|_| sure).and_then(|log| compiled_alone(red, log, &patch)).unwrap_or_else(|| argv.clone());
+    // What the change itself is for: its own tests run beside the reds, and a patch that takes that back turns them.
+    let own = if small && !types { crate::cure_beside::own_tests(&repo, red, &patch) } else { Vec::new() };
+    let with_own = |ids: Vec<String>| reds_alone(&LandRed { ids, ..red.clone() }).filter(|_| !own.is_empty());
+    let argv_cured = with_own([&red.ids[..], &own].concat()).unwrap_or_else(|| argv.clone());
+    let sha = fleetd_infra::crypto::sha256_hex(patch.as_bytes());
+    // A key names one payload for ever, so it holds what is run: a cure begun again by a newer release asks another thing.
+    let asked = fleetd_infra::crypto::sha256_hex(format!("{}\n{}", red.tip, argv_cured.join("\n")).as_bytes());
+    let key = |what: &str| format!("fire-{id}-{what}-{}", &asked[..8]);
+    let room = |commit: &str| {
+        let asked = crate::now_secs();
+        let said = in_a_room(red, &repo, commit, env, left(5));
+        note(home, id, "room", json!({"s": crate::now_secs().saturating_sub(asked), "patched": commit != red.tip, "said": said.as_ref().map_or_else(Clone::clone, |p| p.said.clone())}));
+        said
+    };
+    let roomed = ((sure || beyond) && env.rooms && !wait().is_zero()).then(|| room(&stands));
+    // Green there with the patch says something only if the same is red there without it.
+    let alone_there = roomed.as_ref().filter(|r| beyond && r.as_ref().is_ok_and(|r| r.exit == Some(0))).map(|_| room(&red.tip));
+    let unproven = |why: Option<&String>| Proved { said: format!("what failed is not Rust, so only the landing engine can run it again: {}", why.map_or("it is not asked here", String::as_str)), ..Proved::default() };
+    let missed = beyond.then(|| unproven(roomed.as_ref().and_then(|r| r.as_ref().err())));
+    let roomed = roomed.and_then(Result::ok).or(missed);
+    let proof_wait = wait();
+    let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, fast: &env.fast, wait: proof_wait };
+    // With main known the commit holds the patch, and is in the proof's name; else Fab lays the patch on the tip.
+    let named = if on.is_empty() { &sha[..12] } else { &stands[..12] };
+    let cured = ProofAsk { repo: &repo, tip: if on.is_empty() { &red.tip } else { &stands }, patch: on.is_empty().then_some(patch_file.as_path()), key: key(&format!("cure-{named}")), argv: &argv_cured, since: red.at, small, fast: &env.fast, wait: proof_wait };
+    let (red_run, mut cure_run) = if roomed.is_none() && proof_wait.is_zero() {
+        let expired = || Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
+        (expired(), expired())
+    } else {
+        or_late(left(0), env.late, || std::thread::scope(|s| {
+            let a = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-alone", || match (red.there, sure || beyond) {
+                (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into() },
+                _ if alone_there.is_some() => alone_there.clone().map(|r| r.unwrap_or_else(|why| unproven(Some(&why)))).unwrap_or_default(),
+                (_, true) => Proved { job: red.job.clone(), exit: Some(1), said: "the engine's own run of this tree".into() },
+                _ => env.fab.prove(&alone),
+            }));
+            let b = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-cured", || roomed.clone().unwrap_or_else(|| env.fab.prove(&cured))));
+            (a.join().unwrap_or_default(), b.join().unwrap_or_default())
+        }))
+    };
+    // Only tests of the change are red with the patch: it is the patch's doing where they are green without it.
+    let (mut lost, mut all): (Vec<String>, String) = Default::default();
+    if !own.is_empty() && cure_run.exit.is_some_and(|c| c != 0) {
+        let log = env.fab.log(&cure_run.job).unwrap_or_default(); // fail-open-allow: with no red named the run stands as it is, red
+        let red_now = crate::cure_beside::failed_in(&log);
+        let of = |ids: &[String]| ids.iter().filter(|id| red_now.contains(crate::cure_beside::name_of(id))).cloned().collect::<Vec<_>>();
+        lost = if of(&red.ids).is_empty() { of(&own) } else { Vec::new() };
+        if let Some(theirs) = with_own(lost.clone()).filter(|_| !lost.is_empty() && !wait().is_zero()) {
+            let tells = |run: &Proved| run.exit.is_some();
+            let before = prove(&ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key(&format!("own-{}", &fleetd_infra::crypto::sha256_hex(theirs.join("\n").as_bytes())[..8])), argv: &theirs, since: red.at, small, fast: &env.fast, wait: wait() });
+            let log = env.fab.log(&before.job).unwrap_or_default(); // fail-open-allow: as above
+            let had = crate::cure_beside::failed_in(&log);
+            lost.retain(|id| tells(&before) && !had.contains(crate::cure_beside::name_of(id)));
+            // All of it was red before: then the reds are asked alone, and that run's own exit is the answer. That a red is not
+            // among the failed names says nothing: its crate may not compile with the patch, or the run ended before its list.
+            if lost.is_empty() && tells(&before) && !wait().is_zero() {
+                all = std::mem::take(&mut cure_run.job);
+                cure_run = prove(&ProofAsk { argv: &argv, key: key(&format!("reds-{named}")), wait: wait(), ..cured });
+            }
+        } else {
+            lost.clear();
+        }
+    }
+    note(home, id, "proof", json!({
+        "beside": own, "lost": lost, "all": all,
+        "on": on,
+        "tip_alone": {"job": red_run.job, "exit": red_run.exit, "said": red_run.said},
+        "with_patch": {"job": cure_run.job, "exit": cure_run.exit, "said": cure_run.said},
+    }));
+    let green = red_run.exit.is_some_and(|c| c != 0) && cure_run.exit == Some(0);
+    match (red_run.exit, cure_run.exit) {
+        (Some(0), _) => Verdict::No(format!(
+            "the red does not reproduce: {what} exits 0 on {place} alone ({}), so it is {}; re-cut onto main and queue again",
+            run_name(&red_run.job),
+            if judged.is_some() { "a flake or the node's" } else { "the merge's red or a flake" }
+        )),
+        (_, None) => Verdict::No(format!(
+            "a patch was written, but its proof gave no verdict in the time this cure has ({}: {}), so it is UNPROVEN: {}. {reason}",
+            run_name(&cure_run.job), cure_run.said, patch_file.display()
+        )),
+        (None, _) => Verdict::No(format!("the tip-alone run gave no verdict ({}: {})", run_name(&red_run.job), red_run.said)),
+        _ if green => Verdict::Patch {
+            patch,
+            job: cure_run.job,
+            red_job: red_run.job,
+            on,
+        },
+        (_, Some(_)) if !lost.is_empty() => Verdict::No(format!(
+            "the model's patch takes back what the change behind it is for: {} went red on {with} ({}), and is green without the patch. {reason}",
+            lost.join(", "), run_name(&cure_run.job)
+        )),
+        (_, Some(exit)) => Verdict::No(format!(
+            "the model's patch did not turn the red green: {what} exits {exit} on {with} ({}; the tip alone was red in {}).{} {reason}",
+            run_name(&cure_run.job),
+            run_name(&red_run.job),
+            if on.is_empty() { "" } else { " Something main has now may be what is red there: the patch was not run on your tip alone." }
+        )),
     }
 }
 
@@ -2736,44 +2639,5 @@ mod tests {
         let fake = crate::oldgit::refusing(&dir, &["merge-base"]);
         assert!(!still_fits(&red, &repo, &stale, &dir, Some((repo.clone(), head)), fake.as_os_str()), "a stale patch does not fit on the old git");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn proof_says_does_not_attribute_deleted_file_hunk_to_previous_file() {
-        let dir = std::env::temp_dir().join(format!("fire_cure_proof_says_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let repo = dir.join("repo");
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        let a_body: String = (1..=80).map(|k| if k == 1 { "TOP_OF_A_SENTINEL\n".to_owned() } else if k == 70 { "bottom=old\n".to_owned() } else { format!("line {k}\n") }).collect();
-        std::fs::write(repo.join("src/a.rs"), a_body).unwrap();
-        std::fs::write(repo.join("src/b.rs"), "delete_me\n").unwrap();
-        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@e"], &["config", "user.name", "t"], &["add", "-A"], &["commit", "-q", "-m", "init"]] {
-            assert!(git(&repo, args, &[]).is_ok(), "{args:?}");
-        }
-        let tip = git(&repo, &["rev-parse", "HEAD"], &[]).unwrap().trim().to_owned();
-        let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -69,3 +69,3 @@\n line 69\n-bottom=old\n+bottom=new\n line 71\ndiff --git a/src/b.rs b/src/b.rs\ndeleted file mode 100644\n--- a/src/b.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-delete_me\n";
-        let patch_path = dir.join("patch-1.diff");
-        std::fs::write(&patch_path, patch).unwrap();
-        let red = LandRed { lane: "lane/t".into(), seat: "s".into(), tip: tip.clone(), base: tip.clone(), job: "job_000000000000000000000000".into(), ids: vec!["t".into()], ..Default::default() };
-        let with = patched(&repo, &tip, &patch_path, &dir).unwrap();
-        let ctx = Context {
-            prompt: String::new(),
-            files: vec![],
-            log_read: false,
-            merge_base: tip,
-            changed: vec![],
-            near: vec![],
-            places: vec![],
-            names: vec![],
-            many: false,
-        };
-        let says = proof_says(&red, &repo, &ctx, (patch, &with), "FAIL check: boom\n");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(says.contains("bottom=new"), "edited hunk in src/a.rs should be shown: {says}");
-        assert_eq!(
-            says.matches("--- src/a.rs at the tip ---").count(),
-            1,
-            "deleted file src/b.rs (`+++ /dev/null`) must not attribute its hunk to src/a.rs: {says}"
-        );
     }
 }

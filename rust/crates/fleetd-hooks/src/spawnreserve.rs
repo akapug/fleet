@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fleetd_infra::crypto::random_bytes;
-use fleetd_infra::spawnreserve::{under_lock, Take, RESERVE_LANES_ENABLED, TTL_KEY};
+use fleetd_infra::spawnreserve::{under_lock, Take, RESERVATION_TTL_S, RESERVE_LANES_ENABLED};
 use serde_json::{Map, Value};
 
 /// Whether the payload carries a real harness `tool_use_id` that can be correlated with a subagent record or
@@ -75,10 +75,8 @@ fn session_root(payload: &Map<String, Value>) -> Option<String> {
 }
 
 /// The TTL and whether the reservation is on.
-pub fn knobs(settings: &BTreeMap<String, Value>) -> (bool, f64) {
-    let on = RESERVE_LANES_ENABLED;
-    let ttl = settings.get(TTL_KEY).and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or(120.0);
-    (on, ttl)
+pub fn knobs(_settings: &BTreeMap<String, Value>) -> (bool, f64) {
+    (RESERVE_LANES_ENABLED, RESERVATION_TTL_S)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +86,39 @@ pub enum ReserveRowResult {
     Held,
     RowBusy { row: String, holder: String },
     Full,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Login {
+    /// The places that number leaves over the asking seat's own cap.
+    pub spare: i64,
+    /// The other agents of the login, each with the instant of the count its cap was worked out from.
+    pub siblings: BTreeMap<String, Option<f64>>,
+}
+
+impl Login {
+    pub fn of(limit: &Value) -> Option<Login> {
+        let login = limit.get("login")?;
+        Some(Login {
+            spare: login.get("spare")?.as_i64()?,
+            siblings: login.get("siblings")?.as_object()?.iter().map(|(name, at)| (name.to_lowercase(), at.as_f64())).collect(),
+        })
+    }
+
+    /// Both launch doors call this under the book lock. `held` already includes the asking seat's own takes;
+    /// `cap` is the spawn limit from which the planner calculated `spare`, not a narrower live door verdict.
+    pub fn full(&self, takes: &BTreeMap<String, Take>, held: i64, cap: i64) -> bool {
+        held.saturating_add(self.started(takes)) >= cap.saturating_add(self.spare)
+    }
+
+    /// The siblings' starts no count holds yet: taken after their last count.
+    fn started(&self, takes: &BTreeMap<String, Take>) -> i64 {
+        let fresh = |t: &&Take| {
+            let counted = t.seat.as_deref().and_then(|seat| self.siblings.get(&seat.to_lowercase()));
+            counted.is_some_and(|at| at.is_none_or(|at| t.at >= at))
+        };
+        takes.values().filter(fresh).count() as i64
+    }
 }
 
 /// One take of a lane, atomically: prune, check that no live take already holds any row in `rows`, sample the live
@@ -105,14 +136,16 @@ pub fn reserve_with_rows(
     ttl: f64,
     at: f64,
 ) -> Result<ReserveRowResult, String> {
-    reserve_counted(state_root, cap, |_| census(), payload, seat, rows, kind, ttl, at)
+    reserve_counted(state_root, cap, None, |_| census(), payload, seat, rows, kind, ttl, at)
 }
 
 /// Pass the already-pruned count to the census so a shadow observer never reopens the book under its lock.
+/// With `login`, the siblings' fresh starts count too, so two agents of one login that ask at once never pass its number.
 #[allow(clippy::too_many_arguments)]
 pub fn reserve_counted(
     state_root: &std::path::Path,
     cap: i64,
+    login: Option<&Login>,
     census: impl FnOnce(i64) -> Option<i64>,
     payload: &Map<String, Value>,
     seat: Option<&str>,
@@ -159,7 +192,8 @@ pub fn reserve_counted(
             .filter(|t| t.belongs_to(take.session.as_deref(), take.seat.as_deref()))
             .count() as i64;
         let Some(live) = census(own_held) else { return Ok(ReserveRowResult::Full) };
-        if live.saturating_add(own_held) >= cap {
+        let held = live.saturating_add(own_held);
+        if held >= cap || login.is_some_and(|l| l.full(takes, held, cap)) {
             return Ok(ReserveRowResult::Full);
         }
         takes.insert(take.id.clone(), take.clone());

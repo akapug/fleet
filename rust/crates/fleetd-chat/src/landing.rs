@@ -1,7 +1,7 @@
 //! What the registered clones say of a commit or a lane: whether a tip has landed (the meld door's land line, a sealed `landed` fact) and whether a lane exists (a sealed claim on one).
 //!
 //! Landed needs one trunk that reaches the tip. Unlanded needs a clone that holds the tip off a trunk known current inside
-//! `runnext.land_fresh_s`, and every clone to have answered. Anything else is Unknown with its reason, never Unlanded.
+//! 900 s, and every clone to have answered. Anything else is Unknown with its reason, never Unlanded.
 
 use crate::settings::Settings;
 use fleetd_infra::fs::read_regular;
@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const TRUNK: &str = "refs/remotes/origin/main";
-/// The shipped defaults and bounds of the run-next keys (fleetd-store shipped_fleet.json): (key, default, min, max).
-const FRESH_S: (&str, i64, i64, i64) = ("runnext.land_fresh_s", 900, 30, 86_400);
+/// Seconds a clone's trunk fetch stays fresh for unlanded verdicts.
+const LAND_FRESH_S: i64 = 900;
 /// Budget of the whole ancestry answer across every clone: a meld call waits on it.
 const GIT_TIMEOUT_S: u64 = 5;
 const REFLOG_TAIL_BYTES: u64 = 16 << 10;
@@ -44,7 +44,7 @@ pub fn of_tip(global_dir: &Path, settings: &Settings, tip: &str) -> Landing {
     let Some(deadline) = Deadline::after(Duration::from_secs(git_s)) else {
         return Landing::Unknown("git timeout is out of range".into());
     };
-    let fresh_s = bounded(settings, FRESH_S);
+    let fresh_s = LAND_FRESH_S;
     let (mut off_trunk, mut stale, mut silent) = (false, Vec::new(), Vec::new());
     for (repo, trunk) in &clones {
         let name = repo.display();
@@ -110,16 +110,12 @@ pub fn holds_lane(global_dir: &Path, settings: &Settings, name: &str) -> Result<
     if unread.is_empty() { Ok(false) } else { Err(format!("no ref reads in {}", unread.join(", "))) }
 }
 
-fn bounded(settings: &Settings, (key, default, min, max): (&str, i64, i64, i64)) -> i64 {
-    settings.foreign(key).as_ref().and_then(Value::as_i64).filter(|n| (min..=max).contains(n)).unwrap_or(default)
-}
-
 fn words(settings: &Settings, key: &str) -> Vec<String> {
     settings.words(key)
 }
 
-/// The clones to ask, each with the trunk it tracks: `runnext.land_repos` (`ABS_REPO[#REF]`) when set, else every registered
-/// git project whose status `runnext.land_repo_statuses` names.
+/// The clones to ask, each with the trunk it tracks: `runnext.land_repos` (`ABS_REPO[#REF]`) when set, else every active
+/// registered git project.
 fn clones(global_dir: &Path, settings: &Settings) -> Result<Vec<(PathBuf, String)>, String> {
     let named = words(settings, "runnext.land_repos");
     if !named.is_empty() {
@@ -130,14 +126,10 @@ fn clones(global_dir: &Path, settings: &Settings) -> Result<Vec<(PathBuf, String
         }).collect());
     }
     let projects = crate::owner_cards::registered_projects(global_dir).ok_or("the project registry did not read")?;
-    let mut statuses = words(settings, "runnext.land_repo_statuses");
-    if statuses.is_empty() {
-        statuses.push("active".into());
-    }
     let text = |rec: &Value, key: &str| rec.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
     let mut seen = BTreeSet::new();
     let clones: Vec<(PathBuf, String)> = projects.values()
-        .filter(|rec| text(rec, "kind") == "git" && statuses.contains(&text(rec, "status")))
+        .filter(|rec| text(rec, "kind") == "git" && text(rec, "status") == "active")
         .map(|rec| PathBuf::from(text(rec, "path")))
         .filter(|path| path.is_absolute() && path.join(".git").exists())
         .filter_map(|path| {

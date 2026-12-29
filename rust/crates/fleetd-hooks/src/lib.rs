@@ -11,9 +11,6 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value};
 
-#[cfg(test)]
-#[path = "../../../testsupport/census_row.rs"]
-mod census_row;
 /// The rule wall the crate's own tests run under: the file of tests/suite.rs, which names this crate from outside.
 #[cfg(test)]
 extern crate self as fleetd_hooks;
@@ -42,7 +39,6 @@ pub mod duty;
 pub mod editcheck;
 pub mod effects;
 pub mod facts;
-pub(crate) mod fireobserve;
 mod lookup;
 pub mod friction;
 pub mod friction_record;
@@ -113,31 +109,6 @@ pub use host::{
 
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "hooks engine + rule host (TS rules kept)";
-
-/// The crate's process-wide memos no duty holds, for the front's heap census.
-pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = facts::state_claim::census();
-    out.extend(facts::mood::census());
-    out.extend(facts::git::nodes_census());
-    out.extend(powercompact::census());
-    out.extend(settle::directives::census());
-    out.extend(settle::firelog::census());
-    out.extend(settle::owner_provenance::census());
-    out.extend(settle::ownerask::census());
-    out.extend(transcript_tail::census());
-    out.push(adapters::checkpoint_census());
-    out.extend(facts::seat::census());
-    out.extend(facts::refocus_goal::census());
-    out.extend(facts::ownerwords::census());
-    out.extend(facts::capacity_hubcost::census());
-    out.extend(published::census());
-    out.extend(friction::census());
-    out.extend(verbs::census());
-    out.extend(pa_hint::census());
-    out.extend(aftlog::census());
-    out.push(watchrenew::census());
-    out
-}
 
 /// The stamps that mark a call as not the seat's own: a subagent, a helper, a sidechain or a machine envelope.
 pub(crate) const MACHINE_STAMPS: [&str; 7] = ["agent_id", "agentId", "agent_type", "isSidechain", "isMeta", "isSynthetic", "isCompactSummary"];
@@ -250,8 +221,6 @@ pub struct Call {
     session_caller: Option<std::sync::Arc<sessionstart::Caller>>,
     /// The caller's harness words (`settle::prompt::HARNESS_WORDS`), for the prompt ledger's row only: never a fact.
     harness_words: PeerEnviron,
-    /// A live Stop's reads record (`settle::stopreads`): its fact readers tap what they answer into it.
-    stop_reads: Option<std::sync::Arc<settle::stopreads::ReadsRec>>,
     staged: std::sync::Arc<std::sync::Mutex<Vec<effects::ValidatedEffect>>>,
     /// The seat and harness session the front proved for this call's key ([`Bound`]); none for an unsigned client.
     bound: Option<Bound>,
@@ -305,7 +274,6 @@ impl Call {
             peer_environ: None,
             session_caller: None,
             harness_words: PeerEnviron(BTreeMap::new()),
-            stop_reads: None,
             helper: None,
             adapter: None,
             staged: Default::default(),
@@ -407,15 +375,6 @@ impl Call {
         self.session_caller.as_ref()
     }
 
-    pub(crate) fn with_stop_reads(mut self, rec: std::sync::Arc<settle::stopreads::ReadsRec>) -> Self {
-        self.stop_reads = Some(rec);
-        self
-    }
-
-    pub(crate) fn stop_reads(&self) -> Option<&std::sync::Arc<settle::stopreads::ReadsRec>> {
-        self.stop_reads.as_ref()
-    }
-
     pub(crate) fn staged(&self) -> &std::sync::Arc<std::sync::Mutex<Vec<effects::ValidatedEffect>>> {
         &self.staged
     }
@@ -486,7 +445,6 @@ pub struct Judgment {
     pub verdict: Verdict,
     pub notes: Vec<String>,
 }
-
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {

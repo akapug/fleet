@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/akapug/fleet/client/internal/fabd"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +32,7 @@ func currentComputeRelease(t *testing.T, fabclient bool) (string, string) {
 	if err := os.MkdirAll(filepath.Join(release, "fleetd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	catalog := `{"keys":{"fabd_route.unknown_exit":{"type":"int","default":90,"min":1,"max":255}}}`
+	catalog := `{"keys":{}}`
 	if err := os.WriteFile(filepath.Join(release, "fleetd", "defaults.json"), []byte(catalog), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -109,13 +110,13 @@ func TestWithoutCurrentFabClientThePythonOnlyCallKeepsPriorsAnswer(t *testing.T)
 // P1-1: fab status --waits --window-min 30 --until 1700000000 carries flag values, not two positional job words, so
 // namesAJob returns false and an unbound computeServe routes it to nodeRead -> bin/fabclient instead of exit 2.
 func TestStatusWaitsWindowFlagsAreNotJobNames(t *testing.T) {
-	if namesAJob([]string{"status", "--waits", "--window-min", "30", "--until", "1700000000"}) {
+	if fabd.NamesAJob([]string{"status", "--waits", "--window-min", "30", "--until", "1700000000"}) {
 		t.Fatal("namesAJob treated --window-min / --until values as job names")
 	}
-	if !namesAJob([]string{"status", "--job", "job_0123456789abcdef01234567"}) {
+	if !fabd.NamesAJob([]string{"status", "--job", "job_0123456789abcdef01234567"}) {
 		t.Fatal("namesAJob missed --job")
 	}
-	if !namesAJob([]string{"status", "proj", "job_0123456789abcdef01234567"}) {
+	if !fabd.NamesAJob([]string{"status", "proj", "job_0123456789abcdef01234567"}) {
 		t.Fatal("namesAJob missed second positional job word")
 	}
 }

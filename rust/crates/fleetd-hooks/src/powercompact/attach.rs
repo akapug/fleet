@@ -48,7 +48,6 @@ struct ResumeStoreEntry {
     stamp: FileStamp,
     self_written: bool,
     doc: Arc<Value>,
-    approx_bytes: u64,
 }
 
 static RESUMETURN_CACHE: OnceLock<Mutex<Vec<(PathBuf, ResumeStoreEntry)>>> = OnceLock::new();
@@ -60,22 +59,6 @@ fn resumeturn_cache() -> &'static Mutex<Vec<(PathBuf, ResumeStoreEntry)>> {
 fn evict_resumeturn_cache(path: &Path) {
     if let Some(cache) = RESUMETURN_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
-    }
-}
-
-pub(super) fn census() -> Vec<Reading> {
-    let base = Reading::new(
-        "hooks.powercompact.resumeturn",
-        "powercompact/attach.rs:RESUMETURN_CACHE",
-        "RESUMETURN_CACHE_CAP (16) stat-keyed resumeturn.json document caches",
-    )
-    .bound(RESUMETURN_CACHE_CAP);
-    match RESUMETURN_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        })],
-        None => vec![base.entries(0).bytes(0)],
     }
 }
 
@@ -102,16 +85,13 @@ pub(super) fn cached_resumeturn(global_dir: &Path) -> Option<Arc<Value>> {
         }
     }
     let bytes = read_regular(&path).ok()?;
-    let approx_bytes = (path.as_os_str().len() as u64)
-        .saturating_add((bytes.len() as u64).saturating_mul(2))
-        .saturating_add(128);
     let doc = Arc::new(fleetd_infra::json::decode::<Value>(&bytes).ok()?);
     if settled && fs::symlink_metadata(&path).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
         let mut held = resumeturn_cache().lock().unwrap_or_else(|e| e.into_inner());
         fleetd_infra::filecache::hold_newest(
             &mut held,
             RESUMETURN_CACHE_CAP,
-            (path, ResumeStoreEntry { stamp, self_written: false, doc: Arc::clone(&doc), approx_bytes }),
+            (path, ResumeStoreEntry { stamp, self_written: false, doc: Arc::clone(&doc) }),
             |a, b| a.0 == b.0,
         );
     }
@@ -130,7 +110,6 @@ fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
     let meta = fs::metadata(transcript).ok().filter(fs::Metadata::is_file)?;
     Some((meta.len(), meta.ino(), meta.dev()))
 }
-
 
 /// `collect_open_obligations` with no resident kernel: `compaction.recovery_receipt` over the transcript's tail (the typed
 /// obligation snapshots, folded by id and revision; a partial or conflicting revision is UNKNOWN, never open; an
@@ -292,7 +271,7 @@ pub fn precompact_in(
         fallback::refresh_head(state_root, global_dir, settings, session, seat);
     }
     let hint = (power && !post_compact).then(|| {
-        let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
+        let withdrawn = condense::active_withdrawals(global_dir, settings);
         let words = condense::substitute_withdrawn_owner_words(&owners::cached(global_dir, session), &withdrawn);
         let witness = witness_sha(session, &epoch, &attempt, position.map_or(0, |p| p.0));
         let instructions = knobs.summary_instructions(seat, session);
@@ -360,8 +339,8 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
         let cut = position.map_or(0, |p| p.0);
         let epoch = fleetd_infra::pyjson::float_repr(at);
         let witness = witness_sha(session, &epoch, text("attempt"), cut);
-        let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
-        let heard = super::lineage::across_sessions(global_dir, settings, seat, session, own, captured_at);
+        let withdrawn = condense::active_withdrawals(global_dir, settings);
+        let heard = super::lineage::across_sessions(global_dir, settings, seat, session, own, captured_at, true);
         let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
         let relayed = collect_relayed_directives(global_dir, settings, seat, captured_at, &withdrawn);
         let manifest = json!({
@@ -388,9 +367,8 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
         };
         (Vec::new(), BTreeMap::new(), fault)
     };
-    condense::sync_transcript_withdrawals(global_dir, settings, session, transcript);
-    let withdrawn = condense::active_withdrawals(global_dir, settings, session, Some(transcript));
-    let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now());
+    let withdrawn = condense::active_withdrawals(global_dir, settings);
+    let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now(), true);
     let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
     let tail = condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
     let captured_at = now();
@@ -493,15 +471,12 @@ fn note_precompact(global_dir: &Path, key: &str, rec: Value) -> bool {
         if post.file_type().is_file() {
             let post_stamp = FileStamp::from_meta(&post);
             let digests = doc.as_object().and_then(owners::extract_typed_injection_digests);
-            let approx_bytes = (path.as_os_str().len() as u64)
-                .saturating_add((body.len() as u64).saturating_mul(2))
-                .saturating_add(128);
             {
                 let mut held = resumeturn_cache().lock().unwrap_or_else(|e| e.into_inner());
                 fleetd_infra::filecache::hold_newest(
                     &mut held,
                     RESUMETURN_CACHE_CAP,
-                    (path.clone(), ResumeStoreEntry { stamp: post_stamp, self_written: true, doc: Arc::new(doc), approx_bytes }),
+                    (path.clone(), ResumeStoreEntry { stamp: post_stamp, self_written: true, doc: Arc::new(doc) }),
                     |a, b| a.0 == b.0,
                 );
             }
@@ -879,7 +854,7 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
     let (offset, dev, ino) = (map_u64(cursor, "offset")?, map_u64(cursor, "dev")?, map_u64(cursor, "ino")?);
     if offset > msize { return None; }
     let start = fleetd_infra::transcript::manifest_cut_start(msize, offset);
-    let max_scan = knobs.scan_bytes(STALE_SCAN_SETTING, DEFAULT_STALE_SCAN_BYTES);
+    let max_scan = DEFAULT_STALE_SCAN_BYTES;
     let raw_ceiling = max_scan
         .saturating_mul(STALE_SCAN_RAW_MULTIPLIER)
         .min(STALE_SCAN_RAW_CEILING_BYTES.max(max_scan));
@@ -1090,7 +1065,6 @@ pub struct FoldCarry {
     pub consume: Option<ValidatedEffect>,
     /// The `powercompact_score` effect every fold's answer stages (super::score): its one terminal row, once it has left.
     pub score: Option<ValidatedEffect>,
-    pub incident: Option<ValidatedEffect>,
     /// The `powercompact_rules` effect every power-compact start's answer stages where a state root is bound: this
     /// start's own rules restore and recovery pointer, written to the fold fallback once the answer has left.
     pub rules_file: Option<ValidatedEffect>,
@@ -1291,7 +1265,7 @@ pub fn fold_carry(
         let mut body = join_blocks([head, b.as_str(), best.as_str(), skills.as_str(), rules.as_str(), recovery.as_str()]);
         fit_rows_tail(&mut body, if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 });
         if let Some(del) = delegated_in(proj, body.len()) { body = format!("{body}\n\n{del}"); }
-        Some(FoldCarry { text: body, consume: None, score, incident: None, rules_file: rules_file(&super::in_turns(&practices.inline, page)) })
+        Some(FoldCarry { text: body, consume: None, score, rules_file: rules_file(&super::in_turns(&practices.inline, page)) })
     };
     // A signed caller whose key is enrolled under another session carries nothing, and scores no fold of a seat it is
     // not: its proved binding disagrees.
@@ -1422,22 +1396,10 @@ pub fn fold_carry(
             }
             let first_turn = if inline_page.is_empty() { super::in_turns(&first_turn, page) } else { first_turn };
             let text = join_blocks([text.as_str(), best_here.as_str(), skills_here.as_str(), rows_block.as_str(), del.as_str(), restored.as_str(), pointer.as_str(), inline_page.as_str()]);
-            let incident = (reason != "wrong-generation")
-                .then(|| {
-                    super::incident::effect(&super::incident::ExpectedCustody {
-                        session,
-                        epoch: &epoch,
-                        attempt: &attempt,
-                        witness_sha: &witness,
-                        seat: seat.unwrap_or(""),
-                    })
-                })
-                .flatten();
             Some(FoldCarry {
                 text,
                 consume: ValidatedEffect::from_value(&json!({"op": CONSUME, "args": consume})).ok(),
                 score,
-                incident,
                 rules_file: rules_file(&first_turn),
             })
         }
@@ -1450,7 +1412,6 @@ pub fn fold_carry(
                 text: body,
                 consume: None,
                 score: None,
-                incident: None,
                 rules_file: rules_file(&if crate::sessionstart::page_said(global_dir, session, &epoch) {
                     practices.inline.clone()
                 } else {
@@ -1556,16 +1517,14 @@ fn standing_rules(global_dir: &Path, state_root: Option<&Path>, settings: &BTree
     fleetd_store::grants::rules(global_dir, settings, named.who())
 }
 
-/// `seat`'s BEST EVER list off its record under `compaction.best_ever_bytes` (fleetd_seats::best), "" when it wrote none.
-pub(crate) fn best_ever(global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: &str) -> String {
-    fleetd_seats::best::carried(global_dir, state_root.unwrap_or(global_dir), seat, settings.get(fleetd_seats::best::SETTING))
+/// `seat`'s BEST EVER list off its record (fleetd_seats::best), "" when it wrote none.
+pub(crate) fn best_ever(global_dir: &Path, state_root: Option<&Path>, _settings: &BTreeMap<String, Value>, seat: &str) -> String {
+    fleetd_seats::best::carried(global_dir, state_root.unwrap_or(global_dir), seat)
 }
 
-/// `seat`'s SETTLED list off its record under `compaction.settled_bytes` (fleetd_seats::settled), "" when it wrote none.
-/// Reads `compaction.settled_bytes` live from `settings.json` when present so a live budget bump takes effect immediately.
-pub(crate) fn settled(global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: &str) -> String {
-    let live = crate::facts::seat::live_setting_in(global_dir, settings, fleetd_seats::settled::SETTING);
-    fleetd_seats::settled::carried(global_dir, state_root.unwrap_or(global_dir), seat, live.as_ref())
+/// `seat`'s SETTLED list off its record (fleetd_seats::settled), "" when it wrote none.
+pub(crate) fn settled(global_dir: &Path, state_root: Option<&Path>, _settings: &BTreeMap<String, Value>, seat: &str) -> String {
+    fleetd_seats::settled::carried(global_dir, state_root.unwrap_or(global_dir), seat)
 }
 
 /// What a seat's record carries beside its owner's words (SETTLED, BEST EVER, then its keeper's REALM TURNINGS page),
@@ -1674,6 +1633,7 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
         session,
         words,
         now,
+        true,
     )
     .words;
     if !found.newer_tail.is_empty() {
@@ -1685,7 +1645,7 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
         manifest.insert("recent_tail".into(), Value::Array(tail));
     }
     // Live withdrawal substitution: any statement withdrawn before or after PreCompact is replaced with [WITHDRAWN].
-    let withdrawn = condense::active_withdrawals(global_dir, knobs.settings, session, Some(transcript));
+    let withdrawn = condense::active_withdrawals(global_dir, knobs.settings);
     let words = condense::substitute_withdrawn_owner_words(&words, &withdrawn);
     if let Some(tail) = manifest.get("recent_tail").and_then(Value::as_array) {
         let updated_tail = condense::substitute_withdrawn_tail(tail, &withdrawn);
@@ -2033,8 +1993,8 @@ pub(crate) fn devin_compact_carry(
                 .map_or(0i64, |t| (t.as_unix_f64() * 1000.0) as i64),
         )
     });
-    let heard = super::lineage::across_sessions(global_dir, settings, effective_seat, session, own, now_s);
-    let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
+    let heard = super::lineage::across_sessions(global_dir, settings, effective_seat, session, own, now_s, true);
+    let withdrawn = condense::active_withdrawals(global_dir, settings);
     let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
     let relayed = collect_relayed_directives(global_dir, settings, effective_seat, now_s, &withdrawn);
     let head = standing_head(global_dir, state_root, settings, effective_seat);
@@ -2132,18 +2092,6 @@ pub(crate) fn devin_compact_carry(
         let fitted_rules = fit_standing_rules(rules_head, rules_avail, &rules_path);
         join_blocks([grants_head, body.as_str(), fitted_rules.as_str()])
     };
-    if !seat_str.is_empty() {
-        let _ = super::incident::record_compaction_incident(
-            global_dir,
-            &super::incident::ExpectedCustody {
-                session,
-                epoch,
-                attempt,
-                witness_sha: &witness,
-                seat: seat_str,
-            },
-        );
-    }
     let consume = ValidatedEffect::from_value(&json!({
         "op": CONSUME,
         "args": { "session": session, "key": key, "holder": holder },
@@ -2210,7 +2158,8 @@ fn render_inline_carry(
     );
     let witness_short: String = witness.chars().take(12).collect();
     let witness_line = format!("WITNESS: session={session} {witness_field} sha={witness_short}");
-    let entries: Vec<String> = words.iter().map(render::owner_entry).collect();
+    let ids = render::CarryIds::of(words);
+    let entries: Vec<String> = words.iter().map(|w| ids.owner_entry(w)).collect();
     let mut full = vec![tag.to_string()];
     if entries.is_empty() {
         full.push(no_owner.to_string());
@@ -2283,7 +2232,8 @@ fn fit_inline_block(
     overflow: &Path,
 ) -> String {
     let render = |cap: usize| render_inline_carry(session, witness_field, witness, words, cap, overflow);
-    let held = |block: &str| words.iter().filter(|w| block.contains(&render::owner_stamp(w))).count();
+    let ids = render::CarryIds::of(words);
+    let held = |block: &str| words.iter().filter(|w| block.contains(&ids.owner_stamp(w))).count();
     let block = render(cap);
     let Some(what) = what else { return block };
     if cap == 0 {
@@ -2346,7 +2296,7 @@ pub(crate) fn agy_helper_carry(
 /// `Unread`), honoring `knobs.enabled(environ, seat)` (including `powercompact.enabled = false`). Deduplicates under
 /// `<session>.consumed.json` with key `agy:{step_index}`, reads owner words incrementally via [`owners::capture`],
 /// caps inline output by `knobs.inline_max_bytes(seat)` (owner words take the full budget first with `beside = 0`
-/// so pinned advice yields behind them, matching Claude's `fold_carry`), persists a custody-verified manifest, and records one compaction incident row in `<global>/.state/powercompact/incidents.jsonl`.
+/// so pinned advice yields behind them, matching Claude's `fold_carry`), and persists a custody-verified manifest.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agy_checkpoint_carry(
     global_dir: &Path,
@@ -2403,9 +2353,8 @@ pub(crate) fn agy_checkpoint_carry(
     let reader = OwnerReader::new(global_dir);
     let snap = owners::capture(global_dir, &transcript, Some(position), session, &reader);
     snap.cursor.as_ref()?;
-    condense::sync_transcript_withdrawals(global_dir, settings, session, &transcript);
-    let withdrawn = condense::active_withdrawals(global_dir, settings, session, Some(&transcript));
-    let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now());
+    let withdrawn = condense::active_withdrawals(global_dir, settings);
+    let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now(), true);
     let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
     let captured_at = now();
     let epoch = format!("agy-step-{step_index}");
@@ -2483,18 +2432,6 @@ pub(crate) fn agy_checkpoint_carry(
     seen.push(json!(key));
     let keep = seen.len().saturating_sub(32);
     write_pyjson_line(&cpath, &json!({"seen": &seen[keep..], "last_at": captured_at}), None);
-    if !seat_str.is_empty() {
-        let _ = super::incident::record_compaction_incident(
-            global_dir,
-            &super::incident::ExpectedCustody {
-                session,
-                epoch: &epoch,
-                attempt: &attempt,
-                witness_sha: &witness,
-                seat: seat_str,
-            },
-        );
-    }
     Some(block)
 }
 
@@ -2800,7 +2737,7 @@ mod hardening_w3_tests {
         let cap = 2600_usize;
         let mut settings = BTreeMap::new();
         settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("powercompact.seats".into(), json!(["fleet-demojc"]));
+        settings.insert("powercompact.seats".into(), json!(["fleet-demokc"]));
         settings.insert("compaction.powercompact_inline_max_bytes".into(), json!(cap));
         settings.insert("skills.front".into(), json!(["learn", "meld"]));
 
@@ -2817,7 +2754,7 @@ mod hardening_w3_tests {
         });
         let mut environ = BTreeMap::new();
         environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demojc"), checkpoint, 0)
+        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demokc"), checkpoint, 0)
             .expect("agy_checkpoint_carry must return a carry block");
         assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
         assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
@@ -2923,7 +2860,7 @@ mod hardening_w3_tests {
 
         // Warm process-wide catalog OnceLock and the withdrawal cache before measuring fold_carry's skills scan.
         let _ = crate::facts::catalog_default("skills.front");
-        let _ = condense::active_withdrawals(&dir, &settings, session, Some(&tx.to_string_lossy()));
+        let _ = condense::active_withdrawals(&dir, &settings);
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let got = fold_carry(
             &dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(1_798_215_010.0), &[], None,

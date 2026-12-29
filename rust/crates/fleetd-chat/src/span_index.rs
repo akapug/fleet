@@ -6,7 +6,7 @@
 //! `read::list_rooms`, and `postop::Poster::{commit, echo}`).
 //!
 //! - Zero disk writes: all state lives in a strictly bounded LRU (`MAX_HELD_ROOMS` rooms and
-//!   `MAX_HELD_BYTES` total heap bytes), registered in `crate::heap_census()`.
+//!   `MAX_HELD_BYTES` total heap bytes).
 //! - Append-only incremental sync: tracks `(dev, ino, len, mtime, head+tail probe)` per room
 //!   path and reads only bytes appended after `len`. Truncation, atomic rename/rotation,
 //!   in-place overwrite, or unlink immediately invalidates and rebuilds cleanly from byte 0.
@@ -16,7 +16,6 @@
 use crate::error::{ChatError, Result};
 use crate::store::ChatStore;
 use crate::types::ChatRow;
-use fleetd_infra::heap::{over_budget, peek, Reading, Skip};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -2030,36 +2029,6 @@ pub(crate) fn read_window_for_display_path(
     Ok(res)
 }
 
-/// Heap census reading for the bounded incremental room-span index (`chat.span_index.hold`).
-pub(crate) fn census() -> Vec<Reading> {
-    let reading = Reading::new(
-        "chat.span_index.hold",
-        "span_index.rs:HOLD",
-        "MAX_HELD_ROOMS / MAX_HELD_BYTES",
-    )
-    .bound(MAX_HELD_ROOMS)
-    .bound_bytes(MAX_HELD_BYTES);
-    let slots: Vec<IndexSlot> = match peek(hold()) {
-        Ok(all) => all.rooms.values().map(|e| Arc::clone(&e.0)).collect(),
-        Err(why) => return vec![reading.skipped(why)],
-    };
-    let (mut rows, mut bytes) = (0usize, 0u64);
-    for slot in slots {
-        if over_budget() {
-            return vec![reading.entries(rows).skipped(Skip::OverBudget)];
-        }
-        if let Some((n, b)) = slot
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|h| (h.spans.len(), h.heap_bytes)))
-        {
-            rows += n;
-            bytes += b;
-        }
-    }
-    vec![reading.entries(rows).bytes(bytes)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2199,71 +2168,6 @@ mod tests {
                 .unwrap()
                 .and_then(|r| r.id),
             Some("fresh0000001".to_string())
-        );
-
-        let evicted = hold().lock().unwrap().drop_room(&path, None);
-        drop(evicted);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn census_reports_busy_while_hold_locked_and_recovers_after_release() {
-        use std::sync::mpsc;
-
-        let dir = std::env::temp_dir().join(format!(
-            "g5-span-index-census-busy-unit-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("room.jsonl");
-        std::fs::write(
-            &path,
-            format!(
-                "{}\n",
-                json!({
-                    "id": "busy00000001",
-                    "ts": "2026-12-19T00:00:00Z",
-                    "from": "seat-a",
-                    "room": "room",
-                    "text": "hello"
-                })
-            ),
-        )
-        .unwrap();
-        assert!(find_reply_target_path(&path, "busy00000001").unwrap().is_some());
-
-        let (locked_tx, locked_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _guard = hold().lock().unwrap_or_else(|e| e.into_inner());
-            let _ = locked_tx.send(());
-            let _ = release_rx.recv();
-        });
-        locked_rx.recv().expect("holder acquired hold lock");
-
-        let busy = census().into_iter().next().expect("span_index reading");
-        assert_eq!(
-            busy.skipped.as_deref(),
-            Some("skipped: busy"),
-            "non-blocking census must report skipped: busy while HOLD is locked: {busy:?}"
-        );
-        assert!(busy.bytes.is_none(), "skipped: busy reading must report bytes=None: {busy:?}");
-
-        let _ = release_tx.send(());
-        holder.join().expect("holder released hold lock");
-
-        let ready = crate::testwait::until("census reads un-busy after HOLD is released", || {
-            let r = census().into_iter().next().expect("span_index reading");
-            (r.skipped.as_deref() != Some("skipped: busy")).then_some(r)
-        });
-        assert!(
-            ready.skipped.is_none(),
-            "census must recover once HOLD is released: {ready:?}"
-        );
-        assert!(
-            ready.entries >= 1 && ready.bytes.is_some_and(|b| b > 0 && b <= MAX_HELD_BYTES),
-            "recovered census must report indexed entries and bounded bytes: {ready:?}"
         );
 
         let evicted = hold().lock().unwrap().drop_room(&path, None);

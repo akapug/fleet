@@ -64,21 +64,23 @@ pub struct WakeSettings {
     pub card: FrameCardSettings,
 }
 
-/// `stack.breach.*` over a land breach's notices, each at its shipped default.
+/// Land breach notice cadence and grace defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BreachSettings {
-    /// `stack.breach.repeat_min` (360, 1..10080): minutes to the next notice of a breach that gets no worse.
+    /// Minutes to the next notice of a breach that gets no worse (360 = 6 h).
     pub repeat_min: f64,
-    /// `stack.breach.escalate_after_repeats` (3, 2..12): the notice that first goes above the owner.
+    /// The notice that first goes above the owner (3).
     pub escalate_after: usize,
-    /// `stack.breach.escalation_chain`: seats after the lead, in order.
+    /// Seats after the lead, in order.
     pub chain: Vec<String>,
-    /// `stack.breach.act_grace_min` (30, 0..10080): minutes a routed cure holds the next notice at least.
+    /// Minutes a routed cure holds the next notice at least (30).
     pub act_grace_min: f64,
-    /// `stack.breach.task_grace_max_h` (24, 0..720): the longest a cited task holds it, up to the task's own due.
+    /// The longest a cited task holds it, up to the task's own due (24 h).
     pub task_grace_max_h: f64,
 }
 
+/// Minutes to the next notice of a land breach that gets no worse (6 h).
+const BREACH_REPEAT_MIN: f64 = 360.0;
 /// Minimum grace in minutes that a routed cure holds the next land breach notice.
 const BREACH_ACT_GRACE_MIN: f64 = 30.0;
 /// Maximum hours a cited task holds the next land breach notice.
@@ -87,12 +89,9 @@ const BREACH_TASK_GRACE_MAX_H: f64 = 24.0;
 const BREACH_ESCALATION_CHAIN: &[&str] = &[];
 
 impl BreachSettings {
-    fn from_values(values: &Map<String, Value>) -> Self {
-        let num = |key: &str, default: f64, lo: f64, hi: f64| {
-            values.get(key).and_then(Value::as_f64).filter(|v| (lo..=hi).contains(v)).unwrap_or(default)
-        };
+    fn shipped() -> Self {
         Self {
-            repeat_min: num("stack.breach.repeat_min", 360.0, 1.0, 10080.0),
+            repeat_min: BREACH_REPEAT_MIN,
             escalate_after: 3,
             chain: BREACH_ESCALATION_CHAIN.iter().map(|s| (*s).to_owned()).collect(),
             act_grace_min: BREACH_ACT_GRACE_MIN,
@@ -157,7 +156,7 @@ struct LandPages {
 }
 
 impl LandPages {
-    /// When the next notice is due: `stack.wake_min` after the onset, then `stack.breach.repeat_min` after each one, or at
+    /// When the next notice is due: `stack.wake_min` after the onset, then `repeat_min` (6 h) after each one, or at
     /// once when the breach is worse than the last one said.
     fn due(&self, s: &WakeSettings) -> f64 {
         if self.sent == 0 { self.at as f64 + s.wake_min * MINUTE_S }
@@ -192,7 +191,7 @@ impl LandPages {
     fn wait(&self, s: &WakeSettings, route: Option<Route>, now: f64) -> Option<(f64, String)> {
         let due = self.due(s);
         if now < due {
-            return Some((due - now, "inside stack.breach.repeat_min of the last notice".into()));
+            return Some((due - now, "inside the repeat window of the last notice".into()));
         }
         let route = route.filter(|_| self.sent > 0 && !self.worse())?;
         let from = route.at.max(self.at as f64);
@@ -222,7 +221,7 @@ impl WakeSettings {
             holders: Holders::read(values, now),
             land_owner: [text("land.late.path_seat"), text("land.meter.seat")].iter().map(|s| norm_seat(s)).find(|s| !s.is_empty()),
             p50_page_min: values.get("stack.land.p50_page_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v)).unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.land.p50_page_min")),
-            breach: BreachSettings::from_values(values),
+            breach: BreachSettings::shipped(),
             card: FrameCardSettings::from_values(values),
         }
     }
@@ -738,7 +737,7 @@ fn wake_at(
     now: f64,
 ) -> Answer {
     if b.args.get("seat_births").is_some() {
-        return seat_births_page(state_root, front, tell, bar, b);
+        return seat_births_page(hub, state_root, front, tell, bar, b);
     }
     if let Some(kind) = b.args["settings_rise"].as_str() {
         let seat = b.owner;
@@ -957,7 +956,7 @@ fn owed_still(state_root: &Path, why: String) -> Answer {
     Answer::Retry { why, after: safe_duration_secs(look_s) }
 }
 
-fn seat_births_page(state_root: &Path, front: &Front, tell: &Tell, bar: &SeatBar, b: &Breach) -> Answer {
+fn seat_births_page(hub: &Hub, state_root: &Path, front: &Front, tell: &Tell, bar: &SeatBar, b: &Breach) -> Answer {
     let (Some(seat), Some(step)) = (b.args["seat"].as_str(), b.args["seat_births"].as_str()) else {
         return Answer::Done("not woken: the seat-births obligation names no seat or step".into());
     };
@@ -966,9 +965,14 @@ fn seat_births_page(state_root: &Path, front: &Front, tell: &Tell, bar: &SeatBar
         Err(e) => return Answer::Done(format!("not woken: the seat-births run did not read: {e}")),
     };
     let values = file_values(state_root);
-    let s = births::BirthsSettings::read(&values)
+    let mut s = births::BirthsSettings::read(&values)
         .or_else(|_| births::BirthsSettings::read(&Map::new()))
         .unwrap_or_else(|e| panic!("the named defaults are within their own bounds: {e}"));
+    if let Some(held) = hold(hub).settings.as_ref().map(|l| &l.births) {
+        s.seat_window_s = held.seat_window_s;
+        s.seat_stop_s = held.seat_stop_s;
+        s.seat_lead_s = held.seat_lead_s;
+    }
     if step == "lead" {
         return seat_lead_page(state_root, tell, bar, b, &s, &run);
     }

@@ -137,7 +137,7 @@ fn lines(doc: &Value, extra: &[(&str, &Value)]) -> Vec<Line> {
             guard: "every landing is checked for code that is never run or left switched off",
             fires: fact_count(dead),
             why: why(dead),
-            note: "counted: switches still off past their date".to_owned()
+            note: "counted: parts left switched off past the date they were to be switched on".to_owned()
                 + &dead.get("said").and_then(Value::as_str).map_or_else(String::new, |said| format!("; {said}")),
         },
     ]
@@ -151,9 +151,9 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
     let doc = data.facts.get("document").cloned().unwrap_or(Value::Null);
     let days = doc.get("days").and_then(Value::as_i64).unwrap_or(7);
     let total = doc.get("total").and_then(Value::as_u64);
-    let census = match total {
-        Some(n) => format!("the {days}-day census: {} refusals on record", grouped(n)),
-        None => format!("the {days}-day census"),
+    let week = match total {
+        Some(n) => format!("{} refusals in the last {} days", grouped(n), days),
+        None => format!("the last {} days", days),
     };
     let mut unread = String::new();
     // The counts beside the census have sources of their own, so the lines stand without it.
@@ -162,7 +162,7 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
     }
     // `unreadable` is null on a clean census and the failure's own words otherwise.
     if let Some(why) = doc.get("unreadable").and_then(Value::as_str) {
-        let _ = write!(unread, "<p class=\"notice warn\">Census unreadable: {}</p>", esc(why));
+        let _ = write!(unread, "<p class=\"notice warn\">The refusals of this week were not read: {}.</p>", esc(why));
     }
     // The counts the census carries no row for, each its own read beside it (estate_readers::read_compact).
     let extra: Vec<(&str, &Value)> = ["repeat", "wait", "dead"]
@@ -188,7 +188,7 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
     );
     format!(
         "<h1>The Rainbow Compact <small>page one of the constitution — what we owe the work</small></h1>\
-         <p class=\"sub\">Each line, the guard that keeps it, and how often it fired this week — {census}. A count that did not read says not read, never 0.</p>\
+         <p class=\"sub\">Each line, the guard that keeps it, and how often it fired this week — {week}. A count that did not read says not read, never 0.</p>\
          {unread}\
          <div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>This week</th></tr></thead><tbody>{rows}</tbody></table></div>\
          <h2>Now</h2><div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>Waiting</th></tr></thead><tbody>{now}</tbody></table></div>"

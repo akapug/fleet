@@ -650,7 +650,8 @@ mod tests {
         let zone = Zone::local();
         let abbr = zone.abbr_at(buckets[0]);
         if abbr.is_empty() {
-            return; // a zoneinfo that names no designation has no word to add
+            fleetd_infra::not_run_here!("needs a time zone that has a name");
+            return;
         }
         let wall = Wall::at(&zone, buckets[0]);
         let head = format!("{} {} {}", wall.date_word(), wall.compact_clock(), abbr);

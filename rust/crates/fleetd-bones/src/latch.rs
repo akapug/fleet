@@ -30,7 +30,7 @@ pub type Relaunch = Arc<dyn Fn(&str) -> (Option<i32>, Option<String>) + Send + S
 pub struct Limit {
     /// {seat: {"at": epoch seconds, "pid": the process that was asked to end}}.
     pub file: PathBuf,
-    /// `bones.latch.relaunch_again_s`, read at each ask.
+    /// How long one latch relaunch stands before the remedy may restart the same seat again (86,400 s).
     pub again_s: Arc<dyn Fn() -> f64 + Send + Sync>,
     /// `bones.latch.outcome_window`, read at each ask: 0 turns the detector's outcome check off, so no seat it governs
     /// can read LATCHED and an empty plan is no all-clear.
@@ -77,7 +77,7 @@ impl Limit {
             return Err(Held::Asked(format!("{seat}'s pid {pid} was already asked to end at {when}; it is not asked twice")));
         }
         Err(Held::Look(format!(
-            "this remedy relaunched it at {when}, and one relaunch each bones.latch.relaunch_again_s ({again_s:.0}s) is its limit: either the relaunch did not cure it or the LATCHED read is wrong"
+            "this remedy relaunched it at {when}, and one relaunch each {again_s:.0}s is its limit: either the relaunch did not cure it or the LATCHED read is wrong"
         )))
     }
 
@@ -492,7 +492,7 @@ mod tests {
         std::fs::write(root.join("latch-relaunch.json"), json!({"seat-a": {"at": 990.0, "pid": 77}}).to_string()).unwrap();
         let (lines, _file) = plan(&root, latched(Some(turn("IDLE", Some(4242)))), Some(4242));
         assert!(lines.iter().any(|l| l.contains("would NOT relaunch") && l.contains("would page")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("bones.latch.relaunch_again_s")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("one relaunch each")), "{lines:?}");
     }
 
     /// A record that does not read would relaunch nothing: UNKNOWN is not a clean slate.

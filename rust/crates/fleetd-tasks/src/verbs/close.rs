@@ -39,7 +39,9 @@ impl Decision<'_> {
         let same = |(key, value): (&String, &Value)| {
             current.get(key).is_some_and(|v| v == value || (relinked && matches!(key.as_str(), "continues" | "order")))
         };
-        if self.row.len() != current.len() || !self.row.iter().all(same) {
+        let mark = crate::resident::liveseen::CLOSE_IS_THE_CHANGE;
+        let fields = |row: &Map<String, Value>| row.len() - usize::from(row.contains_key(mark));
+        if fields(self.row) != fields(current) || !self.row.iter().all(|field| field.0 == mark || same(field)) {
             return Err("task changed during close proof; read the current row and retry".into());
         }
         Ok(())
@@ -99,8 +101,17 @@ fn cites_chat(reason: &str) -> bool {
     ["measured", "met-by"].iter().any(|word| reason.strip_prefix(word).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
 }
 
+/// What a probe row's close owes when it carries no verdict.
+pub(super) const PROBE_VERDICT_OWED: &str =
+    "a probe row closes on its verdict: cite what it learned (--learned) and the end date it promised (--ended), never product credit";
+
+/// [`cites_chat`] of a note as typed.
+pub(super) fn zero_cites_chat(note: &str) -> bool {
+    cites_chat(&normalized(note))
+}
+
 /// Whether `note` is a zero-commit reason, by its words alone: what an idempotent retry of a saved close asks.
-pub(super) fn zero_reason(note: &str) -> bool {
+pub(crate) fn zero_reason(note: &str) -> bool {
     let reason = normalized(note);
     cites_chat(&reason) || reason.starts_with("duplicate-of ") || reason.starts_with("owner-withdrawn \"")
 }
@@ -403,7 +414,7 @@ fn flag_words(got: &Map<String, Value>) -> Vec<Value> {
 
 /// What ends a pending proposal on `row`, for every answer that leaves one pending: the project's authored lead and the
 /// close command with the proposal's flags and whole reason, or why nobody can confirm it and the command that cures that.
-pub(crate) fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, proposal: &Value) -> String {
+pub(crate) fn way_out(root: &std::path::Path, row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, proposal: &Value) -> String {
     let id = s(row, "id");
     let Some(project) = project else {
         return format!("this row names no registered project, so nobody can confirm it; name one: fab task update {id} --project NAME --because TEXT");
@@ -415,6 +426,11 @@ pub(crate) fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Tea
     match team.and_then(Team::lead) {
         Some(lead) => {
             let flags: Vec<&str> = proposal["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let repo = flags.iter().position(|f| *f == "--repo").and_then(|at| flags.get(at + 1)).copied();
+            let cited = first_close_sha(&fleetd_chat::store::resolve_chat_store(root, None).chat_dir, &own_words(row, proposal["reason"].as_str().unwrap_or("")));
+            if let Some(why) = cited.and_then(|sha| super::selfclose::unfit(root, row, repo, &[&sha])) {
+                return format!("{} in it: {why}. Its proposer replaces it with another commit, or {lead} ends the row", super::selfclose::NO_COMMIT);
+            }
             let mut printed: Vec<&str> = Vec::with_capacity(flags.len());
             let mut skip_value = false;
             for flag in &flags {
@@ -423,7 +439,11 @@ pub(crate) fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Tea
                 printed.push(flag);
             }
             let words: Vec<String> = printed.into_iter().chain(proposal["reason"].as_str()).map(shlex_quote).collect();
-            format!("another expert of {project} (of another family, or {lead}) confirms it with this command:\nfab task close {id} {}", words.join(" "))
+            // An expert's confirm owes its own look on the row first: a SEEN typed into the close reads as another proposal.
+            let look = if proposal["reason"].as_str().is_some_and(|r| r.starts_with("duplicate-of ")) { String::new() } else {
+                format!("; an expert who is not {lead} writes its look first, fab task comment {id} 'SEEN: I ran \"<what you typed>\", it said \"<what came back>\"', then")
+            };
+            format!("another expert of {project} (of another family, or {lead}) confirms it{look} with this command:\nfab task close {id} {}", words.join(" "))
         }
         None => format!(
             "{project} has no registered lead, so nobody can confirm it; the owner's Team tab or a seat holding {} names one: \
@@ -455,6 +475,57 @@ pub(super) fn settle(row: &mut Row, decision: Option<&Decision<'_>>, qa: &str) {
     if let Some(word) = decision.and_then(|d| d.lead_word.clone()) {
         row.insert("closed_on_lead_word".into(), word);
     }
+}
+
+/// An answer starts with the verdict and gives its evidence, not merely a mention of the verdict.
+fn case_answer(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let mut words = lower.split_whitespace();
+    match words.next() {
+        Some("mended" | "cured") => {
+            let mut sha = words.next();
+            if matches!(sha, Some("by" | "in")) {
+                sha = words.next();
+            }
+            sha.is_some_and(|token| {
+                let id = token.trim_end_matches(['.', ',', ':', ';']);
+                (7..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        }
+        Some("small" | "small,") => words.next() == Some("because") && words.any(|w| w.contains(char::is_alphanumeric)),
+        _ => false,
+    }
+}
+
+pub(super) fn open_cases(row: &Row) -> Vec<String> {
+    let mut open: Vec<(&str, &str)> = Vec::new();
+    for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        let text = comment.get("text").and_then(Value::as_str).unwrap_or("").split("Answer:").next().unwrap_or("");
+        if !text.contains("CASE ") && case_answer(text) {
+            open.clear();
+            continue;
+        }
+        for line in text.lines() {
+            let Some((sha, what)) = line.trim_start().strip_prefix("CASE ").and_then(|s| s.split_once(':')) else { continue };
+            if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+            let what = what.trim();
+            if case_answer(what) {
+                open.retain(|(id, _)| !id.eq_ignore_ascii_case(sha));
+            } else if !what.starts_with("none stands") {
+                // A status reply is not another finding. Distinct findings on one commit still stand separately.
+                let status = what.to_ascii_lowercase();
+                if (status.starts_with("not mended") || status.starts_with("not cured"))
+                    && open.iter().any(|(id, _)| id.eq_ignore_ascii_case(sha))
+                {
+                    continue;
+                }
+                open.push((sha, what));
+            }
+        }
+    }
+    open.into_iter()
+        .map(|(sha, what)| format!("CASE {sha} stands: {}. Mended SHA, or small because?", text::clip(what, 200).trim_end_matches('.')))
+        .collect()
 }
 
 /// The rank the CLI close door mints for `by` on `row` (the sig-v2 epistemic-rank port): `"ruled"` when the
@@ -1254,7 +1325,7 @@ fn restricted_wait_reason(
             return Some("land record is unreadable (cannot prove absence of money/logins/deletion dangers)".into());
         }
         for (tip, entry) in &doc.rows {
-            let commit_str = entry.get("commit").and_then(Value::as_str).unwrap_or("");
+            let commit_str = &*entry.commit;
             let matches_sha = check_shas.iter().any(|sha| {
                 tip == sha || commit_str == sha || tip.starts_with(sha) || sha.starts_with(tip.as_str())
                     || (!commit_str.is_empty() && (commit_str.starts_with(sha) || sha.starts_with(commit_str)))
@@ -1262,12 +1333,8 @@ fn restricted_wait_reason(
             if !matches_sha {
                 continue;
             }
-            if let Some(dangers) = entry.get("dangers").and_then(Value::as_array) {
-                for d in dangers.iter().filter_map(Value::as_str) {
-                    if RESTRICTED_DANGER_KINDS.contains(&d) {
-                        return Some(format!("landed commit carries `{d}` danger"));
-                    }
-                }
+            if let Some(d) = entry.dangers.iter().find(|d| RESTRICTED_DANGER_KINDS.contains(&&***d)) {
+                return Some(format!("landed commit carries `{d}` danger"));
             }
         }
     }
@@ -1328,6 +1395,7 @@ fn try_expert_confirm(
     proposer: Option<&str>,
     zero: bool,
     complete: bool,
+    legacy: bool,
     duplicate: Option<&str>,
     words: &str,
     got: &Map<String, Value>,
@@ -1392,7 +1460,7 @@ fn try_expert_confirm(
             origin_families.push(fam);
         }
     }
-    if !complete && !dup {
+    if !complete && !dup && !legacy {
         return Err(criterion_way_on(t.root(), st, row, by));
     }
     let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
@@ -1417,12 +1485,16 @@ fn try_expert_confirm(
         None
     } else {
         let seen_floor = live_proof.as_ref().map_or(closed_at, |p| p.since.max(closed_at));
-        let found = crate::resident::liveseen::other_family_seen_since(row, seen_floor, |who| {
+        let mut is_other_family = |who: &str| {
             seat_family(t, team, who, seat_aliases)
                 .is_some_and(|fam| !origin_families.iter().any(|of| fleetd_infra::seatfamily::same_eyes(&fam, of)))
-        });
+        };
+        let found = crate::resident::liveseen::other_family_seen_since(row, seen_floor, &mut is_other_family);
+        let lack = crate::resident::liveseen::unproved_other_family_seen_since(row, seen_floor, &mut is_other_family)
+            .map(|(by, at, why)| format!("A SEEN of another model family stands on the row but proves nothing: {by} wrote it {} — {why}. ", crate::clock::iso(at)));
         Some(found.ok_or_else(|| format!(
-            "no proved look (SEEN) by another model family stands on the row since the commit went live. You are of another family: try it and write it with fab task comment {} 'SEEN: I ran \"<what you typed>\", it said \"<what came back>\"', then run the same close again",
+            "{}no proved look (SEEN) by another model family stands on the row since the commit went live. You are of another family: try it and write it with fab task comment {} 'SEEN: I ran \"<what you typed>\", it said \"<what came back>\"', then run the same close again",
+            lack.unwrap_or_default(),
             s(row, "id")
         ))?)
     };
@@ -1450,6 +1522,7 @@ fn try_expert_confirm(
 pub(super) struct CloseDoor<'a> {
     pub st: &'a Settings,
     pub cwd: Option<&'a str>,
+    pub legacy: bool,
 }
 
 pub(super) fn decide<'a>(
@@ -1461,11 +1534,7 @@ pub(super) fn decide<'a>(
     let reason = normalized(note);
     let flags = flag_words(got);
     if row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) == Some("probe") && super::verdict_of(got).is_none() {
-        return Err(
-            "a probe row closes on its verdict: cite what it learned (--learned) and the end date it \
-             promised (--ended), never product credit"
-                .into(),
-        );
+        return Err(PROBE_VERDICT_OWED.into());
     }
     let runs = second_time_runs(t, row, note)?;
     let criteria = row.get("criteria").and_then(Value::as_array);
@@ -1694,7 +1763,7 @@ pub(super) fn decide<'a>(
                 && (live_estate || is_project_confirmer(t, project.as_deref(), team_ref, by, &seat_aliases))
             {
                 let confirm = try_expert_confirm(
-                    t, st, row, project.as_deref(), team_ref, lead.as_deref(), by, owner, proposer, zero, complete, dup_target, &words, got, &seat_aliases,
+                    t, st, row, project.as_deref(), team_ref, lead.as_deref(), by, owner, proposer, zero, complete, door.legacy, dup_target, &words, got, &seat_aliases,
                 )?;
                 return Ok(Decision { confirms: true, expert_confirm: Some(confirm), ..settled(None) });
             }
@@ -1711,7 +1780,7 @@ pub(super) fn decide<'a>(
         } else {
             return Err(format!(
                 "a different close proposal is pending from {}; {}",
-                proposer.unwrap_or("an unnamed seat"), way_out(row, project.as_deref(), &team, pending)
+                proposer.unwrap_or("an unnamed seat"), way_out(t.root(), row, project.as_deref(), &team, pending)
             ));
         }
     } else if is_lead {
@@ -1720,13 +1789,19 @@ pub(super) fn decide<'a>(
         return Ok(settled((!lacked.is_empty()).then(|| json!({"by": by, "lacked": lacked, "at": super::now()}))));
     } else if !is_owner && is_project_confirmer(t, project.as_deref(), team_ref, by, &seat_aliases) {
         if let Ok(confirm) = try_expert_confirm(
-            t, st, row, project.as_deref(), team_ref, lead.as_deref(), by, owner, None, zero, complete, dup_target, &words, got, &seat_aliases,
+            t, st, row, project.as_deref(), team_ref, lead.as_deref(), by, owner, None, zero, complete, door.legacy, dup_target, &words, got, &seat_aliases,
         ) {
             return Ok(Decision { confirms: true, expert_confirm: Some(confirm), ..settled(None) });
         }
     }
-    if prior.is_none() && !complete && weighed_criteria(&reason) {
+    if prior.is_none() && !complete && !door.legacy && weighed_criteria(&reason) {
         return Err(criterion_way_on(t.root(), st, row, by));
+    }
+    if let Some(sha) = first_close_sha(&t.chat_dir(), &words).filter(|_| prior.is_none() && !zero) {
+        if let Some(why) = super::selfclose::unfit(t.root(), row, got.get("repo").and_then(Value::as_str), &[&sha]) {
+            let who = lead.as_deref().map_or(String::new(), |lead| format!(" ({lead})"));
+            return Err(format!("{}: {}: {why}. Nothing was proposed. Cite the commit that did this work; if this one did it, the project's lead closes it{who}", s(row, "id"), super::selfclose::NO_COMMIT));
+        }
     }
     let proposal = prior.cloned().unwrap_or_else(|| {
         let now = super::now();
@@ -1744,7 +1819,7 @@ pub(super) fn decide<'a>(
         }
         fresh
     });
-    let way_out = way_out(row, project.as_deref(), &team, &proposal);
+    let way_out = way_out(t.root(), row, project.as_deref(), &team, &proposal);
     Ok(Decision { row, proposal: Some(proposal), way_out, lead_word: None, zero_commit: zero, confirms: false, project: project.clone(), self_close: None, expert_confirm: None, look: None })
 }
 

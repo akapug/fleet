@@ -32,7 +32,7 @@ impl Main {
         for n in 0..3 {
             let landed = Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
             main.log.append(NOW, Event::Landed(landed)).unwrap();
-            main.log.append(NOW, Event::Answered(main.proof(Check::Types(BTreeSet::from(["app".into()])), &place(n), Answer::Passed))).unwrap();
+            main.log.append(NOW, Event::Answered(main.proof(Check::Types(["app".into()].into()), &place(n), Answer::Passed))).unwrap();
         }
         let reads = (reds.start..reds.end.max(main.more.end)).map(|n| (test_id(n), None)).collect();
         main.log.append(NOW, Event::Listed { place: place(1), reads, guards: vec![], gone: vec![] }).unwrap();

@@ -48,15 +48,15 @@ const USAGE: &str = "usage: fabd_node {follow,hotfix,state,digest,rows,policy,di
 pub const DOOR_POLICY: &[(&str, &str)] = &[
     ("job.busy_window_s", "fabd_node.busy_window_s"), ("node.data_host", "fabd_node.data_host"),
     ("node.gc_docker_bind_roots", "fabd_node.gc_docker_bind_roots"), ("node.reboot_auto", "fabd_node.reboot_auto"),
-    ("node.reboot_back_wait_s", "fabd_node.reboot_back_wait_s"), ("node.reboot_back_waits", "fabd_node.reboot_back_waits"),
+    ("node.reboot_back_waits", "fabd_node.reboot_back_waits"),
     ("node.reboot_boxes", "fabd_node.reboot_boxes"), ("node.reboot_check_repo", "fabd_node.reboot_check_repo"),
     ("node.reboot_defer_paths", "fabd_node.reboot_defer_paths"), ("node.reboot_defer_procs", "fabd_node.reboot_defer_procs"),
-    ("node.reboot_drain_max_s", "fabd_node.reboot_drain_max_s"), ("node.reboot_intent_argv", "fabd_node.reboot_intent_argv"),
+    ("node.reboot_intent_argv", "fabd_node.reboot_intent_argv"),
     ("node.reboot_page_argv", "fabd_node.reboot_page_argv"), ("node.reboot_report", "fabd_node.reboot_report"),
     ("node.reboot_seats_argv", "fabd_node.reboot_seats_argv"),
     ("node.reboot_window_tz", "fabd_node.reboot_window_tz"), ("node.reboot_windows", "fabd_node.reboot_windows"),
     ("node.scheduler_host", "fabd_node.host"), ("onboard.fleets", "fabd_node.onboard_fleets"),
-    ("placement.grant_within_load", "fabd_node.grant_within_load"), (crate::reserves::TABLE_KEY, "fabd_node.reserves"),
+    (crate::reserves::TABLE_KEY, "fabd_node.reserves"),
     ("witness.core", "fabd_node.witness_core"),
 ];
 
@@ -65,9 +65,9 @@ pub const DOOR_POLICY: &[(&str, &str)] = &[
 pub fn door_setting(key: &str) -> Option<&'static str> { DOOR_POLICY.iter().find(|(k, _)| *k == key).map(|(_, s)| *s) }
 
 const INHERIT: &[&str] = &[
-    "fabd_node.busy_window_s", "fabd_node.gc_docker_bind_roots", "fabd_node.grant_within_load", "fabd_node.reserves",
+    "fabd_node.busy_window_s", "fabd_node.gc_docker_bind_roots", "fabd_node.reserves",
     "fabd_node.reboot_auto", "fabd_node.reboot_boxes", "fabd_node.reboot_check_repo", "fabd_node.reboot_report", "fabd_node.reboot_seats_argv", "fabd_node.reboot_windows",
-    "fabd_node.reboot_window_tz", "fabd_node.reboot_drain_max_s", "fabd_node.reboot_back_wait_s",
+    "fabd_node.reboot_window_tz",
     "fabd_node.reboot_back_waits", "fabd_node.reboot_defer_paths", "fabd_node.reboot_defer_procs",
     "fabd_node.reboot_page_argv", "fabd_node.reboot_intent_argv",
 ];
@@ -75,10 +75,10 @@ const INHERIT: &[&str] = &[
 const NON_INHERIT: &[&str] = &[
     "fabd_node.host", "fabd_node.root", "fabd_node.unit", "fabd_node.ssh", "fabd_node.ready_s",
     "fabd_node.onboard_fleets", "fabd_node.box_fleet", "fabd_node.grants", "fabd_node.admin_token",
-    "fabd_node.keep_releases", "fabd_node.hotfix_hold", "fabd_node.witness_core", "fabd_node.front_host",
-    "fabd_node.front_unit", "fabd_node.front_cpu_weight", "fabd_node.front_nice", "fabd_node.front_memory_low_gb",
-    "fabd_node.data_host", "fabd_node.node_logins", "fabd_node.ssh_includes", ESTATE_ROOT_KEY,
-    DEFER_RUNNING_KEY, DEFER_MAX_KEY, DEFER_DRAIN_KEY, "fabd_node.timeout_s", FENCE_REQUIRED_KEY, FENCE_ROOM_KEY,
+    "fabd_node.hotfix_hold", "fabd_node.witness_core", "fabd_node.front_host",
+    "fabd_node.front_unit",
+    "fabd_node.data_host", ESTATE_ROOT_KEY,
+    DEFER_RUNNING_KEY, DEFER_MAX_KEY, FENCE_REQUIRED_KEY, FENCE_ROOM_KEY,
     RESTART_INTERVAL_KEY,
 ];
 
@@ -97,17 +97,8 @@ const ESTATE_ROOT_DEFAULT: &str = "{global}/artifacts/fleet/runtime";
 pub(crate) const ROOT_DEFAULT: &str = "{global}/fabd";
 
 const DEFER_RUNNING_KEY: &str = "fabd_node.defer_restart_running_s";
-/// The longest a pass holds a restart it owes: past it the pass drains fabd (DEFER_DRAIN_KEY) and restarts, so a busy fab never pins a release.
+/// The longest a pass holds a restart it owes: past it the restart goes at once, dispatch never paused, so a busy fab never pins a release.
 const DEFER_MAX_KEY: &str = "fabd_node.defer_restart_max_s";
-/// The drain at the ceiling, in seconds: the pass pauses fabd's dispatch (admin.dispatch, the lease a rollback takes)
-/// and waits up to this long, inside its own run (fabd_node.timeout_s bounds it), for the jobs past
-/// DEFER_RUNNING_KEY that a restart would end to finish; then it restarts, and those still running requeue. 0 restarts at
-/// the ceiling at once.
-const DEFER_DRAIN_KEY: &str = "fabd_node.defer_drain_max_s";
-/// How often a draining pass reads fabd's jobs and renews its pause (the lease lasts fabd.rollback_pause_ttl_s, 120 s).
-const DRAIN_POLL: Duration = Duration::from_secs(10);
-/// What a draining pass keeps of fabd_node.timeout_s for itself, past the restart's own budget.
-const DRAIN_PASS_MARGIN_S: u64 = 60;
 /// The least time, in seconds, between two restarts of fabd beside the front: a restart owed sooner after the last
 /// one (follow.jsonl's newest restart row) is held in the owed-restart mark and goes on the first pass past it, so
 /// a burst of releases that change fabd costs one restart, not one each. 0 never holds.
@@ -129,12 +120,10 @@ fn default_value(key: &str) -> Option<Value> {
         "fabd_node.ssh" => json!(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]),
         "fabd_node.ready_s" => json!(60), "fabd_node.onboard_fleets" | "fabd_node.grants" => json!([]),
         "fabd_node.admin_token" => json!("state/credentials/domain-admin.token"),
-        "fabd_node.keep_releases" => json!(10), "fabd_node.hotfix_hold" | "fabd_node.node_logins" => json!(true),
-        "fabd_node.front_unit" => json!("fleet-fabd"), "fabd_node.front_cpu_weight" => json!(1000),
-        "fabd_node.front_nice" => json!(0), "fabd_node.front_memory_low_gb" => json!(2),
-        "fabd_node.ssh_includes" => json!(["~/.ssh/config", "/etc/ssh/ssh_config"]),
+        "fabd_node.hotfix_hold" => json!(true),
+        "fabd_node.front_unit" => json!("fleet-fabd"),
         ESTATE_ROOT_KEY => json!(ESTATE_ROOT_DEFAULT),
-        DEFER_RUNNING_KEY => json!(300), DEFER_MAX_KEY => json!(1800), DEFER_DRAIN_KEY => json!(300), "fabd_node.timeout_s" => json!(600),
+        DEFER_RUNNING_KEY => json!(300), DEFER_MAX_KEY => json!(1800),
         RESTART_INTERVAL_KEY => json!(RESTART_INTERVAL_DEFAULT_S),
         FENCE_REQUIRED_KEY => json!(false), FENCE_ROOM_KEY => json!(crate::node_defaults::FENCE_ALARM_ROOM),
         _ => return None,
@@ -490,7 +479,8 @@ fn door_policy(conf: &Conf, release: &Path) -> DoorPolicyDoc {
             }
         }
     }
-    let logins = conf_bool(conf, "fabd_node.node_logins", true).then(|| conf_words(conf, "fabd_node.ssh_includes"));
+    const SSH_INCLUDES: [&str; 2] = ["~/.ssh/config", "/etc/ssh/ssh_config"];
+    let logins = Some(SSH_INCLUDES.iter().map(|s| (*s).to_owned()).collect());
     DoorPolicyDoc { set, drop, logins, float_keys }
 }
 
@@ -527,7 +517,7 @@ fn parse_login_rows(text: &str, label: &str) -> Result<Vec<(String, LoginSpec)>,
 
 fn render_logins(logins: &[(String, LoginSpec)], includes: &[String]) -> Result<String, String> {
     let bad: Vec<&String> = includes.iter().filter(|p| !is_login_include(p)).collect();
-    if !bad.is_empty() { return Err(format!("fabd_node.ssh_includes {bad:?} is not plain ssh config text")); }
+    if !bad.is_empty() { return Err(format!("ssh include {bad:?} is not plain ssh config text")); }
     let mut lines = vec![format!("{} (`fleetd tick fabd_node`) from the inventory rows' `login`; a hand edit goes.", crate::node_contact::RENDERED_LOGINS)];
     for (host, login) in logins {
         lines.push(format!("Host {host}"));
@@ -1185,7 +1175,8 @@ where H: FnOnce(&[String]) -> (BTreeSet<String>, Vec<String>) {
 }
 
 fn apply_prune(conf: &Conf, say: &mut dyn FnMut(&str)) -> i32 {
-    let (root, keep) = (conf_str(conf, "fabd_node.root"), conf_i64(conf, "fabd_node.keep_releases", 10));
+    const KEEP_RELEASES: i64 = 10;
+    let (root, keep) = (conf_str(conf, "fabd_node.root"), KEEP_RELEASES);
     let qr = sh_quote(root);
     let script = format!(
         "b={qr}/tree/bin/fleetd; if [ -x \"$b\" ] && [ \"$(head -c 4 \"$b\" 2>/dev/null)\" = \"$(printf '\\177ELF')\" ]; then \
@@ -1589,13 +1580,15 @@ fn front_unit_text(conf: &Conf, release: &Path, python: Option<&str>, budget_s: 
     if !is_plain_unit_word(root) || !is_plain_unit_word(&rel_name) || !words.iter().all(|w| is_plain_unit_word(w)) {
         return Err(format!("fabd-node: the front unit's command line or root is not plain unit text: {}", words.join(" ")));
     }
+    const FRONT_CPU_WEIGHT: i64 = 1000;
+    const FRONT_NICE: i64 = 0;
+    const FRONT_MEMORY_LOW_GB: i64 = 2;
     Ok(format!(
         "[Unit]\nDescription=fabd, the fab scheduler beside the fleetd front, on release {rel_name}\n\n\
          [Service]\nType=simple\nWorkingDirectory={root}\nExecStart={}\nKillMode={UNIT_KILL_MODE}\n\
-         TimeoutStopSec={}\nRestart=on-failure\nRestartSec=5\nSlice={UNIT_SLICE}\nCPUWeight={}\n\
-         Nice={}\nMemoryLow={}G\n\n[Install]\nWantedBy={FRONT_WANTED_BY}\n",
+         TimeoutStopSec={}\nRestart=on-failure\nRestartSec=5\nSlice={UNIT_SLICE}\nCPUWeight={FRONT_CPU_WEIGHT}\n\
+         Nice={FRONT_NICE}\nMemoryLow={FRONT_MEMORY_LOW_GB}G\n\n[Install]\nWantedBy={FRONT_WANTED_BY}\n",
         words.join(" "), budget_s.max(0).saturating_add(STOP_MARGIN_S),
-        conf_i64(conf, "fabd_node.front_cpu_weight", 1000), conf_i64(conf, "fabd_node.front_nice", 0), conf_i64(conf, "fabd_node.front_memory_low_gb", 2),
     ))
 }
 
@@ -1754,7 +1747,6 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         }
     }
     let kept = node_attempts_outlive(&state, switch_timeout_s(ready, budget));
-    let mut drain = None;
     if up {
         if !unit_changed && !policy_changed && !owes {
             // A fence an earlier pass left (its check failed, or it stopped before the check) is checked again each pass.
@@ -1772,21 +1764,10 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         match restart_hold(conf, &commit, &mark, owe.since, kept, last_restart_s(Path::new(root)))? {
             Owed::Hold(hold) => { say(&format!("{hold}; {unit} runs {} until then", head_chars(&runs, 12))); return Ok(0); }
             Owed::Go(line) => if let Some(line) = line { say(&line); },
-            Owed::Drain { min_s, held } => match drain_for_restart(conf, &commit, min_s, held, budget, kept, say) {
-                Ok(done) => drain = Some(done),
-                Err(hold) => { say(&hold); return Ok(0); }
-            },
         }
     }
-    // A paused fabd that is not restarted is resumed, never left fenced to its lease's end.
-    let resume_drain = |drain: &Option<Value>, say: &mut dyn FnMut(&str)| {
-        if let Some(id) = drain.as_ref().and_then(|d| d.get("pause_id")).and_then(Value::as_str) {
-            if let Err(r) = admin_dispatch(conf, "resume", id, None, crate::now_ms().saturating_add(600_000)) { say(&format!("fabd-node: WARNING: resuming fabd's dispatch after the failed restart: {}", r.said)); }
-        }
-    };
     if unit_changed {
         write_private_local(&path, &text, 0o644)
-            .inspect_err(|_| resume_drain(&drain, say))
             .map_err(|e| format!("fabd-node: writing {}: {e}", path.display()))?;
         // `enable` reloads the manager itself unless told not to, and the manager answers no one during a reload: one is enough.
         let enable = format!("systemctl --user enable --no-reload -q {}", sh_quote(&format!("{unit}.service")));
@@ -1797,7 +1778,6 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
                 Some(old) => write_private_local(&path, old, 0o644).map_err(|e| e.to_string()),
                 None => fs::remove_file(&path).map_err(|e| e.to_string()),
             };
-            resume_drain(&drain, say);
             let back = back.err().map(|e| format!("; putting the unit back failed too ({e})")).unwrap_or_default();
             return Err(format!("fabd-node: {} was written and systemd did not take it (rc {rc}): {}; the unit is put back as it was{back} and the restart stays owed", path.display(), tail_chars(&said, 300)));
         }
@@ -1807,11 +1787,9 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     // read its effective disk policy (lift_dispatch_fence). The fence stays on any failure below: fail closed.
     let fence_id = format!("fabd-node-fence-{c12}");
     write_private_local(&fence, &format!("{fence_id}\n"), 0o600)
-        .inspect_err(|_| resume_drain(&drain, say))
         .map_err(|e| format!("fabd-node: writing the dispatch fence {}: {e}", fence.display()))?;
     let (rc, said) = remote(conf, &format!("systemctl --user restart {qu}"), None, switch_timeout_s(ready, budget));
     if rc != 0 {
-        resume_drain(&drain, say);
         return Err(format!("fabd-node: {unit} on {fh} did not come back on {c12} (rc {rc}): {}", tail_chars(&said, 300)));
     }
     if !(0..=ready.saturating_mul(2)).any(|_| matches!(look(15), FrontFabd::Up) || { thread::sleep(Duration::from_millis(500)); false }) {
@@ -1820,9 +1798,8 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     lift_fence_here(conf, &state, &fence, say)?;
     let pid = parse_pid_val(&remote(conf, &format!("systemctl --user show -p MainPID --value {qu}"), None, 15).1);
     let mut row = json!({ "at": now_utc_iso(), "now": commit, "unit": unit, "pid": pid });
-    // A restart the pass held says how long (the owed-restart mark's since), and the drain that ended the hold.
+    // A restart the pass held says how long (the owed-restart mark's since).
     if let Some(since) = owed_since { row["deferred_s"] = json!(now_epoch_s().saturating_sub(since)); }
-    if let Some(d) = drain { row["drain"] = d; }
     let row = row.to_string();
     append_line(&Path::new(root).join("follow.jsonl"), &row).map_err(|e| format!("fabd-node: appending {root}/follow.jsonl: {e}"))?;
     match fs::remove_file(&mark) {
@@ -2021,14 +1998,11 @@ enum Owed {
     Hold(String),
     /// Restart now, saying the line when there is one.
     Go(Option<String>),
-    /// The hold is past fabd_node.defer_restart_max_s: drain fabd (drain_for_restart), then restart.
-    Drain { min_s: u64, held: u64 },
 }
 
 /// The restart a pass owes: held inside fabd_node.restart_min_interval_s of the last restart, then while fabd runs a land
 /// gate or a job the restart would end (`running_past`, `kept`) past fabd_node.defer_restart_running_s: Hold(the line),
-/// Go when nothing holds it, Drain once a gate or job hold has lasted fabd_node.defer_restart_max_s (Go, said, when
-/// fabd_node.defer_drain_max_s is 0). The caller wrote `mark` first, so the restart stays owed whatever this pass decides;
+/// Go when nothing holds it, and Go, said, once a gate or job hold has lasted fabd_node.defer_restart_max_s. The caller wrote `mark` first, so the restart stays owed whatever this pass decides;
 /// jobs that do not read hold the restart (fail closed) and fail the pass.
 fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, last_restart: Option<u64>) -> Result<Owed, String> {
     let (c12, unit, root) = (head_chars(commit, 12), conf_str(conf, "fabd_node.front_unit"), conf_str(conf, "fabd_node.root"));
@@ -2066,12 +2040,9 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, 
     if held < max_s {
         return Ok(Owed::Hold(format!("fabd-node: defer restart onto {c12}, {owed}: {what}; held {held}s of {DEFER_MAX_KEY} {max_s}s")));
     }
-    if conf_i64(conf, DEFER_DRAIN_KEY, 300) <= 0 {
-        return Ok(Owed::Go(Some(format!(
-            "fabd-node: restart onto {c12} anyway: held {held}s, past {DEFER_MAX_KEY} {max_s}s, and {DEFER_DRAIN_KEY} is 0; {what} end and requeue"
-        ))));
-    }
-    Ok(Owed::Drain { min_s, held })
+    // At once, dispatch never paused: a pause here held every start on the fab for up to 300 s to wait for a job the
+    // restart then ended anyway.
+    Ok(Owed::Go(Some(format!("fabd-node: restart onto {c12} anyway: held {held}s, past {DEFER_MAX_KEY} {max_s}s; {what} end and requeue"))))
 }
 
 /// Where the fabd beside the front takes a domain admin's call, and the token of one (fabd_node.admin_token, under
@@ -2116,12 +2087,9 @@ pub fn take_back_member_project(fleet_home: &Path, box_root: &Path, project: &st
     Ok(took)
 }
 
-/// One admin.dispatch call to the fabd this pass restarts (its lease is the one a
-/// rollback takes): `pause` fences fabd's dispatch until the lease lapses (fabd.rollback_pause_ttl_s) or `not_after_ms`,
-/// `renew` extends it, `resume` lifts it. A pause's `reason` rides in each queued job's reason beside the id, so the
-/// queue says a drain, not a rollback. The token is fabd_node.admin_token, under fabd_node.root unless absolute. Each action
-/// is safe to repeat, so a call the socket lost (exit 94, no answer of fabd's) is asked again for up to fabd_node.ready_s:
-/// one lost call left dispatch paused until the next pass, or sent a restart under the jobs its drain waited for.
+/// One admin.dispatch call to the fabd this pass restarted (lift_dispatch_fence): `status`, and `pause` or `resume` of the
+/// lease its boot fence holds. The token is fabd_node.admin_token, under fabd_node.root unless absolute. Each action is
+/// safe to repeat, so a call the socket lost (exit 94, no answer of fabd's) is asked again for up to fabd_node.ready_s.
 fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not_after_ms: u64) -> Result<Value, crate::client_cli::AdminRefusal> {
     let (sock, token) = admin_door(conf)?;
     let mut body = Map::new();
@@ -2136,72 +2104,6 @@ fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not
             said => return said,
         }
     }
-}
-
-/// The drain at fabd_node.defer_restart_max_s, before the restart it owes: pause fabd's dispatch so no new attempt
-/// starts, then wait, reading fabd's jobs and renewing the pause every DRAIN_POLL, until no land gate runs and no job has run past `min_s` or
-/// fabd_node.defer_drain_max_s passes (cut to what fabd_node.timeout_s leaves the pass past the restart's own budget).
-/// Every stage is said. Ok(what the drain did, for follow.jsonl): the restart goes, and whatever still runs requeues;
-/// the restarted fabd holds no pause, since the lease lives in the process. Err(the hold line): another lease holds
-/// dispatch (a rollback in flight), so this pass holds the restart. A pause fabd will not take (no token, no answer)
-/// is said and the restart goes, as the ceiling did before the drain.
-fn drain_for_restart(conf: &Conf, commit: &str, min_s: u64, held: u64, budget: i64, kept: bool, say: &mut dyn FnMut(&str)) -> Result<Value, String> {
-    let (c12, root) = (head_chars(commit, 12), conf_str(conf, "fabd_node.root"));
-    let max_s = conf_i64(conf, DEFER_MAX_KEY, 1800);
-    let want = u64::try_from(conf_i64(conf, DEFER_DRAIN_KEY, 300)).unwrap_or(0);
-    let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
-    let pass_s = u64::try_from(conf_i64(conf, "fabd_node.timeout_s", 600)).unwrap_or(600);
-    let bound = want.min(pass_s.saturating_sub(switch_timeout_s(ready, budget)).saturating_sub(DRAIN_PASS_MARGIN_S));
-    let id = format!("fabd-node-drain-{c12}");
-    let not_after = crate::now_ms().saturating_add(bound.saturating_add(120).saturating_mul(1000));
-    let cut = if bound < want { format!(", cut from {want}s to what fabd_node.timeout_s {pass_s}s leaves past the restart") } else { String::new() };
-    say(&format!(
-        "fabd-node: drain before restart onto {c12}: held {held}s, past {DEFER_MAX_KEY} {max_s}s; pausing fabd's dispatch (admin.dispatch {id}) up to {bound}s ({DEFER_DRAIN_KEY}{cut}) for the jobs past {min_s}s that a restart ends to finish"
-    ));
-    match admin_dispatch(conf, "pause", &id, Some(&format!("fabd-node drain before restart onto {c12}")), not_after) {
-        Ok(_) => {}
-        Err(r) if r.code.as_deref() == Some("CONFLICT") => {
-            return Err(format!("fabd-node: defer restart onto {c12}: fabd's dispatch is held under another lease ({}), a rollback's; the restart stays owed", r.said));
-        }
-        Err(r) => {
-            say(&format!("fabd-node: WARNING: drain before restart onto {c12}: fabd did not take the pause ({}); the restart goes now and its running jobs requeue", r.said));
-            return Ok(json!({ "pause_id": id, "outcome": "not paused", "s": 0 }));
-        }
-    }
-    let (state, start) = (Path::new(root).join("state"), Instant::now());
-    // What the drain waits for: the land gates fabd runs, then the jobs past min_s a restart ends, oldest first each.
-    let waiting = |jobs: &[crate::store::JobRecord]| {
-        let mut w = land_gates(jobs, crate::now_ms());
-        // min_s 0 holds for no job (fabd_node.defer_restart_running_s 0), so a gate-only drain waits for its gates alone.
-        let long = if min_s == 0 { Vec::new() } else { running_past(jobs, min_s, crate::now_ms(), kept) };
-        let more: Vec<(String, u64)> = long.into_iter().filter(|(j, _)| !w.iter().any(|(g, _)| g == j)).collect();
-        w.extend(more);
-        w
-    };
-    let (outcome, left) = loop {
-        let old = match running_jobs(&state) {
-            Ok(jobs) => waiting(&jobs),
-            Err(e) => { say(&format!("fabd-node: WARNING: drain before restart onto {c12}: fabd's jobs did not read ({e}); the restart goes now")); break ("unread", None); }
-        };
-        if old.is_empty() { break ("drained", Some(old)); }
-        let spent = start.elapsed();
-        if spent.as_secs() >= bound { break ("bound", Some(old)); }
-        thread::sleep(DRAIN_POLL.min(Duration::from_secs(bound).saturating_sub(spent)));
-        if let Err(r) = admin_dispatch(conf, "renew", &id, None, not_after) {
-            say(&format!("fabd-node: WARNING: drain before restart onto {c12}: the pause did not renew ({}); the restart goes now", r.said));
-            break ("lease lost", running_jobs(&state).ok().map(|j| waiting(&j)));
-        }
-    };
-    let s = start.elapsed().as_secs();
-    let requeue = left.as_ref().map_or(Value::Null, |l| json!(l.len()));
-    match (outcome, left.as_ref().and_then(|l| l.first())) {
-        ("drained", _) => say(&format!("fabd-node: drained for restart onto {c12} in {s}s: no land gate runs and no job runs past {min_s}s; restarting")),
-        (_, Some((job, age))) => say(&format!(
-            "fabd-node: restart onto {c12} after a {s}s drain ({outcome}): {} land gates and running jobs past {min_s}s end and requeue (oldest {job} {age}s)", left.as_ref().map_or(0, Vec::len)
-        )),
-        _ => say(&format!("fabd-node: restart onto {c12} after a {s}s drain ({outcome})")),
-    }
-    Ok(json!({ "pause_id": id, "outcome": outcome, "s": s, "requeue": requeue }))
 }
 
 fn plan(release_arg: Option<&Path>, fleet_home: &Path, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
@@ -2695,7 +2597,7 @@ mod tests {
         fs::write(&path, json!({"policy":{"placement.reserves":[{"owner":"game"}]},"other":42}).to_string()).unwrap();
         let pass = |raw: &str| {
             fs::write(global.join("settings.json"), json!({
-                "fabd_node.root": home, "fabd_node.front_host":"fixture", "fabd_node.node_logins":false,
+                "fabd_node.root": home, "fabd_node.front_host":"fixture",
                 "fabd_node.reserves":raw
             }).to_string()).unwrap();
             apply_policy(&load_settings(&home)?, &release, &mut |s| assert!(!s.contains("outside door ownership"), "{s}"))
@@ -2737,7 +2639,7 @@ mod tests {
         fs::write(&fabd_json, r#"{"policy":{"custom.by_hand":7,"node.scheduler_host":"old-hub"}}"#).unwrap();
         // One pass of the door over these settings, then what the fabd it restarts starts with.
         let pass = |over: Value| {
-            let mut doc = json!({ "fabd_node.front_host": "hubbox", "fabd_node.node_logins": false, "fabd_node.root": dir.join("node") });
+            let mut doc = json!({ "fabd_node.front_host": "hubbox", "fabd_node.root": dir.join("node") });
             doc.as_object_mut().unwrap().extend(over.as_object().unwrap().clone());
             fs::write(home.join("_global/settings.json"), doc.to_string()).unwrap();
             let changed = apply_policy(&load_settings(&home).unwrap(), &release, &mut |_| {}).unwrap();
@@ -2745,20 +2647,19 @@ mod tests {
             (changed, policy, crate::daemon::load_fab_config(&state, Some(Path::new("fixture.sock")), None).unwrap())
         };
         let bare = json!({ "custom.by_hand": 7, "node.scheduler_host": "hubbox" });
-        let set = json!({ "fabd_node.busy_window_s": 60, "fabd_node.reboot_auto": ["node-a"], "fabd_node.grant_within_load": false });
+        let set = json!({ "fabd_node.busy_window_s": 60, "fabd_node.reboot_auto": ["node-a"] });
         let dosed = |until: u64| {
             let mut doc = set.clone();
             doc["_settings_until"] = json!({ "fabd_node.busy_window_s": { "value": 60, "until": until, "prior": null, "prior_present": false },
-                "fabd_node.reboot_auto": { "value": ["node-a"], "until": until, "prior": null, "prior_present": false },
-                "fabd_node.grant_within_load": { "value": false, "until": until, "prior": null, "prior_present": false } });
+                "fabd_node.reboot_auto": { "value": ["node-a"], "until": until, "prior": null, "prior_present": false } });
             doc
         };
         for (how, back) in [("reverted", json!({})), ("its end passed", dosed(1)),
-            ("null", json!({ "fabd_node.busy_window_s": null, "fabd_node.reboot_auto": null, "fabd_node.grant_within_load": null }))] {
+            ("null", json!({ "fabd_node.busy_window_s": null, "fabd_node.reboot_auto": null }))] {
             let (changed, policy, cfg) = pass(dosed(32_503_680_000));
             assert!(changed && cfg.grant_policy.busy_window_s == 60, "{how}: {policy}");
             assert_eq!(policy, json!({ "custom.by_hand": 7, "job.busy_window_s": 60, "node.reboot_auto": ["node-a"],
-                "node.scheduler_host": "hubbox", "placement.grant_within_load": false }));
+                "node.scheduler_host": "hubbox" }));
             let (changed, policy, cfg) = pass(back.clone());
             assert!(changed, "{how}: the pass owes fabd a restart");
             assert_eq!(policy, bare, "{how}");
@@ -2767,14 +2668,14 @@ mod tests {
         }
         // A release that ships its defaults decides as it did.
         fs::create_dir_all(release.join("fabd")).unwrap();
-        fs::write(release.join("fabd/defaults.json"), json!({ "service": { "job.busy_window_s": 60, "placement.grant_within_load": true, "node.scheduler_host": "" } }).to_string()).unwrap();
-        assert_eq!(pass(set.clone()).1, json!({ "custom.by_hand": 7, "node.scheduler_host": "hubbox", "placement.grant_within_load": false }));
+        fs::write(release.join("fabd/defaults.json"), json!({ "service": { "job.busy_window_s": 60, "node.reboot_auto": [], "node.scheduler_host": "" } }).to_string()).unwrap();
+        assert_eq!(pass(set.clone()).1, json!({ "custom.by_hand": 7, "node.reboot_auto": ["node-a"], "node.scheduler_host": "hubbox" }));
     }
 
     #[test]
     fn door_policy_and_inherit_cover_every_reboot_key() {
         let reboot: Vec<&(&str, &str)> = DOOR_POLICY.iter().filter(|(k, _)| k.starts_with("node.reboot_")).collect();
-        assert_eq!(reboot.len(), 14);
+        assert_eq!(reboot.len(), 12);
         for &&(k, s) in &reboot {
             assert_eq!(s, format!("fabd_{k}"));
             assert!(INHERIT.contains(&s));

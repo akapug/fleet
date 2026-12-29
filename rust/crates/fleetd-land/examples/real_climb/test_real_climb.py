@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# gate-suite: 120 ^(rust/crates/fleetd-land/(examples/real_climb/|scoreboard\.json$|src/kinds\.rs$)|rust/crates/fleetd-store/src/settings/shipped_fleet\.json$|scripts/land-room$)
+# gate-suite: 120 ^(rust/crates/fleetd-land/(examples/real_climb/|scoreboard\.json$|src/kinds\.rs$)|scripts/land-room$)
 """End-to-end live-parity tests for real_climb/fab_here.py and real_climb/one_job.py.
 
 Verifies the four live-parity invariants against the live landing door:
@@ -207,7 +207,7 @@ class RealClimbLiveParityTest(unittest.TestCase):
 
             # Copy real repo config files one_job.py reads from SRC.
             for rel in (
-                "rust/crates/fleetd-store/src/settings/shipped_fleet.json",
+                "rust/crates/fleetd-land/examples/real_climb/project.json",
                 "rust/crates/fleetd-land/scoreboard.json",
                 "scripts/land-room",
             ):

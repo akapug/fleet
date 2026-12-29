@@ -1,5 +1,5 @@
 //! Reads:
-//! - `inject.jit_entry_chars`, `inject.cut_marker`, `inject.cut_exception_words`
+//! - `inject.cut_marker`, `inject.cut_exception_words` (unglossed JIT entries have a fixed 200-character cap)
 //! - `inject.entry_render`, `inject.pointer_gloss_chars`
 //! - `inject.cooldown_escape_pct`, `inject.window_cap_ladder`, `inject.prose_budget_by`
 //! - `inject.prompt_budget`, `inject.prompt_pinned_pct`
@@ -31,11 +31,6 @@ fn setting_usize_opt(settings: &Settings, key: &str) -> Option<usize> {
         .and_then(|n| usize::try_from(n).ok())
 }
 
-fn setting_usize(settings: &Settings, key: &str) -> usize {
-    setting_usize_opt(settings, key)
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key))
-}
-
 /// `inject.prompt_budget` (0 leaves each lane on its own cap).
 /// Note: reads the call's effective settings directly so unit tests with an empty `BTreeMap` keep `0`.
 pub(crate) fn prompt_budget(settings: &Settings) -> usize {
@@ -53,8 +48,10 @@ pub(crate) fn prompt_pinned_budget(_settings: &Settings, budget: usize, pinned_b
     pinned_budget.min(share)
 }
 
-pub(crate) fn jit_entry_chars(settings: &Settings) -> usize {
-    setting_usize(settings, "inject.jit_entry_chars").clamp(24, LINE_CAP)
+pub(crate) const JIT_ENTRY_CHARS: usize = 200;
+
+pub(crate) fn jit_entry_chars(_settings: &Settings) -> usize {
+    JIT_ENTRY_CHARS
 }
 
 pub(crate) fn entry_render(settings: &Settings) -> &'static str {
@@ -229,11 +226,20 @@ pub(crate) fn pointer_line(entry: &StoreEntry, settings: &Settings) -> String {
 }
 
 /// Format one JIT store entry respecting `inject.entry_render`, `inject.pointer_gloss_chars`,
-/// `inject.jit_entry_chars`, `inject.cut_marker`, and `inject.cut_exception_words`.
+/// `JIT_ENTRY_CHARS`, `inject.cut_marker`, and `inject.cut_exception_words`.
 pub(crate) fn render_jit_entry(
     entry: &StoreEntry,
     settings: &Settings,
     already_in_context: bool,
+) -> String {
+    render_jit_entry_capped(entry, settings, already_in_context, jit_entry_chars(settings))
+}
+
+pub(crate) fn render_jit_entry_capped(
+    entry: &StoreEntry,
+    settings: &Settings,
+    already_in_context: bool,
+    cap: usize,
 ) -> String {
     let is_routed = !routes(&entry.keywords).is_empty();
     if already_in_context && !is_routed && entry_render(settings) == "pointer" {
@@ -244,7 +250,7 @@ pub(crate) fn render_jit_entry(
         return cut_to_cap(gloss, LINE_CAP);
     }
     let full = entry.statement.trim();
-    let cap = jit_entry_chars(settings);
+    let cap = cap.clamp(24, LINE_CAP);
     let body = first_sentence(full);
     let mut mark = cut_mark(settings, full, body);
     if body.chars().count() + mark.chars().count() <= cap {
@@ -266,22 +272,20 @@ pub(crate) fn render_jit_entry(
     }
 }
 
-/// Parse `inject.window_cap_ladder` into `[(window_tokens, cap_bytes)]` sorted largest-window first.
-pub(crate) fn window_tiers(settings: &Settings) -> Vec<(i64, usize)> {
-    let Some(arr) = setting(settings, "inject.window_cap_ladder").and_then(Value::as_array) else {
-        return Vec::new();
+/// Shipped per-turn inject byte ceiling tiers `[(window_tokens, cap_bytes)]`, sorted largest-window first.
+const WINDOW_CAP_LADDER: &[(i64, usize)] = &[(600_000, 9000), (250_000, 6000), (100_000, 4500), (0, 3000)];
+
+/// Narrow or widen `flat` to the tier the seat's context window reaches.
+pub(crate) fn window_cap(_settings: &Settings, seat_window: Option<i64>, flat: usize) -> usize {
+    let Some(window) = seat_window.filter(|&w| w > 0) else {
+        return flat;
     };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(text) = item.as_str() else { continue };
-        let Some((left, right)) = text.split_once(':') else { continue };
-        let (Ok(win), Ok(cap)) = (left.trim().parse::<i64>(), right.trim().parse::<usize>()) else {
-            continue;
-        };
-        out.push((win, cap));
+    for &(need, cap) in WINDOW_CAP_LADDER {
+        if window >= need {
+            return cap;
+        }
     }
-    out.sort_by_key(|a| std::cmp::Reverse(a.0));
-    out
+    WINDOW_CAP_LADDER.last().map_or(flat, |&(_, cap)| cap)
 }
 
 /// Resolve the seat's context window tokens from `<global_dir>/.state/autofold-fill.json`,
@@ -333,23 +337,6 @@ pub(crate) fn seat_window_tokens(
         .get("FLEET_MODEL_ID")
         .and_then(|m| lookup(m))
         .or_else(|| environ.get("FLEET_MODEL_FAMILY").and_then(|m| lookup(m)))
-}
-
-/// Narrow or widen `flat` to the tier the seat's context window reaches (`inject.window_cap_ladder`).
-pub(crate) fn window_cap(settings: &Settings, seat_window: Option<i64>, flat: usize) -> usize {
-    let Some(window) = seat_window.filter(|&w| w > 0) else {
-        return flat;
-    };
-    let tiers = window_tiers(settings);
-    if tiers.is_empty() {
-        return flat;
-    }
-    for &(need, cap) in &tiers {
-        if window >= need {
-            return cap;
-        }
-    }
-    tiers.last().map_or(flat, |&(_, cap)| cap)
 }
 
 pub(crate) fn seat_prose_budget(

@@ -35,7 +35,6 @@ pub const ROLE: &str = "derived";
 pub const RECORD: &str = "nothing-left.json";
 /// Minutes a project has no row of substance before its dearest seats rest (formerly `tasks.nothing_left_min`).
 const NOTHING_LEFT_MIN: f64 = 30.0;
-pub const NIGHT_KEY: &str = "notify.quiet_hours";
 const NIGHT_DEFAULT: &str = "01:00-09:00";
 /// The tier word of the subscriptions paid for by the month, the dearest agents (the token board's tier table).
 pub const DEAREST: &str = "paced";
@@ -170,7 +169,7 @@ struct Dear {
     record: Arc<Map<String, Value>>,
 }
 
-/// The pass, on the reserve park's clock (`bones.reserve_park.look_s`).
+/// The pass, on the reserve park's clock (60 s).
 pub struct Watch {
     pub duty: Arc<SeatsDuty>,
     pub seams: Seams,
@@ -201,14 +200,13 @@ impl Watch {
 
     /// Whether `now` is in his quiet hours.
     fn asleep(&self, now: f64) -> bool {
-        let word = match self.setting()(NIGHT_KEY) { Value::Null => NIGHT_DEFAULT.to_owned(), v => v.as_str().unwrap_or("").to_owned() };
-        night(&word, &text(self.setting(), "away.ending_tz"), now)
+        night(NIGHT_DEFAULT, &text(self.setting(), "away.ending_tz"), now)
     }
 
     /// The news of the climbs (crate::climbnews), on this clock and through this push: not in his quiet hours, nor during a call.
     pub(crate) fn climbs(&self, now: f64) -> Vec<String> {
-        let quiet_s = num(self.setting(), "console.voice_quiet_end_min", 10.0).max(1.0) * 60.0;
-        let hold = self.asleep(now) || fleetd_infra::oncall::call_is_open(self.duty.state_root(), now as u64, quiet_s as u64, 0);
+        let quiet_s = fleetd_infra::oncall::unclosed_min(Some(num(self.setting(), "console.voice_quiet_end_min", 0.0).max(0.0) as u64)) * 60;
+        let hold = self.asleep(now) || fleetd_infra::oncall::call_is_open(self.duty.state_root(), now as u64, quiet_s, 0);
         crate::climbnews::look(self.duty.fleet_global(), &*self.doors.push, hold, now)
     }
 

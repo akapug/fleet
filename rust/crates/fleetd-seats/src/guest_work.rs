@@ -215,7 +215,7 @@ impl Gate {
         let canonical_id = project.strip_prefix("prj_").is_some_and(|hex| {
             hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         });
-        if !canonical_id && project != self.project {
+        if !canonical_id && super::called_now(&self.global, project) != self.project {
             return Err(nope());
         }
         Ok((job, false))

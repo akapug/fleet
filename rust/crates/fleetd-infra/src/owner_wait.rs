@@ -15,6 +15,15 @@ use serde_json::{Map, Value};
 /// The one-word label marking a row whose next step waits on the owner (`fab task update ID --add-label waits:owner`).
 const WAIT_LABEL: &str = "waits:owner";
 
+/// The label that marks a task row as one of the owner's asks (shared by console, planner, and tasks).
+pub const OWNER_ASK_LABEL: &str = "owner-ask";
+
+/// Doc pathspecs scanned for owner-ask lines (shared by chat owner-cards and hooks ownerask settle).
+pub const OWNER_ASK_DOC_GLOBS: &[&str] = &["*.md", "*.markdown", "*.rst", "*.txt"];
+
+/// Most primary clones under one project's registry path an owner-ask doc scan opens.
+pub const OWNER_ASK_MAX_REPOS: usize = 40;
+
 /// The default of `console.owner_wait_phrases`: the words a row's own text uses when the owner must act.
 pub const DEFAULT_PHRASES: &[&str] = &[
     "waits on {owner}",
@@ -562,12 +571,26 @@ fn unquoted_prose(text: &str) -> String {
                 i = close + 1;
                 continue;
             }
+            if let Some(end) = single_quoted_end(bytes, i) {
+                out.push(' ');
+                i = end + 1;
+                continue;
+            }
             let ch = line[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }
     }
     out
+}
+
+/// Where the `'...'` span closes that opens at `open`, if one does. An apostrophe inside a word (`the owner's call`) neither opens nor
+/// closes one, as in `QUOTE_SINGLE` of `rules/quote_check.ts`.
+fn single_quoted_end(line: &[u8], open: usize) -> Option<usize> {
+    if line[open] != b'\'' || open > 0 && line[open - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    (open + 1..line.len()).find(|&i| line[i] == b'\'' && line.get(i + 1).is_none_or(|next| !next.is_ascii_alphanumeric()))
 }
 
 fn word_bounded_match(haystack: &str, needle: &str, negatable: bool) -> bool {
@@ -653,7 +676,7 @@ fn blocked_without(haystack: &str, needle: &str) -> bool {
 /// Detect third-person / owner-directed hand-backs in outgoing chat rows or task comments.
 /// Deliberately NEVER matches first/second-person peer phrasing (`your call`, `shall I`, `want me to`),
 /// which had 93.3% FP in peer-to-peer chat where "you" is another seat.
-/// Skips `>` blockquotes, fenced code blocks, paired `"..."` / `` `...` `` spans, and passes whenever
+/// Skips `>` blockquotes, fenced code blocks, paired `"..."` / `'...'` / `` `...` `` spans, and passes whenever
 /// the unquoted body carries the uppercase `ASKED` escape marker (`ASKED: <where you looked>`).
 pub fn hands_back_to_owner(text: &str, owners: &[String]) -> Option<&'static str> {
     let plain = unquoted_prose(text);
@@ -704,7 +727,10 @@ pub fn hands_back_to_owner(text: &str, owners: &[String]) -> Option<&'static str
         if name != "owner" && word_bounded_match(&low, &format!("ask {name}"), true) {
             return Some("ask owner");
         }
-        if word_bounded_match(&low, &format!("{name}'s call"), true) {
+        // "NAME's call hold" and "NAME's call row" name a thing on the board; they ask nothing.
+        let call = format!("{name}'s call");
+        let unnamed = low.replace(&format!("{call} hold"), "").replace(&format!("{call} row"), "");
+        if word_bounded_match(&unnamed, &call, true) {
             return Some("owner's call");
         }
         if blocked_without(&low, &format!("without {name}'s word")) {
@@ -990,6 +1016,8 @@ mod tests {
             "Ask him directly before changing settings",
             "Ask Robin whether we can land this",
             "That is Robin's call",
+            "The agents' notes and the 'big' one are Robin's call, so are the seats' names",
+            "The default is '', so ask Robin whether the agents' key may change",
             "Can't move without his word",
             "This needs his yes first",
             "[OWNER DECISION] pick A or B",
@@ -1006,6 +1034,7 @@ mod tests {
             "> He is in your pane now, so ask him there",
             "```\nask him there\n```",
             "The guard catches \"ask him there\" and `in your pane`.",
+            "HOUSE RULES VERBATIM 'money and logins are the owner's call' AND 'never signal'. Nothing was spent.",
             "Do not ask the owner; standing go applies.",
             "Never ask Robin about routine config.",
             "Do not ask him in your pane",

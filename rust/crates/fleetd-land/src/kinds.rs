@@ -44,40 +44,107 @@ impl fmt::Display for Oid {
     }
 }
 
-/// A digest of all that a check read, as its runner told it. Held once, as a commit: tests of one crate often read the same, and
-/// each fold of a log names them again.
+/// A text that many rows say again, as a file's path, a subject line or a seat's name. Held once, as a commit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
-pub struct Digest(Arc<str>);
+pub struct Text(Arc<str>);
 
-impl From<String> for Digest {
+/// A digest of all that a check read, as its runner told it: tests of one crate often read the same, and each fold of a log
+/// names them again.
+pub type Digest = Text;
+
+impl From<String> for Text {
     fn from(s: String) -> Self {
-        static DIGESTS: Once<str> = LazyLock::new(Default::default);
-        Self(held_once(&DIGESTS, s))
+        static TEXTS: Once<str> = LazyLock::new(Default::default);
+        Self(held_once(&TEXTS, s))
     }
 }
 
-impl From<&str> for Digest {
+impl From<&str> for Text {
     fn from(s: &str) -> Self {
         s.to_owned().into()
     }
 }
 
-impl From<Digest> for String {
-    fn from(d: Digest) -> String {
+impl Text {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<Text> for String {
+    fn from(d: Text) -> String {
         d.0.as_ref().to_owned()
     }
 }
 
-impl PartialEq<str> for Digest {
+impl PartialEq<str> for Text {
     fn eq(&self, other: &str) -> bool {
         *self.0 == *other
     }
 }
 
-impl std::ops::Deref for Digest {
+impl std::ops::Deref for Text {
     type Target = str;
     fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The files of a change, or the parts of a check. A list is held once: the landings of a log name few different
+/// ones, and every fold of the log, its checkpoint and each answer about the parts had a copy of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "BTreeSet<String>")]
+pub struct Names(Arc<BTreeSet<String>>);
+
+impl From<BTreeSet<String>> for Names {
+    fn from(names: BTreeSet<String>) -> Self {
+        static LISTS: Once<BTreeSet<String>> = LazyLock::new(Default::default);
+        Self(held_once(&LISTS, names))
+    }
+}
+
+impl<const N: usize> From<[String; N]> for Names {
+    fn from(names: [String; N]) -> Self {
+        BTreeSet::from(names).into()
+    }
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        BTreeSet::new().into()
+    }
+}
+
+impl FromIterator<String> for Names {
+    fn from_iter<I: IntoIterator<Item = String>>(names: I) -> Self {
+        names.into_iter().collect::<BTreeSet<_>>().into()
+    }
+}
+
+impl<'a> IntoIterator for &'a Names {
+    type Item = &'a String;
+    type IntoIter = std::collections::btree_set::Iter<'a, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Names {
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::Deref for Names {
+    type Target = BTreeSet<String>;
+    fn deref(&self) -> &BTreeSet<String> {
         &self.0
     }
 }
@@ -93,12 +160,12 @@ pub struct ChangeId(pub String);
 pub struct TestId(Arc<[String; 3]>);
 
 /// What is held, and how many they may be before the next sweep.
-type Once<T> = LazyLock<Mutex<(HashSet<Arc<T>>, usize)>>;
+pub(crate) type Once<T> = LazyLock<Mutex<(HashSet<Arc<T>>, usize)>>;
 
 /// Each name is held once: a day of the log names 18,000 tests 650,000 times, and as strings of their own they were more than
 /// half of what the log took in memory; each of those tests then remembers up to seven commits. What nothing holds any more goes
 /// when the set has doubled.
-fn held_once<T: ?Sized + Eq + std::hash::Hash>(all: &Once<T>, name: impl std::borrow::Borrow<T> + Into<Arc<T>>) -> Arc<T> {
+pub(crate) fn held_once<T: ?Sized + Eq + std::hash::Hash>(all: &Once<T>, name: impl std::borrow::Borrow<T> + Into<Arc<T>>) -> Arc<T> {
     let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(held) = all.0.get(name.borrow()) {
         return held.clone();
@@ -400,8 +467,9 @@ pub struct Project {
     /// Commands as argument lists. In `types` an argument `{part}` is repeated per part; `test` has `{part}`, `{program}` and
     /// `{name}`. Empty: the project has no such check.
     pub secrets: Vec<String>,
-    /// Path patterns of files that define or configure the `secrets` scan (its rules, patterns, or allow lists). When a move
-    /// of main touches any of them (or a `Danger::Guard` path), a previously scanned change is scanned again before entering.
+    /// Path patterns of every file that says what the `secrets` scan asks: its programs, rules, lists and allow rows, not the files
+    /// it judges. When a landing touches one, a change that was scanned before it is scanned again before it goes in. Empty: the
+    /// project has not said which they are, and each `Danger::Guard` path counts as one.
     #[serde(default)]
     pub secrets_files: Vec<Pattern>,
     pub types: Vec<String>,
@@ -425,6 +493,12 @@ pub struct Project {
     /// (Cargo) first: only part 0's runner box is remembered for follow-up runs. Empty: list with `tests` and ask in a second job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests_parts: Vec<Vec<String>>,
+    /// Path patterns of every file that says how the tests run and not what one of them reads: the lock file, the root's and the
+    /// test runner's configuration, the test scripts and their lists. An answer from before a landing that touched one is not
+    /// carried over it where a commit is asked about ([`crate::answered::one`]). `tests` should digest these files into every
+    /// test: else a commit after such a landing stays unfinished until its tests have run again by age.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests_whole_on: Vec<Pattern>,
     /// Prints one line a part: its folder, then the folders of the parts it builds against, separated by blanks. A file belongs to
     /// the part with the longest folder above it; a file in no part belongs to all of them.
     pub parts: Vec<String>,
@@ -490,6 +564,16 @@ pub struct Project {
 }
 
 impl Project {
+    /// How long this author's change is held for its reader ([Project::reader_wait_ms]). None: no reader is named for him.
+    pub fn reader_ms(&self, author: &str) -> Option<u64> {
+        self.reader_wait_ms.get(crate::desk::seat_of(author).trim()).copied()
+    }
+
+    /// The reason that may take this change past a no. Not that of an author a reader is named for: that reader lifts it.
+    pub fn reason_past_no<'a>(&self, c: &'a Change) -> Option<&'a str> {
+        c.because.as_deref().filter(|_| self.reader_ms(&c.author).is_none())
+    }
+
     /// The family of an author: as it is recorded, else as `families` has it, else [crate::readers::UNKNOWN].
     pub fn family_of(&self, author: &str, recorded: &str) -> String {
         if !crate::readers::is_unknown(recorded) {
@@ -550,9 +634,9 @@ pub const NAMED_CHOSEN: usize = 512;
 /// What a change touches, read from the merged tree and never from its author.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Touched {
-    pub paths: BTreeSet<String>,
+    pub paths: Names,
     /// Parts of the project with a changed file, and those that build against one of them or read one of its files.
-    pub parts: BTreeSet<String>,
+    pub parts: Names,
     #[serde(default)]
     pub dangers: BTreeSet<Danger>,
     /// By danger: the path (`PATH`, when matched by path) or line (`FILE:LINE`, when matched by words) that raised it.
@@ -613,7 +697,7 @@ pub enum Check {
     /// Secrets and private names in what the change adds.
     Secrets,
     /// The project's own type check or compile of the named parts with their tests. A project without one has none.
-    Types(BTreeSet<String>),
+    Types(Names),
     /// The project's lints over all of a head that is on main. A project without any has none.
     Lints,
     Test(TestId),
@@ -681,7 +765,8 @@ pub struct Proof {
     pub tests_ms: u64,
 }
 
-/// All that a change may wait for on its way in. A line, a slot and another change have no word here.
+/// All that a change may wait for on its way in. A line, a slot and another change have no word here. The hold for a reader is
+/// `Landed::reader_ms`: a new word here makes a landed row that an older version cannot read, and it then decides nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitedOn {

@@ -1032,10 +1032,14 @@ pub fn project_slot_max_gb(project_doc: Option<&Value>, service_default_gb: u64)
     slot_max_gb(own, service_default_gb)
 }
 
-/// What a project's Rust jobs compile through the node's compile cache, its config doc's `ci.compile_cache`: `sccache` the
-/// crates from outside, `sccache_all` the project's own libraries too; none for `off`, the default.
-pub fn project_compile_cache(project_doc: Option<&Value>) -> Option<&'static str> {
-    match project_doc?.get("ci").and_then(|ci| ci.get("compile_cache"))?.as_str()? { "sccache" => Some("outside"), "sccache_all" => Some("all"), _ => None }
+/// What a project's Rust jobs compile through the node's compile cache, its config doc's `ci.compile_cache`:
+/// `sccache` the crates from outside, `sccache_all` the project's own libraries too, and the same where the doc
+/// names nothing; none for `off`. The flag says whether the doc names it.
+pub fn project_compile_cache(project_doc: Option<&Value>) -> Option<(&'static str, bool)> {
+    match project_doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get("compile_cache")).filter(|w| !w.is_null()) {
+        None => Some(("all", false)),
+        Some(w) => match w.as_str()? { "sccache" => Some(("outside", true)), "sccache_all" => Some(("all", true)), _ => None },
+    }
 }
 
 pub fn slot_max_gb(project_override: Option<u64>, service_default_gb: u64) -> SlotMaxBound {

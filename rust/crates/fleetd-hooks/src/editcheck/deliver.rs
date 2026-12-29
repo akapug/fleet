@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 /// The file the call this answer stands before is about to edit: an edit tool's PreToolUse, no other event.
 pub(super) fn about_to_edit(payload: &Map<String, Value>) -> Option<PathBuf> {
@@ -142,6 +143,159 @@ pub(super) fn named_file(file: &str, edited: &Path) -> Option<PathBuf> {
     }
 }
 
+const OLD_WORDS: &str = "stood before your edit";
+
+/// How many files one delivery asks git about; past it problems are told as found, as today.
+const HEAD_ASK_MAX: usize = 8;
+
+/// A file's old faults in one delivery: how many, the first line, and the rows to hold if untold.
+struct OldFault {
+    file: String,
+    first: u64,
+    count: usize,
+    rows: Vec<Value>,
+}
+
+/// The new-side lines a `git diff -U0` touches, and the first of them.
+struct HeadLines {
+    changed: BTreeSet<u64>,
+    first: u64,
+}
+
+fn mark_once(once: &mut Map<String, Value>, file: &str, msg: &str) {
+    let list = once.entry(file.to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    if !list.is_array() {
+        *list = match list.take() {
+            Value::Null => Value::Array(Vec::new()),
+            held => Value::Array(vec![held]),
+        };
+    }
+    if let Some(list) = list.as_array_mut() {
+        if !list.iter().any(|m| m.as_str() == Some(msg)) {
+            list.push(Value::from(msg));
+        }
+    }
+}
+
+/// The bound and cap on one git ask about a file's HEAD state.
+const HEAD_ASK_BOUND: Duration = Duration::from_secs(2);
+const HEAD_ASK_CAP: usize = 1 << 20;
+
+/// One git question about `file`, bounded and locked-down like the sweep's own asks; None on any
+/// failure — no worktree above it, a refusal, no answer inside the cap — and the caller tells as found.
+fn git_asked(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::facts::git::run_git_quiet_ok(dir, args, HEAD_ASK_BOUND, HEAD_ASK_CAP)
+}
+
+/// The new-side line numbers `file`'s uncommitted diff against HEAD touches, and its first changed
+/// line; None when the file is not in HEAD (new in the lane: every problem is the edit's own) or git
+/// cannot say. Asked once per file per delivery through `cache`.
+fn head_changes<'a>(file: &Path, cache: &'a mut HashMap<PathBuf, Option<HeadLines>>) -> Option<&'a HeadLines> {
+    if cache.len() >= HEAD_ASK_MAX && !cache.contains_key(file) {
+        return None;
+    }
+    cache
+        .entry(file.to_path_buf())
+        .or_insert_with(|| {
+            let dir = file.parent()?;
+            let name = file.file_name()?.to_string_lossy().into_owned();
+            let in_head = git_asked(dir, &["ls-tree", "HEAD", "--", name.as_str()]).is_some_and(|out| !out.trim().is_empty());
+            if !in_head {
+                return None;
+            }
+            let diff = git_asked(dir, &["diff", "-U0", "HEAD", "--", name.as_str()])?;
+            Some(parse_u0(&diff))
+        })
+        .as_ref()
+}
+
+/// The `+start,count` hunks of a `git diff -U0`: every new-side line a hunk covers changed.
+fn parse_u0(diff: &str) -> HeadLines {
+    let mut changed = BTreeSet::new();
+    for line in diff.lines() {
+        let Some(hunk) = line.strip_prefix("@@ -") else { continue };
+        let Some((_, plus)) = hunk.split_once(" +") else { continue };
+        let spec = plus.split(" @@").next().unwrap_or(plus);
+        let mut it = spec.split(',');
+        let (Ok(start), count) = (
+            it.next().unwrap_or("").trim().parse::<u64>(),
+            it.next().and_then(|c| c.trim().parse::<u64>().ok()).unwrap_or(1),
+        ) else {
+            continue;
+        };
+        if start == 0 {
+            if count == 0 {
+                changed.insert(1); // a deletion at the top shifts every line under it
+            }
+            continue;
+        }
+        if count == 0 {
+            // A deletion covers no new-side line, but the break it makes reads at the lines around
+            // the gap: mark both, so nothing there is called untouched.
+            changed.insert(start);
+            changed.insert(start.saturating_add(1));
+        } else {
+            changed.extend(start..start.saturating_add(count));
+        }
+    }
+    let first = changed.iter().next().copied().unwrap_or(u64::MAX);
+    HeadLines { changed, first }
+}
+
+/// Whether `msg` is a line-local style fault that may be called old: shellcheck's SC code — it
+/// survives the checker's finding JSON for shell warnings and a compiler's `[SCnnnn]` — or a parse
+/// error, old only before the changed place. A type error on an unchanged line can be the edit's
+/// own — a renamed function, a missing import — and is never old.
+fn style_fault(msg: &str, line: u64, first_changed: u64) -> bool {
+    has_sc_code(msg) || (is_parse_fault(msg) && line < first_changed)
+}
+
+/// `SC` and four digits, bounded so `XSC1073`, `SC10730` and a word holding the letters are not codes.
+fn has_sc_code(msg: &str) -> bool {
+    let b = msg.as_bytes();
+    (0..b.len().saturating_sub(5)).any(|i| {
+        b[i] == b'S'
+            && b[i + 1] == b'C'
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && b[i + 2..i + 6].iter().all(u8::is_ascii_digit)
+            && (i + 6 == b.len() || !b[i + 6].is_ascii_alphanumeric())
+    })
+}
+
+/// Whether this finding stood before the edit: a style fault on a line the file's uncommitted diff against HEAD did not touch, in a file HEAD holds, that an earlier answer already carried — a check of the standing content reported the same file, line and words.
+fn stood_before(
+    f: &Found,
+    editing: Option<&Path>,
+    seen: &HashSet<(String, u64, String)>,
+    cache: &mut HashMap<PathBuf, Option<HeadLines>>,
+) -> bool {
+    if !(has_sc_code(&f.msg) || is_parse_fault(&f.msg)) {
+        return false;
+    }
+    if !seen.contains(&(f.file.clone(), f.line, f.msg.clone())) {
+        return false;
+    }
+    let anchor = f
+        .row
+        .get("edited")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .or(editing)
+        .unwrap_or_else(|| Path::new(f.file.as_str()));
+    let Some(named) = named_file(&f.file, anchor) else { return false };
+    let Some(head) = head_changes(&named, cache) else { return false };
+    !head.changed.contains(&f.line) && style_fault(&f.msg, f.line, head.first)
+}
+
+/// The parse-error half of [`style_fault`], split out so [`stood_before`] can skip the git ask for
+/// messages that are no style fault at all.
+fn is_parse_fault(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    ["syntax", "parse error", "unexpected token", "unexpected end of file", "unclosed delimiter", "unterminated"]
+        .iter()
+        .any(|word| low.contains(word))
+}
+
 pub(super) fn forget_dropped(sd: &Path, row: &Value, edited: &str, named: &Path, named_mtime: SystemTime, after: &mut Vec<ValidatedEffect>) {
     let (Some(command), Some(sha256)) = (
         row.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()),
@@ -176,6 +330,15 @@ const GROWTH: &str = "more than a change may add";
 /// after every edit for as long as the test stays gone, and a state heard once is heard once.
 const DANGER_GONE: &str = "guards a named danger and is gone";
 
+/// Whether `file`'s once-told entry already holds `msg`.
+fn once_heard(once: &Map<String, Value>, file: &str, msg: &str) -> bool {
+    match once.get(file) {
+        Some(Value::Array(list)) => list.iter().any(|m| m.as_str() == Some(msg)),
+        Some(other) => other.as_str() == Some(msg),
+        None => false,
+    }
+}
+
 /// The rows of `sd` nobody has heard, each once, in at most `room` lines of a note; `helper` is the ended helper they were for, whose files of many rows get one line each.
 pub(super) fn deliver_findings(
     sd: &Path,
@@ -209,6 +372,18 @@ pub(super) fn deliver_findings(
     }
     let mut found: Vec<Found> = Vec::new();
     let mut said = BTreeSet::new();
+    let mut held_files = BTreeSet::new();
+    let mut seen: HashSet<(String, u64, String)> = HashSet::new();
+    for line in String::from_utf8_lossy(&raw[..delivered]).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if let (Some(file), Some(line_no), Some(msg)) = (
+            v.get("file").and_then(Value::as_str),
+            v.get("line").and_then(Value::as_u64),
+            v.get("msg").and_then(Value::as_str),
+        ) {
+            seen.insert((file.to_string(), line_no, msg.to_string()));
+        }
+    }
     let once_path = sd.join("once_told.json");
     // fail-open-allow: marks that do not read cost one more telling of the note, never a finding.
     let mut once: Map<String, Value> = std::fs::read(&once_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -226,6 +401,7 @@ pub(super) fn deliver_findings(
             let edited = Path::new(v.get("edited").and_then(Value::as_str).unwrap_or(file));
             if edited == editing || named_file(file, edited).is_some_and(|named| named == editing) {
                 error_files.insert(file.to_string()); // and no hint of this file goes out beside the edit either
+                held_files.insert(file.to_string());
                 held.push(v.clone());
                 continue;
             }
@@ -264,7 +440,7 @@ pub(super) fn deliver_findings(
                 continue;
             }
         }
-        if (msg.contains(GROWTH) || msg.contains(DANGER_GONE)) && once.get(file).and_then(Value::as_str) == Some(msg) {
+        if (msg.contains(GROWTH) || msg.contains(DANGER_GONE)) && once_heard(&once, file, msg) {
             continue;
         }
         error_files.insert(file.to_string());
@@ -280,13 +456,53 @@ pub(super) fn deliver_findings(
     if helper.is_some() {
         found.sort_by(|a, b| (&a.checkout, &a.file).cmp(&(&b.checkout, &b.file)));
     }
+    let mut old: BTreeMap<String, OldFault> = BTreeMap::new();
+    let mut real: Vec<Found> = Vec::with_capacity(found.len());
+    let mut head_cache: HashMap<PathBuf, Option<HeadLines>> = HashMap::new();
+    for f in found {
+        if stood_before(&f, editing, &seen, &mut head_cache) {
+            let g = old.entry(f.file.clone()).or_insert_with(|| OldFault {
+                file: f.file.clone(),
+                first: u64::MAX,
+                count: 0,
+                rows: Vec::new(),
+            });
+            g.count += 1;
+            g.first = g.first.min(f.line);
+            g.rows.push(f.row);
+        } else {
+            real.push(f);
+        }
+    }
+    let found = real;
+    // A file whose problems all stood before the edit has no error of this edit: its hints may go out —
+    // unless a row of it is held for the file being edited, whose error is still owed.
+    let real_files: BTreeSet<&str> = found.iter().map(|f| f.file.as_str()).collect();
+    let old_files: BTreeSet<&str> = old.keys().map(String::as_str).collect();
+    error_files.retain(|ef| real_files.contains(ef.as_str()) || !old_files.contains(ef.as_str()) || held_files.contains(ef));
     let lines: Vec<&[Found]> = found
         .chunk_by(|a, b| (&a.checkout, &a.file) == (&b.checkout, &b.file))
         .flat_map(|rows| rows.chunks(if helper.is_some() && rows.len() > HELPER_FILE_ROWS { rows.len() } else { 1 }))
         .collect();
     let (told, waiting) = lines.split_at(lines.len().min(*room));
     *room -= told.len();
-    if !told.is_empty() {
+    // Old faults get what the findings leave, one line per file after them; one already told for the
+    // file this session is spent silently, and one the note has no room for waits like a finding.
+    let mut old_told: Vec<&OldFault> = Vec::new();
+    let mut old_waiting: Vec<&OldFault> = Vec::new();
+    for g in old.values() {
+        if once_heard(&once, &g.file, OLD_WORDS) {
+            continue;
+        }
+        if *room == 0 {
+            old_waiting.push(g);
+            continue;
+        }
+        *room -= 1;
+        old_told.push(g);
+    }
+    let left: usize = waiting.iter().map(|rows| rows.len()).sum::<usize>() + old_waiting.iter().map(|g| g.count).sum::<usize>();
+    if !told.is_empty() || !old_told.is_empty() {
         let whose = helper.map(|id| format!(" from a helper that ended ({id})")).unwrap_or_default();
         let mut note = format!("[fleet edit-check] automatic check found {} problem(s){whose}:", told.iter().map(|rows| rows.len()).sum::<usize>());
         let mut said: Option<&Path> = None;
@@ -302,7 +518,9 @@ pub(super) fn deliver_findings(
                 note.push_str(&format!(" (and {} more in this file)", rows.len() - 1));
             }
         }
-        let left: usize = waiting.iter().map(|rows| rows.len()).sum();
+        for g in &old_told {
+            note.push_str(&format!("\n{}: {OLD_WORDS}: {}, first at {}", g.file, g.count, g.first));
+        }
         if left > 0 {
             note.push_str(&format!("\n… and {left} more with the next answer"));
         }
@@ -312,12 +530,18 @@ pub(super) fn deliver_findings(
             .flat_map(|rows| rows.iter())
             .filter(|r| r.msg.contains(GROWTH) || r.msg.contains(DANGER_GONE))
             .collect();
-        if !states.is_empty() {
-            once.extend(states.iter().map(|r| (r.file.clone(), Value::from(r.msg.as_str()))));
+        for r in &states {
+            mark_once(&mut once, &r.file, &r.msg);
+        }
+        for g in &old_told {
+            mark_once(&mut once, &g.file, OLD_WORDS);
+        }
+        if !states.is_empty() || !old_told.is_empty() {
             let _ = atomic_write_no_sync(&once_path, Value::Object(once).to_string().as_bytes(), 0o600);
         }
     }
     held.extend(waiting.iter().flat_map(|rows| rows.iter()).map(|found| found.row.clone()));
+    held.extend(old_waiting.iter().flat_map(|g| g.rows.iter()).cloned());
     if let Ok(effect) = ValidatedEffect::from_value(&serde_json::json!({
         "op": "editcheck_spend",
         "args": {"session": key, "offset": format!("{delivered}..{}", delivered + end), "held": held},

@@ -562,7 +562,8 @@ fn read_lane_dirty_with_git(ctx: &LiveFactContext, args: &Value, git_bin: &Path)
     });
     let unknown = json!({ "dirty": 0, "dirty_files": null });
     let Some(dir) = wt.filter(|d| Path::new(d).is_dir()) else { return Ok(unknown); };
-    let max_age_s = ctx.settings.get("lane_ledger.dirty_max_age_s").and_then(Value::as_f64).filter(|s| s.is_finite()).unwrap_or(60.0).max(0.0);
+    const DIRTY_MAX_AGE_S: f64 = 60.0;
+    let max_age_s = DIRTY_MAX_AGE_S;
     let spawn = ctx.settings.get("fleetd.request_spawn").and_then(Value::as_bool).unwrap_or(true);
     let key = stat_key(Path::new(&dir));
     if let Some(held) = dirty_snapshots().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&dir) {
@@ -657,7 +658,7 @@ fn read_friction_passes(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
     let req = |k: &str| args.get(k).and_then(Value::as_str).ok_or("friction.passes wants {guard, reason, window_s}");
     let (guard, reason) = (req("guard")?, req("reason")?);
     let window = args.get("window_s").and_then(Value::as_i64).ok_or("friction.passes wants {guard, reason, window_s}")?;
-    let retain = ctx.settings.get("friction.retain_days").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(29);
+    let retain = crate::settle::friction::DEFAULT_RETAIN_DAYS;
     let max_bytes = crate::friction::FRICTION_TAIL_MAX_BYTES;
     match crate::friction::count_friction_passes(&ctx.global_dir, guard, reason, window, ctx.now_epoch, retain, max_bytes) {
         Ok(n) => Ok(json!({ "count": n, "why": null })),

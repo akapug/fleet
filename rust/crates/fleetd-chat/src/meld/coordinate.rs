@@ -8,16 +8,16 @@
 //! - `lifecycle` closes the room `closed` when every invited party has posted DONE, instead of reading agreement.
 //! - a stall wake owes only the parties still owing DONE — a seat that already closed is never nudged, and YIELD or
 //!   HOLD excuse nobody (DONE is the only answer the kind counts).
-//! - the room stamps its own stall/abandon bounds (`meld.coordinate_*`), not `meeting.*`'s.
+//! - the room stamps its own stall/abandon bounds (30 m / 24 h), not `meeting.*`'s.
 
 use super::meeting;
 
 /// The kind word the NORMS stamp carries (` kind=coordinate`).
 pub const KIND: &str = "coordinate";
-/// `meld.coordinate_stall_m`: minutes quiet before a coordinate meld's first stall wake is due (stamped at invite).
-pub const SETTING_STALL: &str = "meld.coordinate_stall_m";
-/// `meld.coordinate_abandon_h`: hours quiet before a coordinate meld reads abandoned.
-pub const SETTING_ABANDON: &str = "meld.coordinate_abandon_h";
+/// Minutes quiet before a coordinate meld's first stall wake is due (stamped at invite).
+pub const STALL_M: i64 = 30;
+/// Hours quiet before a coordinate meld reads abandoned.
+pub const ABANDON_H: i64 = 24;
 
 /// `is_coordinate(seed)` — the seed's NORMS stamp carries ` kind=coordinate`.
 pub fn is_coordinate(seed: &str) -> bool {

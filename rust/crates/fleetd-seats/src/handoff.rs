@@ -3,7 +3,7 @@
 //! record, and a busy or unreadable registry costs one note.
 //!
 //! The registry is duty 14's (`<state root>/team/session-experts.json`, the file its expert-expire pass reads); this
-//! writer takes the same lock it takes (`session-experts.json.lock` beside it) within `handoff.experts_lock_wait_s`.
+//! writer takes the same lock it takes (`session-experts.json.lock` beside it) within 2 s (`experts::LOCK_WAIT_S`).
 
 use super::seatset::{not_served, parse, Parsed};
 use super::SeatsDuty;
@@ -154,8 +154,7 @@ fn project_for_cwd(global: &Path, cwd: &str) -> Option<String> {
 fn refresh_expert(duty: &SeatsDuty, sid: Option<&str>, project: &str, path: &Path, text: &str, seat: Option<&str>, now: f64) -> Option<String> {
     let dir = duty.state_root.join("team");
     if std::fs::create_dir_all(&dir).is_err() { return Some(format!("fleet handoff: expert registry refresh failed: {} could not be made", dir.display())); }
-    let wait = super::read_settings_map(&duty.global_dir).ok().and_then(|s| s.get("handoff.experts_lock_wait_s").and_then(Value::as_f64)).filter(|w| w.is_finite()).unwrap_or(2.0).clamp(0.0, 86_400.0 * 365.0);
-    let deadline = std::time::Instant::now().checked_add(fleetd_infra::time::safe_duration_secs(wait)).unwrap_or_else(std::time::Instant::now);
+    let deadline = std::time::Instant::now().checked_add(fleetd_infra::time::safe_duration_secs(crate::experts::LOCK_WAIT_S)).unwrap_or_else(std::time::Instant::now);
     let lock = dir.join("session-experts.json.lock");
     let _lock = match fleetd_infra::fs::LockGuard::exclusive_until(&lock, deadline, std::time::Duration::from_millis(50)) {
         Ok(held) => held,
@@ -199,7 +198,7 @@ fn age(seconds: f64) -> String {
     fleetd_infra::time::age_hm(seconds)
 }
 
-fn mtime(path: &Path) -> Option<f64> {
+pub(super) fn mtime(path: &Path) -> Option<f64> {
     std::fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
 }
 
@@ -605,8 +604,7 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
     }
 
     let project = project_for_cwd(&duty.global_dir, cwd);
-    let max_lines = settings.get("now.lines").and_then(Value::as_u64).unwrap_or(40) as usize;
-    let captured = crate::now::capture(&duty.global_dir, sid, cwd, project.as_deref(), max_lines).is_some();
+    let captured = crate::now::capture(&duty.global_dir, sid, cwd, project.as_deref(), 40).is_some();
     let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let start = transcript_session_start(transcript);
     const EVENT_FRESH_H: f64 = 2.0;
@@ -882,13 +880,11 @@ mod hardening_tests {
     }
 
     #[test]
-    fn refresh_expert_guards_huge_lock_wait_setting() {
+    fn refresh_expert_succeeds_with_fixed_lock_wait() {
         let root = scratch("wait");
         let global = root.join("_global");
         let state_root = global.join(".state");
         std::fs::create_dir_all(&global).unwrap();
-        let settings = json!({ "handoff.experts_lock_wait_s": 1e30 });
-        std::fs::write(global.join("settings.json"), settings.to_string()).unwrap();
         let duty = SeatsDuty::new(&global, &state_root, None);
         let note = refresh_expert(
             &duty,

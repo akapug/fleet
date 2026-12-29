@@ -1,7 +1,9 @@
 use super::{now_ms, FabConfig, FabError, FabStore, JobEngine};
-use crate::store::{BookingEndRecord, BookingState, JobState, StoreSnapshot};
+use crate::store::{BookingEndRecord, BookingState, JobRecord, JobState, StoreSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
+use fleetd_infra::time::Zone;
 use serde_json::{json, Value};
+use std::path::Path;
 use super::unplaced::provider;
 use crate::placement_health::{BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, SLOW_TOLD_KEY, YIELDED_KEY};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
@@ -69,7 +71,7 @@ impl Policy {
         for b in snap.bookings.values().chain(snap.displaced_bookings.values()) {
             // The actual ACTIVE deadline includes any delay waiting to drain. advance_bookings handles the end.
             let until = b.expires_ms / 1000;
-            if b.state == BookingState::Active && until > now && until - now <= self.warning {
+            if b.state == BookingState::Active && !b.is_planned_at(now * 1000) && until > now && until - now <= self.warning {
                 add(&b.host, &b.owner, format!("booking {}", b.prior_id()), until);
             }
         }
@@ -118,6 +120,13 @@ pub(crate) fn said(t: u64) -> String {
     format!("{day} {:02}:{:02}Z", t / 3600 % 24, t / 60 % 60)
 }
 
+/// A time as a job's sender reads it: Fleet's own Pacific clock (fleetd_infra::time::Zone::day_clock).
+fn pacific(t: u64) -> String {
+    let at = t as i64;
+    Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles")
+        .map_or_else(|_| format!("{} UTC", Zone::utc().clock_12h(at)), |z| format!("{} PT", z.day_clock(at, z.date_at((now_ms() / 1000) as i64))))
+}
+
 /// What a notice rides: a booking, or a running job.
 enum Rides { Booking { host: String, book_id: String }, Job(String) }
 
@@ -125,15 +134,104 @@ enum Rides { Booking { host: String, book_id: String }, Job(String) }
 /// it rides, the record (`key`) there that carries its delivery state, and the names it goes to.
 struct Warning { on: Rides, key: &'static str, to: Vec<String>, text: String }
 
-/// The running jobs whose submitter has not yet been told they are far past their family's time.
+/// Settings of the far-past-grant notice: a job is told once when, over the window, it used at least FACTOR times its grant
+/// and at least CORES more than it, on a node that refuses others for its load. Factor 0 turns it off; the window is at
+/// most job.busy_window_s, what fab keeps of a job's readings.
+pub(crate) const FAR_PAST_FACTOR: &str = "job.far_past_grant_factor";
+pub(crate) const FAR_PAST_CORES: &str = "job.far_past_grant_cores";
+pub(crate) const FAR_PAST_WINDOW_S: &str = "job.far_past_grant_window_s";
+const FAR_PAST_KEY: &str = "far_past_told";
+/// A job whose log stood still this long while it kept a core busy on average is told of once a silence; 0 turns it off.
+pub(crate) const SILENT_BUSY_TELL_S: &str = "job.silent_busy_tell_s";
+const SILENT_BUSY_KEY: &str = "silent_busy_told";
+
+/// What the silence watch saw of one running attempt: how long its log has stood still, and the CPU it used meanwhile.
+pub(super) struct Mute { pub job_id: String, pub att_id: String, pub log_bytes: u64, pub mute_ms: u64, pub cpu_usec: u64 }
+
+/// The record the notice worker delivers to a job's sender.
+fn told(job: &JobRecord, text: String, now_ms: u64) -> Value {
+    let to: Vec<&str> = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str).filter(|s| crate::route_read::is_fabd_atom(s)).into_iter().collect();
+    let notice = if to.is_empty() { "no seat named" } else { "pending" };
+    json!({ "at": now_ms / 1000, "to": to, "text": text, "notice": notice })
+}
+
+impl JobEngine {
+    /// Each silence is told once: a new one begins when the log grew.
+    pub(super) fn mark_silent_busy(&self, seen: Vec<Mute>, now: u64) {
+        let Ok(mut store) = self.lock_store() else { return };
+        let snap = store.snapshot();
+        let tell_ms = self.live_setting(snap, SILENT_BUSY_TELL_S).and_then(Value::as_f64).map_or(1_800_000, |s| (s * 1000.0) as u64);
+        if tell_ms == 0 { return; }
+        let marks: Vec<(String, Value)> = seen.iter().filter_map(|m| {
+            let cores = m.cpu_usec as f64 / 1000.0 / m.mute_ms as f64;
+            if m.mute_ms < tell_ms || cores < 1.0 { return None; }
+            let job = snap.jobs.get(&m.job_id).filter(|j| j.current_attempt_id.as_ref() == Some(&m.att_id))?;
+            if job.extra.get(SILENT_BUSY_KEY).is_some_and(|t| t["att"] == json!(m.att_id) && t["log_bytes"] == json!(m.log_bytes)) { return None; }
+            let (id, host, min) = (&job.job_id, job.assigned_host.as_deref()?, m.mute_ms / 60_000);
+            // No line of its log goes in: it can hold a secret, and this text is kept on the job and printed when a DM fails.
+            let since = pacific(now.saturating_sub(m.mute_ms) / 1000);
+            let text = format!("fab job {id} on {host} has printed nothing for {min} min while it used {cores:.1} cores (no new output since {since}). Its log: fab job log {id}. Nothing is ended; to end it: fab job cancel {id}");
+            let mut mark = told(job, text, now);
+            (mark["att"], mark["log_bytes"]) = (json!(m.att_id), json!(m.log_bytes));
+            Some((job.job_id.clone(), mark))
+        }).collect();
+        record_marks(store.as_mut(), SILENT_BUSY_KEY, marks);
+    }
+
+    /// Mark each running job far past its grant, once: the notice worker sends it. It stops and moves nothing.
+    fn mark_far_past_grant(&self) {
+        let Ok(mut store) = self.lock_store() else { return };
+        let snap = store.snapshot();
+        let set = |key: &str, default: f64| self.live_setting(snap, key).and_then(Value::as_f64).unwrap_or(default);
+        let (factor, extra) = (set(FAR_PAST_FACTOR, 3.0), set(FAR_PAST_CORES, 4.0));
+        if factor <= 0.0 { return; }
+        let window = set(FAR_PAST_WINDOW_S, 300.0).min(self.grant_policy(snap).busy_window_s as f64);
+        let live = self.live_job_ids(snap);
+        // "Full" is placement's own word: the refusals it wrote on the jobs that wait.
+        let refused: Vec<&str> = live.iter(snap).filter(|j| j.state == JobState::Accepted && j.assigned_host.is_none())
+            .filter_map(|j| j.extra.get("last_reason")?.as_str()).filter(|r| r.contains("node_loaded: ")).collect();
+        if refused.is_empty() { return; }
+        let now = now_ms();
+        let marks: Vec<(String, Value)> = {
+            let Ok(samples) = self.cpu_samples.lock() else { return };
+            live.iter(snap).filter(|j| j.state == JobState::Running && j.allocated_cores > 0 && !j.extra.contains_key(FAR_PAST_KEY)).filter_map(|j| {
+                let host = j.assigned_host.as_deref()?;
+                let full = format!("node_loaded: {host} reads");
+                if !refused.iter().any(|r| r.contains(&full)) { return None; }
+                let read = crate::grant_release::node_readings(samples.get(&j.job_id).filter(|s| self.read_lately(s, now))?);
+                let end = read.last()?.when_s;
+                let from = read.iter().rposition(|s| end - s.when_s >= window)?;
+                let used = crate::grant_release::window_rate(&read[from..])?;
+                let grant = f64::from(j.allocated_cores);
+                if used < factor * grant || used - grant < extra { return None; }
+                let wall = j.extra.get(crate::engine::WALL_KEY).and_then(Value::as_u64).map_or_else(|| "none".to_owned(), |ms| format!("{:.1} h", ms as f64 / 3_600_000.0));
+                let (id, since, cores) = (&j.job_id, pacific(read[from].when_s as u64), used.ceil());
+                let text = format!("fab job {id} on {host} has used {used:.1} cores on a grant of {} since {since} while {host} is full (it refuses others: node_loaded); wall limit {wall}. Nothing is stopped: give it its real cores with --cores {cores} on its next submit, or end it: fab job cancel {id}", j.allocated_cores);
+                Some((id.clone(), told(j, text, now)))
+            }).collect()
+        };
+        record_marks(store.as_mut(), FAR_PAST_KEY, marks);
+    }
+}
+
+fn record_marks(store: &mut dyn FabStore, key: &str, marks: Vec<(String, Value)>) {
+    if marks.is_empty() { return; }
+    let snap = store.snapshot_mut();
+    for (id, mark) in marks {
+        if let Some(job) = snap.jobs.get_mut(&id) { job.extra.insert(key.to_owned(), mark); }
+    }
+    if let Err(e) = store.commit() { eprintln!("fabd: notice ({key}) not recorded: {}", e.message); }
+}
+
+/// The running jobs whose submitter has not yet been told what fab saw of them: far past their family's time, or their grant.
 fn slow_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning> {
     if policy.dm.is_empty() { return Vec::new(); }
-    snap.jobs.values().filter(|j| j.state == JobState::Running).filter_map(|j| {
-        let told = j.extra.get(SLOW_TOLD_KEY)?;
+    snap.jobs.values().filter(|j| j.state == JobState::Running).flat_map(|j| [SLOW_TOLD_KEY, FAR_PAST_KEY, SILENT_BUSY_KEY].map(|key| (j, key))).filter_map(|(j, key)| {
+        let told = j.extra.get(key)?;
         let tried = told.get("notice_at").and_then(Value::as_u64);
         if told.get("notice").and_then(Value::as_str) != Some("pending") || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }
         let to = told.get("to")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-        Some(Warning { on: Rides::Job(j.job_id.clone()), key: SLOW_TOLD_KEY, to, text: told.get("text")?.as_str()?.to_owned() })
+        Some(Warning { on: Rides::Job(j.job_id.clone()), key, to, text: told.get("text")?.as_str()?.to_owned() })
     }).collect()
 }
 
@@ -249,6 +347,7 @@ impl JobEngine {
     pub(super) fn start_booking_notices(&self) {
         if self.booking_notice_busy.swap(true, Ordering::Acquire) { return; }
         let busy = Busy(Arc::clone(&self.booking_notice_busy));
+        self.mark_far_past_grant();
         let policy = Policy::from_config(&self.config);
         let now = now_ms() / 1000;
         let (due, mut windows, warnings) = {

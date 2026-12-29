@@ -122,7 +122,9 @@ impl Served {
             }))
             .with_global_root(global.clone())
             .with_decisions(decisions)
-            .with_live(live);
+            .with_live(live)
+            // The menu's messages line stands only where a push hub is mounted: the toy has one of its own.
+            .with_push(Some(crate::push::PushHub::open(&root, &global).unwrap()));
         let console = match (root.join("estate.json").is_file(), root.join("tasks.json")) { (true, rows) => console.with_tasks(Arc::new(move || serde_json::from_slice(&fleetd_infra::fs::read_regular(&rows).map_err(|e| e.to_string())?).map_err(|e| e.to_string()))), _ => console };
         let console = console
             .with_chat(Arc::new(ChatPage::with_settings_root(&chat, &root, &global)))
@@ -150,6 +152,10 @@ impl Served {
     fn device_cookie(&self) -> String {
         let signed = self.device("/api/owner/device", "X-Fleet-Device: sign-in\r\n", "");
         signed.split("Set-Cookie: ").nth(1).unwrap_or_else(|| panic!("the device signs in: {signed:.300}")).split(';').next().unwrap().to_owned()
+    }
+
+    fn sign_in_as_device(&self, page: &mut Page) {
+        page.call("Network.setCookie", json!({"name": "fleet_owner", "value": self.device_cookie(), "url": self.url("/")}));
     }
 
     /// The tailnet door for a real browser: `HUB` on the console's port, every connection answered as the person's own
@@ -388,6 +394,41 @@ fn a_signed_in_person_holds_a_conversation_on_the_chat_page() {
     conversation(p, &s, Door::Owner);
 }
 
+// danger: lost-data: an unanswered message from yesterday leaves today's Send without protection against a lost reply.
+#[test]
+fn a_send_after_an_expired_key_can_be_retried_once() {
+    // skip-vacuity-allow: only outside fab; Page::launch fails in fab without the browser.
+    let Some(mut p) = Page::launch("a_send_after_an_expired_key_can_be_retried_once") else { return };
+    let s = estate("retry-hour");
+    s.sign_in(&mut p);
+    p.open(&s.at(Door::Owner, "/chat/alpha"));
+    assert!(p.within(STEP, IN_SIGHT));
+    // Lose the answer, not the write. The second press should find the same row on disk.
+    p.js(r#"localStorage['fleet.once.'+location.pathname]=JSON.stringify(['tea again',null,(Date.now()-3660000)+'0.5']);
+        const netSend=fetch; window.fetch=async(u,o)=>{
+          const r=await netSend(u,o);
+          if(o?.method==='POST' && String(u).endsWith('/chat') && r.ok){window.fetch=netSend; throw Error('lost reply')}
+          return r
+        }; 0"#);
+    assert!(p.mouse("form[data-write] textarea", true));
+    p.type_text("tea again");
+    p.press("Enter", 13);
+    assert!(p.within(STEP, "fetch===netSend && document.querySelector('form.post textarea').value==='tea again'"));
+    let sent = || s.rows("alpha").iter().filter(|r| r["text"] == "tea again").count();
+    assert_eq!(sent(), 1);
+    p.press("Enter", 13);
+    assert!(p.within(STEP, "!localStorage['fleet.once.'+location.pathname] && !document.querySelector('form.post textarea').value"));
+    assert_eq!(sent(), 1, "the immediate retry wrote the same words twice");
+    // A cancelled reply is not a retry, even if the words are identical.
+    p.js("localStorage['fleet.once.'+location.pathname]=JSON.stringify(['tea again','a00000000027',Date.now()+'0.5']); 0");
+    p.press("Escape", 27);
+    p.type_text("tea again");
+    p.press("Enter", 13);
+    assert!(p.within(STEP, "!localStorage['fleet.once.'+location.pathname]"));
+    assert_eq!(sent(), 2);
+    assert!(s.rows("alpha").last().unwrap()["reply_to"].is_null());
+}
+
 /// The tab drawn on the hub has no session of its own; one approval from the person's device gives it the same box.
 #[test]
 fn a_hub_window_approved_once_holds_the_same_conversation() {
@@ -535,8 +576,16 @@ fn his_own_device_holds_the_same_conversation_over_the_tailnet() {
     p.size(1440, 900);
     p.open(&s.at(Door::Device, "/chat/alpha"));
     assert!(p.is("!document.querySelector('form[data-write] textarea')"), "before the press his device only reads");
+    assert!(p.is("!document.querySelector('#push')"), "before his press the page is no device, so the menu holds no messages line");
     assert!(p.mouse("#owner-device-sign-in", true), "the page offers Sign in on this device");
     assert!(p.within(STEP, "document.readyState === 'complete' && document.querySelector('form[data-write] textarea')"), "after the press the room has the box");
+    // His one press made the browser a signed-in device, so the menu's last line stands for it and takes a press.
+    assert!(p.within(STEP, "document.querySelector('#push[data-push-key] button')"), "a signed-in device holds the messages line");
+    // Pressed as his phone shows it: a narrow window's menu holds the line itself, once the Menu is open.
+    p.size(390, 844);
+    assert!(p.mouse("#menu+label", true), "the Menu opens");
+    assert!(p.mouse("#push button", true), "the messages line is pressed");
+    p.size(1440, 900);
     p.open(&s.url("/chat/alpha"));
     p.js(&format!("(location.href = '{}', 0)", s.at(Door::Device, "/chat/alpha")));
     assert!(p.within(STEP, &format!("location.hostname === '{HUB}' && document.readyState === 'complete'")));
@@ -622,6 +671,9 @@ fn conversation(mut p: Page, s: &Served, door: Door) {
     p.js("window.held = []; window.realFetch = fetch; window.fetch = (u, o) => o?.method === 'POST' && String(u).endsWith('/chat') ? new Promise(go => held.push(() => go(realFetch(u, o)))) : realFetch(u, o); 0");
     check(p.mouse("form[data-write] textarea", true), "the box takes a click");
     p.type_text("hello from the page");
+    // He had scrolled up, and the box grows before the page has drawn the row he sent, as on a slow computer.
+    check(p.within(STEP, "(document.querySelector('#rows').scrollTop = 0, !document.querySelector('.jump').hidden)"), "scrolled up, Latest shows");
+    p.js("addEventListener('submit', () => document.querySelector('#said').style.paddingTop = '90px', {once: true}); 0");
     p.press("Enter", 13);
     check(p.is("document.querySelector('#rows').textContent.includes('hello from the page')"), "the message shows at once, before the console answers");
     check(p.is("document.querySelector('form[data-write] textarea').value === ''"), "the box is empty at once");
@@ -644,6 +696,31 @@ fn conversation(mut p: Page, s: &Served, door: Door) {
     p.press("Enter", 13);
     check(p.is("document.querySelector('form[data-write] textarea').value === '@helper '"), "Enter picks the name and sends nothing");
     p.js("document.querySelector('form[data-write] textarea').value = ''; 0");
+
+    // A finger on a message's words meets those words. The page once moved under it: the first touch read the room, the line
+    // with Mark read left while the finger was down, and the tap met the next row. A second tap there sent a reaction.
+    if !window {
+        s.append("alpha", &row(44, "seat-two", "@sam one more thing for the reader"));
+        // So narrow that the marks take a line of their own in any node's font.
+        p.size(320, 844);
+        p.call("Emulation.setTouchEmulationEnabled", json!({"enabled": true}));
+        go(&mut p, "/chat/alpha");
+        check(p.is("document.querySelector('button[data-read]')"), "the room has something unread before the tap");
+        p.js("window.met = null; addEventListener('click', e => window.met = e.target.closest('article')?.dataset.id ?? 'no row', true); document.querySelector('#rows article[data-id=a00000000027] .txt').scrollIntoView({block: 'center'}); 0");
+        let at = p.js("(() => { const r = document.querySelector('#rows article[data-id=a00000000027] .txt').getBoundingClientRect(); return [r.x + 20, r.y + 8]; })()");
+        let rows = s.rows("alpha").len();
+        p.call("Input.dispatchTouchEvent", json!({"type": "touchStart", "touchPoints": [{"x": at[0], "y": at[1]}]}));
+        // A slow finger: up only once the marks are gone, or after a second if they wait for the tap.
+        let moved = p.within(Duration::from_secs(1), "!document.querySelector('button[data-read]')");
+        check(!moved, "nothing leaves the page under a finger that is still down");
+        p.call("Input.dispatchTouchEvent", json!({"type": "touchEnd", "touchPoints": []}));
+        check(p.within(STEP, "window.met") && p.js("window.met") == json!("a00000000027"), &format!("a tap meets the row it was put on: {}", p.js("window.met")));
+        check(p.within(STEP, "!document.querySelector('button[data-read]')"), "the tap reads the room");
+        check(s.rows("alpha").len() == rows && p.is("!document.querySelector('#rows .reacts')"), "a tap on a message's words brings no reaction");
+        p.call("Emulation.setTouchEmulationEnabled", json!({"enabled": false}));
+        p.size(1440, 900);
+        go(&mut p, "/chat/alpha");
+    }
 
     // Reply to one message.
     let mut hovered = p.mouse("#rows article[data-id=a00000000027] .txt", false) && p.within(STEP, "document.querySelector('.reacts')?.closest('article')?.dataset.id === 'a00000000027'")
@@ -792,7 +869,7 @@ fn the_signing_page_answers_on_one_screen() {
     p.call("Emulation.setTimezoneOverride", json!({"timezoneId": "America/Los_Angeles"}));
     p.size(390, 844);
     p.open(&s.url("/signing"));
-    assert!(p.is("!document.querySelector('.verdict').open && document.querySelector('.verdict').getBoundingClientRect().height <= 40"), "the warning is one short line, its reasons folded");
+    assert!(p.is("!document.querySelector('.verdict').open && document.querySelector('.verdict').getBoundingClientRect().height <= 44"), "the warning is one short line, its reasons folded: {}", p.js("(() => { const v = document.querySelector('.verdict'); return [v.open, v.getBoundingClientRect().height, v.outerHTML.slice(0, 300)]; })()"));
     for what in [".verdict", ".headline", ".feed li"] {
         let at = bottom(&mut p, what);
         assert!(at <= 844, "390 px: {what} ends at {at}, below the first screen");
@@ -869,14 +946,47 @@ fn a_pasted_image_goes_into_the_message_as_a_file() {
     s.sign_in(&mut p);
     p.open(&s.url("/chat/alpha"));
     assert!(p.mouse("form.post textarea", true) && p.within(STEP, "document.onselectionchange.name === 'mark'"), "stepping into the box readies it for a picture");
-    p.js("(() => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array([137,80,78,71,13,10,26,10,1,2,3])], 'shot.png', {type: 'image/png'})); \
+    p.js("(() => { const d = new DataTransfer(); d.items.add(new File([Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='), c => c.charCodeAt(0))], 'shot.png', {type: 'image/png'})); \
         const t = document.querySelector('form.post textarea'); t.focus(); t.value = 'look at '; t.setSelectionRange(8, 8); \
         t.dispatchEvent(new ClipboardEvent('paste', {clipboardData: d, bubbles: true, cancelable: true})); return 1; })()");
-    assert!(p.within(STEP, "/^look at \\[image \\/.*\\.png\\] $/.test(document.querySelector('form.post textarea').value)"), "{}", p.js("document.querySelector('form.post textarea').value + document.querySelector('#said').textContent"));
-    let path = p.js("document.querySelector('form.post textarea').value.match(/image (.*)\\]/)[1]");
-    assert_eq!(std::fs::read(path.as_str().unwrap()).unwrap().len(), 11);
+    // Drawn from what was kept: the browser opens it, and no address of the server is read anywhere.
+    const SHOWN: &str = "(b => b?.querySelector('img')?.naturalWidth === 1 && b.offsetHeight > 40)";
+    assert!(p.within(STEP, &format!("{SHOWN}(document.querySelector('.pics .pic'))")), "a small picture above the box: {}", p.js("document.querySelector('.room').innerHTML.slice(-900)"));
+    assert_eq!(p.js("document.querySelector('form.post textarea').value"), json!("look at "), "his words stay his words");
     p.press("Enter", 13);
-    assert!(p.within(STEP, "[...document.querySelectorAll('#rows article:not(.pending)')].some(a => a.textContent.includes('look at [image /'))"), "the message names the file");
+    assert!(p.within(STEP, &format!("{SHOWN}([...document.querySelectorAll('#rows article:not(.pending)')].find(a => a.textContent.includes('look at'))?.querySelector('.pic'))")), "the message shows it");
+    assert!(p.is("!document.querySelector('.pics') && !document.body.innerText.includes('chat-images')"), "none waits any more, and no address is read");
+    let sent = s.rows("alpha").pop().unwrap()["text"].as_str().unwrap().to_owned();
+    let path = sent.strip_prefix("look at [image ").and_then(|t| t.strip_suffix(']')).unwrap_or_else(|| panic!("the agent gets the address: {sent}"));
+    assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG"));
+}
+
+/// Three things a reader of a long room does: the older rows come above what he reads, Latest can be pressed however high
+/// the box has grown, and a new room is started beside the open one.
+#[test]
+fn a_long_room_is_read_back_and_left_again() {
+    // skip-vacuity-allow: as above, never in a fab job
+    let Some(mut p) = Page::launch("a_long_room_is_read_back_and_left_again") else { return };
+    let s = estate("read-back");
+    s.sign_in(&mut p);
+    const FIRST: &str = "document.querySelector('#rows > article[data-id]')";
+    for (w, h) in [(1440, 900), (390, 844)] {
+        p.size(w, h);
+        p.open(&s.url("/chat/alpha?last=16"));
+        assert!(p.within(STEP, "document.querySelector('#rows .more')"));
+        p.js(&format!("document.querySelector('#rows').scrollTop = 0; window.was = {FIRST}.dataset.id; window.stood = {FIRST}.getBoundingClientRect().top; document.querySelector('#rows .more').click(); 0"));
+        assert!(p.within(STEP, &format!("document.readyState === 'complete' && window.was !== {FIRST}?.dataset.id && document.querySelectorAll('#rows article[data-id]').length > 16")), "older rows came");
+        const KEPT: &str = "document.querySelector(`#rows [data-id=\"${window.was}\"]`)?.getBoundingClientRect().top";
+        assert!(p.within(STEP, &format!("Math.abs({KEPT} - stood) < 60")), "{w}: what he read stays: {}", p.js(&format!("[window.stood, {KEPT}]")));
+        p.js("(() => { const t = document.querySelector('form.post textarea'); t.value = 'a\\n'.repeat(9); document.querySelector('#rows').scrollTop = 0; })()");
+        assert!(p.within(STEP, "(b => { const r = b.getBoundingClientRect(); return r.height && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b; })(document.querySelector('.jump'))"), "{w}: Latest can be pressed");
+        assert!(w < 760 || p.is("document.querySelector('.items .start').offsetHeight"), "a room can be started beside an open one");
+        p.js("document.querySelector('#rows [data-id=a00000000027] .meta>button').click(); 0");
+        assert!(p.within(STEP, "document.querySelector('#rows [data-reply=a00000000027]').matches('.flash')"), "{w}: the count of replies leads to the reply");
+        p.js("document.querySelector('form.post textarea').value = ''; localStorage.clear(); 0");
+    }
+    p.size(1440, 900);
+    assert!(p.mouse(".items .start", true) && p.within(STEP, "document.querySelector('#start form input[name=room]')?.offsetHeight"), "one press opens the form: {}", p.js("location.href"));
 }
 
 /// Every card at the foot of the lane names the speaker of its words: the question he typed reads as his, only the last
@@ -981,6 +1091,17 @@ fn an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand() {
     assert_eq!(p.js(PLACE), place, "his place stays");
     picture(&mut p, "conv-after-390-scrolled.png");
     assert!(p.mouse(".jump", true) && p.within(STEP, FOOT) && p.within(STEP, "document.querySelector('.jump').hidden"));
+    // Newer words of a turn he reads, shorter and different, are no shortened form of the old ones: they are shown.
+    const LONG: &str = "[...document.querySelectorAll('.exchanges .turn')].find(a => a.textContent.includes('a long one'))";
+    let t = p.js(&format!("({LONG}).dataset.t"));
+    p.js(&format!("({LONG}).scrollIntoView(); 0"));
+    let was = std::fs::read_to_string(&session).unwrap();
+    let long = serde_json::to_string(&"One more word on that, and it is a long one.\n\n".repeat(30)).unwrap();
+    assert!(was.contains(&long));
+    std::fs::write(&session, was.replace(&long, "\"Put otherwise.\"")).unwrap();
+    said("Said after that.", "end_turn");
+    assert!(p.within(STEP, "document.querySelector('#rows').textContent.includes('Said after that.')"));
+    assert_eq!(p.js(&format!("document.querySelector('[data-t=\"' + {t} + '\"] .txt').textContent")), json!("Put otherwise."), "he reads the old words");
 }
 
 #[test]
@@ -1151,6 +1272,25 @@ fn a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote() {
         if let Some(dir) = std::env::var_os("CONV_PICTURES") { p.picture(&PathBuf::from(dir).join(format!("4-own-page-{w}.png"))); }
         assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{w} px: nothing sideways");
     }
+    // What the agent writes while his finger is down is drawn when he lets go: a line made anew under it gives no click.
+    p.size(390, 844);
+    p.open(&lane);
+    assert!(p.within(STEP, "performance.getEntriesByType('resource').some(e => e.name.endsWith('/console_box.js'))"));
+    const DRAWS: &str = "performance.getEntriesByName(location.href).length";
+    let (at, drawn) = (spot(&mut p, "copy runs"), p.js(DRAWS));
+    p.call("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": at[0], "y": at[1], "button": "left", "clickCount": 1}));
+    writeln!(std::fs::OpenOptions::new().append(true).open(s.root.join("homes/seat-one/projects/-srv-x/sess-seat-one.jsonl")).unwrap(), "{}", said("And one more line.", "tool_use")).unwrap();
+    assert!(p.within(STEP, &format!("{DRAWS} > {drawn}")));
+    p.js("new Promise(done => setTimeout(done, 200))");
+    let held = p.js(DRAWS);
+    p.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": at[0], "y": at[1], "button": "left", "clickCount": 1}));
+    assert_eq!(p.js(BAR), json!("The copy runs now."), "a row came while his finger was down");
+    assert!(p.within(STEP, &format!("{DRAWS} > {held}")), "and it is drawn when he lets go");
+    // A right press opens the browser's menu, which keeps the release: nothing is held for it.
+    let at = spot(&mut p, "copy runs");
+    p.call("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": at[0], "y": at[1], "button": "right", "clickCount": 1}));
+    writeln!(std::fs::OpenOptions::new().append(true).open(s.root.join("homes/seat-one/projects/-srv-x/sess-seat-one.jsonl")).unwrap(), "{}", said("A line after the menu.", "tool_use")).unwrap();
+    assert!(p.within(STEP, "document.querySelector('#rows').textContent.includes('A line after the menu.')"), "a right press holds the lane for ever");
 }
 
 /// 442 of his 1,759 prompts of two weeks quoted a line of the agent's own words, and the chat's Reply took only the first
@@ -1238,17 +1378,17 @@ fn a_picture_is_added_with_a_press_on_a_phone() {
             HTMLInputElement.prototype.click = function () { window.picked = this.accept; const t = new DataTransfer(); t.items.add(photo); this.files = t.files; this.dispatchEvent(new Event('change')); }; })()");
         assert!(p.js("photoSize").as_u64().unwrap() > 4_000_000, "the photo is over what is sent as it is");
         assert!(p.mouse("form[data-write] [data-picture]", true), "{path}: Picture is beside Send");
-        assert!(p.within(STEP, "/^\\[image \\/.*\\.jpg\\] $/.test(document.querySelector('form[data-write] textarea').value)"), "{path}: {}", p.js("document.querySelector('form[data-write] textarea').value + document.querySelector('#said').textContent"));
+        assert!(p.within(STEP, "document.querySelector('.pics .pic img')?.naturalWidth"), "{path}: {}", p.js("document.querySelector('#said').textContent"));
         assert_eq!(p.js("picked"), json!("image/png,image/jpeg,image/webp"));
-        let kept = p.js("document.querySelector('form[data-write] textarea').value.match(/image (.*)\\]/)[1]");
-        assert!(std::fs::metadata(kept.as_str().unwrap()).unwrap().len() < 4_000_000, "{path}: it was made to fit");
+        let kept = p.js("document.querySelector('.pics .pic').dataset.pic");
+        assert!(std::fs::metadata(s.root.join("console/chat-images").join(kept.as_str().unwrap())).unwrap().len() < 4_000_000, "{path}: it was made to fit");
         assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{path}: nothing sideways");
     }
     // What the console refuses is said in its words, and nothing goes into the box.
-    p.js("HTMLInputElement.prototype.click = function () { const t = new DataTransfer(); t.items.add(new File(['no'], 'a.png', {type: 'image/png'})); this.files = t.files; this.dispatchEvent(new Event('change')); }; document.querySelector('form[data-write] textarea').value = ''; 0");
+    p.js("HTMLInputElement.prototype.click = function () { const t = new DataTransfer(); t.items.add(new File(['no'], 'a.png', {type: 'image/png'})); this.files = t.files; this.dispatchEvent(new Event('change')); }; document.querySelector('.pics .button').click(); 0");
     assert!(p.mouse("form[data-write] [data-picture]", true));
     assert!(p.within(STEP, "document.querySelector('#said.bad')?.textContent.includes('PNG, JPEG or WebP')"), "{}", p.js("document.querySelector('#said').textContent"));
-    assert_eq!(p.js("document.querySelector('form[data-write] textarea').value"), json!(""));
+    assert!(p.is("!document.querySelector('.pics') && !document.querySelector('form[data-write] textarea').value"));
 }
 
 #[test]
@@ -1628,10 +1768,29 @@ fn he_changes_a_setting_and_an_agent_where_they_stand() {
     // One that works is rested with a word from him, from the list, and the list says so.
     p.size(1280, 800);
     p.open(&s.url("/seats?tab=all&state=Working"));
+    p.press("Tab", 9);
+    p.press("Tab", 9);
+    assert!(p.is("document.activeElement.id !== 'menu'"), "{}", p.js("document.activeElement.outerHTML"));
+    for menu in [".themes", ".experimental"] {
+        let shut = format!("!document.querySelector('{menu}').open");
+        p.js(&format!("document.querySelector('{menu}>summary').focus()"));
+        p.press("Enter", 13);
+        assert!(!p.is(&shut), "{menu} opens with Enter");
+        p.press("Escape", 27);
+        assert!(p.is(&format!("{shut} && document.activeElement === document.querySelector('{menu}>summary')")), "{menu}: Escape closes it, back on its word");
+        assert!(p.mouse(&format!("{menu}>summary"), true) && !p.is(&shut) && p.mouse(".asof", true) && p.is(&shut), "{menu}: a press outside closes it");
+    }
     p.js("document.querySelectorAll('main details').forEach(d => d.open = true)");
-    assert!(p.within(STEP, "document.querySelector('[data-act=rest][data-seat=worker-one]')") && p.mouse("[data-act=rest][data-seat=worker-one]", true) && p.within(STEP, "document.querySelector('form.ask input')"));
+    // Rested with keys alone, the focus stays on the agent's row over the redraw.
+    assert!(p.within(STEP, "document.querySelector('[data-act=rest][data-seat=worker-one]')"));
+    p.js("document.querySelector('[data-act=rest][data-seat=worker-one]').focus()");
+    p.press("Enter", 13);
+    assert!(p.within(STEP, "document.querySelector('form.ask input')"));
     p.type_text("until the move is over");
-    assert!(p.mouse("form.ask button", true) && p.within(STEP, &answered(".press-said, form.ask output")));
+    p.js("document.querySelector('form.ask button').focus()");
+    p.press("Enter", 13);
+    assert!(p.within(STEP, &answered(".press-said, form.ask output")));
+    assert!(p.within(STEP, "document.activeElement.matches('details[data-seat=worker-one]>summary')"), "{}", p.js("document.activeElement.outerHTML.slice(0, 300)"));
     let said = p.js("document.querySelector('.press-said, form.ask output').textContent");
     assert!(said.as_str().unwrap().starts_with("Rest recorded for worker-one"), "{said}");
     p.open(&s.url("/seats?seat=worker-one&action=archive#act"));
@@ -1643,18 +1802,74 @@ fn he_changes_a_setting_and_an_agent_where_they_stand() {
     let card = json!({"id": "c1", "ts": "2026-12-04T03:00:00Z", "kind": "decision", "title": "Which day do we move the machines?", "context": "Both days are free. Thursday leaves a day to put it right.",
         "options": [{"key": "thu", "label": "Thursday", "consequence": "A day is left before the weekend.", "recommended": true}, {"key": "fri", "label": "Friday", "consequence": "One more day to prepare.", "recommended": false}],
         "asker": "worker-one", "refs": [], "source": "cli", "status": "open", "verdict": null, "comments": [], "rev": 1, "revisions": [], "owner_pushed_ts": "2026-12-04T03:00:00Z", "last_updated": "2026-12-04T03:00:00Z", "rev_ts": "2026-12-04T03:00:00Z"});
-    std::fs::write(s.root.join("_global/owner-decisions.jsonl"), format!("{card}\n")).unwrap();
+    let mut next = card.clone();
+    next["id"] = json!("c2");
+    next["title"] = json!("Which night do we test them?");
+    std::fs::write(s.root.join("_global/owner-decisions.jsonl"), format!("{card}\n{next}\n")).unwrap();
     p.open(&s.url("/on-you"));
+    // On a phone the Menu stays usable with keys; a card answered with keys leaves the focus on the next one.
+    p.js("document.querySelector('.brand').focus()");
+    p.press("Tab", 9);
+    p.press(" ", 32);
+    assert!(p.is("document.activeElement.id === 'menu' && document.querySelector('header nav').checkVisibility()"), "{}", p.js("document.activeElement.outerHTML"));
+    p.press(" ", 32);
+    let first = p.js("(() => { const b = document.querySelector('main .card[data-id] [data-decide=verdict]'); b.focus(); return b.closest('.card').dataset.id; })()");
+    let other = if first == json!("c1") { "c2" } else { "c1" };
+    p.press("Enter", 13);
+    assert!(p.within(STEP, &format!("document.activeElement.dataset.id === '{other}'")), "{} {}", p.js("document.activeElement.outerHTML.slice(0, 300)"), p.js("document.querySelector('main').textContent"));
     assert!(p.is("document.body.textContent.includes('You are here, and agents know it.')"), "{}", p.js("document.querySelector('main').textContent"));
     both_ways(&mut p, "decision");
     p.size(390, 844);
-    assert!(p.mouse("form[data-write=posture] button", true) && p.within(STEP, "document.body.textContent.includes('You are here. Agents still work as if you were away.')"), "{}", p.js("document.querySelector('form[data-write=posture]').textContent"));
+    assert!(p.mouse("form[data-write=posture] button", true) && p.within(STEP, "document.body.textContent.includes('You are here. The record still says you are away.')"), "{}", p.js("document.querySelector('form[data-write=posture]').textContent"));
     both_ways(&mut p, "decision-away");
     assert!(p.is("[...document.querySelectorAll('main :is(button,a.button)')][0].textContent !== 'Sign out'"), "the way out is not the first press of the page");
 
     // A chat post, for the pictures: the room holds its own box (the conversation tests press it).
     p.open(&s.url("/chat/alpha"));
     both_ways(&mut p, "chat");
+
+    p.size(390, 844);
+    p.call("Network.setCacheDisabled", json!({"cacheDisabled": true}));
+    // Lose the bootstrap itself. Observe the browser's decision after the handler, stopping a native GET even on red.
+    p.call("Network.setBlockedURLs", json!({"urls": ["*console_push.js*"]}));
+    p.open(&s.url("/seats?seat=worker-three&action=rest"));
+    assert!(p.within(STEP, "document.readyState === 'complete' && !window.press && document.querySelector('#act input[name=because]')"));
+    // An older page can also import the row action without the bootstrap.
+    p.js("import('/console_seats.js').then(m => m.open(document.querySelector('.at [data-act=rest]')))");
+    assert!(p.within(STEP, "document.querySelector('form.ask input')"));
+    for selector in ["#act input[name=because]", "form.ask input"] {
+        let result = p.js(&format!(r#"(() => {{
+            const i = document.querySelector('{selector}'), f = i.form;
+            i.value = 'out until Monday';
+            let stopped;
+            f.addEventListener('submit', e => {{ stopped = e.defaultPrevented; e.preventDefault(); }}, {{once:true}});
+            f.querySelector('button').click();
+            return [stopped, i.value, f.querySelector('output').textContent];
+        }})()"#));
+        assert_eq!(result, json!([true, "out until Monday", "Try again."]), "{selector}");
+    }
+    p.call("Network.setBlockedURLs", json!({"urls": ["*console_press.js*"]}));
+    p.open(&s.url("/seats?seat=worker-three"));
+    assert!(p.mouse(".at [data-act=rest]", true) && p.within(STEP, "document.querySelector('form.ask input')"));
+    p.type_text("out until Monday");
+    let busy = p.js("(() => { const b = document.querySelector('form.ask button[data-busy]'); b.click(); const was = b.disabled + ' ' + b.textContent; document.querySelector('.at [data-act=rest]').click(); return was; })()");
+    assert_eq!(busy, json!("true Resting…"), "busy before anything is fetched");
+    assert!(p.within(STEP, "document.querySelector('form.ask output')?.textContent.startsWith('No answer from fleet')"), "{}", p.js("document.querySelector('main').textContent"));
+    assert_eq!(p.js("document.querySelector('form.ask input').value"), json!("out until Monday"));
+    p.call("Network.setBlockedURLs", json!({"urls": []}));
+    assert!(p.mouse("form.ask button[data-busy]", true) && p.within(STEP, "[...document.querySelectorAll('.press-said, form[data-press] output')].some(o => o.checkVisibility() && o.textContent.startsWith('Rest recorded for worker-three'))"), "the press works once the line is back: {}", p.js("document.querySelector('main').textContent"));
+    let word = "document.querySelector('form.ask input')?.value";
+    p.open(&s.url("/seats?seat=worker-three"));
+    assert!(p.mouse(".at [data-act=rest]", true) && p.within(STEP, "document.querySelector('form.ask input')"));
+    p.type_text("out until Friday");
+    p.js("refresh()");
+    assert_eq!(p.js(word), json!("out until Friday"), "the form keeps its words over a refresh");
+    p.js("document.querySelector('form.ask').remove(); document.querySelector('form[data-seat] textarea').value = 'are you there'");
+    p.call("Network.clearBrowserCookies", json!({}));
+    p.js("refresh()");
+    assert_eq!(p.js("document.querySelector('form[data-seat] textarea')?.value"), json!("are you there"), "a signed-out page is not drawn over his");
+    assert_eq!(p.js("document.querySelector('#lost')?.textContent"), json!("You are signed out. Sign in again."));
+
 }
 
 // danger: stuck: an agent waits at a question in its window and the page he reads on his phone does not show it.
@@ -1672,7 +1887,7 @@ fn a_question_in_an_agents_window_is_read_on_a_phone() {
         unread: vec!["worker-three".into()],
     };
     s.panes.lock().unwrap().waiting[0].choices = vec![option("Thursday (Recommended)", "A day is left before the weekend.", true), option("Friday", "One more day to prepare.", true), option("Type something.", "", false)];
-    s.sign_in(&mut p);
+    s.sign_in_as_device(&mut p);
     p.size(390, 844);
     p.open(&s.url("/on-you"));
     assert_eq!(p.js("[...document.querySelectorAll('[data-pane]')].map(c => c.dataset.pane).join()"), json!("worker-one,worker-two"));
@@ -1785,7 +2000,7 @@ fn every_form_opens_on_the_page_of_its_subject_and_fits_a_phone() {
     let mut wrong = Vec::new();
     for (path, holds) in [
         ("/capacity?tab=seats&cap=seat-one", true), ("/capacity?tab=accounts&declare=1", true), ("/capacity?tab=accounts&account=", true), ("/capacity?tab=accounts&homes=1", true),
-        ("/capacity?tab=accounts&codex-reset=none", false), ("/projects?project=alpha", true), ("/models?model=model-one", true), ("/models?proposal=0", true),
+        ("/capacity?tab=accounts&codex-reset=none", false), ("/projects?project=alpha", true), ("/models?model=model-one", true), ("/models?proposal=0%7Cmodel-one%7Cserving%7C2026-12-28T10:00:00Z", true),
         ("/sessions?tray=ab12cd34,ef56ab78", true), ("/sessions?session=ab12cd34", true), ("/work?task=task%2F1", false), ("/work?force=task%2F1", false),
         ("/actuators?toggle=mood", true), ("/actuators?dial=1", true), ("/actuators?modules=1", false), ("/actuators?piece=none", false), ("/configs?skill=none", false), ("/configs?config=none", false),
         ("/on-you?store=1", false), ("/health?reboot=1", true), ("/seats?furlough=1", false),

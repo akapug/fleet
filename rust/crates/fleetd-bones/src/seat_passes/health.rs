@@ -717,7 +717,7 @@ mod tests {
     fn seathealth_page_text_agy_signin_refusal_tells_person_and_advises_no_fold_or_relaunch() {
         let reading = "needs a sign-in: Error: Please sign in to view account usage.";
         for sensor in ["pane", "api"] {
-            let msg = seathealth_page_text("fleet-demojc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
+            let msg = seathealth_page_text("fleet-demokc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
             assert!(msg.contains("needs a sign-in"), "{msg}");
             assert!(msg.contains("Google sign-in was refused by agy"), "{msg}");
             assert!(!msg.contains("fleet seat relaunch"), "must not advise relaunch: {msg}");

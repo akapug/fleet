@@ -357,6 +357,7 @@ type carrier struct {
 type carrierConn struct {
 	conn  net.Conn
 	write sync.Mutex
+	open  bool // its stream is open, so a cut drops it; guarded by carrier.mu
 }
 
 // carriedJob is one job somebody follows: one wait at fabd, whoever follows it here.
@@ -424,6 +425,9 @@ func (c *carrier) serve(conn net.Conn) {
 	}
 	f.send(map[string]any{"ok": true, "max_jobs": carrierJobs})
 	conn.SetDeadline(time.Time{})
+	c.mu.Lock()
+	f.open = true
+	c.mu.Unlock()
 	ctx, end := context.WithCancel(c.ctx)
 	defer end()
 	type read struct {
@@ -637,12 +641,19 @@ func (c *carrier) follow(ctx context.Context, job *carriedJob) {
 	}
 }
 
-// cut drops every follower, who then decides for itself how long to ask again: fabd gave no answer, or (sole) cannot hold
-// waits side by side.
+// cut drops every follower with an open stream, who then decides for itself how long to ask again: fabd gave no answer, or
+// (sole) cannot hold waits side by side. One still opening has asked nothing and stays: dropped there, it would pass the
+// carrier by for a channel of its own.
 func (c *carrier) cut(sole bool) {
 	c.mu.Lock()
-	conns := c.conns
-	c.conns, c.left = map[*carrierConn]bool{}, time.Now()
+	var conns []*carrierConn
+	for f := range c.conns {
+		if f.open {
+			delete(c.conns, f)
+			conns = append(conns, f)
+		}
+	}
+	c.left = time.Now()
 	for _, job := range c.jobs {
 		job.waits = map[*carrierWait]bool{}
 		c.forget(job)
@@ -651,7 +662,7 @@ func (c *carrier) cut(sole bool) {
 		c.sole = time.Now().Add(carrierSole)
 	}
 	c.mu.Unlock()
-	for f := range conns {
+	for _, f := range conns {
 		f.conn.Close()
 	}
 }

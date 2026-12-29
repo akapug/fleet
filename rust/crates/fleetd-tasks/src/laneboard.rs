@@ -678,10 +678,7 @@ fn hookless_seat_laneboard_renders_dispatch_counts_under_row_stale_factor() {
     assert_eq!(doc3["running"], json!(1));
     assert_eq!(doc3["hookless"]["stale"], json!(1));
 
-    let mut m4 = Map::new();
-    m4.insert("hookless.row_stale_factor".into(), json!(4));
-    let s4 = fleetd_bones::settings::Settings::from_values(m4).unwrap();
-    let p4 = fleetd_bones::seat_passes::hookless::stale_dispatch_queue(&rows, "hookless-seat", now, &s4);
+    let p4 = fleetd_bones::seat_passes::hookless::dispatch_rows(&rows, "hookless-seat", now, 4);
     let h4 = HooklessReading { running: p4.running.len(), stale: p4.stale.len(), why: None };
     let (head4, doc4) = render_with_hookless("hookless-seat", &got, &None, now, &keys, Some(&h4));
     assert!(head4.contains("no hook: 2 running (dispatch)"), "{head4}");

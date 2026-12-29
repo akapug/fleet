@@ -25,7 +25,7 @@ Memory numbers below are **proportional set size (PSS)**—real physical RAM per
 
 Electron apps (Orca) and Chromium browsers share memory pages across many processes. Summing `RSS` across processes counts those shared pages once per process, often several times the real use. Fleet measures **proportional set size (PSS)** from `/proc/<pid>/smaps_rollup` on Linux, which divides each shared page evenly across the processes that map it.
 
-On a 24 GB Linux laptop connected as a thin client to an always-on box, a read-only PSS breakdown separates what is Fleet's from everything else:
+On a 24 GB Linux laptop connected as a thin client to an always-on box, a read-only PSS breakdown separates what is Fleet's from everything else (measured on a laptop of ours; the record is not in the download):
 
 - **Fleet processes on the thin client:** `0 MiB` PSS (zero `fleetd` or `fabd` processes).
 - **One Fleet console tab (fresh):** about `28 MiB` PSS for the tab renderer (`~69 MiB` across all isolated headless renderer processes; about `325 MiB` if summed by RSS), budgeted at `120 MiB` fresh and `180 MiB` after one hour open.
@@ -70,7 +70,7 @@ Use this when an always-on Linux box (a workstation, home server, or desktop on 
 
 Run all Fleet and Fab commands on the always-on box—**do not install `fleetd` or `fabd` on the thin client**.
 
-1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local`.
+1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local`. Then run `loginctl enable-linger` once. Without it both servers start only when you log in to the box, and stop after you log out.
 2. Choose the window host that runs on the box:
    - **Orca:** default; keep Orca running on the box (or connect Orca from your thin client to the box over SSH/remote workspace).
    - **herdr:** start herdr on the box, then run:
@@ -149,32 +149,24 @@ On the always-on box, confirm the console and seats are healthy:
 fleet seat list
 ```
 
-## Memory budgets as settings
+## Memory budgets
 
-Fleet stores explicit PSS memory budgets (in MiB) for both the thin client and the always-on box in the settings catalog. We compare each public release with these numbers before it goes out. The program that measures isn't in the download, so your own Fleet doesn't warn you when it goes over a budget.
+Each public release is checked against fixed PSS memory budgets (in MiB) for both the thin client and the always-on box before it goes out. The program that measures isn't in the download, so your own Fleet doesn't warn you when it goes over a budget.
 
-| Setting | Side | Default (MiB PSS) | What it bounds |
+| Component | Side | Budget (MiB PSS) | What it bounds |
 |---|---|---|---|
-| `memory.budget.thin_client_fleet_mb` | Thin client | `0` | Fleet server processes (`fleetd`, `fabd`) on the thin client—must stay zero |
-| `memory.budget.console_tab_fresh_mb` | Thin client | `120` | One freshly opened Fleet console browser tab |
-| `memory.budget.console_tab_1h_mb` | Thin client | `180` | One Fleet console browser tab after one hour open (catches DOM/SSE growth) |
-| `memory.budget.thin_client_host_mb` | Thin client | `2048` | Advisory budget for the client window host (Orca, herdr, or tmux); `0` disables |
-| `memory.budget.box_fleetd_mb` | Always-on box | `2500` | `fleetd` processes on the always-on box |
-| `memory.budget.box_fabd_mb` | Always-on box | `2000` | `fabd` processes on the always-on box |
-| `memory.budget.box_proxies_mb` | Always-on box | `640` | Local model proxy processes on the always-on box; `0` disables |
-| `memory.budget.rise_warn_pct` | Both | `15` | Percent release-over-release PSS rise that triggers a rise notice |
-
-Inspect or tune any budget on your box with `fleet settings`:
-
-```sh
-fleet settings get memory.budget.thin_client_fleet_mb
-fleet settings get memory.budget.box_fleetd_mb
-fleet settings set memory.budget.box_fleetd_mb 2500 --because "my box memory budget"
-```
+| Thin client Fleet daemons | Thin client | `0` | Fleet server processes (`fleetd`, `fabd`) on the thin client—must stay zero |
+| Console tab (fresh) | Thin client | `120` | One freshly opened Fleet console browser tab |
+| Console tab (+1h) | Thin client | `180` | One Fleet console browser tab after one hour open (catches DOM/SSE growth) |
+| Thin client window host | Thin client | `2048` | Advisory budget for the client window host (Orca, herdr, or tmux) |
+| `fleetd` | Always-on box | `2500` | `fleetd` processes on the always-on box |
+| `fabd` | Always-on box | `2000` | `fabd` processes on the always-on box |
+| Local model proxies | Always-on box | `640` | Local model proxy processes on the always-on box |
+| Release rise warning | Both | `15%` | Percent release-over-release PSS rise that triggers a rise notice |
 
 ## Walk-through checklist for a fresh reader
 
 If you are walking this guide for the first time:
 
 1. **Laptop only (Orca, herdr, or tmux):** install Fleet, open `http://fleet-HOST.localhost:7433/`, set `seats.pane_host` when using `herdr` or `tmux`, confirm `fleet seat list` lists your seat, and attach to its window.
-2. **Thin client plus always-on box (Orca, herdr, or tmux):** confirm zero `fleetd`/`fabd` processes on the thin client, open `http://A:7433/` (or HTTPS) from the thin client, sign in under **On You** via `console.owner_logins` (confirming the laptop is absent from `console.worker_devices`), attach to a seat on the box via Orca, herdr, or tmux, and read `memory.budget.thin_client_fleet_mb` and `memory.budget.box_fleetd_mb` with `fleet settings get`.
+2. **Thin client plus always-on box (Orca, herdr, or tmux):** confirm zero `fleetd`/`fabd` processes on the thin client, open `http://A:7433/` (or HTTPS) from the thin client, sign in under **On You** via `console.owner_logins` (confirming the laptop is absent from `console.worker_devices`), and attach to a seat on the box via Orca, herdr, or tmux.

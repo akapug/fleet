@@ -6,6 +6,7 @@
 use crate::pages_b2::{arr_field as rows, qenc, qv, sv, val_str};
 use crate::press::{form, END};
 use crate::render::esc;
+use fleetd_infra::time::{UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
 
 struct Form {
@@ -81,6 +82,8 @@ pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Rea
     } else {
         match read(f.read, asked) {
             Ok(now) => (f.draw)(asked, &now, query),
+            // A file of the release service that is not there: the path is for whoever sets it up, not for the sentence.
+            Err((_, why)) if f.key == "break-glass" && why.contains("(os error 2)") => format!(r#"<p class="notice warn" title="{}">This cannot be done here: the release service is not set up.</p>"#, esc(&why)),
             Err((_, why)) => format!(r#"<p class="notice warn">It could not be opened: {}.</p>"#, esc(why.trim_end_matches('.'))),
         }
     };
@@ -90,7 +93,7 @@ pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Rea
         "" => "/seats".to_owned(),
         seat => format!("/seats?seat={}", qenc(seat)),
     };
-    let back = if f.key == "tray" { String::new() } else { format!(r#"<p class="sub"><a href="{}">Close</a></p>"#, esc(&from)) };
+    let back = if f.key == "tray" { String::new() } else { format!(r#"<p class="sub"><a class="pill" href="{}">Close</a></p>"#, esc(&from)) };
     Some(format!(r#"<section class="asked-form" id="form">{body}{back}</section>"#))
 }
 
@@ -122,6 +125,15 @@ fn count(limit: Option<i64>) -> String { limit.map_or_else(|| "without a limit".
 fn cap(name: &str, now: &Value, _: &Map<String, Value>) -> String {
     let (set, (from, _)) = (whole(now, "limit"), limit_source(name, sv(now, "source")));
     let said = match (whole(now, "now"), set) {
+        (run, _) if no_limit(sv(now, "source")) => {
+            let most = set.map_or_else(String::new, |w| format!(" It starts at most {w} at once."));
+            let holds = match (run, set) {
+                (Some(n), Some(w)) if n < w => format!("Now {n}. "),
+                (Some(n), Some(w)) if n > w => format!("Now {n}, by another rule. "),
+                _ => String::new(),
+            };
+            format!("{holds}No limit is set for {name}.{most}")
+        }
         (None, _) => format!("The limit is {}, from {from}. What it may run right now was not read.", count(set)),
         (Some(n), Some(limit)) if n < limit => format!("Now {n}. The limit is {limit}, from {from}; the room of its account, its pace or helpers of the others hold it lower."),
         (Some(n), Some(limit)) if n > limit => format!("Now {n}. The limit is {limit}, from {from}, and another rule stands above it."),
@@ -148,15 +160,38 @@ fn limit_form(name: &str, now: &Value, title: &str, said: &str) -> String {
     let limit = whole(now, "limit");
     let word = sv(now, "word");
     let ends = word.split(':').find_map(|c| c.strip_prefix("valid_until=").or_else(|| c.strip_prefix("until="))).unwrap_or_default();
-    let ends = if ends.is_empty() { String::new() } else { format!(" The limit set for {} {} the end of {}.", esc(name), if sv(now, "source").contains(word) { "holds until" } else { "stopped at" }, esc(ends)) };
+    let unlimited = no_limit(sv(now, "source"));
+    let end_word = if ends.is_empty() {
+        String::new()
+    } else {
+        let moment = UtcTimestamp::parse_iso_utc(ends)
+            .map(|t| crate::look::moment((t.unix_parts().0 + 86_400) as f64))
+            .unwrap_or_else(|| ends.to_owned());
+        format!(" The limit set for {} {} {}.", esc(name), if sv(now, "source").contains(word) { "holds until" } else { "stopped at" }, esc(&moment))
+    };
     let out = if word.is_empty() { "" } else { r#"<button name="n" value="default" data-drop="until" formnovalidate>Take this limit out</button>"# };
     let setting = limit_source(name, sv(now, "source")).1;
-    let setting = if setting.is_empty() { String::new() } else { format!("<br><small>setting {setting}</small>") };
+    let setting = if setting.is_empty() { String::new() } else { format!(r#" title="setting {setting}""#) };
+    let now_epoch = crate::owner_reads::now_epoch();
+    let today = UtcTimestamp::from_unix_parts(now_epoch, 0).map(|t| t.format_utc_seconds().chars().take(10).collect::<String>()).unwrap_or_default();
+    // The label stands before a day is picked: name the clock at which this day ends, on the reader's clock.
+    let day_end = Zone::local().offset_at(now_epoch) + (now_epoch.div_euclid(86_400) + 1) * 86_400;
+    let end_clock = {
+        let (h, m) = ((day_end / 3600) % 24, (day_end / 60) % 60);
+        let (h12, half) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" });
+        format!("{h12}:{m:02} {half}")
+    };
     format!(
-        r#"{}<h2>{title}</h2><p class="sub">{}{ends}{setting}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until the end of<input name="until" type="date"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button>{out}{END}"#,
+        r#"{}<h2>{title}</h2><p class="sub"{setting}>{}{end_word}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until this day, {end_clock}<input name="until" type="date" min="{today}"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button>{out}{END}"#,
         form("/api/owner/capacity/set", &format!("cap:{name}"), &json!({"name": name, "expected": now["version"]})),
-        esc(said), limit.map_or_else(String::new, |n| n.to_string()),
+        esc(said), limit.filter(|_| !unlimited).map_or_else(String::new, |n| n.to_string()),
     )
+}
+
+/// The word that decides is -1, "no limit". The reading gives it as the width the spawn door starts at most
+/// (`fleetd_infra::DECLARED_UNCAPPED_WIDTH`), which is not a number anyone set for this name.
+fn no_limit(source: &str) -> bool {
+    source.rsplit_once('(').and_then(|(_, word)| word.split_once('=')).is_some_and(|(_, n)| n.starts_with('-'))
 }
 
 fn limit_source(name: &str, source: &str) -> (String, &'static str) {
@@ -264,12 +299,18 @@ fn model(name: &str, _: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn proposal(n: &str, _: &Value, _: &Map<String, Value>) -> String {
-    let Ok(index) = n.parse::<u64>() else { return String::new() };
+/// `which` is [`proposal_word`]: the place in the list, and what stood there when the list was drawn.
+fn proposal(which: &str, _: &Value, _: &Map<String, Value>) -> String {
+    let mut parts = which.splitn(4, '|');
+    let (Some(Ok(index)), Some(name), Some(role), Some(at)) = (parts.next().map(str::parse::<u64>), parts.next(), parts.next(), parts.next()) else { return String::new() };
     format!(
-        r#"{}<h2>Answer proposal {}</h2><p class="sub">It is in the list below.</p>{WHY}<button name="action" value="approve">Approve</button><button name="action" value="reject">Reject</button>{END}"#,
-        form("/api/owner/models", &format!("proposal:{index}"), &json!({"index": index})), index + 1,
+        r#"{}<h2>{}: {}?</h2><p class="sub">It is in the list below.</p>{WHY}<button name="action" value="approve">Approve</button><button name="action" value="reject">Reject</button>{END}"#,
+        form("/api/owner/models", &format!("proposal:{index}"), &json!({"index": index, "name": name, "role": role, "at": at})), esc(name), esc(role),
     )
+}
+
+pub(crate) fn proposal_word(index: usize, p: &Value) -> String {
+    format!("{index}|{}|{}|{}", sv(p, "model"), sv(p, "role"), sv(p, "at"))
 }
 
 // -- Sessions ------------------------------------------------------------------------------------------------------------
@@ -466,8 +507,10 @@ fn reboot(_: &str, now: &Value, query: &Map<String, Value>) -> String {
         format!(r#"<label>{} <small>{}, {}</small><select name="seats.{}">{words}</select></label>"#, esc(seat), esc(match sv(r, "project") { "" => "no project", p => p }), esc(sv(r, "state")), esc(seat))
     }).collect();
     let notes: Vec<&str> = rows(now, "notes").iter().filter_map(Value::as_str).collect();
+    // A closed fold, so the pills and the press stand on one screen; a select inside a closed fold is still sent.
+    let folded = format!(r#"<details class="fold"><summary>Choose for each agent <small>{}</small></summary><div class="presses">{seats}</div></details>"#, rows(now, "seats").len());
     format!(
-        r#"<h2>What happens at the next restart</h2><p class="sub">{} {}</p><div class="chips">{chips}</div>{}<div class="presses">{seats}</div><button>Save the plan</button>{END}{}<button>Forget the plan</button>{END}"#,
+        r#"<h2>What happens at the next restart</h2><p class="sub">{} {}</p><div class="chips">{chips}</div>{}{folded}<button>Save the plan</button>{END}{}<button>Forget the plan</button>{END}"#,
         esc(sv(now, "next")), esc(&notes.join(" ")), form("/api/owner/reboot-plan", "reboot", &json!({"action": "save", "preset": pick, "seats": {}})), form("/api/owner/reboot-plan", "reboot-clear", &json!({"action": "clear"})),
     )
 }
@@ -512,7 +555,8 @@ mod tests {
         let html = open("capacity", json!({"cap": "seat-a"}), json!({"name": "seat-a", "limit": 3, "now": 3, "source": "the default", "word": null}));
         assert!(html.contains(r#"value="3""#) && html.contains("Now 3, from the default"), "{html}");
         let html = open("capacity", json!({"cap": "seat-a"}), json!({"limit": 1, "now": 1, "source": "subagent_cap.default=1"}));
-        assert!(html.contains("from the limit set for every agent.<br><small>setting subagent_cap.default</small>") && !html.contains("default=1"), "{html}");
+        assert!(html.contains(r#"title="setting subagent_cap.default">Now 1, from the limit set for every agent."#) && !html.contains("default=1"), "{html}");
+        assert!(!html.contains("(UTC)"), "the day's end is said on his clock: {html}");
         let html = open("work", json!({"force": "task/1"}), json!({"row": "task/1", "owner": "seat-a"}));
         assert!(html.contains("Held by seat-a") && html.contains("&quot;expected&quot;:&quot;seat-a&quot;"), "{html}");
         let html = open("configs", json!({"config": "/x/y"}), json!({"editable": true, "content": "</textarea><script>", "revision": "r1", "backups": []}));

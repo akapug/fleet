@@ -425,14 +425,6 @@ pub fn serve_seats(
     CliAnswer::out(0, lines)
 }
 
-fn liveness_mark(liveness: &str, resource: &str) -> String {
-    match liveness {
-        "stale" => format!("  STALE \u{2014} holder is dead; `fab work release {resource} --stale`"),
-        "unknown" => "  UNKNOWN \u{2014} liveness unprovable; NOT releasable".to_owned(),
-        _ => String::new(),
-    }
-}
-
 fn listedness_mark(listedness: &str) -> &'static str {
     match listedness {
         "unmeasurable" => {
@@ -638,7 +630,7 @@ pub fn serve_claims(
                 r.holder,
                 r.remaining,
                 r.fence,
-                liveness_mark(&r.liveness, &r.resource),
+                fleetd_seats::census::liveness_mark(&r.liveness, &r.resource),
                 listedness_mark(r.listed),
                 r.own_lease
                     .as_ref()

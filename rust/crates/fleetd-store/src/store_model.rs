@@ -316,6 +316,12 @@ impl ResolveDisplay {
 }
 
 impl StoreEntry {
+    /// Staged pending revision `(statement, ts, by)` awaiting owner approval, if present.
+    pub fn pending_revision(&self) -> Option<(&str, &str, &str)> {
+        let stmt = self.display.pending_revision_statement.trim();
+        (!stmt.is_empty()).then_some((stmt, self.display.pending_revision_ts.as_str(), self.display.pending_revision_by.as_str()))
+    }
+
     /// Approximate heap bytes owned by this entry's strings, path, and evidence list.
     pub fn heap_bytes(&self) -> usize {
         cap_sum([
@@ -688,7 +694,7 @@ pub fn recency(stamp: &str) -> f64 {
     if stamp.is_empty() { 0.0 } else { time::iso_epoch(stamp).unwrap_or(0.0) }
 }
 
-fn is_expired_until(until: &str, now: f64) -> bool {
+pub fn is_expired_until(until: &str, now: f64) -> bool {
     let until = until.trim();
     !until.is_empty() && time::iso_epoch(until).is_some_and(|ts| now >= ts)
 }
@@ -855,17 +861,6 @@ fn record_walk_derivation(dirs: Vec<PathBuf>) {
 fn root_walk_state() -> &'static Mutex<RootWalkState> {
     static WALKS: OnceLock<Mutex<RootWalkState>> = OnceLock::new();
     WALKS.get_or_init(|| Mutex::new(RootWalkState::new()))
-}
-
-/// Non-blocking heap census reading for the bounded per-root store walk cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![fleetd_infra::heap::Reading::new(
-        "store.model.root_walks",
-        "store_model.rs:WALKS",
-        "ROOT_WALK_CACHE_MAX",
-    )
-    .bound(ROOT_WALK_CACHE_MAX)
-    .read(root_walk_state(), |r, state| r.entries(state.entries.len()))]
 }
 
 struct RootWalk {
@@ -2249,6 +2244,7 @@ mod tests {
     #[test]
     fn absent_project_roots_do_not_evict_cached_shared_roots() {
         if Waiter::new(4096).is_err() {
+            fleetd_infra::not_run_here!("needs inotify");
             return;
         }
         let base = std::env::temp_dir().join(format!(

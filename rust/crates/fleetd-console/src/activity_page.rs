@@ -1,4 +1,4 @@
-//! THE SECTIONS ANSWER ONLY WHILE THEIR SOURCES READ. A source that does not read is UNKNOWN with its why, never an
+//! THE SECTIONS ANSWER ONLY WHILE THEIR SOURCES READ. A source that does not read is "Not read" with its why, never an
 //! empty chart and never a guess; a category a seat never worked in is 0, not "?".
 //!
 //! Colours live in one file, assets/console_charts.css; the chart names a category's token (`--c-land`) and never a
@@ -80,7 +80,7 @@ pub fn read(chat: Option<&crate::chat::ChatPage>, global: &Path, state_root: &Pa
     data
 }
 
-/// Overlay canonical `/seats` liveness (`Working` or `Listening`) onto `/activity`'s per-seat rows so a
+/// Overlay canonical `/seats` live state (`Working` or `Listening`) onto `/activity`'s per-seat rows so a
 /// seat actively working mid-turn (with no armed chat-wait beacon) is never mislabeled "not live".
 pub(crate) fn overlay_live_seats(data: &mut PageData, seats: &PageData) {
     if seats.state != "ok" { return; }
@@ -133,7 +133,7 @@ pub const TABS: [(&str, &str); 2] = [
 pub fn draw(data: &PageData, route: &str, query: &serde_json::Map<String, Value>) -> String {
     let on = look::tab_on(&TABS, query);
     format!(
-        "{}{}<p class=\"sub\"><a href=\"/nodes\">Machine history</a></p>",
+        "{}{}<p class=\"sub\"><a class=\"pill\" href=\"/nodes\">Machine history</a></p>",
         crate::navplan::strip(PAGE.key, route, query, true),
         look::sheet(on, &if on == "chart" { chart_body(data, &Ask::read(route, query)) } else { tab_html(data, on) }),
     )
@@ -161,8 +161,12 @@ fn activity_html(act: &Value, draw: impl Fn(&Value) -> String) -> String {
     if act.get("ok").and_then(Value::as_bool) == Some(true) {
         return draw(act.get("doc").unwrap_or(&Value::Null));
     }
-    let why = act.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("the activity document did not read");
-    format!("<h2>Activity</h2><p class=\"notice warn\">UNKNOWN: {}</p>", esc(why))
+    let why = act.get("why").and_then(Value::as_str).filter(|w| !w.is_empty());
+    let words = match why {
+        Some(why) => format!("Not read: {}", esc(why)),
+        None => "Not read: the activity did not read".to_owned(),
+    };
+    format!("<h2>Activity</h2><p class=\"notice warn\">{words}</p>")
 }
 
 /// A kind with less than this share of all the agent time is one of the small ones.
@@ -185,7 +189,7 @@ fn chart_sheet(doc: &Value, ask: &Ask) -> String {
         })
         .collect();
     if buckets.is_empty() || columns.iter().all(|c| c.2.is_none()) {
-        return format!("{head}<p class=\"notice warn\">UNKNOWN: the activity document carries no category stack</p>");
+        return format!("{head}<p class=\"notice warn\">Nothing recorded yet.</p>");
     }
     // A project's key carries the place of its colour ("p3:name"); the address says the name, as the lanes view does.
     fn word(key: &str) -> &str { key.split_once(':').map_or(key, |k| k.1) }
@@ -371,7 +375,7 @@ fn seats_table(doc: &Value) -> String {
     let seats = doc.get("seats").and_then(Value::as_array).cloned().unwrap_or_default();
     let head = "<h2>Share per agent <small>how each agent spent the hours it was present, last 48 h</small></h2>";
     if seats.is_empty() {
-        return format!("{head}<p class=\"sub\">No seat posted in the window.</p>{}", footnote(doc));
+        return format!("{head}<p class=\"sub\">No agent wrote anything in the last 48 hours.</p>{}", footnote(doc));
     }
     // An unread or expired census gives the producer an empty live set, not evidence of inactivity.
     let census_warned = doc.get("live_warning").and_then(Value::as_str).is_some_and(|w| !w.trim().is_empty());
@@ -381,7 +385,7 @@ fn seats_table(doc: &Value) -> String {
         let marker = match s.get("live").and_then(Value::as_bool) {
             Some(true) => "",
             Some(false) if !census_warned => " <small>not live</small>",
-            _ => " <small>liveness unknown</small>",
+            _ => " <small>not known whether it runs</small>",
         };
         let hours = s.get("buckets_present").and_then(Value::as_f64).map_or_else(|| "unread".into(), |b| {
             let h = b * hours_per_bucket;
@@ -400,7 +404,7 @@ fn seats_table(doc: &Value) -> String {
                 }
                 format!("<div class=\"sbar\">{parts}</div>")
             }
-            None => "unread: the document carries no share for this seat".into(),
+            None => "not read".into(),
         };
         // Under the agent's name, so that every column fits a phone.
         let project = if named { format!(" <small>{}</small>", esc(s.get("project").and_then(Value::as_str).unwrap_or("unread"))) } else { String::new() };
@@ -468,6 +472,7 @@ mod tests {
         let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() as i64;
         let abbr = zone.abbr_at(now);
         if abbr.is_empty() {
+            fleetd_infra::not_run_here!("needs a time zone that has a name");
             return;
         }
         assert!(html.contains(&format!("last 48 h ({abbr})")), "the heading names the zone: {html}");
@@ -491,7 +496,7 @@ mod tests {
         assert_eq!(tab(&data, "no-such-tab"), draw(&data, PATH, &serde_json::Map::new()), "an unknown tab shows the chart");
     }
 
-    /// A category the seat never worked in is 0; a row the document carries no share for says it is unread. Never "?".
+    /// A category the seat never worked in is 0; a row the document has no share for reads "not read". Never "?".
     #[test]
     fn a_missing_share_is_zero_and_an_unread_one_says_why() {
         let mut doc = activity_doc();
@@ -503,7 +508,7 @@ mod tests {
         let html = seats_table(&doc);
         assert!(html.contains("<code>seat-a</code>"), "seat names read in code font: {html}");
         assert!(html.contains("title=\"coordination &lt;1%\""), "a small share is not 0: {html}");
-        assert!(html.contains("unread: the document carries no share"), "{html}");
+        assert!(html.contains("not read"), "{html}");
         assert!(!html.contains("?</td>") && !html.contains(">?<"), "{html}");
     }
 
@@ -563,7 +568,7 @@ mod tests {
         assert!(html.contains("<svg"), "{html}");
         assert!(html.contains("fleet-a") && html.contains("100%"), "{html}");
         assert!(html.contains("per half hour") && html.contains("48 h"), "{html}");
-        assert!(tab(&data, "chart").contains("<a href=\"/nodes\">Machine history</a>"), "{html}");
+        assert!(tab(&data, "chart").contains("<a class=\"pill\" href=\"/nodes\">Machine history</a>"), "{html}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -575,7 +580,7 @@ mod tests {
         let graph = missing.sources.iter().find(|s| s.name == "seat activity graph");
         assert!(graph.is_some_and(|s| s.state == "unknown"), "the activity graph source must read unknown: {:?}", missing.sources);
         let html = one_page(&missing);
-        assert!(html.contains("UNKNOWN") && html.contains("no chat page bound"), "{html}");
+        assert!(html.contains("Not read") && html.contains("no chat page bound"), "{html}");
     }
 
     #[test]
@@ -602,7 +607,7 @@ mod tests {
         let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table);
         assert!(html.contains("roster census unread"), "{html}");
         assert!(!html.contains("not live"), "{html}");
-        assert!(html.contains("liveness unknown"), "{html}");
+        assert!(html.contains("not known whether it runs"), "{html}");
     }
 
     #[test]

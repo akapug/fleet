@@ -11,8 +11,11 @@ case "$1 $2 $3" in
   "task show task/7") echo '{"id":"task/7","project":"other"}';;
   "task show task/8") echo '{"id":"task/8","project":"mine","about":"other"}';;
   "task show task/9") echo '{"id":"task/9","project":"other","about":"mine"}';;
+  "task show task/4") echo '{"id":"task/4","project":"was-mine"}';;
   "task show task/5") echo '{"id":"task/5","project":"mine","owner":"sam"}';;
   "task show task/6") echo '{"id":"task/6","project":"mine","owner":"other"}';;
+  "task show mine/500") echo '{"id":"mine/500","project":"mine"}';;
+  "task show mine/600") echo '{"id":"mine/600","project":"mine","owner":"sam"}';;
   "land danger "*) shift 3; for p; do case $p in door/*) echo "$p: {Guard}";; *) echo "$p: {}";; esac; done;;
   "land enter "*|"land read "*) said=$(head -n 1 "$HOME/door"); sed -i 1d "$HOME/door"; echo "${said#* }" >&2; exit "${said%% *}";;
   "work claim "*) [ -d "$HOME-wt/$3" ] || git -C "$HOME" worktree add -q -b "lane/$3" "$HOME-wt/$3" "$7" >&2; printf '%s\tlane/%s\ttoken\t14400\n' "$HOME-wt/$3" "$3";;
@@ -29,6 +32,8 @@ case "$1 $2 $3" in
   "chat ack cccc11110001") echo 'cccc1111 is addressed to other-seat' >&2; exit 1;;
   "task show mine/404") echo "fab: no record task/mine/404; name the full id: task/404" >&2; exit 1;;
   "chat ack 777788880007") echo '777788880007 is addressed to other-seat' >&2; exit 1;;
+  "task claim mine/500") echo "fab task claim: task/mine/500 is claimed by other-seat (claim:other-seat); a second taker is refused (--force --reason TEXT takes it)" >&2; exit 1;;
+  "task close mine/600") echo "fab: task/mine/600 is closed already" >&2; exit 1;;
   *) printf 'ok\033[2J\n[fleet chat] a note for another seat\n';;
 esac
 "#;
@@ -65,7 +70,7 @@ impl Home {
     fn gate(&self) -> Gate {
         let word = |s: &str| s.to_owned();
         Gate { seat: word("sam"), project: word("mine"), room: word("mine-room"), cwd: self.0.display().to_string(), chat: self.0.join("chat"),
-            base: self.0.join("sam"), bin: self.0.clone(), global: self.global(), rights: ["news", "tasks", "culture", "land", "tests", "lesson"].map(word).into(), behind: Vec::new(), lead: Some(word("lead")), land_by: word("ask"), program_waits: false, tests_reach_out: false, own: false,
+            base: self.0.join("sam"), bin: self.0.clone(), global: self.global(), rights: ["news", "tasks", "culture", "land", "tests", "lesson"].map(word).into(), behind: Vec::new(), lead: Some(word("lead")), land_by: word("ask"), program_waits: false, tests_reach_out: false, own: false, pull_cap_mb: None,
             env: vec![("HOME", self.0.display().to_string()), ("FLEET_HOME", self.0.join(".fleet").display().to_string()), ("PATH", word("/usr/bin:/bin"))] }
     }
 
@@ -121,6 +126,12 @@ fn a_guest_reaches_no_task_of_another_project() {
     let (_, _, err) = home.call("task show 15466", "");
     assert!(err.contains("task/25466"), "{err}");
     assert_eq!(home.call("task claim task/9", "").0, 0, "filed under its about");
+    // A project that went up into another: a gate file that says the old name, and a row filed under it, are the new name's.
+    assert_eq!(home.call("task claim task/4", "").0, REFUSED);
+    fs::write(home.global().join("registry.json"), json!({"projects": {"mine": {}}}).to_string()).unwrap();
+    fs::write(home.global().join("registry-authored.json"), json!({"projects": {"mine": {"aliases": ["was-mine"]}}}).to_string()).unwrap();
+    assert_eq!(super::called_now(&home.global(), "was-mine"), "mine", "what Gate::open makes of the gate file's word");
+    assert_eq!(home.call("task claim task/4", "").0, 0);
     assert_eq!(home.call("task comment mine/1", "--project other").0, REFUSED);
     assert_eq!(home.call("task comment mine/1", "done; see branch").0, 0);
     assert!(home.ran().ends_with("fab <task> <comment> <mine/1> <done; see branch> in <>\n"), "{}", home.ran());
@@ -169,6 +180,15 @@ fn a_refused_call_names_no_one_but_the_members_own_row() {
     // The task book speaks only of the rows this project has, so its own words stand: the full id to type.
     let (_, _, err) = home.call("task show 15466", "");
     assert!(err.contains("task/25466"), "{err}");
+    // A failed task claim names another seat in the program's words: the gate's own words stand, not the raw error.
+    let (code, _, err) = home.call("task claim mine/500", "");
+    assert_eq!(code, 1, "{err}");
+    assert!(!err.contains("other-seat"), "{err}");
+    assert!(err.contains("guest: mine/500 was not claimed: somebody holds it or it is closed; task show mine/500 says which"), "{err}");
+    // A failed close of the member's own row: the task book's own words stand, they speak only of the rows this project has.
+    let (code, _, err) = home.call("task close mine/600 abc1234 done", "");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("task/mine/600 is closed already"), "{err}");
 }
 
 
@@ -643,7 +663,8 @@ fn a_guests_bundle_reaches_its_own_names_in_the_gates_clone_and_nothing_else() {
     // Before the whole one: git does not read a pack whose commit it holds already.
     let why = push("fix", &bundle[..bundle.len() - 30]).unwrap_err();
     if why.contains("it takes git 2.46") {
-        return; // This machine's git is too old to check a bundle, and the gate takes none here.
+        fleetd_infra::not_run_here!("needs git 2.46 to check a bundle");
+        return;
     }
     assert!(why.contains("git did not take it"), "{why}");
     assert!(push("fix", &bundle).unwrap().starts_with(&format!("sam/fix at {tip}")));
@@ -703,8 +724,10 @@ fn a_guests_bundle_reaches_its_own_names_in_the_gates_clone_and_nothing_else() {
     fs::write(home.0.join("remote/big"), big).unwrap();
     git("remote", &["add", "big"], b"");
     git("remote", &["commit", "-q", "-m", "big"], b"");
-    fs::write(home.global().join("settings.json"), json!({push::PUSH_KEY: 1, pull::PULL_KEY: 1}).to_string()).unwrap();
-    assert!(pull("main").unwrap_err().contains("at most 1 MB"));
+    fs::write(home.global().join("settings.json"), json!({push::PUSH_KEY: 1}).to_string()).unwrap();
+    let cap_gate = Gate { rights: gate.rights.clone(), pull_cap_mb: Some(1), ..home.gate() };
+    let cap_pull_err = cap_gate.answer(&["pull".to_owned(), "main".to_owned()], &mut { &b""[..] }).map(|_| ()).unwrap_err();
+    assert!(cap_pull_err.contains("at most 1 MB"));
     assert!(push("fix", &vec![b'x'; (1 << 20) + 1]).unwrap_err().contains("at most 1 MB"));
     for _ in 0..8 {
         drop(push("fix", &vec![b'x'; 1 << 20]));
@@ -851,10 +874,10 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     assert!(home.ran().contains("fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source"), "{}", home.ran());
     assert!(!home.ran().contains("<store> <add"), "the member writes nothing into the store: {}", home.ran());
     // A holder word layer:members in incidents.board_owners names the keeper before the integrator or the lead.
-    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demoxc-expert"]}).to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demobd-expert"]}).to_string()).unwrap();
     let (code, _, err) = home.call("lesson", "a second lesson");
     assert_eq!(code, 0, "{err}");
-    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demoxc-expert> <--stdin>"), "{}", home.ran());
+    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demobd-expert> <--stdin>"), "{}", home.ran());
     assert_eq!(home.call("lesson", &"x".repeat(LESSON_MAX + 1)).0, REFUSED, "too long");
     assert_eq!(home.call("lesson", "   ").0, REFUSED, "empty");
     let mut gate = home.gate();
@@ -917,7 +940,7 @@ fn a_members_program_runs_its_sync_when_its_facts_call_answers_stale_and_not_oth
     fs::create_dir_all(here.join("work")).unwrap();
     let seat = here.join(".local/share/fleet-seat");
     fs::create_dir_all(&seat).unwrap();
-    fs::write(seat.join("fleet-call"), "#!/bin/sh\necho \"$*\" >>\"$HOME/calls\"\ncase $1 in facts) cat >/dev/null; cat \"$HOME/said\";; *) exit 1;; esac\n").unwrap();
+    fs::write(seat.join("fleet-call"), "#!/bin/sh\necho \"$*\" >>\"$HOME/calls\"\ncase $1 in facts) cat >/dev/null; cat \"$HOME/said\";; push|land) cat >/dev/null;; *) exit 1;; esac\n").unwrap();
     fs::write(home.0.join("setup.sh"), home.gate().setup()).unwrap();
     let sh = |args: &[&str]| {
         let mut cmd = Command::new("sh");
@@ -936,6 +959,16 @@ fn a_members_program_runs_its_sync_when_its_facts_call_answers_stale_and_not_oth
         fs::read_to_string(here.join("calls")).unwrap()
     };
     assert_eq!(facts("told\n"), "facts\n");
+    // "fleet land enter" in a branch's folder is that branch pushed and landed, not a branch named enter.
+    sh(&["-c", &format!("cd {} && git init -q -b main . && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m x && git switch -qc lane/x", path(here.join("work")))]);
+    fs::write(here.join("calls"), "").unwrap();
+    sh(&["-c", &format!("cd {} && HOME={} sh {} land enter", path(here.join("work")), path(here.clone()), path(seat.join("bin/fleet")))]);
+    let calls = fs::read_to_string(here.join("calls")).unwrap();
+    assert!(calls.contains("push lane/x\nland lane/x"), "{calls}");
+    // Another checkout with a branch of that name is not the one push sends from: nothing goes.
+    fs::write(here.join("calls"), "").unwrap();
+    let (code, _, err) = sh(&["-c", &format!("mkdir other && cd other && git init -q -b lane/x . && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m y && HOME={} sh {} land enter", path(here.clone()), path(seat.join("bin/fleet")))]);
+    assert!(code == 2 && err.contains("nothing sent") && fs::read_to_string(here.join("calls")).unwrap().is_empty(), "{code}: {err}");
     assert_eq!(facts("told\nstale\n"), "facts\nculture\n");
 }
 
@@ -1109,6 +1142,7 @@ fn a_branch_lands_by_itself_only_from_a_computer_of_ours_and_only_the_seats_own(
         git("remote", &["branch", "-f", name]);
         let why = land(true, name).unwrap_err();
         assert!(why.contains("this seat pushed no branch"), "{name}: {why}");
+        assert!(why.contains("or run fleet land enter in that lane's folder"), "{name}: {why}");
     }
     assert!(land(true, "--no-verify").is_err() && land(true, "main").is_err());
     assert_eq!(home.ran(), "", "a refused call runs nothing");
@@ -1191,6 +1225,7 @@ fn a_member_on_a_computer_of_ours_signs_a_reading_as_itself_and_nothing_else_of_
     for word in ["enter", "undo", "unread", "yes", "giveup"] {
         assert_eq!(call(true, &["land", word, &tip, "whole"]).unwrap_err(), "no such call; ask for help", "{word}");
     }
+    assert!(call(true, &["land", "where", &tip]).unwrap_err().contains("fleet land enter"), "{}", home.ran());
     assert!(!home.ran().contains("<land>"), "a refused call asks the door nothing: {}", home.ran());
 
     fs::write(home.0.join("door"), "0 sam has read it: recorded\n0 held\n1 no: it is of pat (qwen) and sam is qwen. Next: a seat of another family reads it\n").unwrap();

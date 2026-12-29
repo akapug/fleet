@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 /// The live pass's worker thread (`serve`): the verb answers within `autoswitch.answer_s` while the pass runs on.
 pub const PASS_THREAD: &str = "autoswitch-pass";
+/// The chat room where autoswitch posts notices, pages and pace rows.
+pub(crate) const CHAT_ROOM: &str = "alerts";
 
 pub const USAGE: &str = "usage: fleet autoswitch [--dry-run] [--threshold F] [--assume-pct P]
   One pass: gauge the account the fleet home burns, and at its weekly or 5-hour wall switch the pane host to
@@ -189,8 +191,19 @@ fn read_doc(root: &Path) -> Result<Option<Value>, String> {
     read_doc_with(root, &Settings::load(root)?)
 }
 
-pub(crate) fn state_path(root: &Path, s: &Settings) -> PathBuf {
-    state_dir(root).join(s.text("autoswitch.state_file"))
+/// The state file the autoswitch pass writes under `.state/`.
+pub const STATE_FILE: &str = "autoswitch.json";
+/// The log file the autoswitch pass appends to under `.state/`.
+pub const LOG_FILE: &str = "autoswitch.log";
+/// Seconds after the fleet home moved that a kick/follow looks for Claude Code's account question.
+const ACCOUNT_QUESTION_FOLLOW_S: f64 = 300.0;
+/// Most seconds between looks for the account question after a move.
+const ACCOUNT_QUESTION_FOLLOW_EVERY_S: f64 = 20.0;
+/// Seconds between looks at an account near its weekly wall between passes.
+const WALL_LOOK_EVERY_S: f64 = 60.0;
+
+pub(crate) fn state_path(root: &Path, _s: &Settings) -> PathBuf {
+    state_dir(root).join(STATE_FILE)
 }
 
 pub(crate) fn read_doc_with(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
@@ -419,8 +432,8 @@ pub fn serve(call: &Verb, args: &[String]) -> CliAnswer {
     let moves = may_move_seats(&call.caller);
     let s = match Settings::load(call.state_root) { Ok(s) => s, Err(why) => return CliAnswer::refuse(1, format!("fleet autoswitch: UNKNOWN: {why}")) };
     let (budget, state_dir) = (answer_budget(&s, call.deadline), call.state_root.join(".state"));
-    let state_path = state_dir.join(s.text("autoswitch.state_file"));
-    let log_path = log_path(call.state_root, &s);
+    let state_path = state_dir.join(STATE_FILE);
+    let log_path = log_path(call.state_root);
     let (root, now, (tx, rx)) = (call.state_root.to_path_buf(), call.now, mpsc::sync_channel::<Result<CliAnswer, String>>(1));
     let spawned = std::thread::Builder::new().name(PASS_THREAD.into()).spawn(move || {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(PASS_THREAD, || run_loaded(&root, s, seams.as_ref(), now, false, threshold, None, moves, "pass")))) {
@@ -460,9 +473,8 @@ fn panic_words(payload: &(dyn std::any::Any + Send)) -> (String, String) {
     ("Panic".to_owned(), format!("Panic: {raw}"))
 }
 
-fn log_path(root: &Path, s: &Settings) -> PathBuf {
-    let name = s.text("autoswitch.log_file");
-    root.join(".state").join(if name.is_empty() { "autoswitch.log".to_owned() } else { name })
+fn log_path(root: &Path) -> PathBuf {
+    root.join(".state").join(LOG_FILE)
 }
 
 /// The size past which the log is moved aside to `<log>.1` (one generation kept) before the next line: a line a pass
@@ -505,11 +517,25 @@ struct KickState {
 pub const FOLLOW_PASS: Duration = Duration::from_secs(240);
 
 /// Coalesced refusal-kick controller: one pending pass at a time, waits `autoswitch.kick_settle_s`, runs a live
-/// autoswitch pass, appends its summary line to `autoswitch.log_file`, and exits cleanly on `stop()`.
-#[derive(Default)]
+/// autoswitch pass, appends its summary line to `.state/autoswitch.log`, and exits cleanly on `stop()`.
 pub struct Kicker {
     state: Mutex<KickState>,
     wake: Condvar,
+    pub follow_s: f64,
+    pub follow_every_s: f64,
+    pub wall_look_every_s: f64,
+}
+
+impl Default for Kicker {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            follow_s: ACCOUNT_QUESTION_FOLLOW_S,
+            follow_every_s: ACCOUNT_QUESTION_FOLLOW_EVERY_S,
+            wall_look_every_s: WALL_LOOK_EVERY_S,
+        }
+    }
 }
 
 struct PendingGuard(Arc<Kicker>);
@@ -526,6 +552,12 @@ impl Drop for JoinOnDrop {
             let _ = h.join();
         }
     }
+}
+
+const REFUSAL_WORD: &str = "weekly limit";
+
+fn refusal_words() -> [String; 1] {
+    [REFUSAL_WORD.to_owned()]
 }
 
 impl Kicker {
@@ -569,7 +601,7 @@ impl Kicker {
 
     pub fn kick_on_refusal(self: &Arc<Self>, root: &Path, seams: Bound, text: &str, error: &str) -> bool {
         let Ok(s) = Settings::load(root) else { return false };
-        if !rule::is_refusal(&s.words("autoswitch.refusal_words"), text, Some(error), None) { return false; }
+        if !rule::is_refusal(&refusal_words(), text, Some(error), None) { return false; }
         let Some(wait) = s.number("autoswitch.kick_settle_s").filter(|w| w.is_finite() && *w >= 0.0) else { return false };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped || st.pending { return false; }
@@ -598,7 +630,7 @@ impl Kicker {
                 return;
             }
             let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
-            let lp = log_path(&root, &s);
+            let lp = log_path(&root);
             // A kick has no caller, so it moves no seat: the timer's next pass does (`may_move_seats`). Its one log line is
             // the pass's own (`run_loaded`), headed as the kick's.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold("autoswitch-kick", || run_loaded(&root, s, seams.as_ref(), now, false, None, None, false, KICK_HEAD)))) {
@@ -630,8 +662,7 @@ impl Kicker {
 impl Kicker {
     pub fn watch_wall(self: &Arc<Self>, root: &Path, seams: Bound) {
         const WALL_LOOK_FOR_S: f64 = 600.0;
-        let Ok(s) = Settings::load(root) else { return };
-        let (every, span) = (s.number("autoswitch.wall_look_every_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.wall_look_every_s")), WALL_LOOK_FOR_S);
+        let (every, span) = (self.wall_look_every_s, WALL_LOOK_FOR_S);
         if !(every > 0.0 && span > 0.0) { return; }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped { return; }
@@ -657,7 +688,7 @@ impl Kicker {
                 Err(payload) => {
                     let (kind, _) = panic_words(payload.as_ref());
                     drop(payload);
-                    if let Ok(s) = Settings::load(root) { append_log_line(&log_path(root, &s), now, &format!("look: the weekly wall look failed ({kind})")); }
+                    append_log_line(&log_path(root), now, &format!("look: the weekly wall look failed ({kind})"));
                     return;
                 }
             }
@@ -674,7 +705,7 @@ impl Kicker {
         // A follow under way already looks. The reading under the lock stays: this one is not atomic with the spawn below.
         if self.follow_running() { return; }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.stopped || st.follow.as_ref().is_some_and(|h| !h.is_finished()) || !(pass_runs(root) || moved_lately(root)) { return; }
+        if st.stopped || st.follow.as_ref().is_some_and(|h| !h.is_finished()) || !(pass_runs(root) || moved_lately(root, self.follow_s)) { return; }
         let (this, root) = (Arc::clone(self), root.to_path_buf());
         // A thread that does not start leaves the timer's passes, as before.
         st.follow = std::thread::Builder::new().name("autoswitch-follow".into()).spawn(move || {
@@ -683,7 +714,7 @@ impl Kicker {
                 let (st, _) = this.wake.wait_timeout_while(st, Duration::from_secs(1), |x| !x.stopped).unwrap_or_else(|e| e.into_inner());
                 if st.stopped || Instant::now() >= end { return; }
             }
-            if !moved_lately(&root) { return; }
+            if !moved_lately(&root, this.follow_s) { return; }
             // A newer kick ends these looks: it makes a pass and looks of its own.
             let mine = this.state.lock().unwrap_or_else(|e| e.into_inner()).kicks;
             fleetd_infra::dutyio::fold("autoswitch-follow", || this.follow_questions(&root, seams.as_ref(), mine, Some(end)));
@@ -693,7 +724,7 @@ impl Kicker {
     /// THE QUESTION COMES AFTER THE MOVE: Claude Code asks a seat which account its session goes on with at the seat's next message, a minute or two after the pass a limit refusal started moved the fleet home, and the timer's next pass is up to its period (300 s) away.
     fn follow_questions(&self, root: &Path, seams: &dyn Seams, mine: u64, end: Option<Instant>) {
         let Ok(s) = Settings::load(root) else { return };
-        let (window, every) = (s.number("autoswitch.account_question_follow_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.account_question_follow_s")), s.number("autoswitch.account_question_follow_every_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.account_question_follow_every_s")));
+        let (window, every) = (self.follow_s, self.follow_every_s);
         if !(window > 0.0 && every > 0.0 && window.is_finite() && every.is_finite()) {
             return;
         }
@@ -715,19 +746,13 @@ impl Kicker {
             drop(st);
             let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
             let Ok(s) = Settings::load(root) else { return };
-            let win = s.number("autoswitch.account_question_follow_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.account_question_follow_s"));
-            if !(win > 0.0 && win.is_finite()) {
-                return;
-            }
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_loaded(root, s, seams, now, win))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_loaded(root, s, seams, now, window))) {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(payload) => {
                     let (kind, _) = panic_words(payload.as_ref());
                     drop(payload);
-                    if let Ok(s) = Settings::load(root) {
-                        append_log_line(&log_path(root, &s), now, &format!("look: the account question look a kick follows failed ({kind})"));
-                    }
+                    append_log_line(&log_path(root), now, &format!("look: the account question look a kick follows failed ({kind})"));
                     return;
                 }
             }
@@ -762,11 +787,11 @@ fn wall_look(root: &Path, seams: &dyn Seams, now: f64) -> WallLook {
     WallLook::Passed
 }
 
-/// Whether the fleet home moved so lately that its seats are still looked at for the question (`autoswitch.account_question_follow_s`).
-fn moved_lately(root: &Path) -> bool {
+/// Whether the fleet home moved so lately that its seats are still looked at for the question.
+fn moved_lately(root: &Path, window: f64) -> bool {
     let Ok(s) = Settings::load(root) else { return false };
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
-    s.number("autoswitch.account_question_follow_s").is_some_and(|window| alias_moved_ago(root, &s, now).is_some_and(|ago| ago < window))
+    window > 0.0 && alias_moved_ago(root, &s, now).is_some_and(|ago| ago < window)
 }
 
 /// Seconds since the fleet home alias symlink last moved, or None when no alias exists.
@@ -782,7 +807,7 @@ fn alias_moved_ago(root: &Path, s: &Settings, now: f64) -> Option<f64> {
 }
 
 /// Seconds to the next look `ago` seconds after the move: a quarter of `ago`, from a quarter of `every` up to
-/// `every` (`autoswitch.account_question_follow_every_s`).
+/// `every` ([`ACCOUNT_QUESTION_FOLLOW_EVERY_S`]).
 fn follow_wait(ago: f64, every: f64) -> f64 {
     (ago / 4.0).clamp(every / 4.0, every)
 }
@@ -797,7 +822,7 @@ fn look_loaded(root: &Path, s: Settings, seams: &dyn Seams, now: f64, window: f6
     if alias_moved_ago(root, &s, now).is_none_or(|ago| ago >= window) {
         return false;
     }
-    let log = log_path(root, &s);
+    let log = log_path(root);
     let lock = state_dir(root).join(format!("{}.lock", s.text("autoswitch.lock_file")));
     let _held = match LockGuard::try_exclusive(&lock) {
         Ok(held) => held,
@@ -852,7 +877,7 @@ pub const KICK_HEAD: &str = "kick: a limit refusal started this pass";
 /// nothing.
 #[allow(clippy::too_many_arguments)]
 fn run_loaded(root: &Path, s: Settings, seams: &dyn Seams, now: f64, dry: bool, threshold: Option<f64>, assume: Option<f64>, moves: bool, log_as: &str) -> CliAnswer {
-    let log = log_path(root, &s);
+    let log = log_path(root);
     let _held = if dry {
         None
     } else {
@@ -994,7 +1019,7 @@ impl<'a> Pass<'a> {
     }
 
     fn state_path(&self) -> PathBuf {
-        self.state_dir().join(self.s.text("autoswitch.state_file"))
+        self.state_dir().join(STATE_FILE)
     }
 
     fn read_state(&self, path: &Path) -> Result<Map<String, Value>, String> {
@@ -1113,7 +1138,7 @@ impl<'a> Pass<'a> {
         if self.dry {
             return "would post".into();
         }
-        match self.seams.say(&self.s.text("autoswitch.chat_room"), text, None, None) {
+        match self.seams.say(CHAT_ROOM, text, None, None) {
             Ok(()) => "posted".into(),
             Err(e) => format!("post failed ({e})"),
         }
@@ -1122,7 +1147,7 @@ impl<'a> Pass<'a> {
     /// The dedupe latch for the unreadable-state warning: a sibling marker OUTSIDE the state file (the file is the
     /// thing that does not read, so nothing in it can hold the latch), `<state_file>.unreadable-warned` in the state dir.
     fn unreadable_warned_path(&self) -> PathBuf {
-        self.state_dir().join(format!("{}.unreadable-warned", self.s.text("autoswitch.state_file")))
+        self.state_dir().join(format!("{STATE_FILE}.unreadable-warned"))
     }
 
     /// One private health warning per unreadable stretch of passes: while the state file does not read, headroom and
@@ -1215,9 +1240,8 @@ impl<'a> Pass<'a> {
     }
 
     pub(super) fn page_to(&self, lead: Result<Option<String>, String>, body: &str, key: &str) -> String {
-        let room = self.s.text("autoswitch.chat_room");
         match lead {
-            Ok(Some(lead)) if !resting(&self.root, &lead, self.now) => match self.seams.say(&room, body, Some(&lead), Some(key)) {
+            Ok(Some(lead)) if !resting(&self.root, &lead, self.now) => match self.seams.say(CHAT_ROOM, body, Some(&lead), Some(key)) {
                 Ok(()) => format!("page: lead {lead}"),
                 Err(e) => format!("page to lead {lead} failed ({e})"),
             },
@@ -1391,8 +1415,9 @@ impl Pass<'_> {
         self.alias().filter(|a| a.symlink_metadata().is_ok()).and_then(|a| real(&a))
     }
 
+    /// History file for fleet-claude-home alias targets.
     fn history_path(&self) -> PathBuf {
-        self.root.join(self.s.text("accounts.fleet_home_history_file"))
+        self.root.join("fleet-home-targets.json")
     }
 
     /// Point the alias at `target` in one rename under the alias parent's lock -> (ok, detail). Only a symlink is replaced,
@@ -1432,8 +1457,8 @@ impl Pass<'_> {
         if alias.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink()) {
             return (false, "the alias exists but is not a symlink; not replaced".into());
         }
-        let keep = self.num("accounts.fleet_home_history_max") as usize;
-        if let (Some(o), true) = (&old, keep > 0) {
+        const FLEET_HOME_HISTORY_MAX: usize = 8;
+        if let Some(o) = &old {
             let mut prior: Vec<String> = vec![o.display().to_string()];
             if let Ok(doc) = read_json(&self.history_path(), self.bytes("autoswitch.state_max_bytes")) {
                 if doc["alias"].as_str() == Some(&alias.display().to_string()) {
@@ -1441,7 +1466,7 @@ impl Pass<'_> {
                         .filter(|t| *t != o.display().to_string() && Path::new(t) != real_t).map(str::to_owned));
                 }
             }
-            prior.truncate(keep);
+            prior.truncate(FLEET_HOME_HISTORY_MAX);
             let doc = json!({"schema": 1, "alias": alias.display().to_string(), "targets": prior});
             let _ = replace_atomic(&self.history_path(), &serde_json::to_vec_pretty(&doc).unwrap_or_default(), ReplaceOptions { mode: 0o600 });
         }
@@ -1467,9 +1492,9 @@ impl Pass<'_> {
     }
 
     /// (live reading or why not, held (percent, reset, at) from the usage reader's record) for one account. A reading
-    /// inside orcaread.max_age_s is MEASURED. The record is the usage reader's copy of the pane host's, taken up to
-    /// usageread.interval_s after the host made it, so one past its age is looked for in the host's own before the
-    /// account reads as not live.
+    /// inside `orcaread::MAX_AGE_S` is MEASURED. The record is the usage reader's copy of the pane host's, taken up to
+    /// 600 s after the host made it, so one past its age is looked for in the host's own before the account reads as
+    /// not live.
     pub(super) fn usage(&self, email: &str) -> (Result<Reading, String>, Option<HeldReading>) {
         let (read, held) = self.usage_record(email);
         (read.or_else(|why| self.host_reading(email).map(|h| h.0).ok_or(why)), held)
@@ -1485,14 +1510,14 @@ impl Pass<'_> {
                           session_resets_at: five["reset"].as_f64(), ..Reading::default() };
         let ok_at = e["ok_at"].as_f64();
         let held = ok_at.and_then(|at| r.percent.map(|p| (p, r.resets_at, at)));
-        let fresh = ok_at.is_some_and(|at| self.now - at <= self.num("orcaread.max_age_s")) && r.percent.is_some();
+        let fresh = ok_at.is_some_and(|at| self.now - at <= orcaread::MAX_AGE_S) && r.percent.is_some();
         let why = e["why"].as_str().map(str::to_owned).unwrap_or_else(|| ok_at.map_or_else(|| "no fresh reading".to_owned(),
-            |at| format!("the usage reader's reading is {:.0} min old, past orcaread.max_age_s", (self.now - at) / 60.0)));
+            |at| format!("the usage reader's reading is {:.0} min old, past the {:.0}s max age", (self.now - at) / 60.0, orcaread::MAX_AGE_S)));
         (if fresh { Ok(r) } else { Err(why) }, held)
     }
 
     /// The pane host's own reading of the account (orcaread.rs) and when it observed it; None when the host has none
-    /// inside orcaread.max_age_s or says why not (a sign-in that ended, a rate limit).
+    /// inside `orcaread::MAX_AGE_S` or says why not (a sign-in that ended, a rate limit).
     fn host_reading(&self, account: &str) -> Option<(Reading, f64)> {
         let rows = orcaread::account_readings(orcaread::load(&self.root, &self.s).as_ref(), &self.s, self.now);
         let row = orcaread::reading_of(&rows, "claude", &rule::measured_key(account))?;
@@ -1689,7 +1714,7 @@ impl Pass<'_> {
     fn session_refusals(&mut self, home: &Path, sessions: &BTreeMap<String, Option<String>>, floor: f64, problems: &mut Vec<String>) -> Vec<Event> {
         const REFUSAL_CURSOR_MIN_HOLD_S: f64 = 3600.0;
         const REFUSAL_CURSOR_MAX_ENTRIES: usize = 512;
-        let words = self.s.words("autoswitch.refusal_words");
+        let words = refusal_words();
         let refusal_max = self.bytes("autoswitch.refusal_tail_bytes");
         let helper_words: Vec<String> = helpers::HELPER_REFUSAL_WORDS.iter().map(|s| (*s).to_owned()).collect();
         let fused = FusedTailTargets {
@@ -1767,7 +1792,7 @@ impl Pass<'_> {
     fn walled_at(&self, home: &Path, session: &str) -> Option<(String, f64)> {
         let (last, at) = self.last_word(home, session)?;
         let refused = last["type"] == "assistant" && last["isApiErrorMessage"] == true
-            && rule::is_refusal(&self.s.words("autoswitch.refusal_words"), &error_text(&last), last["error"].as_str(), last["apiErrorStatus"].as_i64());
+            && rule::is_refusal(&refusal_words(), &error_text(&last), last["error"].as_str(), last["apiErrorStatus"].as_i64());
         let id = last["uuid"].as_str().or(last["message"]["id"].as_str())?;
         refused.then(|| (id.to_owned(), at))
     }
@@ -1815,13 +1840,13 @@ impl Pass<'_> {
     }
 
     fn refusal_wall(&self, got: &[Event], where_: &str) -> (Option<String>, Option<String>) {
+        const REFUSAL_MIN: usize = 2;
         let Some(first) = got.first() else { return (None, None) };
-        let bar = (self.num("autoswitch.refusal_min") as usize).max(1);
         let seats: BTreeSet<String> = got.iter().map(|e| e.seat.clone().unwrap_or_else(|| e.session.chars().take(8).collect())).collect();
         let said = format!("{} weekly-limit refusal(s) {where_} since {} ({})", got.len(), &crate::clock::utc_stamp(first.at)[11..],
                            seats.into_iter().collect::<Vec<_>>().join(", "));
-        if got.len() < bar {
-            return (None, Some(format!("{said}: under autoswitch.refusal_min {bar}, not a wall yet")));
+        if got.len() < REFUSAL_MIN {
+            return (None, Some(format!("{said}: under refusal_min {REFUSAL_MIN}, not a wall yet")));
         }
         (Some(format!("limit refused: {said}")), None)
     }
@@ -2427,7 +2452,7 @@ impl Pass<'_> {
                 },
             };
             let (mut problems, mut got) = (Vec::new(), Vec::new());
-            if window > 0.0 && !self.s.words("autoswitch.refusal_words").is_empty() {
+            if window > 0.0 {
                 let new = self.session_refusals(&dir, &sessions, self.now - window, &mut problems);
                 if sessions.is_empty() {
                     problems.extend(seats.iter().map(|s| format!("{s}: no hook session")));
@@ -2813,7 +2838,7 @@ relaunch carries the transcript.", from.display());
     /// THE ACCOUNT QUESTION COMES FIRST (`account_question`): it covers the pane until it is answered. `look` is the
     /// pass after the switch was recorded: only a running seat's pane is read, and only for that question. A seat
     /// passed over says why: a pane that did not read, a CLI's question that is not this one, and, while a kick follows
-    /// the move (`autoswitch.account_question_follow_s`), who was read and showed none.
+    /// the move ([`ACCOUNT_QUESTION_FOLLOW_S`]), who was read and showed none.
     fn dialogs(&mut self, old: &Path, accounts: Result<&[HostAccount], &String>, look: bool) -> (Vec<String>, bool) {
         let (Some(alias), target) = (self.alias(), self.alias_target()) else { return (vec![], true) };
         let (procs, census_gap) = match self.pass_census_with_gap() {
@@ -3233,7 +3258,7 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                 complete = false;
             }
         }
-        if moved.is_some_and(|m| self.now - m < self.num("autoswitch.account_question_follow_s")) && !(quiet.is_empty() && idle.is_empty()) {
+        if moved.is_some_and(|m| self.now - m < ACCOUNT_QUESTION_FOLLOW_S) && !(quiet.is_empty() && idle.is_empty()) {
             let names = |seats: &[String]| if seats.is_empty() { "none".to_owned() } else { seats.join(", ") };
             lines.push(format!("account question: read and not shown by {}; not running, so not read: {}", names(&quiet), names(&idle)));
         }
@@ -3330,27 +3355,27 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         lines
     }
 
-    /// A switch that stays unrecorded pass after pass is told, never only logged: at
-    /// `autoswitch.unrecorded_page_passes` passes running, the lead of a seat whose debt holds it is paged once, with
-    /// what this pass said of its dialogs; the streak's count is kept in the state file (`unrecorded_streak`) and ends
-    /// when the switch is recorded or the fleet home moves again. 0 never pages.
+    /// A switch that stays unrecorded pass after pass is told, never only logged: at 3 passes running, the lead of a
+    /// seat whose debt holds it is paged once, with what this pass said of its dialogs; the streak's count is kept in
+    /// the state file (`unrecorded_streak`) and ends when the switch is recorded or the fleet home moves again.
     fn unrecorded_streak(&mut self, held: &Path, now_on: &Path, why: &[String]) -> Vec<String> {
+        const UNRECORDED_PAGE_PASSES: u64 = 3;
         let at = now_on.display().to_string();
         let was = self.get(STREAK).clone();
         let same = was["target"].as_str() == Some(at.as_str());
         let passes = if same { was["passes"].as_u64().unwrap_or(0) + 1 } else { 1 };
         let since = if same { was["since"].as_f64().unwrap_or(self.now) } else { self.now };
         let mut paged = same && was["paged"] == true;
-        let bar = self.num("autoswitch.unrecorded_page_passes").max(0.0) as u64;
+        let bar = UNRECORDED_PAGE_PASSES;
         let mut out = Vec::new();
-        if bar > 0 && passes >= bar && !paged && !self.dry {
+        if passes >= bar && !paged && !self.dry {
             let holder = self.get("dialog_pending").as_object().and_then(|m| m.keys().next().cloned());
             let body = format!("fleet-autoswitch: the fleet home moved to {at}, and {passes} passes running have left the switch unrecorded \
 (fleet_target still names {}) since {}: {}. Answer or clear what holds it; autoswitch.json's dialog_pending names each seat's owed dialog.",
                 held.display(), crate::clock::utc_stamp(since), if why.is_empty() { "no pass said why".to_owned() } else { why.join("; ") });
             let key = format!("autoswitch/unrecorded/{}", fleetd_infra::crypto::sha256_hex(format!("{at}@{since}").as_bytes()).get(..16).unwrap_or_default());
             let told = self.page_lead(holder.as_deref(), &body, &key);
-            out.push(format!("unrecorded for {passes} passes running (autoswitch.unrecorded_page_passes {bar}): {told}"));
+            out.push(format!("unrecorded for {passes} passes running (bar {bar}): {told}"));
             if told.starts_with("page: ") || told.ends_with("posted") {
                 paged = true;
             }
@@ -3367,11 +3392,12 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
     }
 
     /// The switch is recorded, and Claude Code asks its account question only at a seat's next message: each pass within
-    /// `autoswitch.account_question_look_s` of the fleet home's move still looks for it on the running seats, and for a seat
+    /// one week (`604800` s) of the fleet home's move still looks for it on the running seats, and for a seat
     /// the account it left refused as the home moved.
     fn look_for_questions(&mut self, now_on: &Path, accounts: Result<&[HostAccount], &String>) -> Vec<String> {
+        const ACCOUNT_QUESTION_LOOK_S: f64 = 604_800.0;
         let moved = self.alias().and_then(|a| a.symlink_metadata().ok()).map(|m| m.mtime() as f64);
-        if moved.is_none_or(|at| self.now - at >= self.num("autoswitch.account_question_look_s")) {
+        if moved.is_none_or(|at| self.now - at >= ACCOUNT_QUESTION_LOOK_S) {
             return vec![];
         }
         self.dialogs(now_on, accounts, true).0
@@ -3380,6 +3406,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
     /// The move's own step, as a kick's look takes it between passes: its dialogs while the switch is unrecorded (which record
     /// it once they are answered), the account question once it is recorded. No streak is counted: that is the passes'.
     fn move_step(&mut self) -> Vec<String> {
+        const ACCOUNT_QUESTION_LOOK_S: f64 = 604_800.0;
         let Some(now_on) = self.alias_target() else { return vec![] };
         match self.get("fleet_target").as_str().map(PathBuf::from) {
             Some(held) if held != now_on => {
@@ -3388,7 +3415,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
             }
             Some(_) => {
                 let moved = self.alias().and_then(|a| a.symlink_metadata().ok()).map(|m| m.mtime() as f64);
-                if moved.is_none_or(|at| self.now - at >= self.num("autoswitch.account_question_look_s")) {
+                if moved.is_none_or(|at| self.now - at >= ACCOUNT_QUESTION_LOOK_S) {
                     return vec![];
                 }
                 let accounts = self.seams.host_accounts();
@@ -3493,7 +3520,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         // THE REFUSALS: the vendor's own answer to the seats outranks any reading and makes a soft wall hard.
         let (mut refused, mut under) = (None, None);
         let window = self.num("autoswitch.refusal_window_s");
-        if hard_read.is_none() && window > 0.0 && !self.s.words("autoswitch.refusal_words").is_empty() {
+        if hard_read.is_none() && window > 0.0 {
             let moved = alias.symlink_metadata().ok().map(|m| m.mtime() as f64);
             let floor = (self.now - window).max(moved.unwrap_or_default());
             match self.pass_census() {
@@ -3869,95 +3896,12 @@ impl TranscriptTailCache {
         self.tick
     }
 
-    fn approx_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        for ((path, _), entry) in &self.last_word {
-            let best_bytes = entry.best.as_ref().map_or(0, |(v, _, _)| v.to_string().len() as u64);
-            total = total
-                .saturating_add(path.as_os_str().len() as u64)
-                .saturating_add(entry.head_probe.len() as u64)
-                .saturating_add(entry.tail_probe.len() as u64)
-                .saturating_add(best_bytes)
-                .saturating_add(128);
-        }
-        for ((path, _, words_key), entry) in &self.walled_notifs {
-            let entries_bytes: u64 = entry.entries.iter().map(|e| {
-                e.id.len() as u64 + e.name.as_ref().map_or(0, |n| n.len() as u64) + 64
-            }).sum();
-            total = total
-                .saturating_add(path.as_os_str().len() as u64)
-                .saturating_add(words_key.len() as u64)
-                .saturating_add(entry.head_probe.len() as u64)
-                .saturating_add(entry.tail_probe.len() as u64)
-                .saturating_add(entries_bytes)
-                .saturating_add(128);
-        }
-        for ((path, _), entry) in &self.refusals {
-            let rows_bytes: u64 = entry.rows.iter().map(|(_, v)| v.to_string().len() as u64 + 32).sum();
-            total = total
-                .saturating_add(path.as_os_str().len() as u64)
-                .saturating_add(entry.base_probe.len() as u64)
-                .saturating_add(entry.tail_probe.len() as u64)
-                .saturating_add(rows_bytes)
-                .saturating_add((entry.over_offsets.len() * 8) as u64)
-                .saturating_add(128);
-        }
-        for ((path, _), entry) in &self.email_of {
-            total = total
-                .saturating_add(path.as_os_str().len() as u64)
-                .saturating_add(entry.email.as_ref().map_or(0, |e| e.len() as u64))
-                .saturating_add(64);
-        }
-        for ((path, _, words_key), entry) in &self.packed_walled_notifs {
-            let entries_bytes: u64 = entry.entries.iter().map(|e| {
-                e.id.len() as u64 + e.name.as_ref().map_or(0, |n| n.len() as u64) + 64
-            }).sum();
-            total = total
-                .saturating_add(path.as_os_str().len() as u64)
-                .saturating_add(words_key.len() as u64)
-                .saturating_add(entries_bytes)
-                .saturating_add(96);
-        }
-        for ((path, _), entry) in &self.packed_refusals {
-            let rows_bytes: u64 = entry.full_rows.as_ref().map_or(0, |rows| {
-                rows.iter().map(|v| v.to_string().len() as u64 + 32).sum()
-            });
-            total = total
-                .saturating_add(path.as_os_str().len() as u64)
-                .saturating_add(rows_bytes)
-                .saturating_add(entry.problem.as_ref().map_or(0, |p| p.len() as u64))
-                .saturating_add(96);
-        }
-        total
-    }
 }
 
 static TRANSCRIPT_TAIL_CACHE: OnceLock<Mutex<TranscriptTailCache>> = OnceLock::new();
 
 fn transcript_tail_cache() -> &'static Mutex<TranscriptTailCache> {
     TRANSCRIPT_TAIL_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "planner.autoswitch.transcript_tail",
-                "autoswitch/mod.rs:TRANSCRIPT_TAIL_CACHE",
-                "stat-keyed incremental transcript tail summaries for autoswitch refusals, last_word, walled_agents, and email_of",
-            )
-            .bound(TRANSCRIPT_CACHE_MAX_ENTRIES * 3 + REFUSAL_CACHE_MAX_ENTRIES * 2 + EMAIL_CACHE_MAX_ENTRIES);
-            let Some(cache) = TRANSCRIPT_TAIL_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(cache, |r, guard| {
-                r.entries(
-                    guard.last_word.len()
-                        + guard.walled_notifs.len()
-                        + guard.packed_walled_notifs.len()
-                        + guard.refusals.len()
-                        + guard.packed_refusals.len()
-                        + guard.email_of.len(),
-                )
-                .bytes(guard.approx_bytes())
-            })])
-        });
         Mutex::new(TranscriptTailCache::default())
     })
 }
@@ -4985,7 +4929,7 @@ mod prod_panic_audit_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         let s = Settings::empty();
-        let state_path = dir.join(".state").join(s.text("autoswitch.state_file"));
+        let state_path = dir.join(".state").join(STATE_FILE);
         std::fs::write(&state_path, "{corrupt-autoswitch").unwrap();
 
         let mut pass = Pass::new(&dir, s, &NoDoors, 1_700_000_000.0, false);
@@ -5218,11 +5162,12 @@ mod hardening_w2_tests {
             root.join(crate::settings::OVERRIDES),
             serde_json::to_string(&json!({
                 "accounts.fleet_home_path": alias.display().to_string(),
-                "autoswitch.account_question_follow_s": 60,
-                "autoswitch.account_question_follow_every_s": 30,
             })).unwrap(),
         ).unwrap();
-        let kicker = Arc::new(Kicker::new());
+        let mut kicker = Kicker::new();
+        kicker.follow_s = 60.0;
+        kicker.follow_every_s = 30.0;
+        let kicker = Arc::new(kicker);
         let (done_tx, done_rx) = mpsc::channel();
         let (k2, r2) = (Arc::clone(&kicker), root.clone());
         let handle = std::thread::spawn(move || {
@@ -5257,9 +5202,8 @@ mod unreadable_state_warning_tests {
         let dir = std::env::temp_dir().join(format!("g5-unreadable-warn-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();
-        let s = Settings::empty();
-        let state_path = dir.join(".state").join(s.text("autoswitch.state_file"));
-        let marker = dir.join(".state").join(format!("{}.unreadable-warned", s.text("autoswitch.state_file")));
+        let state_path = dir.join(".state").join(STATE_FILE);
+        let marker = dir.join(".state").join(format!("{STATE_FILE}.unreadable-warned"));
         (dir, state_path, marker)
     }
 
@@ -5454,13 +5398,6 @@ mod unreadable_state_warning_tests {
         std::os::unix::fs::symlink(&transcript, &link).unwrap();
         assert_eq!(pass.walled_at(&dir.join("home"), "sess-link"), None);
         assert!(pass.walled_agents(&[link]).is_empty());
-
-        // Bounded caches registered in fleetd_infra::heap.
-        let reg = fleetd_infra::heap::registered();
-        assert!(
-            reg.iter().any(|r| r.owner == "planner.autoswitch.transcript_tail"),
-            "autoswitch transcript tail cache must be registered in fleetd_infra::heap"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -41,7 +41,7 @@ impl Door<'_> {
         let carry = read_json_value(&self.store.chat_dir.join(format!("{}{CARRY_SUFFIX}", slug(room))));
         let parsed = standing_rows(&rows);
         let head = parsed.first().map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
-        let got = standing::fold(&parsed, carry.as_ref().and_then(Value::as_array).map(Vec::as_slice), head.as_deref());
+        let got = standing::fold(&parsed, carry.as_ref().and_then(Value::as_array).map(Vec::as_slice), head.as_deref(), &crate::roster::renamed_here(self.store));
         Ok((rows, got))
     }
 
@@ -152,16 +152,24 @@ impl Door<'_> {
         let (rows, got) = self.member(room, true, None)?;
         let since = got.admitted.get(&cf(&self.seat)).copied().unwrap_or(0);
         let path = self.path(room, "standing");
-        let raw = read_json(&path);
-        let kept = raw.as_ref().filter(|r| int_of(r.get("idx")).is_some() && int_of(r.get("since")) == Some(since));
-        let start = kept.and_then(|r| int_of(r.get("idx"))).unwrap_or(since);
-        let floor = kept.and_then(|r| int_of(r.get("floor"))).map_or(start, |f| f.min(start));
+        // Read under a former name, it is read: without that place the first look after a rename shows the whole room again.
+        // Only names proven still retired by the roster count as former names here; a reused roster name is a distinct seat.
+        let former = crate::roster::former_names_here(self.store, &self.seat);
+        let keep = |raw: Option<Row>| raw.filter(|r| int_of(r.get("idx")).is_some() && int_of(r.get("since")) == Some(since));
+        let kept = keep(read_json(&path)).or_else(|| {
+            former.iter()
+                .filter_map(|name| keep(read_json(&self.path_of(room, "standing", name))))
+                .max_by_key(|r| int_of(r.get("idx")).unwrap_or(0))
+        });
+        let mine: BTreeSet<String> = std::iter::once(cf(&self.seat)).chain(former.iter().map(|name| cf(name))).collect();
+        let start = kept.as_ref().and_then(|r| int_of(r.get("idx"))).unwrap_or(since);
+        let floor = kept.as_ref().and_then(|r| int_of(r.get("floor"))).map_or(start, |f| f.min(start));
         let (base, from) = (got.base, self.cursor_index(room, &rows) as i64);
         let accepted: BTreeSet<i64> = got.accepted.iter().copied().collect();
         let (mut out, mut seen): (Vec<String>, Seen) = (Vec::new(), Vec::new());
         for (i, m) in rows.iter().enumerate() {
             let i64i = i as i64;
-            if i64i < (since - base).max((start - base).min(from)) || cf(&rows_text(m, "from")) == cf(&self.seat) || !accepted.contains(&(base + i64i)) {
+            if i64i < (since - base).max((start - base).min(from)) || mine.contains(&cf(&rows_text(m, "from"))) || !accepted.contains(&(base + i64i)) {
                 continue;
             }
             if i64i >= start - base {
@@ -218,8 +226,7 @@ impl Poster<'_> {
     ) -> Option<String> {
         let told = crate::address::declared_fyi(text) || self.report_lead(text).is_some();
         if !self.is_party()
-            || !self.settings.flag("meld.ask_opens_room")
-            || (told && (to.is_some() || !self.settings.flag("chat.pair_room_addressed")))
+            || (told && (to.is_some() || !crate::deliverable::PAIR_ROOM_ADDRESSED))
         {
             return None;
         }
@@ -231,7 +238,7 @@ impl Poster<'_> {
             Some(t) => t.trim_start_matches('@').to_owned(),
             None => {
                 if chosen_room
-                    || crate::address::broadcast(text, self.settings.flag("wake.broadcast_lead_only"), false)
+                    || crate::address::broadcast(text, true, false)
                 {
                     return None;
                 }
@@ -285,7 +292,7 @@ impl Poster<'_> {
         let carry = read_json_value(&self.store.chat_dir.join(format!("{}{CARRY_SUFFIX}", slug(&room))));
         let parsed = standing_rows(&room_obj.rows);
         let head = parsed.first().map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
-        let got = standing::fold(&parsed, carry.as_ref().and_then(Value::as_array).map(Vec::as_slice), head.as_deref());
+        let got = standing::fold(&parsed, carry.as_ref().and_then(Value::as_array).map(Vec::as_slice), head.as_deref(), &crate::roster::renamed_here(self.store));
         let pair = !got.pair.is_empty() && got.pair.iter().any(|p| has(&got.members, p));
         let people: Vec<String> = got.members.iter().chain(&got.guests).cloned().collect();
         if (!pair && (!got.members.is_empty() || other_pair(&got, seat, peer)))

@@ -20,15 +20,18 @@ pub struct Hand<'a> {
 }
 
 /// The button that adds a picture to the message beside it (assets/console_box.js): on a phone it opens the camera roll.
-pub(crate) const PICTURE: &str = r#" <button type="button" class="button" data-picture onclick="import('/console_box.js').then(m=>m.pick())">Picture</button>"#;
+pub(crate) const PICTURE: &str = r#" <button type="button" class="button" data-picture onclick="hold(this,'/console_box.js','pick')">Picture</button>"#;
 
 /// One agent as the Now tab and its own page show it.
 pub(crate) struct Line<'a> {
     pub seat: &'a str,
     pub face: &'a str,
     pub state: &'a str,
+    pub record: &'a Value,
     /// Why it needs him, when it does.
     pub stuck: Option<String>,
+    /// The word its row says for its state (AgentRow::word).
+    pub word: &'a str,
     /// For a seat on another computer, the computer it runs on and when it was last heard from; empty for every other.
     pub heard: String,
     /// For a seat at a rest for pace, what it does until when, drawn in place of its state word; empty for every other.
@@ -47,7 +50,7 @@ pub(crate) struct Line<'a> {
 /// An agent's helpers in words, as the signed-in reader has them: "5 of 8 helpers", "1 helper", "helpers not read".
 fn helpers_said(numbers: &str) -> String {
     if numbers == "not read" { return "helpers not read".into(); }
-    if let Some((run, limit)) = numbers.split_once(", limit ") { return format!("{run} helpers, limit {limit}"); }
+    if let Some((run, limit)) = numbers.split_once(", limit ") { return format!("{run} helper{}, limit {limit}", if run == "1" { "" } else { "s" }); }
     format!("{numbers} helper{}", if numbers == "1" || numbers.ends_with("of 1") { "" } else { "s" })
 }
 
@@ -144,7 +147,9 @@ pub(crate) fn words(said: &Value, face: &str, now: f64, cap: usize) -> (String, 
         return (shown, age, true);
     }
     let why = said.get("why").and_then(Value::as_str).unwrap_or("its words were not read");
-    (if why.starts_with("unknown keeps no") { "no transcript to read" } else { why }.to_owned(), String::new(), false)
+    // An agent that has said nothing yet or lately is no fault to explain to him (crate::sensors::no_words).
+    let why = if why.starts_with("it wrote no words") { "No words to show yet." } else if why.starts_with("unknown keeps no") { "no transcript to read" } else { why };
+    (why.to_owned(), String::new(), false)
 }
 
 /// Whether the acts are pressed on this page. A page the route is not mounted beside links to the agent's own page instead.
@@ -160,7 +165,8 @@ pub(crate) fn acts(seat: &str, state: &str, held: bool, hand: Hand<'_>) -> Strin
     }
     let is = |words: &[&str]| words.iter().any(|s| s.eq_ignore_ascii_case(state));
     // A start he pressed is under way: a second press has nothing to do.
-    if hand.door.is_none() || is(&[STARTING, fleetd_seats::state::RESTARTING]) { return out; }
+    // One never started keeps no session, so Resume would refuse it: the page's reason names what starts it.
+    if hand.door.is_none() || is(&[STARTING, fleetd_seats::state::RESTARTING, fleetd_seats::state::NOT_STARTED]) { return out; }
     // The words the seat rule gives a program that runs (fleetd_seats::state); a rest that stands over one reads Paused.
     let up = is(&["Working", "Listening", "Not listening", "Stuck", "Frozen", "Cut off", "Unattended"]);
     let mut act = |key: &str, word: &str| out.push_str(&self::act(seat, key, word, hand));
@@ -202,9 +208,12 @@ pub(crate) fn more(seat: &str, state: &str, held: bool, hand: Hand<'_>, query: &
     let form = |route: &str, act: &str, fixed: Value| crate::press::form(route, &format!("{act}:{seat}"), &fixed);
     let seat_form = |act: &str| form("/api/owner/seat", act, serde_json::json!({"seat": seat, "action": act}));
     let end = crate::press::END;
+    let gone = ["archived", "retired"].iter().any(|w| state.eq_ignore_ascii_case(w));
     let mut out = format!(r#"<details class="setup" id="act"{}><summary>More for {}</summary><div class="presses">"#, if asked.is_empty() { "" } else { " open" }, esc(seat));
     let _ = if held {
         write!(out, r#"{}<h3>Its rest</h3><p class="sub">Resume also ends its rest. This only ends the rest and starts no program.</p><button data-busy="Ending…">End its rest</button>{end}"#, seat_form("end-rest"))
+    } else if gone {
+        Ok(())
     } else {
         write!(
             out,
@@ -235,14 +244,26 @@ pub(crate) fn more(seat: &str, state: &str, held: bool, hand: Hand<'_>, query: &
 /// The state word, with the computer a seat on another computer runs on and when it was last heard from.
 fn state_words(l: &Line<'_>) -> String {
     if !l.rest.is_empty() { return l.rest.clone(); }
-    let word = fleetd_seats::state::shown(l.state);
-    if l.heard.is_empty() { return esc(word); }
-    format!("{} <small>{}</small>", esc(word), esc(&l.heard))
+    // The word its row says; one on another computer says its note beside it instead.
+    let word = if l.state == fleetd_seats::state::ELSEWHERE { crate::pages_people_trace::state_shown(l.state, l.record) } else { l.word };
+    // The reason names the computer; one who is not signed in reads no reason, and the name alone.
+    let on = l.record["machine"].as_str().filter(|on| !on.is_empty() && !l.heard.contains(on)).map_or_else(String::new, |on| format!("runs on {on}"));
+    let more = [on, l.heard.clone()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("; ");
+    if more.is_empty() { esc(word) } else { format!("{} <small>{}</small>", esc(word), esc(&more)) }
 }
 
 fn lane_row(row: &str) -> (&str, &str) {
-    let parts = row.split_once(" (dm): ").and_then(|(head, text)| Some((head.split_whitespace().nth(3)?, text)));
+    let parts = row.strip_prefix('[').and_then(|r| r.split_once("Z ")).filter(|(head, _)| head.split_whitespace().count() == 3)
+        .and_then(|(_, rest)| rest.split_once(": ")).and_then(|(who, text)| Some((who.split_whitespace().next()?, text)));
     parts.unwrap_or(("", row))
+}
+
+/// The box he writes to one agent in, on its own page and on its card of the Team tab: one a page (assets/console_box.js).
+pub(crate) fn write_box(seat: &str, hand: Hand<'_>) -> String {
+    format!(
+        r#"<form id="write" data-write="dm" data-seat="{0}"><textarea name="text" rows="3" placeholder="Write to {0}" aria-label="Write to {0}"></textarea><button type="button" class="button" data-act="dm">Send</button>{1} <span id="said" role="status"></span></form>"#,
+        esc(seat), if hand.can_picture { PICTURE } else { "" },
+    )
 }
 
 /// One agent's page: `about`, which its opened row shows too, its last words whole, its work, his lane with it and the box to
@@ -253,7 +274,7 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
     let (said, age, own) = if hand.signed_in { words(l.said, l.face, now, usize::MAX) } else { ("Hidden until you sign in.".into(), String::new(), false) };
     let face = if l.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(l.face)) };
     let state = match &l.stuck {
-        Some(why) => format!(r#"<b class="bad">{}</b>"#, esc(&crate::pages_people_trace::stuck_said(why))),
+        Some(why) => format!(r#"<b class="bad">{}</b>"#, esc(&crate::pages_people_trace::stuck_said(l.word, why))),
         None => state_words(l),
     };
     let mut out = format!(
@@ -272,19 +293,19 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
     if l.said.get("cut").and_then(Value::as_bool) == Some(true) {
         out.push_str(r#"<p class="sub">Cut here; the rest is in its transcript.</p>"#);
     }
-    if hand.can_dm {
-        let _ = write!(
-            out,
-            r#"<form id="write" data-write="dm" data-seat="{}"><textarea name="text" rows="3" placeholder="Write to {}" aria-label="Write to {}"></textarea><button type="button" class="button" data-act="dm">Send</button>{} <span id="said" role="status"></span></form>"#,
-            esc(l.seat), esc(l.seat), esc(l.seat), if hand.can_picture { PICTURE } else { "" },
-        );
+    // An agent set aside reads nothing, so it gets no box.
+    let gone = ["archived", "retired"].into_iter().find(|w| l.state.eq_ignore_ascii_case(w));
+    if let Some(word) = gone {
+        let _ = write!(out, r#"<p class="sub">{} is {word}; nobody reads messages to it.</p>"#, esc(l.seat));
+    } else if hand.can_dm {
+        out.push_str(&write_box(l.seat, hand));
     }
     let _ = write!(out, "</div><div><h3>Work</h3>{work}");
     if hand.can_dm {
         let rows = lane.get("lines").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let not_read = lane.get("not_read").and_then(Value::as_bool) == Some(true);
         // A lane nobody has written in has no page yet, so it gets no link.
-        let whole = if rows.is_empty() && !not_read { String::new() } else { format!(r#" <small><a href="/chat/{}">open it</a></small>"#, qenc(&fleetd_chat::store::dm_room(l.seat))) };
+        let whole = if rows.is_empty() && !not_read { String::new() } else { format!(r#" <small><a class="lone" href="/chat/{}">open it</a></small>"#, qenc(&fleetd_chat::store::dm_room(l.seat))) };
         let _ = write!(out, "<h3>Your chat with it{whole}</h3>");
         for (i, row) in rows.iter().filter_map(Value::as_str).enumerate() {
             let at = lane.get("ts").and_then(|t| t.get(i)).and_then(crate::roster::epoch_secs);
@@ -342,6 +363,7 @@ mod tests {
     #[test]
     fn a_lane_row_names_its_writer_and_an_unknown_shape_is_shown_whole() {
         assert_eq!(lane_row("[1] 80ed56fe 08:09Z seat-a -> @you (dm): done (dm): twice"), ("seat-a", "done (dm): twice"));
+        assert_eq!(lane_row("[2] 0c57e57c 14:10Z owner: Order: which one?"), ("owner", "Order: which one?"));
         assert_eq!(lane_row("the lane did not read"), ("", "the lane did not read"));
     }
 
@@ -356,7 +378,7 @@ mod tests {
     #[test]
     fn an_unreadable_lane_is_never_drawn_as_empty() {
         let line = Line {
-            seat: "seat-a", face: "", state: "Working", stuck: None, heard: String::new(), rest: String::new(), doing: (String::new(), false),
+            seat: "seat-a", face: "", state: "Working", word: "Burning", record: &Value::Null, stuck: None, heard: String::new(), rest: String::new(), doing: (String::new(), false),
             said: &Value::Null, helpers: "0".into(), places: None, model: "", last: "1m".into(),
         };
         let unread = serde_json::json!({"name": "dm-seat-a", "not_read": true, "lines": []});

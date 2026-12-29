@@ -38,11 +38,6 @@ pub mod units;
 
 pub use duty::{release_writes, serve_release_argv, ReleaseDuty};
 
-/// Process-wide bounded export caches reported to the front's heap census.
-pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    export::blobcache::census()
-}
-
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -325,10 +320,6 @@ pub enum DoorCommand {
     Seats,
     Hooks,
     ClaudeChanges,
-    StartRehearsal {
-        sha: String,
-        channel: door::Channel,
-    },
     RestartResidents {
         units: Vec<String>,
     },

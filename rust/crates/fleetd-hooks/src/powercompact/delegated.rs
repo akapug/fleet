@@ -17,7 +17,7 @@ use fleetd_chat::store::ChatStore;
 use fleetd_chat::tags::{paged_ask, FIELD as TAGS_FIELD};
 use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_regular};
-use fleetd_infra::heap::{HeapSize, Reading};
+use fleetd_infra::heap::HeapSize;
 use fleetd_infra::lines::read_span;
 use fleetd_infra::settings_until::parse_until_value;
 use serde_json::{Map, Value};
@@ -112,7 +112,6 @@ struct TailEntry {
     used: u64,
     cost: usize,
 }
-fleetd_infra::heap_size!(TailEntry; probe, begins, rows);
 
 fn meta_ns(meta: &std::fs::Metadata) -> (i128, i128) {
     let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
@@ -301,31 +300,6 @@ impl Entry {
         let who = if self.actor.is_empty() { format!("asker={}", clean(&self.asker)) } else { format!("asker={} {}={}", clean(&self.asker), self.actor_role, clean(&self.actor)) };
         format!("  - [{} id={}] {} outcome={} | recheck: {}", self.kind, clean(&self.source_id), who, clean(&outcome), clean(&recheck))
     }
-}
-
-/// Non-blocking heap census readings for delegated compaction tail and fab-state caches.
-pub(crate) fn census() -> Vec<Reading> {
-    let base = Reading::new(
-        "hooks.powercompact.delegated_tails",
-        "powercompact/delegated.rs:TAILS",
-        "compaction.delegated_tail_cache_bytes LRU tail window cache",
-    )
-    .bound_bytes(DEFAULT_TAIL_CACHE_BYTES as u64);
-    let tails = match TAILS.get() {
-        Some(m) => base.read(m, |r, c| r.entries(c.map.len()).bytes(c.bytes as u64)),
-        None => base.entries(0).bytes(0),
-    };
-    let fab_base = Reading::new(
-        "hooks.powercompact.delegated_fab_state",
-        "powercompact/delegated.rs:FAB_STATE_CACHE",
-        "FAB_STATE_CACHE_MAX (8) stat-keyed projected fab state.json job rows",
-    )
-    .bound(FAB_STATE_CACHE_MAX);
-    let fab = match FAB_STATE_CACHE.get() {
-        Some(m) => fab_base.read(m, |r, c| r.entries(c.len()).bytes(c.total_bytes() as u64)),
-        None => fab_base.entries(0).bytes(0),
-    };
-    vec![tails, fab]
 }
 
 /// Collected `DELEGATED RESULTS` entries and land verifier for one compaction carry.
@@ -845,6 +819,8 @@ fn render_bounded(seat: &str, entries: &[Entry], budget: usize, verifier: &mut L
     let short = format!("DELEGATED RESULTS: {total} omitted; recheck: {RECHECK_ALL}");
     (short.len() <= budget).then_some(short)
 }
+
+fleetd_infra::heap_size!(TailEntry; probe, begins, rows);
 
 #[cfg(test)]
 mod tests {

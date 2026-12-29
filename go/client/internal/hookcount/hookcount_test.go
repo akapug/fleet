@@ -86,13 +86,13 @@ func TestAppendReadsBothSettingsLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, settingsFlat), []byte(
-		`{"hooks.unanswered.generations":5,"hooks.unanswered.max_bytes":4096}`), 0o600); err != nil {
+		`{"hooks.unanswered.generations":5}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	maxBytes, generations := bounds(root)
-	if maxBytes != 4096 || generations != 1 {
-		t.Fatalf("bounds = %d/%d, want 4096/1 (envelope generations wins, flat max_bytes stands)",
-			maxBytes, generations)
+	if maxBytes != DefaultMaxBytes || generations != 1 {
+		t.Fatalf("bounds = %d/%d, want %d/1 (envelope generations wins)",
+			maxBytes, generations, DefaultMaxBytes)
 	}
 	// A wrongly-typed envelope value falls through to the flat file.
 	if err := os.WriteFile(filepath.Join(root, settingsFolded), []byte(
@@ -120,8 +120,11 @@ func TestAppendReadsBothSettingsLayers(t *testing.T) {
 func TestAppendRotatesUnderTheByteBound(t *testing.T) {
 	root := t.TempDir()
 	// A tiny bound forces rotation on every append after the first.
+	prev := maxBytesCap
+	maxBytesCap = 200
+	t.Cleanup(func() { maxBytesCap = prev })
 	if err := os.WriteFile(filepath.Join(root, settingsFlat), []byte(
-		`{"hooks.unanswered.max_bytes":200,"hooks.unanswered.generations":2}`), 0o600); err != nil {
+		`{"hooks.unanswered.generations":2}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 6; i++ {
@@ -160,10 +163,9 @@ func TestAppendNeverWritesPastAFailedRotation(t *testing.T) {
 	// A record bigger than the bound is dropped, not written: the bound
 	// is a bound.
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, settingsFlat), []byte(
-		`{"hooks.unanswered.max_bytes":10}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	prev := maxBytesCap
+	maxBytesCap = 10
+	t.Cleanup(func() { maxBytesCap = prev })
 	Append(sockIn(t, root), "UserPromptSubmit", "dial_failed")
 	if _, err := os.Stat(counterPath(root)); !os.IsNotExist(err) {
 		t.Fatalf("oversized record was written anyway (stat err %v)", err)
@@ -172,7 +174,7 @@ func TestAppendNeverWritesPastAFailedRotation(t *testing.T) {
 
 func TestAppendNamesTheCallersSeat(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("FLEET_CHAT_NAME", "gemini-demobd-2")
+	t.Setenv("FLEET_CHAT_NAME", "gemini-demodd-2")
 	AppendDetail(sockIn(t, root), "PostToolUse", "hook_unavailable", "the hook queue is full")
 	for _, bad := range []string{"", ".", "..", "a/b"} {
 		t.Setenv("FLEET_CHAT_NAME", bad)
@@ -182,7 +184,7 @@ func TestAppendNamesTheCallersSeat(t *testing.T) {
 	if len(rows) != 5 {
 		t.Fatalf("want 5 rows, got %d: %v", len(rows), rows)
 	}
-	if rows[0]["seat"] != "gemini-demobd-2" {
+	if rows[0]["seat"] != "gemini-demodd-2" {
 		t.Fatalf("the seat's miss names no seat: %v", rows[0])
 	}
 	for _, row := range rows[1:] {

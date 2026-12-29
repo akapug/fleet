@@ -45,8 +45,6 @@
       "settings": [
         "deploy",
         "release",
-        "callbound",
-        "home",
         "fab",
         "dispatch",
         "units",
@@ -87,7 +85,6 @@
         "subagents",
         "session",
         "lane_ledger",
-        "hook_tail",
         "selfsense",
         "prompt"
       ],
@@ -101,7 +98,6 @@
       "needs": [],
       "settings": [
         "fabd_node",
-        "fabd_route",
         "fabd.route",
         "fabd.client_root",
         "fabd.box_client_root",
@@ -141,9 +137,7 @@
         "fabd"
       ],
       "settings": [
-        "releasedaily",
         "releasefollow",
-        "releaseproofs",
         "consolefollow"
       ],
       "routes": [
@@ -173,8 +167,7 @@
         "fabd"
       ],
       "settings": [
-        "fab.store",
-        "mirror_refresh"
+        "fab.store"
       ],
       "routes": [
         "fab mirror",
@@ -194,7 +187,6 @@
         "beacons",
         "wake",
         "pull_delivery",
-        "needs_act",
         "meld"
       ],
       "routes": [
@@ -221,7 +213,6 @@
         "providers",
         "capacity_pool",
         "codexpace",
-        "codexbudget",
         "proxyusage",
         "proxydrift",
         "contextcost",
@@ -240,9 +231,7 @@
         "usageread",
         "orcaread",
         "vendorread",
-        "golimits",
-        "goallowance",
-        "usagestated"
+        "goallowance"
       ],
       "routes": [
         "fleet accounts",
@@ -294,7 +283,7 @@
     },
     "reviews": {
       "kind": "plug-in",
-      "doc": "review rows and their windows: a handoff to another seat and its verdict, native owed snapshot reads, plus non-authoritative preread reports and optional recipient notifications. Its review.* keys sit with the seats piece, which owns that prefix here",
+      "doc": "review rows and their windows: a handoff to another seat and its verdict. Its review.* keys sit with the seats piece, which owns that prefix here",
       "needs": [
         "fleetd"
       ],
@@ -303,8 +292,6 @@
       ],
       "routes": [
         "fab dispatch",
-        "fab owed",
-        "fab preread",
         "fab review"
       ]
     },
@@ -321,7 +308,6 @@
         "harness",
         "proxy",
         "fleet_reboot",
-        "fleet_drain",
         "fleet_wake",
         "mcp",
         "agentmint",
@@ -370,8 +356,7 @@
         "mood",
         "capacity",
         "evenpace",
-        "face",
-        "hookless"
+        "face"
       ],
       "routes": [
         "fleet seat mood",
@@ -388,9 +373,7 @@
       ],
       "settings": [
         "sessions",
-        "handoff",
         "experts",
-        "now",
         "corpus",
         "ram.work_tmp"
       ],
@@ -475,9 +458,7 @@
         "fleetd",
         "landmeter"
       ],
-      "settings": [
-        "scoreboard."
-      ],
+      "settings": [],
       "routes": [
         "fab score"
       ]
@@ -540,17 +521,6 @@
         "fleet injectbudget",
         "fleet reflex"
       ]
-    },
-    "relevance": {
-      "kind": "plug-in",
-      "doc": "the relevance scorer the whisper may ask",
-      "needs": [
-        "fleetd"
-      ],
-      "settings": [
-        "relevance"
-      ],
-      "routes": []
     },
     "history": {
       "kind": "plug-in",
@@ -686,8 +656,6 @@
         "fleetd"
       ],
       "settings": [
-        "work.trunk_index_timeout_s",
-        "work.legacy_lock_skew_s",
         "work.git_kept_bytes",
         "work.git_kept_s",
         "work.board_kept_s",
@@ -713,7 +681,6 @@
       ],
       "settings": [
         "task.due_move_max_h",
-        "task.stale_claim_h",
         "tasks",
         "taskkey",
         "read.budget_bytes",
@@ -776,7 +743,6 @@
         "goal.bar.",
         "precompute.",
         "heal.",
-        "pressurewatch.",
         "stack.",
         "sensors."
       ],
@@ -859,7 +825,6 @@
       ],
       "routes": [
         "fleet friction",
-        "fleet friction breaks",
         "fleet friction cost",
         "fleet friction dial",
         "fleet friction outcome",
@@ -910,7 +875,6 @@
         "fleetd"
       ],
       "settings": [
-        "pause",
         "timerhealth"
       ],
       "routes": [
@@ -1324,7 +1288,6 @@
         "judge.node_host_writes",
         "judge.hub_host_writes",
         "judge.whole_delete_roots",
-        "judge.stale_git_lock_min_age_s",
         "instructions.max_lines"
       ],
       "routes": [],
@@ -1651,7 +1614,6 @@
       "needs": [],
       "settings": [
         "runnext",
-        "burst",
         "custody",
         "plan",
         "planner",
@@ -1676,14 +1638,13 @@
     },
     "keeper": {
       "kind": "plug-in",
-      "doc": "A recut's keeper writer and a seat's standing helpers: the keeper session's background results reach the lead by code (the prompt door blocks the notice before any model request), its drain ends by itself, and a declared helper moves to the lead at the instant of the recut with one owner of the inbox at a time. The rung's Stop note asks the seat's session to start a declared helper; docs/hook-rungs.md records its scope",
+      "doc": "A recut's keeper writer: the keeper session's background results reach the lead by code (the prompt door blocks the notice before any model request), and its drain ends by itself; docs/hook-rungs.md records its scope",
       "needs": [
         "hooks",
         "seats"
       ],
       "settings": [
-        "keeper",
-        "helpers"
+        "keeper"
       ],
       "routes": [],
       "members": {

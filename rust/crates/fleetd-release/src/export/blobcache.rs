@@ -7,18 +7,15 @@
 //! every input that can alter the result, including content digests of the operator names and
 //! needles tables.
 //!
-//! Both caches enforce strict entry and byte bounds and report live readings to `fleetd-release`'s
-//! heap census via non-blocking `fleetd_infra::heap::Reading::read`.
+//! Both caches enforce strict entry and byte bounds.
 
 use super::scrub::{CachedScrubVerdict, LoadedListRaw, ScrubClass};
 use super::{stream_git_objects, ExportOptions, ExportOutcome, ResourceLimits};
 use crate::ReleaseError;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::read_regular;
-use fleetd_infra::heap::Reading;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -37,7 +34,7 @@ pub const K_VERDICT_CACHE_ENTRIES: &str = "export.verdict_cache_entries";
 pub const VERDICT_CACHE_DEFAULT_ENTRIES: usize = 32_768;
 /// Hard ceiling for `export.verdict_cache_entries` matching `shipped_fleet.json`.
 pub const VERDICT_CACHE_MAX_ENTRIES: usize = 262_144;
-/// Secondary byte ceiling per verdict cache (16 MiB) so heap census carries a finite byte bound.
+/// Secondary byte ceiling per verdict cache (16 MiB).
 pub const VERDICT_CACHE_MAX_BYTES: usize = 16 << 20;
 
 /// Maximum number of cached `ExportMode::Check` outcomes in process memory.
@@ -201,22 +198,9 @@ impl BlobCache {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {
         self.held_bytes
-    }
-
-    /// O(1) heap estimate: exact payload bytes plus map and LRU queue overhead.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        let map_overhead = self.entries.capacity().saturating_mul(size_of::<(BlobKey, BlobSlot)>() + 64);
-        let queue_overhead = self.order.capacity().saturating_mul(size_of::<(BlobKey, u64)>() + 48);
-        self.held_bytes
-            .saturating_add(map_overhead)
-            .saturating_add(queue_overhead)
     }
 
     fn next_stamp(&mut self) -> u64 {
@@ -429,18 +413,6 @@ impl CheckCache {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        let map_overhead = self.entries.capacity().saturating_mul(size_of::<(CheckCacheKey, CheckSlot)>() + 128);
-        let queue_overhead = self.order.capacity().saturating_mul(size_of::<(CheckCacheKey, u64)>() + 64);
-        self.held_bytes
-            .saturating_add(map_overhead)
-            .saturating_add(queue_overhead)
-    }
-
     fn next_stamp(&mut self) -> u64 {
         self.seq = self.seq.wrapping_add(1);
         self.seq
@@ -565,28 +537,6 @@ impl ScrubVerdictCache {
             max_entries,
             max_bytes,
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn bound_entries(&self) -> usize {
-        self.max_entries
-    }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        let map_overhead = self
-            .entries
-            .capacity()
-            .saturating_mul(size_of::<(ScrubVerdictKey, ScrubVerdictSlot)>() + 64);
-        let queue_overhead = self
-            .order
-            .capacity()
-            .saturating_mul(size_of::<(ScrubVerdictKey, u64)>() + 48);
-        self.held_bytes
-            .saturating_add(map_overhead)
-            .saturating_add(queue_overhead)
     }
 
     fn next_stamp(&mut self) -> u64 {
@@ -721,28 +671,6 @@ impl NameCountsCache {
             max_entries,
             max_bytes,
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn bound_entries(&self) -> usize {
-        self.max_entries
-    }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        let map_overhead = self
-            .entries
-            .capacity()
-            .saturating_mul(size_of::<(NameCountKey, NameCountSlot)>() + 48);
-        let queue_overhead = self
-            .order
-            .capacity()
-            .saturating_mul(size_of::<(NameCountKey, u64)>() + 32);
-        self.held_bytes
-            .saturating_add(map_overhead)
-            .saturating_add(queue_overhead)
     }
 
     fn next_stamp(&mut self) -> u64 {
@@ -1140,60 +1068,6 @@ pub(crate) fn name_counts_insert_many(
     }
 }
 
-/// Non-blocking heap census readings for all process-local export caches.
-pub(crate) fn census() -> Vec<Reading> {
-    let blob_reading = Reading::new(
-        "release.export.blob_cache",
-        "export/blobcache.rs:BlobCache::entries",
-        "export.blob_cache_max_entries_and_bytes",
-    )
-    .bound(BLOB_CACHE_MAX_ENTRIES)
-    .bound_bytes(BLOB_CACHE_MAX_BYTES as u64);
-    let check_reading = Reading::new(
-        "release.export.check_cache",
-        "export/blobcache.rs:CheckCache::entries",
-        "export.check_cache_max_entries_and_bytes",
-    )
-    .bound(CHECK_CACHE_MAX_ENTRIES)
-    .bound_bytes(CHECK_CACHE_MAX_BYTES as u64);
-    let scrub_verdict_reading = Reading::new(
-        "release.export.scrub_verdict_cache",
-        "export/blobcache.rs:ScrubVerdictCache::entries",
-        K_VERDICT_CACHE_ENTRIES,
-    )
-    .bound(VERDICT_CACHE_DEFAULT_ENTRIES)
-    .bound_bytes(VERDICT_CACHE_MAX_BYTES as u64);
-    let name_counts_reading = Reading::new(
-        "release.export.name_counts_cache",
-        "export/blobcache.rs:NameCountsCache::entries",
-        K_VERDICT_CACHE_ENTRIES,
-    )
-    .bound(VERDICT_CACHE_DEFAULT_ENTRIES)
-    .bound_bytes(VERDICT_CACHE_MAX_BYTES as u64);
-    let Some(caches) = GLOBAL_CACHES.get() else {
-        return vec![
-            blob_reading.entries(0).bytes(0),
-            check_reading.entries(0).bytes(0),
-            scrub_verdict_reading.entries(0).bytes(0),
-            name_counts_reading.entries(0).bytes(0),
-        ];
-    };
-    vec![
-        blob_reading.read(&caches.blobs, |r, c| r.entries(c.len()).bytes(c.heap_bytes() as u64)),
-        check_reading.read(&caches.checks, |r, c| r.entries(c.len()).bytes(c.heap_bytes() as u64)),
-        scrub_verdict_reading.read(&caches.scrub_verdicts, |r, c| {
-            r.bound(c.bound_entries())
-                .entries(c.len())
-                .bytes(c.heap_bytes() as u64)
-        }),
-        name_counts_reading.read(&caches.name_counts, |r, c| {
-            r.bound(c.bound_entries())
-                .entries(c.len())
-                .bytes(c.heap_bytes() as u64)
-        }),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,14 +1116,12 @@ mod tests {
         cache.insert(&repo, "oid1".into(), Arc::new(vec![1u8; 40]));
         cache.insert(&repo, "oid2".into(), Arc::new(vec![2u8; 40]));
         cache.insert(&repo, "huge".into(), Arc::new(vec![9u8; 61]));
-        assert_eq!(cache.len(), 2);
         assert_eq!(cache.held_bytes(), 80);
         assert!(cache.get(&repo, "huge").is_none());
 
         // Touch oid1 so oid2 becomes LRU; inserting 40 B more must evict oid2 (to fit 100 B cap).
         assert_eq!(cache.get(&repo, "oid1").unwrap().as_slice(), &[1u8; 40]);
         cache.insert(&repo, "oid3".into(), Arc::new(vec![3u8; 40]));
-        assert_eq!(cache.len(), 2);
         assert_eq!(cache.held_bytes(), 80);
         assert!(cache.get(&repo, "oid1").is_some(), "recently touched oid1 must survive");
         assert!(cache.get(&repo, "oid2").is_none(), "LRU oid2 must be evicted");
@@ -1257,9 +1129,7 @@ mod tests {
 
         // Entry-count bound (max 3): inserting two small items evicts LRU once past 3 entries.
         cache.insert(&repo, "oid4".into(), Arc::new(vec![4u8; 10]));
-        assert_eq!(cache.len(), 3);
         cache.insert(&repo, "oid5".into(), Arc::new(vec![5u8; 10]));
-        assert_eq!(cache.len(), 3);
         assert!(cache.held_bytes() <= 100);
     }
 
@@ -1286,25 +1156,9 @@ mod tests {
         // Touch k1 so k2 is LRU.
         assert!(cache.get(&k1).is_some());
         cache.insert(k3.clone(), sample_outcome(true, Vec::new()));
-        assert_eq!(cache.len(), 2);
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&k2).is_none(), "LRU k2 must be evicted");
         assert!(cache.get(&k3).is_some());
-    }
-
-    #[test]
-    fn heap_census_reports_both_bounded_export_caches() {
-        let readings = crate::heap_census();
-        let owners: Vec<&str> = readings.iter().map(|r| r.owner.as_str()).collect();
-        assert!(owners.contains(&"release.export.blob_cache"), "{owners:?}");
-        assert!(owners.contains(&"release.export.check_cache"), "{owners:?}");
-        assert!(owners.contains(&"release.export.scrub_verdict_cache"), "{owners:?}");
-        assert!(owners.contains(&"release.export.name_counts_cache"), "{owners:?}");
-        for r in &readings {
-            assert_ne!(r.bound_kind, fleetd_infra::heap::UNBOUNDED, "{r:?}");
-            assert!(r.bound.is_some(), "{r:?}");
-            assert!(r.bound_bytes.is_some(), "{r:?}");
-        }
     }
 
     #[test]
@@ -1327,13 +1181,10 @@ mod tests {
         scrub.insert(mk("o2", "b.rs"), v(20));
         assert!(scrub.get(&mk("o1", "a.rs")).is_some());
         scrub.insert(mk("o3", "c.rs"), v(30));
-        assert_eq!(scrub.len(), 2);
         assert!(scrub.get(&mk("o1", "a.rs")).is_some());
         assert!(scrub.get(&mk("o2", "b.rs")).is_none(), "LRU o2 evicted");
         scrub.sync_cap(0);
-        assert_eq!(scrub.len(), 0);
         scrub.insert(mk("o4", "d.rs"), v(40));
-        assert_eq!(scrub.len(), 0, "cap 0 disables scrub verdict caching");
 
         let mut counts = NameCountsCache::new(2, 64 * 1024);
         let nk = |oid: &str, path: &str| NameCountKey {
@@ -1346,10 +1197,8 @@ mod tests {
         counts.insert(nk("o2", "b.rs"), 2);
         assert_eq!(counts.get(&nk("o1", "a.rs")), Some(1));
         counts.insert(nk("o3", "c.rs"), 3);
-        assert_eq!(counts.len(), 2);
         assert_eq!(counts.get(&nk("o2", "b.rs")), None);
         counts.sync_cap(0);
-        assert_eq!(counts.len(), 0);
     }
 
     #[test]

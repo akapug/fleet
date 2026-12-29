@@ -159,7 +159,6 @@ func TestLaneDFabTestPatchParity(t *testing.T) {
 		{nil, []string{"--ref", base, "--patch", "-"}, "is empty"},
 		{nil, []string{"--ref", base, "--patch", filepath.Join(t.TempDir(), "missing")}, "cannot be read"},
 		{patchBytes("a", "patched"), []string{"--ref", base, "--patch", "-", "--tree", baseTree}, "--tree names"},
-		{patchBytes("a", "patched"), []string{"--ref", base, "--patch", "-", "--control", "main"}, "conflicts with --control"},
 		{patchBytes("a", "patched"), []string{"--ref", base, "--patch", "-", "--push-qualification-json", "{}"},
 			"conflicts with --push-qualification-json"},
 	} {

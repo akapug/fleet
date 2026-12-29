@@ -1,0 +1,14 @@
+/* One agent's own page (/seats?seat=NAME), after console_seats.css. */
+.pane i{font-style:normal;color:var(--mut);font-weight:400}.pane .fp.warn{color:var(--warn)}
+.none{color:var(--mut);font-style:italic}
+.ph{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px}
+.pane h2{margin:0}.pane .ag-act{margin:0}
+.pg{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px 32px}
+.words{white-space:pre-wrap;overflow-wrap:anywhere;max-width:80ch;max-height:46vh;overflow:auto;padding:8px 12px;border-left:3px solid var(--accent);background:var(--bg)}
+@media (min-width:2000px){.pg{grid-template-columns:minmax(0,82ch) minmax(0,1fr)}.words{max-height:66vh}.sheet .lane{max-height:15em}}
+.pane .button{background:none;font:inherit;cursor:pointer}
+.sheet .lane{margin:4px 0;font-size:var(--t-sm);white-space:pre-wrap;overflow-wrap:anywhere;max-height:7.5em;overflow:hidden}
+.setup p{overflow-wrap:anywhere}
+.pane .at{margin:6px 0 14px;font-size:var(--t-sm)}.pane .at p{margin:3px 0;max-width:none;overflow-wrap:anywhere}.pane .at .ag-act>a:first-child{display:none}
+.sp{font-family:var(--mono);font-size:11px;letter-spacing:-.04em;color:var(--accent)}.ag-proc ul{margin:2px 0 0;padding-left:18px}
+@media (max-width:960px){.pg{grid-template-columns:minmax(0,1fr)}.words{max-height:38vh}.pane .ag-act>*{padding:4px 12px}}

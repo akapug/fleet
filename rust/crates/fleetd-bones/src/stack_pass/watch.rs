@@ -13,8 +13,8 @@ pub struct ResidentSettings {
     pub read_mbps: f64,
     /// `stack.hub.resident_cores`: the bar on the processor time of the resident itself, in cores.
     pub cores: f64,
-    /// `stack.hub.hook_start_grace_s` (default 420): kernel age of a resident unit's oldest live process before
-    /// `resident read rate` is judged, keeping post-start warm-up bursts out of the window (0 = from start).
+    /// Kernel age of a resident unit's oldest live process before `resident read rate` is judged (420 s),
+    /// keeping post-start warm-up bursts out of the window (0 = from start).
     pub read_warmup_s: f64,
     pub write_mbps: f64,
     pub growth_window_s: f64,
@@ -23,7 +23,7 @@ pub struct ResidentSettings {
     pub growth_mb_h: f64,
     pub growth_warmup_s: f64,
     pub call_cores_pct: f64,
-    /// `stack.hub.children_cpu_window_s` (default 1800): the 30-min window the front's own children's CPU is judged over.
+    /// The 30-min window (1800 s) the front's own children's CPU is judged over.
     pub children_cpu_window_s: f64,
     /// `stack.hub.children_cpu_bars`: the per-script CPU-s/h bars, each word `script=number`, `*` the fallback.
     pub children_cpu_bars: Vec<(String, f64)>,
@@ -82,7 +82,8 @@ pub type ResidentRateMap = BTreeMap<String, (Option<f64>, Option<f64>, f64)>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidentGrowth {
     pub mb_h: Option<f64>,
-    pub smaps_mbh: Option<f64>,
+    /// (status VmRSS, `smaps_rollup` Rss) floor slopes over the looks that read both ([`ResidentState::smaps_due`]).
+    pub checked: Option<(f64, f64)>,
     pub span: f64,
     pub pid: Option<u32>,
     pub floors: usize,
@@ -422,7 +423,18 @@ fn children_cpu_s_h(delta_s: f64, span_s: f64) -> Option<f64> {
     (span_s > 0.0).then(|| 3600.0 * delta_s / span_s)
 }
 
+/// A bar is crossed only by CPU really spent: a span shorter than this is judged as if it were this long (600 at 600 s: 100 CPU-s).
+const CHILDREN_CPU_FAIR_SPAN_S: f64 = 600.0;
+
 impl ResidentState {
+    /// Whether this look reads `smaps_rollup` too. The kernel walks every page of the process for it, and it only
+    /// checks the growth slope: twice a floor sub-window is enough.
+    pub(crate) fn smaps_due(&self, now: f64, settings: &ResidentSettings) -> bool {
+        let read = |s: &ResidentUnitSample| s.procs.iter().flatten().any(|(_, mem)| mem.1.is_some());
+        let last = self.ring.iter().rev().find(|(_, units)| units.values().any(read));
+        last.is_none_or(|(at, _)| !(0.0..settings.growth_floor_s / 2.0).contains(&(now - at)))
+    }
+
     pub fn derive(&mut self, snap: &ResidentSnapshot, settings: &ResidentSettings) {
         self.cores = snap.cores.max(1);
         self.has_call_usec = snap.call_usec.is_some();
@@ -507,12 +519,12 @@ impl ResidentState {
                     pid: u32,
                     span_s: f64,
                     rss_mb_h: f64,
-                    smaps_mb_h: Option<f64>,
+                    checked: Option<(f64, f64)>,
                     floors: usize,
                     peak_mb: f64,
                 }
                 let mut qualified: Vec<ProcGrowth> = Vec::new();
-                for (key @ (pid, start_ticks), (cur_rss, cur_smaps)) in cur_procs {
+                for (key @ (pid, start_ticks), (cur_rss, _)) in cur_procs {
                     if cur_rss.is_none() {
                         continue;
                     }
@@ -529,7 +541,7 @@ impl ResidentState {
                     };
                     let g_since = (now - settings.growth_window_s).max(warm_from);
                     let mut pts_rss: Vec<(f64, f64)> = Vec::new();
-                    let mut pts_smaps: Vec<(f64, f64)> = Vec::new();
+                    let (mut both_rss, mut both_smaps) = (Vec::new(), Vec::new());
                     for (at, map) in &self.ring {
                         if *at < g_since {
                             continue;
@@ -538,8 +550,9 @@ impl ResidentState {
                             if let Some(r) = r_opt {
                                 pts_rss.push((*at, r as f64));
                             }
-                            if let Some(sm) = s_opt {
-                                pts_smaps.push((*at, sm as f64));
+                            if let (Some(r), Some(sm)) = (r_opt, s_opt) {
+                                both_rss.push((*at, r as f64));
+                                both_smaps.push((*at, sm as f64));
                             }
                         }
                     }
@@ -555,22 +568,17 @@ impl ResidentState {
                     let (Some(rss_slope), floors, peak_kb) = floor_slope(&pts_rss, settings.growth_floor_s) else {
                         continue;
                     };
-                    let smaps_mb_h = if cur_smaps.is_some() {
-                        let (sm_slope, sm_floors, _) =
-                            floor_slope_bounded(&pts_smaps, settings.growth_floor_s, min_x, end_x);
-                        if sm_floors == floors {
-                            sm_slope.map(|v| v * 3600.0 / 1024.0)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+                    // Compared only where both read in every sub-window the judged slope was fit on.
+                    let slope = |points: &[(f64, f64)]| {
+                        let (slope, n, _) = floor_slope_bounded(points, settings.growth_floor_s, min_x, end_x);
+                        slope.filter(|_| n == floors).map(|v| v * 3600.0 / 1024.0)
                     };
+                    let checked = slope(&both_rss).zip(slope(&both_smaps));
                     qualified.push(ProcGrowth {
                         pid,
                         span_s,
                         rss_mb_h: rss_slope * 3600.0 / 1024.0,
-                        smaps_mb_h,
+                        checked,
                         floors,
                         peak_mb: peak_kb.unwrap_or(0.0) / 1024.0,
                     });
@@ -580,7 +588,7 @@ impl ResidentState {
                         unit.clone(),
                         ResidentGrowth {
                             mb_h: None,
-                            smaps_mbh: None,
+                            checked: None,
                             span: 0.0,
                             pid: None,
                             floors: 0,
@@ -589,7 +597,7 @@ impl ResidentState {
                     );
                 } else {
                     let total_mb_h: f64 = qualified.iter().map(|p| p.rss_mb_h).sum();
-                    let total_smaps_mb_h: Option<f64> = qualified.iter().map(|p| p.smaps_mb_h).sum();
+                    let checked = qualified.iter().try_fold((0.0, 0.0), |sum, p| p.checked.map(|c| (sum.0 + c.0, sum.1 + c.1)));
                     let span = qualified.iter().map(|p| p.span_s).fold(0.0_f64, f64::max);
                     let peak_mb: f64 = qualified.iter().map(|p| p.peak_mb).sum();
                     let top = qualified
@@ -605,7 +613,7 @@ impl ResidentState {
                         unit.clone(),
                         ResidentGrowth {
                             mb_h: Some(total_mb_h),
-                            smaps_mbh: total_smaps_mb_h,
+                            checked,
                             span,
                             pid: Some(top.pid),
                             floors: top.floors,
@@ -902,15 +910,15 @@ impl ResidentState {
             let mut sorted: Vec<&ChildrenCpu> = rows.iter().collect();
             sorted.sort_by(|a, b| b.cpu_s_h.total_cmp(&a.cpu_s_h).then_with(|| a.procs.cmp(&b.procs)));
             let bar_of = |c: &ChildrenCpu| children_bar(&c.script, &settings.children_cpu_bars).map(|(b, _)| b);
-            let over: Vec<&&ChildrenCpu> = sorted
-                .iter()
-                .filter(|c| bar_of(c).is_some_and(|b| c.cpu_s_h >= b))
-                .collect();
+            let crossed = |c: &ChildrenCpu| {
+                bar_of(c).filter(|b| c.cpu_s_h * (c.span_s / CHILDREN_CPU_FAIR_SPAN_S).min(1.0) >= *b)
+            };
+            let over = sorted.iter().filter(|c| crossed(c).is_some()).count();
             let span_str = mins_words(sorted.iter().map(|c| c.span_s).fold(0.0, f64::max));
             let rows_txt = sorted
                 .iter()
-                .map(|c| match bar_of(c) {
-                    Some(b) if c.cpu_s_h >= b => {
+                .map(|c| match crossed(c) {
+                    Some(b) => {
                         format!("{} {:.0} CPU-s/h over its {:.0}", c.script, c.cpu_s_h, b)
                     }
                     _ => format!(
@@ -933,7 +941,7 @@ impl ResidentState {
             } else {
                 "each script under its stack.hub.children_cpu_bars bar".to_string()
             };
-            let (state, reading) = if over.is_empty() {
+            let (state, reading) = if over == 0 {
                 (
                     LayerState::Ok,
                     format!("{} script(s) over {span_str}: {named}", sorted.len()),
@@ -943,7 +951,7 @@ impl ResidentState {
                     LayerState::Broken,
                     format!(
                         "{} of {} script(s) over their bar in {span_str}: {named}",
-                        over.len(),
+                        over,
                         sorted.len()
                     ),
                 )
@@ -1217,7 +1225,7 @@ mod resident_growth_tests {
             std::fs::write(pdir.join("io"), "read_bytes: 100\nwchar: 50\n").unwrap();
         }
         std::fs::write(proc_root.join("uptime"), "12345.67 999.00\n").unwrap();
-        let sampled = look::sample_residents(&manager, &proc_root, &LookSettings::defaults()).unwrap();
+        let sampled = look::sample_residents(&manager, &proc_root, &LookSettings::defaults(), true).unwrap();
         let got_procs = sampled[FRONT].procs.as_ref().expect("per-process map populated");
         assert_eq!(got_procs.get(&(3_432_835, 100)), Some(&(Some(1_597_440), Some(1_597_440))));
         assert_eq!(got_procs.get(&(50_001, 900_000)), Some(&(Some(8_000), Some(8_000))));
@@ -1229,18 +1237,23 @@ mod resident_growth_tests {
     fn bb7f085da633_case1_rust_resident_growing_beside_flat_front_reads_broken() {
         let settings = ResidentSettings::default();
         let mut st = ResidentState::default();
+        let mut walks = 0;
         for i in 0..=40u64 {
             let at = T0 + (i as f64) * STEP;
+            // The page walk is taken as the look takes it, and the check still compares the two methods.
+            let due = st.smaps_due(at, &settings);
+            let smaps = |kb: u64| due.then_some(kb);
+            walks += u32::from(due);
             let up = WARM_UPTIME + (i as f64) * STEP;
             let rust_kb = 858 * 1024 + (770 * 1024 * i * 30) / 3600;
             let front_kb = 1500 * 1024;
             let front_procs = vec![
-                (3_432_835, 100, Some(front_kb), Some(front_kb)),
-                (50_000 + i as u32, ((up - 1.0) * 100.0) as u64, Some(8_000), Some(8_000)),
+                (3_432_835, 100, Some(front_kb), smaps(front_kb)),
+                (50_000 + i as u32, ((up - 1.0) * 100.0) as u64, Some(8_000), smaps(8_000)),
             ];
-            let mut rust_procs = vec![(3_429_074, 100, Some(rust_kb), Some(rust_kb))];
+            let mut rust_procs = vec![(3_429_074, 100, Some(rust_kb), smaps(rust_kb))];
             if i.is_multiple_of(2) {
-                rust_procs.push((60_000 + i as u32, ((up - 1.0) * 100.0) as u64, Some(4_000), Some(4_000)));
+                rust_procs.push((60_000 + i as u32, ((up - 1.0) * 100.0) as u64, Some(4_000), smaps(4_000)));
             }
             push_look(&mut st, &settings, at, Some(up), vec![(FRONT, front_procs), (RS, rust_procs)]);
         }
@@ -1250,6 +1263,9 @@ mod resident_growth_tests {
         assert!(item.reading.contains("pid 3429074"), "{item:?}");
         let rate = parse_mb_h(&item.reading).expect("rate in reading");
         assert!((740..=800).contains(&rate), "expected ~+770 MB/h, got {rate}: {item:?}");
+        let (agree, said) = check_resident_growth(&st, &settings, 25.0);
+        assert_eq!((agree, walks), (Some(true), 9), "41 looks of 30 s, a walk each 150 s: {said}");
+        assert!(said.contains("agree on 2 resident(s)"), "{said}");
     }
 
     #[test]

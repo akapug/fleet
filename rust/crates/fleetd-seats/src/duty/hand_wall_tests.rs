@@ -268,23 +268,9 @@ fn an_end_added_to_a_standing_rest_keeps_its_reason_setter_and_start() {
     assert_eq!((owner.record().until, owner.entry()), (None, None), "{lines:?}");
 }
 
-/// seats.wall_rest_resume off (the rollback): the verb says so and the door leaves the hand's wall rest alone at its date.
-/// A hand that ends the rest early lets the door's entry go, so its date resumes nothing either.
+/// A hand that ends the rest early lets the door's entry go, so its date resumes nothing.
 #[test]
 fn the_setting_off_or_an_early_end_resumes_nothing() {
-    let estate = Estate::new(json!({(walldoor::HAND_KEY): false}));
-    let (rc, said) = estate.rest(&["--until", "2h", "--wall"]);
-    assert_eq!(rc, 0, "{said}");
-    assert!(said.contains(walldoor::HAND_KEY), "{said}");
-    let rested = estate.record();
-    let pass = Pass::new();
-    pass.spent.set(Some(rested.until.unwrap() + 3600.0));
-    assert!(pass.tick(&estate, rested.until.unwrap() + 1.0).is_empty());
-    assert!(pass.resumed.borrow().is_empty() && pass.told.borrow().is_empty());
-    assert_eq!(estate.record(), rested, "the hand's rest is left to lapse on its own");
-    let entry = estate.entry().unwrap();
-    assert!(entry["resumed"].is_null() && entry["released"].is_null(), "{entry}");
-
     let estate = Estate::new(json!({}));
     assert_eq!(estate.rest(&["--until", "2h", "--wall"]).0, 0);
     let until = estate.record().until.unwrap();
@@ -337,41 +323,34 @@ fn a_rest_a_hand_replaces_during_the_doors_look_stands() {
 /// stands.
 #[test]
 fn a_derived_wall_rest_its_seat_ran_past_is_ended_and_released() {
-    for hands in [false, true] {
-        let estate = Estate::new(json!({"seats.wall_rest_resume": hands}));
-        let session = "sess-ran-past";
-        let register = estate.duty.register();
-        let mut rec = register.get_map(SEAT).unwrap().expect("the seat's record");
-        rec.insert("session".into(), json!(session));
-        record::put_map(&register, SEAT, &mut rec).unwrap();
-        let (at, until) = (1_797_774_679.0, 1_797_811_236.0);
-        let because = "walled until 2026-12-21T00:00:36Z by its error's stated wait (its pool's meter: no login on this host)";
-        let rested = rest::mark(&estate.global, SEAT, because, walldoor::BY, walldoor::ROLE, Some(until), at).unwrap();
-        fs::write(estate.global.join(".state").join(walldoor::RECORD), json!({SEAT: {
-            "until": until, "since": at - 43.0, "rest_at": at, "resume_at": until, "resumed": until + 24.0, "released": null,
-            "stopped": false, "rerouted": [], "source": "its error"}}).to_string()).unwrap();
-        let hooks = crate::gather::counters_path(&estate.global, session);
-        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
-        let pass = Pass::new();
-        if !hands {
-            fs::write(&hooks, json!({"call-at": until - 100.0, "turn-ended-at": until - 90.0}).to_string()).unwrap();
-            let lines = pass.tick(&estate, until + 600.0);
-            assert_eq!(estate.record(), rested, "a seat that has not run since its wall's end keeps its rest: {lines:?}");
-        }
-        fs::write(&hooks, json!({"call-at": until + 300.0, "turn-opened-at": until + 290.0}).to_string()).unwrap();
-        let lines = pass.tick(&estate, until + 600.0);
-        let ended = estate.record().ended.unwrap_or_else(|| panic!("hands {hands}: a wall rest its seat ran past is ended: {lines:?}"));
-        assert_eq!(ended.by, walldoor::BY, "hands {hands}");
-        let why = ended.because.clone().unwrap_or_default();
-        assert!(why.starts_with("wall over: its own hooks saw it run at"), "hands {hands}: {why}");
-        assert!(pass.resumed.borrow().is_empty(), "hands {hands}: a seat that already ran is not resumed: {:?}", pass.resumed.borrow());
-        let entry = estate.entry().expect("its entry");
-        assert!(entry["released"].is_number() && entry["release_why"].as_str() == Some(why.as_str()), "hands {hands}: {entry}");
-        assert!(lines.iter().any(|l| l.contains("ended its wall rest")), "hands {hands}: {lines:?}");
-        let after = estate.record();
-        assert!(pass.tick(&estate, until + 900.0).iter().all(|l| !l.contains("wall rest")));
-        assert_eq!(estate.record(), after, "hands {hands}: a closed rest is not written again");
-    }
+    let estate = Estate::new(json!({}));
+    let session = "sess-ran-past";
+    let register = estate.duty.register();
+    let mut rec = register.get_map(SEAT).unwrap().expect("the seat's record");
+    rec.insert("session".into(), json!(session));
+    record::put_map(&register, SEAT, &mut rec).unwrap();
+    let (at, until) = (1_797_774_679.0, 1_797_811_236.0);
+    let because = "walled until 2026-12-21T00:00:36Z by its error's stated wait (its pool's meter: no login on this host)";
+    let _rested = rest::mark(&estate.global, SEAT, because, walldoor::BY, walldoor::ROLE, Some(until), at).unwrap();
+    fs::write(estate.global.join(".state").join(walldoor::RECORD), json!({SEAT: {
+        "until": until, "since": at - 43.0, "rest_at": at, "resume_at": until, "resumed": until + 24.0, "released": null,
+        "stopped": false, "rerouted": [], "source": "its error"}}).to_string()).unwrap();
+    let hooks = crate::gather::counters_path(&estate.global, session);
+    fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    let pass = Pass::new();
+    fs::write(&hooks, json!({"call-at": until + 300.0, "turn-opened-at": until + 290.0}).to_string()).unwrap();
+    let lines = pass.tick(&estate, until + 600.0);
+    let ended = estate.record().ended.unwrap_or_else(|| panic!("a wall rest its seat ran past is ended: {lines:?}"));
+    assert_eq!(ended.by, walldoor::BY);
+    let why = ended.because.clone().unwrap_or_default();
+    assert!(why.starts_with("wall over: its own hooks saw it run at"), "{why}");
+    assert!(pass.resumed.borrow().is_empty(), "a seat that already ran is not resumed: {:?}", pass.resumed.borrow());
+    let entry = estate.entry().expect("its entry");
+    assert!(entry["released"].is_number() && entry["release_why"].as_str() == Some(why.as_str()), "{entry}");
+    assert!(lines.iter().any(|l| l.contains("ended its wall rest")), "{lines:?}");
+    let after = estate.record();
+    assert!(pass.tick(&estate, until + 900.0).iter().all(|l| !l.contains("wall rest")));
+    assert_eq!(estate.record(), after, "a closed rest is not written again");
 }
 
 #[test]
@@ -444,18 +423,14 @@ fn an_open_ended_rest_for_a_wall_is_a_wall_rest_the_door_ends() {
     assert_eq!(pass.resumed.borrow().len(), 1, "one pass past its date resumes it, no person acting: {lines:?}");
     assert!(rest::over(&estate.record(), until + 1.0));
 
-    for (tiers, table) in [(json!(["scheduled", "always-on"]), true), (json!([]), false)] {
-        let estate = Estate::new(json!({"seats.wall_back_tiers": tiers}));
-        if table {
-            let board = estate.global.join("token-board");
-            fs::create_dir_all(&board).unwrap();
-            fs::write(board.join("tier-table.json"), json!({"meters": [{"match": {"pool": format!("seat {SEAT}")}, "tier": "paced"}]}).to_string()).unwrap();
-        }
-        let (rc, said) = estate.rest(&["--because", "at its weekly limit"]);
-        assert_eq!(rc, 0, "{said}");
-        let pause = estate.record();
-        assert_eq!((pause.until, estate.entry()), (None, None), "tiers {tiers}, table {table}: an owner's pause stands: {said}");
-    }
+    let estate = Estate::new(json!({}));
+    let board = estate.global.join("token-board");
+    fs::create_dir_all(&board).unwrap();
+    fs::write(board.join("tier-table.json"), json!({"meters": [{"match": {"pool": format!("seat {SEAT}")}, "tier": "paced"}]}).to_string()).unwrap();
+    let (rc, said) = estate.rest(&["--because", "at its weekly limit"]);
+    assert_eq!(rc, 0, "{said}");
+    let pause = estate.record();
+    assert_eq!((pause.until, estate.entry()), (None, None), "a paced seat's owner pause stands: {said}");
 }
 
 #[test]
@@ -798,11 +773,11 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
     let (at, until) = (1_798_155_141.464147_f64, 1_798_358_700.0_f64);
     let (empty, first, second) = ((0.0, 1_798_215_780.0), (100.0, 1_798_217_580.0), (100.0, 1_798_219_380.0));
     for (row, by, because, readings, back) in [
-        ("the live case", "fleet-demoxc-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
-        ("one good reading, read twice", "fleet-demoxc-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
-        ("an empty reading between two", "fleet-demoxc-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
-        ("never seen at its end", "fleet-demoxc-expert", DEVIN, vec![Some(first), Some(second)], false),
-        ("no reading", "fleet-demoxc-expert", DEVIN, vec![Some(empty), None, None], false),
+        ("the live case", "fleet-demobd-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
+        ("one good reading, read twice", "fleet-demobd-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
+        ("an empty reading between two", "fleet-demobd-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
+        ("never seen at its end", "fleet-demobd-expert", DEVIN, vec![Some(first), Some(second)], false),
+        ("no reading", "fleet-demobd-expert", DEVIN, vec![Some(empty), None, None], false),
         ("on the owner's word", "owner-a", DEVIN, vec![Some(empty), Some(first), Some(second)], false),
         ("another reason", "lead-a", "stand-down: quiet by order until the review is read", vec![Some(empty), Some(first), Some(second)], false),
     ] {
@@ -822,7 +797,7 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
         }
     }
     let estate = Estate::new(json!({"chat.owner_names": ["owner-a"]}));
-    let (rc, said) = estate.rest_as("fleet-demoxc-expert", &["--until", "2h", "--because", DEVIN]);
+    let (rc, said) = estate.rest_as("fleet-demobd-expert", &["--until", "2h", "--because", DEVIN]);
     assert_eq!(rc, 0, "{said}");
     let rested = estate.record();
     let until = rested.until.expect("a dated rest");
@@ -840,7 +815,6 @@ fn a_wall_door_rest_ends_early_when_its_meter_refills_and_stays_fail_closed() {
     for (row, watch_only, hands_on, pooled, replace_owner, readings, back) in [
         ("wall-door stopped seat refills", false, true, false, false, vec![Some(empty), Some(first), Some(first), Some(second)], true),
         ("wall-door watch-only seat refills", true, true, false, false, vec![Some(empty), Some(first), Some(second)], true),
-        ("wall-door seat still refills with wall_rest_resume off", false, false, false, false, vec![Some(empty), Some(first), Some(second)], true),
         ("wall-door seat with unreadable meter stays", false, true, false, false, vec![Some(empty), None, None], false),
         ("wall-door seat with one room reading read twice stays", false, true, false, false, vec![Some(empty), Some(first), Some(first)], false),
         ("wall-door seat never seen empty stays", false, true, false, false, vec![Some(first), Some(second)], false),

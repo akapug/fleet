@@ -3,7 +3,6 @@
 //! Serves only the Duty 9 routes backed by complete native implementations; all other Duty 9
 //! routes remain `not_implemented` in `ledger/routes-duty1.jsonl` until their native handlers land.
 
-
 use crate::error::ChatError;
 use crate::nativejoin::{roster_write, RosterAuthority, RosterWrite};
 use crate::readop::{self, Reader};
@@ -55,7 +54,7 @@ pub const SERVED_OPS: [&str; 31] = [
 
 /// Duty 9 on the front's seam, serving the chat store at `chat_dir` with keys/journal under `global`.
 pub struct ChatDuty {
-    pub(crate) store: ChatStore,
+    pub store: ChatStore,
     pub(crate) wake: Arc<WakePlane>,
     pub(crate) watch: OnceLock<crate::wake::RoomWatch>,
     pub(crate) root: PathBuf,
@@ -100,7 +99,12 @@ impl ChatDuty {
     fn build(chat_dir: &Path, root: &Path) -> Self {
         Self {
             store: ChatStore::new(chat_dir, root),
-            wake: Arc::new(WakePlane::new()),
+            wake: {
+                let wake = Arc::new(WakePlane::new());
+                let held = Arc::downgrade(&wake);
+                fleetd_infra::heap::every_pass(move || held.upgrade().map(|wake| wake.sweep_idle()));
+                wake
+            },
             watch: OnceLock::new(),
             root: root.to_path_buf(),
             settings: Settings::new(root),
@@ -315,6 +319,11 @@ impl ChatDuty {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.open_asks(seat)
     }
 
+    /// [`crate::pending::Pending::withdraw_machine_asks`].
+    pub fn withdraw_machine_asks(&self, room: &str, from: &str, to: &str, opening: &[String], note: &str) -> Result<usize, String> {
+        crate::pending::Pending { store: &self.store, settings: &self.settings }.withdraw_machine_asks(room, from, to, opening, note)
+    }
+
     /// How many addressed rows each seat owes and its oldest one's time (epoch seconds) and id, or `Err(why)` on read fault.
     pub fn comms_owed(&self, seats: &[String]) -> std::collections::BTreeMap<String, crate::inbox::CommsOwed> {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.comms_owed(seats)
@@ -375,17 +384,6 @@ impl Duty for ChatDuty {
         }
     }
 
-    /// The chat duty's resident state: the rooms held parsed, the wake plane
-    /// and the beacon census. The crate's other process-wide memos are crate::heap_census's.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        let mut out = crate::rows::census(&self.store);
-        out.extend(self.wake.census());
-        if let Some(beacons) = &self.census {
-            out.extend(beacons.heap_census());
-        }
-        out
-    }
-
     fn ops(&self) -> &[&'static str] {
         &SERVED_OPS
     }
@@ -429,6 +427,8 @@ impl Duty for ChatDuty {
         if call.caller.is_none() {
             return Err(Refusal::new("authentication_required"));
         }
+        let led = crate::roomname::led(&self.settings, call.op, call.request);
+        let call = &Call { request: led.as_ref().unwrap_or(call.request), ..*call };
         match call.op {
             WORDS_OP => Ok(self.words(call).to_value()),
             "chat.rooms" => self.op_rooms(call),
@@ -605,9 +605,14 @@ impl ChatDuty {
             .into_iter()
             .map(|a| (a.target, a.path))
             .collect();
-        let (lines, mut notes, rc) = crate::search::search_answer(
-            &self.store, &self.settings, pattern, None, Some(&pinned), seat, since, until, full, literal, Some(call.deadline), count,
+        let (mut lines, mut notes, rc) = crate::search::search_answer(
+            &self.store, &self.settings, pattern, room, Some(&pinned), seat, since, until, full, literal, Some(call.deadline), count,
         );
+        if let Some(kept) = crate::look::ForAfterMove::of(&self.store, &self.settings, &me) {
+            let found = lines.len();
+            lines.retain(|line| line.strip_prefix('[').and_then(|line| line.split_once(']')).is_none_or(|(id, _)| !kept.keeps_id(id)));
+            notes.extend(kept.said(found - lines.len()));
+        }
         if room.is_none() && rc == 0 {
             notes.push(format!("fleet chat search: private messages were not searched; your own: --room dm-{me}"));
         }
@@ -1031,6 +1036,21 @@ mod tests {
         let flush = run_call(&duty, "chat.log_flush", json!({}), Some(&caller)).unwrap();
         assert!(flush["rows_flushed"].as_u64().unwrap() >= 1);
 
+        let named = |words: Value| fs::write(scratch.0.join("settings.json"), json!({"chat.room_names": words}).to_string()).unwrap();
+        named(json!(["ops=works"]));
+        let second = post(duty.store(), "works", "bob", "the second row", &PostOptions { sign_seed: Some(seed), ..Default::default() }).unwrap();
+        assert!(!duty.store().room_path("works").exists(), "no second log under the new name");
+        let read = |room: &str| run_call(&duty, "chat.read", json!({"room": room, "since": "0"}), Some(&caller)).unwrap();
+        let (old, new) = (read("ops"), read("works"));
+        assert_eq!((&old["lines"], old["lines"].as_array().unwrap().len()), (&new["lines"], 2), "{old} {new}");
+        assert_eq!(run_call(&duty, "chat.rooms", json!({}), Some(&caller)).unwrap()["lines"], json!(["  works  2 msgs"]));
+        for room in ["ops", "works"] {
+            let heard = run_call(&duty, "chat.wait", json!({"room": room, "ambient": true, "hold_ms": 200}), Some(&caller)).unwrap();
+            assert!(heard["rows"].to_string().contains(second.id.as_deref().unwrap()), "{room}: {heard}");
+        }
+        named(json!([]));
+        assert_eq!((run_call(&duty, "chat.rooms", json!({}), Some(&caller)).unwrap()["lines"].clone(), read("ops")["lines"].as_array().unwrap().len()), (json!(["  ops  2 msgs"]), 2));
+
         let disowned = run_call(&duty, "chat.disown", json!({}), Some(&caller)).unwrap();
         assert_eq!(disowned["disowned"], true);
 
@@ -1130,7 +1150,7 @@ mod tests {
             let lines: Vec<&str> = ans["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
             serde_json::from_str(&lines.join("\n")).unwrap()
         };
-        let asker = json!({"principal_id": "p-neon", "name": "fleet-demojc", "seat_id": "fleet-demojc"});
+        let asker = json!({"principal_id": "p-neon", "name": "fleet-demokc", "seat_id": "fleet-demokc"});
         let asked = call_seats(&["expert", "ask", "codex-ops", "why is lane 4 stuck?", "--json"], &asker);
         assert_eq!(asked["rc"], json!(0), "{asked}");
         let doc = parse_json(&asked);
@@ -1151,7 +1171,7 @@ mod tests {
         assert_eq!(crate::read::read_room_all(chat.store(), &target_dm).unwrap().len(), 1);
 
         // Target replies via DM; asker and signed-in owner both read it, and signed-in owner can ask/open as itself.
-        crate::post::dm(chat.store(), "fleet-demojc", "fleet-demoxb-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
+        crate::post::dm(chat.store(), "fleet-demokc", "fleet-demoxb-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
         let status = call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &asker);
         assert_eq!(status["rc"], json!(0), "{status}");
         let status_doc = parse_json(&status);
@@ -1161,7 +1181,7 @@ mod tests {
         // Reply posted in the pair's standing room (where `fleet chat dm` routes between paired seats) is read too, with the same caller guard.
         let asked2 = call_seats(&["expert", "ask", "codex-ops", "what about standing room?", "--json"], &asker);
         let ask_id2 = parse_json(&asked2)["ask_id"].as_str().unwrap().to_owned();
-        let standing = crate::meld::standing::room_for("fleet-demojc", "fleet-demoxb-codex");
+        let standing = crate::meld::standing::room_for("fleet-demokc", "fleet-demoxb-codex");
         crate::post::post(chat.store(), &standing, "fleet-demoxb-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
         assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id2], &json!({"principal_id": "p-other", "name": "other-seat"}))["rc"], json!(1));
         let st2 = parse_json(&call_seats(&["expert", "ask", "--status", &ask_id2, "--json"], &asker));

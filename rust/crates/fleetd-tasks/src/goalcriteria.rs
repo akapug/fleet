@@ -925,7 +925,8 @@ fn execute(
                     let moved = crate::update::moved_project(r.root(), proj)
                         .map_err(|_| "unknown --project".to_owned())?;
                     if let Some(existing) = &old {
-                        let cur_proj = s(existing, "project");
+                        let today = crate::custodyserve::Today::of(r.root());
+                        let cur_proj = today.name(s(existing, "project"));
                         if !cur_proj.is_empty() && cur_proj != moved {
                             return Err("--from belongs to another project".into());
                         }

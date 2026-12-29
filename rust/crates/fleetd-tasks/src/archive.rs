@@ -128,12 +128,6 @@ type HeldEvents = std::collections::HashMap<(PathBuf, String), Vec<fleetd_bones:
 fn held_events() -> &'static std::sync::Mutex<HeldEvents> {
     static HELD: std::sync::OnceLock<std::sync::Mutex<HeldEvents>> = std::sync::OnceLock::new();
     HELD.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("tasks.archive.block_events", "archive.rs:held_events", "digest-keyed comment archive block/unblock events")
-                .bound(HELD_MAX);
-            Some(vec![r.read(held_events(), |r, m| r.entries(m.len()))])
-        });
         std::sync::Mutex::new(HeldEvents::new())
     })
 }

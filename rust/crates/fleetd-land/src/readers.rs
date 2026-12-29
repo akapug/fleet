@@ -29,6 +29,8 @@ pub(crate) fn is_other(family: &str, than: &str) -> bool {
 /// A seat, as the log names it, and its family.
 pub type Reader = (String, String);
 
+pub(crate) type ReadSeat = (String, String, bool);
+
 fn is_same(seat: &str, as_: &str) -> bool {
     seat_of(seat).eq_ignore_ascii_case(seat_of(as_))
 }
@@ -54,9 +56,10 @@ pub(crate) fn enough(author: &str, of: &str, readers: &[Reader]) -> bool {
     }
 }
 
-/// Whether later readers take this no back: enough of them, or the very seat that said it.
-pub(crate) fn takes_back(no: &words::No, author: &str, of: &str, later: &[Reader]) -> bool {
-    enough(author, of, later) || later.iter().any(|(by, family)| is_same(by, &no.by) && counts(by, family, author, of))
+/// Whether later readers take this no back: enough of them with words of their own, or the very seat that said it.
+pub(crate) fn takes_back(no: &words::No, author: &str, of: &str, later: &[ReadSeat]) -> bool {
+    later.iter().any(|(by, family, _words)| is_same(by, &no.by) && counts(by, family, author, of))
+        || enough(author, of, &later.iter().filter(|(_, _, words)| *words).map(|(by, family, _)| (by.clone(), family.clone())).collect::<Vec<Reader>>())
 }
 
 /// The changes that were refused only because too few had read them, and since when enough have. Read from the log, row by row.
@@ -65,6 +68,31 @@ pub(crate) struct ReadSince {
     /// The change, whether it stands refused for that, and when enough had read it.
     changes: BTreeMap<ChangeId, (Change, bool, Option<u64>)>,
     reads: HashMap<Oid, Vec<Reader>>,
+    /// Each refusal only sees readings after it, as in the entry check.
+    nos: HashMap<Oid, Refusals>,
+}
+
+#[derive(Debug, Default)]
+struct Refusals {
+    since: Vec<(words::No, usize)>,
+    later: Vec<ReadSeat>,
+}
+
+impl Refusals {
+    fn stands(&self, c: &Change) -> bool {
+        self.since.iter().any(|(no, start)| {
+            counts(&no.by, &no.family, &c.author, &c.author_family)
+                && !takes_back(no, &c.author, &c.author_family, &self.later[*start..])
+        })
+    }
+}
+
+/// From the noes and reads of the waiting tips in log order, which still have a no to answer.
+/// This decides whether to ask another reader, never whether to admit a change.
+pub fn standing_no(rows: Vec<Entry>) -> impl Fn(&Change) -> bool {
+    let mut since = ReadSince::default();
+    for row in &rows { since.take(row); }
+    move |c| since.nos.get(&c.tip).is_some_and(|held| held.stands(c))
 }
 
 impl ReadSince {
@@ -81,12 +109,25 @@ impl ReadSince {
             }
             Event::Refused { change, .. } => drop(self.changes.remove(change)),
             Event::Landed(l) => drop(self.changes.remove(&l.change)),
-            Event::Read { tip, by, family } => {
+            Event::Beat { did, .. } => {
+                if let Some(no) = words::no(did) {
+                    let held = self.nos.entry(no.tip.clone()).or_default();
+                    held.since.push((no, held.later.len()));
+                }
+            }
+            Event::Read { tip, by, family, why, .. } => {
                 let all = self.reads.entry(tip.clone()).or_default();
                 all.push((by.clone(), family.clone()));
+                let mut held = self.nos.get_mut(tip);
+                if let Some(h) = held.as_mut() {
+                    if family != PERSON {
+                        h.later.push((by.clone(), family.clone(), why.is_some()));
+                    }
+                }
                 for (c, _, at) in self.changes.values_mut().filter(|(c, _, at)| c.tip == *tip && at.is_none()) {
                     // The one that came now counts, and with the others it is enough.
-                    *at = (counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)).then_some(e.at_ms);
+                    let stands = held.as_ref().is_some_and(|h| h.stands(c));
+                    *at = (!stands && counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)).then_some(e.at_ms);
                 }
             }
             _ => {}

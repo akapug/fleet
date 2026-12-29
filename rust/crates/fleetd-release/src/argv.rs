@@ -82,7 +82,6 @@ const DOOR_GRAMMAR: Grammar<'static> = Grammar {
         switch_flag("--scheduled", Repeat::Reject),
         switch_flag("--clear", Repeat::Reject),
         val_flag("--reason", Repeat::Reject),
-        val_flag("--rehearsal", Repeat::Reject),
         val_flag("--release", Repeat::Reject),
         switch_flag("--json", Repeat::Last),
         val_flag("--actor", Repeat::Reject),
@@ -154,7 +153,6 @@ pub enum ParsedReleaseCommand {
     DoorUnpin { sha: String },
     DoorSeatPin { seat: String, target: String, reason: Option<String>, actor: Option<String>, dry_run: bool },
     DoorSeatUnpin { seat: String, actor: Option<String>, dry_run: bool },
-    DoorStartRehearsal { channel: Channel, sha: String },
     DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] follower: GcFollower },
     DoorDrainCalls,
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
@@ -485,18 +483,6 @@ fn parse_door(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, Re
                 actor: flag_value(&parsed, "--actor"),
                 dry_run: has_flag(&parsed, "--dry-run"),
             })
-        }
-        "start-rehearsal" => {
-            let sha = flag_value(&parsed, "--rehearsal")
-                .or_else(|| flag_value(&parsed, "--release"))
-                .or_else(|| (rest.len() == 1).then(|| rest[0].to_owned()))
-                .ok_or_else(|| {
-                    ReleaseError::Usage(
-                        "usage: fab release door start-rehearsal [--channel prod|staging] [--rehearsal SHA | --release SHA | SHA]"
-                            .to_owned(),
-                    )
-                })?;
-            Ok(ParsedReleaseCommand::DoorStartRehearsal { channel, sha })
         }
         "gc" if rest.is_empty() => {
             let dry_run = has_flag(&parsed, "--dry-run");

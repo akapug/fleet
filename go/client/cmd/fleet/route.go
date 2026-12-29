@@ -132,6 +132,7 @@ type routeOutcome struct {
 	served bool
 	exit   int
 	miss   error
+	answered int64
 }
 
 // frontEntrances are handled before route dispatch by ownerSeatHandoff.
@@ -213,9 +214,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	// Fab's words whose record the fleet service holds: the fleet socket, never fabd.
 	"fab goal":                            servedBy(ownerVerb("fab goal")),
 	"fab dispatch":                        servedBy(ownerVerb("fab dispatch")),
-	"fab owed":                            servedBy(ownerVerb("fab owed")),
 	"fab review":                          servedBy(ownerVerb("fab review")),
-	"fab preread":                         servedBy(ownerVerb("fab preread")),
 	"fab projections":                     servedBy(ownerVerb("fab projections")),
 	"fab work list":                       serveWorkList,
 	"fab work claim":                      serveWorkVerb("claim"),
@@ -782,6 +781,67 @@ func answerRetired(spelling string, args []string, successor ...string) {
 	os.Exit(exitRetired)
 }
 
+// namesARow says a word names a row the record holds: task/N, goal/N, fleet/N, or a bare N or #N.
+func namesARow(word string) bool {
+	word = strings.TrimPrefix(word, "#")
+	head, tail := "", word
+	if at := strings.LastIndexByte(word, '/'); at >= 0 {
+		head, tail = word[:at], word[at+1:]
+	}
+	switch head {
+	case "", "task", "goal", "fleet":
+	default:
+		return false
+	}
+	if tail == "" {
+		return false
+	}
+	return strings.IndexFunc(tail, func(r rune) bool { return r < '0' || r > '9' }) < 0
+}
+
+// endRowPointer fills the ID and WHY of the pointer that names the call which ends a row as no longer needed
+// (`fleet step ID --abandon "WHY"`) from what the caller typed: the first word that names a row is its id, and
+// every other word is his reason, whether it came bare or after --because. A pointer naming no such call is
+// returned as it stands, so no other pointer's slots are touched, and a call with no row in it keeps both
+// slots, so the line never names a row nobody typed.
+//
+// verb is the spelling the call typed (`fab task abandon`) and args the words after the product; the spelling's
+// own words are skipped, so the word typed for the row does not read as a reason.
+func endRowPointer(verb, successor string, args []string) string {
+	if !strings.Contains(successor, "--abandon") {
+		return successor
+	}
+	rest := args
+	if at := len(strings.Fields(verb)) - 1; at > 0 && at <= len(rest) {
+		rest = rest[at:]
+	}
+	id, why := "", []string{}
+	for _, word := range rest {
+		if strings.HasPrefix(word, "-") {
+			// A flag is the spelling's own: skipped, and the words after it are the caller's.
+			continue
+		}
+		if id == "" && namesARow(word) {
+			id = word
+			continue
+		}
+		why = append(why, word)
+	}
+	if id == "" {
+		return successor
+	}
+	filled := strings.ReplaceAll(successor, "ID", id)
+	if len(why) > 0 {
+		// The reader pastes the printed line, so the reason goes in single quotes: a backtick or a $( in it
+		// then stays the words it is. A reason holding a single quote cannot be quoted at all, so its slot
+		// stays WHY rather than print a half-quote that runs what follows it.
+		if reason := strings.Join(why, " "); !strings.Contains(reason, "'") {
+			filled = strings.ReplaceAll(filled, `"WHY"`, "'"+reason+"'")
+		}
+	}
+	return filled
+}
+
 func keptSpelling(kept string) (string, []string) {
 	words := strings.Fields(kept)
 	at := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, "-") })
@@ -857,6 +917,11 @@ func (t *routeTable) aliasOf(release, product string, args []string) (string, []
 		return product, args, false
 	}
 	return target[0], words, true
+}
+
+// rowID says w reads as a chat row's id: 8 or more lowercase hex digits.
+func rowID(w string) bool {
+	return len(w) >= 8 && strings.Trim(w, "0123456789abcdef") == ""
 }
 
 // route is the longest row made of the argv's leading words and what it says: routeNew, routeNotYet (a not_yet spelling
@@ -1091,6 +1156,9 @@ func runRouted(product string, args []string) {
 		fmt.Print(commandhelp.Render(chatUsage + "\n"))
 		return
 	}
+	if product == "fleet" && len(args) >= 2 && args[0] == "chat" && (args[1] == "--stdin" || args[1] == "--body-file") {
+		refuseBodyFlagBeforeVerb(args[1])
+	}
 	release, err := ownRelease()
 	if err != nil {
 		routeFail("cannot read which release this is: %v", err)
@@ -1108,6 +1176,12 @@ func runRouted(product string, args []string) {
 		if to, words, ok := table.aliasOf(release, product, args); ok {
 			followPin(release, table, product, args)
 			product, args = to, words
+		} else if to := table.readElsewhere(product, args); to != "" {
+			followPin(release, table, product, args)
+			product = to
+		}
+		if product == "fleet" && len(args) > 2 && args[0] == "chat" && args[1] == "read" && rowID(args[2]) {
+			args = slices.Insert(slices.Clone(args), 2, "--id")
 		}
 	}
 	// A correction never runs its replacement or rewrites an existing alias. It adds only one teaching line, and only
@@ -1138,13 +1212,13 @@ func runRouted(product string, args []string) {
 				// refusals. Only the retired group itself needs the pointer.
 				if len(args) == len(strings.Fields(verb)) {
 					if route == routeRetired {
-						execFabcHelp(release, args, binary, label, retiredAnswer(verb, row.Successor))
+						execFabcHelp(release, args, binary, label, retiredAnswer(verb, endRowPointer(verb, row.Successor, args)))
 					} else {
 						fmt.Println(notYetAnswer(verb, row.Successor))
 					}
 				}
 			} else if route == routeRetired {
-				answerRetired(verb, args, row.Successor)
+				answerRetired(verb, args, endRowPointer(verb, row.Successor, args))
 			} else {
 				answerNotYet(verb, args, row.Successor)
 			}
@@ -1225,6 +1299,7 @@ func runRouted(product string, args []string) {
 				fmt.Print(commandhelp.Render(usage + "\n"))
 				os.Exit(0)
 			}
+			runFrontsClient()
 			fmt.Fprintf(os.Stderr, "%s: not a spelling this verb takes, nothing ran\n%s\n", spelling, usage)
 			os.Exit(2)
 		}
@@ -1240,7 +1315,7 @@ func runRouted(product string, args []string) {
 		if table.retiredSpelling(product, args) {
 			answerRetired(table.declinedSpelling(verb, args[len(strings.Fields(verb))-1:]), args)
 		}
-		answerRetired(verb, args, table.Retired[verb].Successor)
+		answerRetired(verb, args, endRowPointer(verb, table.Retired[verb].Successor, args))
 	case doorLab:
 		// Unsupported native shapes must never guess a fleet spelling.
 		fmt.Fprintln(os.Stderr, "lab: command not served; "+labUsage)
@@ -1497,8 +1572,18 @@ func serve(release string, table *routeTable, product, verb string, domain route
 		ask.timeout = routeDeadlineRetry
 		ask.beforeReady = nil
 		if retried := handler(rest, ask); retried.served {
-			fmt.Fprintf(os.Stderr, "fleet front: %s ran past its %s routed budget; answered after %s\n",
-				verb, call.timeout, time.Since(began).Round(10*time.Millisecond))
+			waited := time.Since(began).Round(10 * time.Millisecond)
+			if retried.answered > 0 {
+				rate := ""
+				if waited > 0 {
+					rate = fmt.Sprintf(" (%s/s)", answerSize(int64(float64(retried.answered)/waited.Seconds())))
+				}
+				fmt.Fprintf(os.Stderr, "fleet front: %s ran past its %s routed budget; answered after %s with %s%s\n",
+					verb, call.timeout, waited, answerSize(retried.answered), rate)
+			} else {
+				fmt.Fprintf(os.Stderr, "fleet front: %s ran past its %s routed budget; answered after %s; this verb's transport measures no answer size\n",
+					verb, call.timeout, waited)
+			}
 			os.Exit(retried.exit)
 		} else if retried.miss == nil {
 			if product == "fab" {
@@ -1522,6 +1607,20 @@ func serve(release string, table *routeTable, product, verb string, domain route
 	}
 	fmt.Fprintf(os.Stderr, "fleet front: %s: %v\n", verb, outcome.miss)
 	os.Exit(2)
+}
+
+// answerSize says how many bytes an answer was, in the unit that reads: under a KiB it is bytes, under a MiB KiB,
+// and over that MiB. The rate this answer arrived at is the same word of it over the wait, so the line names the
+// holder — a stub answer read fast was held by the front, a whole list read at the wire's rate was held by its size —
+// without a reader doing sums.
+func answerSize(n int64) string {
+	if n < 1<<10 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1<<20 {
+		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
 }
 
 func outcomeTells(domain routeDomain) string {

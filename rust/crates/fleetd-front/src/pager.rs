@@ -169,11 +169,6 @@ impl Pager {
         Ok(cursor)
     }
 
-    /// Live `(by_cursor, order, bytes)` counts for the heap census.
-    pub(crate) fn census_counts(&self) -> (usize, usize, usize) {
-        let hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
-        (hold.by_cursor.len(), hold.order.len(), hold.bytes)
-    }
 }
 
 impl Hold {

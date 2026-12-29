@@ -738,13 +738,6 @@ fn committed_receipt(receipt: &Receipt) -> Value {
 }
 
 impl Duty for EventsDuty {
-    /// The receipts ledger held in memory, one row per receipt key (values by size alone), at most
-    /// `fleetd.events_receipts_max` beside the receipts still owed a settle.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        vec![fleetd_infra::heap::Reading::new("store.events.ledger", "events.rs:Ledger::rows", "fleetd.events_receipts_max")
-            .bound(self.receipts_max())
-            .read(&self.ledger, |r, l| r.entries(l.rows.len()).bytes(fleetd_infra::heap::shallow_hash(&l.rows) as u64))]
-    }
 
     fn number(&self) -> u8 {
         11
@@ -1003,8 +996,6 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let duty = EventsDuty::new(&root);
         assert_eq!(duty.receipts_max(), 16_384);
-        let r = duty.census().into_iter().next().unwrap();
-        assert_eq!((r.bound_kind.as_str(), r.bound), ("fleetd.events_receipts_max", Some(16_384)));
         let _ = fs::remove_dir_all(&root);
     }
 

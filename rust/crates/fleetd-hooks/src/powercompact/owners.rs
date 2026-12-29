@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::heap::Reading;
 use serde_json::{json, Map, Value};
 
 use super::replies::{self, Reply};
@@ -352,14 +351,9 @@ impl OwnerReader {
         replies::REPLY_CHARS_DEFAULT
     }
 
-    /// [`replies::MARKS_SETTING`]: the newest words whose reply state is looked for when their row has none.
+    /// The newest words whose reply state is looked for when their row has none.
     fn reply_marks(&self) -> usize {
-        self.settings
-            .get_or_init(|| crate::facts::load_effective_settings(&self.global_dir))
-            .get(replies::MARKS_SETTING)
-            .and_then(Value::as_i64)
-            .or_else(|| crate::facts::catalog_default(replies::MARKS_SETTING).and_then(Value::as_i64))
-            .map_or(64, |n| n.max(0) as usize)
+        replies::REPLY_MARKS_DEFAULT
     }
 
     /// `punt._fleet_typed`: Some(true) fleet typed it, None UNKNOWN (an unreadable resume-turn store), Some(false) neither.
@@ -738,40 +732,6 @@ fn devin_atif_user_steps(path: &Path) -> Option<DevinAtifSteps> {
             .put(path.to_path_buf(), stamp, (probe, Arc::clone(&steps)), approx_bytes);
     }
     Some(steps)
-}
-
-pub(super) fn census() -> Vec<Reading> {
-    let base = Reading::new(
-        "hooks.powercompact.owners_files",
-        "powercompact/owners.rs:OWNERS_FILE_CACHE",
-        "OWNERS_FILE_CACHE_CAP (256) stat-keyed parsed owners.json caches",
-    )
-    .bound(OWNERS_FILE_CACHE_CAP);
-    let owners_reading = match OWNERS_FILE_CACHE.get() {
-        Some(m) => base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
-        None => base.entries(0).bytes(0),
-    };
-    let typed_base = Reading::new(
-        "hooks.powercompact.typed_injections",
-        "powercompact/owners.rs:TYPED_INJECTION_CACHE",
-        "RESUME_CACHE_CAP (16) stat-keyed resumeturn.json typed-injection digest sets",
-    )
-    .bound(RESUME_CACHE_CAP);
-    let typed_reading = match TYPED_INJECTION_CACHE.get() {
-        Some(m) => typed_base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
-        None => typed_base.entries(0).bytes(0),
-    };
-    let atif_base = Reading::new(
-        "hooks.powercompact.devin_atif",
-        "powercompact/owners.rs:DEVIN_ATIF_CACHE",
-        "DEVIN_ATIF_CACHE_CAP (32) stat+probe-validated Devin ATIF user-step caches",
-    )
-    .bound(DEVIN_ATIF_CACHE_CAP);
-    let atif_reading = match DEVIN_ATIF_CACHE.get() {
-        Some(m) => atif_base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
-        None => atif_base.entries(0).bytes(0),
-    };
-    vec![owners_reading, typed_reading, atif_reading]
 }
 
 fn approx_owners_doc_bytes(rows: Option<&[Value]>, newest: &[OwnerWord], raw_len: usize) -> u64 {

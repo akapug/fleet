@@ -213,9 +213,9 @@ pub fn projects(root: &Path) -> Result<Map<String, Value>, String> {
 }
 
 pub fn lead_of(root: &Path, project: &str, population: &Map<String, Value>, lanes: &crate::settings::Lanes) -> Result<String, String> {
-    let (key, rec) = population
-        .iter()
-        .find(|(k, r)| r.get("name").and_then(Value::as_str).unwrap_or(k) == project)
+    let named = |project: &str| population.iter().find(|(k, r)| r.get("name").and_then(Value::as_str).unwrap_or(k) == project);
+    let (key, rec) = named(project)
+        .or_else(|| named(crate::custodyserve::Today::of(root).name(project)))
         .ok_or_else(|| format!("project {project} is not in the registry"))?;
     let path = rec.get("path").and_then(Value::as_str).ok_or_else(|| format!("project {project} names no path"))?;
     let malformed = || format!("project {project}'s authored team is malformed");

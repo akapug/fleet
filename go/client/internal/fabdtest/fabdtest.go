@@ -1,7 +1,6 @@
 package fabdtest
 
 import (
-	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -184,17 +183,6 @@ func (s *Server) serveConn(conn net.Conn) {
 		return // closed with no reply: the client's Unreachable
 	}
 	proto.WriteFrame(conn, reply)
-}
-
-// MustJSON marshals v for a fixture reply field — tests build replies as
-// plain maps; this is here so a handler can embed a JSON string the way
-// job.submit's receipt arrives.
-func MustJSON(v any) string {
-	data, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return string(data)
 }
 
 // Job is a minimal terminal job doc for job.wait/job.get replies; fields

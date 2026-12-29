@@ -1,6 +1,6 @@
 //! The expert library: `fleet expert` and `fleet session experts`, over ONE registry, `<global>/session-experts.json` (an object keyed by session id).
 //!
-//! Every read-modify-write holds the sibling `session-experts.json.lock` for `handoff.experts_lock_wait_s`, reads the file
+//! Every read-modify-write holds the sibling `session-experts.json.lock` for [`LOCK_WAIT_S`] (2 s), reads the file
 //! strictly ([`read_strict`]: a registry that will not parse is refused, never rewritten as `{}`, which would erase every
 //! other expert) and replaces it whole (fleetd_infra::fs::replace_atomic). A busy registry writes nothing.
 //!
@@ -54,7 +54,12 @@ impl From<String> for Fault {
     }
 }
 
-/// What the idle pass and `expert expire` read: `experts.idle_expire_s`, `handoff.experts_lock_wait_s` and
+/// Idle seconds before a warm expert is archived by the idle expiry pass.
+pub const IDLE_EXPIRE_S: f64 = 3600.0;
+/// Seconds to wait for `session-experts.json.lock` on registry read-modify-write.
+pub const LOCK_WAIT_S: f64 = 2.0;
+
+/// What the idle pass and `expert expire` use: idle expiry bound, lock wait bound, and
 /// `experts.claude_bg_host`. The resident binds it from its own settings seam; the verbs from [`Knobs`].
 #[derive(Debug, Clone, Copy)]
 pub struct Expiry {
@@ -74,7 +79,7 @@ pub struct Knobs {
     pub seed_target_tokens: i64,
     /// `experts.seed_floor_tokens`: a new expert whose memory is smaller is not opened without `--thin WHY`.
     pub seed_floor_tokens: i64,
-    /// `experts.agy_step_max_bytes`: byte ceiling on the single step text ported into an agy expert store.
+    /// `agy_step_max_bytes`: byte ceiling on the single step text ported into an agy expert store.
     pub agy_step_max_bytes: usize,
     /// `seatconfig.auto_compact_window`: the window a build names its memory's share of.
     pub window_tokens: i64,
@@ -93,7 +98,7 @@ pub struct Knobs {
     pub(crate) build_receipt_wait_s: f64,
     /// `experts.ask_warm_ttl_s`: the ceiling on the prompt-cache TTL a session is judged warm against.
     pub(crate) ask_warm_ttl_s: f64,
-    /// `experts.ask_max_tokens`: the context past which an ask, which writes all of it to the cache again, wants
+    /// `ask_max_tokens`: the context past which an ask, which writes all of it to the cache again, wants
     /// `--cold`. 0 is no line.
     pub(crate) ask_max_tokens: i64,
     /// `seats.claude_exe`: the Claude Code program a fork runs.
@@ -139,13 +144,8 @@ impl Knobs {
             Ok(Value::String(_)) | Ok(Value::Null) | Err(_) => "claude".to_owned(),
             Ok(other) => return Err(format!("seats.claude_exe is not text ({other})")),
         };
-        let ask_allowed_tools = match get("experts.ask_allowed_tools")? {
-            Value::Array(words) => words.iter()
-                .map(|w| w.as_str().filter(|t| allowed_tool_word(t)).map(str::to_owned)
-                    .ok_or_else(|| format!("experts.ask_allowed_tools holds {w}, no tool name (a name, or a name and its rule in parentheses)")))
-                .collect::<Result<Vec<String>, String>>()?,
-            other => return Err(format!("experts.ask_allowed_tools is not a list of tool names ({other})")),
-        };
+        const ASK_ALLOWED_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
+        let ask_allowed_tools: Vec<String> = ASK_ALLOWED_TOOLS.iter().map(|s| (*s).to_owned()).collect();
         let ask_stream_keep_kib = 256;
         // A whole number of 0 or more with a shipped default: token counts, and days.
         let tokens_or = |key: &str, default: i64| -> Result<i64, String> {
@@ -155,7 +155,8 @@ impl Knobs {
             }
         };
         let seed_target_tokens = 150_000;
-        let seed_floor_tokens = tokens_or("experts.seed_floor_tokens", 40_000)?;
+        const SEED_FLOOR_TOKENS_DEFAULT: i64 = 40_000;
+        let seed_floor_tokens = SEED_FLOOR_TOKENS_DEFAULT;
         let agy_step_max_bytes = 180_000_usize;
         let window_tokens = tokens_or("seatconfig.auto_compact_window", 1_000_000)?.max(1);
         let ask_code_age_gap_days = 2;
@@ -166,8 +167,8 @@ impl Knobs {
         };
         Ok(Knobs {
             expiry: Expiry {
-                idle_s: num("experts.idle_expire_s")?.trunc(),
-                lock_wait_s: num("handoff.experts_lock_wait_s")?,
+                idle_s: IDLE_EXPIRE_S,
+                lock_wait_s: LOCK_WAIT_S,
                 bg_host: truthy(&get("experts.claude_bg_host")?),
             },
             diff_rebuild_lines: 400,
@@ -178,7 +179,7 @@ impl Knobs {
             agy_step_max_bytes,
             window_tokens,
             cv_exe,
-            cv_timeout_s: num("sessions.cv_timeout_s")?,
+            cv_timeout_s: 30.0,
             stale_d: 14,
             face_max_chars: 48,
             sessions_all: 20_000,
@@ -205,12 +206,6 @@ impl Knobs {
             Err(_) => Err(format!("{}, so no expert session is packed or looked up; nothing ran", crate::sessions::NO_CV_HERE)),
         }
     }
-}
-
-/// A word `experts.ask_allowed_tools` may hold: a tool name (letters, digits, `_`), alone or with a rule in parentheses.
-fn allowed_tool_word(word: &str) -> bool {
-    let (name, rule) = word.split_once('(').map_or((word, None), |(n, r)| (n, Some(r)));
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && rule.is_none_or(|r| r.ends_with(')'))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -276,13 +271,11 @@ pub fn read_strict(bytes: &[u8]) -> Result<Table, String> {
 }
 
 const REGISTRY_CACHE_CAP: usize = 8;
-const REGISTRY_CACHE_BOUND_BYTES: u64 = 32 << 20;
 
 #[derive(Clone)]
 struct CachedRegistry {
     path: PathBuf,
     stamp: FileStamp,
-    raw_bytes: u64,
     table: Arc<Table>,
 }
 
@@ -290,23 +283,6 @@ static REGISTRY_CACHE: OnceLock<Mutex<Vec<CachedRegistry>>> = OnceLock::new();
 
 fn registry_cache() -> &'static Mutex<Vec<CachedRegistry>> {
     REGISTRY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.experts.registry",
-                "experts.rs:REGISTRY_CACHE",
-                "settled FileStamp cache for session-experts.json",
-            )
-            .bound(REGISTRY_CACHE_CAP)
-            .bound_bytes(REGISTRY_CACHE_BOUND_BYTES);
-            let Some(held) = REGISTRY_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, v| {
-                let bytes: u64 = v.iter().map(|e| e.raw_bytes).sum();
-                r.entries(v.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -374,7 +350,6 @@ pub fn read(global: &Path) -> Result<Table, String> {
                     CachedRegistry {
                         path: path.clone(),
                         stamp,
-                        raw_bytes: bytes.len() as u64,
                         table: Arc::new(table.clone()),
                     },
                     |a, b| a.path == b.path,
@@ -845,7 +820,7 @@ pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: 
     let done = fleetd_infra::child::bounded(&mut cmd, Some(b""), safe_duration_secs(bound, 0.1))
         .map_err(|e| format!("cv pack --format session failed: {e}"))?;
     if !done.finished() {
-        return Err("cv pack --format session failed: timed out (sessions.cv_timeout_s)".into());
+        return Err(format!("cv pack --format session failed: timed out after {:.0} s", bound));
     }
     if !done.ok() {
         let said = if done.err.is_empty() { done.out_text() } else { done.err_text() };
@@ -2298,7 +2273,7 @@ fn bound_agy_pack_text(full_text: &str, max_bytes: usize, whole_pack: &Path) -> 
     let foot_cap = format!("\nWhole pack ({total} bytes): {path} — left out {total} bytes ({max_lines} lines) from the middle.").len();
     let overhead = mid_cap + foot_cap;
     if budget <= overhead {
-        return Err(format!("experts.agy_step_max_bytes ({max_bytes}) is too small for the middle-cut notice ({overhead} bytes)"));
+        return Err(format!("the limit of one step ({max_bytes} bytes) is too small for the middle-cut notice ({overhead} bytes)"));
     }
     let avail = budget - overhead;
     let head_budget = avail / 2;
@@ -2323,7 +2298,7 @@ fn bound_agy_pack_text(full_text: &str, max_bytes: usize, whole_pack: &Path) -> 
 }
 
 /// Port a packed Claude JSONL expert into an `agy` store: refuse if live, save the whole pack beside the store, cut
-/// only from the middle under `experts.agy_step_max_bytes`, run `cv port --harness antigravity --out <store> --json`,
+/// only from the middle under `agy_step_max_bytes`, run `cv port --harness antigravity --out <store> --json`,
 /// and verify the emitted `.db`.
 #[allow(clippy::too_many_arguments)]
 // writes: ~/.gemini/antigravity-cli/expert-packs/, ~/.gemini/antigravity-cli/conversations/ (via cv port --out); asked fleet expert build
@@ -2359,7 +2334,7 @@ fn port_pack_to_agy(k: &Knobs, proc_root: &Path, store: &Path, build_id: &str, t
     let _ = std::fs::remove_file(&temp_jsonl);
     let done = done.map_err(|e| format!("cv port --harness antigravity failed: {e}"))?;
     if !done.finished() {
-        return Err("cv port --harness antigravity failed: timed out (sessions.cv_timeout_s)".into());
+        return Err(format!("cv port --harness antigravity failed: timed out after {:.0} s", k.cv_timeout_s));
     }
     if !done.ok() {
         let said = if done.err.is_empty() { done.out_text() } else { done.err_text() };
@@ -2559,7 +2534,7 @@ fn joined_ask(ctx: &Ctx<'_>, mut rec: Value) -> Result<Value, CliAnswer> {
     Ok(rec)
 }
 
-/// `--wait`: hold the call until the ask (every topic of a joined one) is over, or `experts.ask_timeout_s` has passed.
+/// `--wait`: hold the call until the ask (every topic of a joined one) is over, or `ask_timeout_s` has passed.
 /// The caller's client asks again with the same attempt past the front's handler deadline, as it does for a land.
 fn wait_for(ctx: &Ctx<'_>, k: &Knobs, ask_id: &str) {
     let until = std::time::Instant::now() + safe_duration_secs(k.ask_timeout_s, 0.0);
@@ -2584,7 +2559,7 @@ ANSWER: <one sentence>\n\
 SEEN IN: <repository>@<commit> of <YYYY-MM-DD, that commit's date> (the code you read)\n\
 NOT CHECKED: <what you did not check>";
 
-/// What an asked expert's order keeps of `experts.ask_timeout_s` for the fork to start and write its answer out.
+/// What an asked expert's order keeps of `ask_timeout_s` for the fork to start and write its answer out.
 const ASK_ANSWER_MARGIN_S: f64 = 80.0;
 
 fn ask_order(k: &Knobs) -> String {
@@ -2768,7 +2743,7 @@ fn ask_lines(rec: &Value) -> Vec<String> {
                 lines.push("  the author's transcript CHANGED under the ask".to_owned());
             }
         }
-        "running" => lines.push(format!("  the fork is running, up to {}s (experts.ask_timeout_s)", field("timeout_s"))),
+        "running" => lines.push(format!("  the fork is running, up to {}s", field("timeout_s"))),
         "lost" => lines.push("  lost: the fork ended without a terminal record".to_owned()),
         _ => lines.push(format!("  out_file: {}", field("out_file"))),
     }
@@ -3122,7 +3097,7 @@ fn ask_agent_row(
 }
 
 /// One topic's (or session id's) ask: the question asked on a fork of its session ([`crate::expert_fork`]), while that
-/// session may still be working. Warm or cold, a context over `experts.ask_max_tokens` is refused by name and price
+/// session may still be working. Warm or cold, a context over `ask_max_tokens` is refused by name and price
 /// unless --cold is given; --dry-run shows the plan and runs nothing. `started` takes the id of an ask that runs.
 fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, started: &mut Option<String>) -> CliAnswer {
     let (target, question) = (target.to_owned(), question.to_owned());
@@ -3271,7 +3246,7 @@ fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, sta
     };
     // Warm or cold, the fork writes the whole context again: the line is on what the ask pays, not on the cache's age.
     if k.ask_max_tokens > 0 && warmth.context_tokens > k.ask_max_tokens && !a.flag("--cold") {
-        return refused(1, format!("fleet expert ask: session {sid} holds {} tokens of context, which this ask pays to write again, over the line of {} (experts.ask_max_tokens); pass --cold to ask anyway; nothing ran", warmth.context_tokens, k.ask_max_tokens));
+        return refused(1, format!("fleet expert ask: session {sid} holds {} tokens of context, which this ask pays to write again, over the line of {}; pass --cold to ask anyway; nothing ran", warmth.context_tokens, k.ask_max_tokens));
     }
     if let Err(why) = &owner {
         return refused(1, format!("fleet expert ask: {why}; nothing ran"));
@@ -3358,7 +3333,7 @@ fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, sta
     if let Some(price) = &price {
         lines.push(format!("  {price}"));
     }
-    lines.push(format!("  the fork runs under the resident for up to {:.0}s (experts.ask_timeout_s); `fleet expert ask --status {ask_id}` reads its answer", k.ask_timeout_s));
+    lines.push(format!("  the fork runs under the resident for up to {:.0}s; `fleet expert ask --status {ask_id}` reads its answer", k.ask_timeout_s));
     CliAnswer::out(0, lines)
 }
 
@@ -3559,6 +3534,12 @@ fn one(table: &Table, prefix: &str, what: &str) -> Result<String, String> {
 }
 
 pub fn resolve_claude(k: &Knobs, prefix: &str) -> Result<String, String> {
+    resolve_catalog(k, prefix, false).map(|(sid, _)| sid)
+}
+
+/// Match the full catalog before checking the program, so an unsupported row still makes a prefix ambiguous.
+/// Only registration also accepts the Antigravity harness understood by `expert open` and `resolve_pack_harness`.
+fn resolve_catalog(k: &Knobs, prefix: &str, registering: bool) -> Result<(String, Option<&'static str>), String> {
     let sid = prefix.trim();
     if sid.chars().count() < 6 {
         return Err("need a session id (or a unique prefix, 6+ chars)".into());
@@ -3577,16 +3558,50 @@ pub fn resolve_claude(k: &Knobs, prefix: &str) -> Result<String, String> {
         }
     };
     match hit.get("harness") {
-        None | Some(Value::Null) => Ok(id(hit)),
-        Some(Value::String(h)) if h == "claude" => Ok(id(hit)),
+        None | Some(Value::Null) => Ok((id(hit), None)),
+        Some(Value::String(h)) if h == DEFAULT_HARNESS => Ok((id(hit), None)),
+        Some(Value::String(h)) if registering && is_agy_harness(h) => Ok((id(hit), Some(ANTIGRAVITY_HARNESS))),
+        _ if registering => Err(format!("session '{sid}' is neither a Claude nor an Antigravity session")),
         _ => Err(format!("session '{sid}' is not a Claude session (v1 supports Claude)")),
     }
 }
 
-/// The resolver `--register` and `--retire --to` name a session with: cv's catalog in the resident, a double in a test.
-pub type Resolve<'a> = &'a dyn Fn(&Knobs, &str) -> Result<String, String>;
+/// A successor resolver returns only the session id. Registration also carries a catalog harness when required.
+type Resolve<'a> = &'a dyn Fn(&Knobs, &str) -> Result<String, String>;
+type RegisterSession<'a> = &'a dyn Fn(&Knobs, &str) -> Result<(String, Option<&'static str>), String>;
 
-pub fn serve_session(ctx: &Ctx<'_>, args: &[String], resolve: Resolve<'_>) -> CliAnswer {
+/// The harness of the seat whose record names `sid`, under `state_root`; the registry's default when no record does,
+/// or when none is mounted. A record that will not read reads as that default: registering must not fail on a seat
+/// whose record is gone.
+///
+/// A seat's own transport words are not cv harness names (cv answers `unknown target harness: claude-native`), so the
+/// two Claude ones read as [`DEFAULT_HARNESS`], as [`resolve_pack_harness`] does for a named seat. Another program's
+/// word stands as it is: a row stamped `claude` sends the next ask down a Claude fork.
+pub(crate) fn seat_harness(state_root: Option<&Path>, sid: &str) -> String {
+    let Some(root) = state_root else { return DEFAULT_HARNESS.to_owned(); };
+    let names: Vec<String> = std::fs::read_dir(root.join("seats")).map(|d| {
+        d.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()
+    }).unwrap_or_default();
+    let found = names.iter().find_map(|name| {
+        let seat = name.strip_suffix(".json")?;
+        let rec = crate::record::record_read(root, seat).ok().flatten()?;
+        (text(&rec, "session") == Some(sid)).then_some(rec)
+    });
+    let harness = found.and_then(|rec| text(&rec, "harness").map(str::to_owned))
+        .unwrap_or_default().trim().to_lowercase();
+    if harness.is_empty() || harness == crate::recipe::CLAUDE_NATIVE || harness == crate::recipe::CLAUDE_PROXY {
+        DEFAULT_HARNESS.to_owned()
+    } else {
+        harness
+    }
+}
+
+/// The resident uses the catalog's program for Antigravity, even without a seat or with a generic vendor-cli seat.
+pub fn serve_session(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
+    serve_session_with(ctx, args, &|k, sid| resolve_catalog(k, sid, true), &resolve_claude)
+}
+
+fn serve_session_with(ctx: &Ctx<'_>, args: &[String], register: RegisterSession<'_>, successor: Resolve<'_>) -> CliAnswer {
     if args.iter().any(|w| HELP.contains(&w.as_str())) {
         return refused(2, SESSION_USAGE);
     }
@@ -3597,7 +3612,7 @@ pub fn serve_session(ctx: &Ctx<'_>, args: &[String], resolve: Resolve<'_>) -> Cl
     if args.is_empty() {
         return session_read(ctx, k);
     }
-    match session_write(ctx, k, args, resolve) {
+    match session_write(ctx, k, args, register, successor) {
         Ok(answer) => answer,
         Err(Fault::Busy) => refused(BUSY_RC, format!("fleet session experts: {}", Fault::Busy)),
         Err(Fault::Bad(why)) => refused(1, format!("fleet session experts: {why}")),
@@ -3660,7 +3675,7 @@ fn session_read(ctx: &Ctx<'_>, k: &Knobs) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], resolve: Resolve<'_>) -> Result<CliAnswer, Fault> {
+fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], register: RegisterSession<'_>, successor: Resolve<'_>) -> Result<CliAnswer, Fault> {
     let has = |f: &str| args.iter().any(|w| w == f);
     let wait = k.expiry.lock_wait_s;
     let now = epoch_ts(ctx.now);
@@ -3674,7 +3689,7 @@ fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], resolve: Resolve<'_>
         let (Some(sid), Some(domain)) = (sid.filter(|s| !s.is_empty()), domain.filter(|s| !s.is_empty())) else {
             return Ok(refused(2, "usage: fleet session experts --register <sid> --domain D [--note N] [--face G]"));
         };
-        let full = match resolve(k, sid) {
+        let (full, catalog_harness) = match register(k, sid) {
             Ok(full) => full,
             Err(why) => return Ok(refused(1, format!("fleet session experts: {why}"))),
         };
@@ -3686,6 +3701,7 @@ fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], resolve: Resolve<'_>
                 Err(why) => return Ok(refused(1, format!("fleet session experts --face: {why}"))),
             },
         };
+        let harness_of = catalog_harness.map(str::to_owned).unwrap_or_else(|| seat_harness(ctx.state_root, &full));
         let said = with_table(ctx.global, wait, |table| {
             let old = table.get(&full).and_then(Value::as_object).cloned().unwrap_or_default();
             let held = text(&old, "face").map(str::to_owned);
@@ -3695,7 +3711,7 @@ fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], resolve: Resolve<'_>
                 }
             }
             let mut row = Map::new();
-            for (key, value) in [("domain", json!(domain)), ("registered", json!(now)), ("last_refreshed", json!(now)), ("note", json!(note.unwrap_or(""))), ("harness", json!("claude"))] {
+            for (key, value) in [("domain", json!(domain)), ("registered", json!(now)), ("last_refreshed", json!(now)), ("note", json!(note.unwrap_or(""))), ("harness", json!(harness_of))] {
                 row.insert(key.into(), value);
             }
             if let Some(planted) = face.clone().or(held) {
@@ -3732,8 +3748,8 @@ fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], resolve: Resolve<'_>
         let (Some(sid), false) = (sid, to == Some("")) else {
             return Ok(refused(2, "usage: fleet session experts --retire <sid> [--to <sid2>]"));
         };
-        // The successor is a SESSION, resolved as --register resolves one: a raw prefix stored as a key is unreachable.
-        let to = match to.map(|t| resolve(k, t)) {
+        // The successor remains Claude-only; a raw prefix stored as a key is unreachable.
+        let to = match to.map(|t| successor(k, t)) {
             None => None,
             Some(Ok(full)) => Some(full),
             Some(Err(why)) => return Ok(refused(1, format!("fleet session experts: --to: {why}"))),
@@ -4356,6 +4372,31 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         (std::fs::canonicalize(&home).unwrap(), std::fs::canonicalize(&t).unwrap(), at)
     }
 
+    /// An id-only test resolver leaves the program to the seat record.
+    fn session_with_ids(ctx: &Ctx<'_>, args: &[String], resolve: Resolve<'_>) -> CliAnswer {
+        serve_session_with(ctx, args, &|k, sid| resolve(k, sid).map(|full| (full, None)), resolve)
+    }
+
+    #[test]
+    fn a_registered_session_carries_the_harness_of_the_seat_that_names_it() {
+        let global = scratch("sessionagy");
+        let c = ctx(&global, None, 1_800_000_000.0);
+        let sid = "abcdef-0000-full";
+        let record = crate::record::record_path(c.state_root.unwrap(), "expert-agy");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, json!({"seat": "expert-agy", "harness": "vendor-cli", "cli": "agy", "session": sid}).to_string()).unwrap();
+        let resolve = |_: &Knobs, p: &str| -> Result<String, String> { Ok(format!("{p}-0000-full")) };
+        let reg = session_with_ids(&c, &words(&["--register", "abcdef", "--domain", "fleet", "--note", "lead"]), &resolve);
+        assert_eq!(reg.rc, 0, "{reg:?}");
+        assert_eq!(table(&global)["abcdef-0000-full"]["harness"], "vendor-cli", "the row claims a harness the seat does not run");
+        assert_eq!(seat_harness(c.state_root, sid), "vendor-cli");
+        // A Claude transport word of the seat is not a cv harness name: it reads as the registry default.
+        std::fs::write(&record, json!({"seat": "expert-agy", "harness": crate::recipe::CLAUDE_PROXY, "session": sid}).to_string()).unwrap();
+        assert_eq!(seat_harness(c.state_root, sid), DEFAULT_HARNESS);
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+
     /// A Claude Code double that logs what it was run with into `dir` and, like Claude Code, appends to the transcript it
     /// resumed unless it runs as an unsaved fork (`--fork-session --no-session-persistence`): if an ask ever resumed the
     /// author's session without both, the author's bytes would change.
@@ -4550,7 +4591,6 @@ cat <<'STREAM'
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
-
     #[test]
     fn an_ask_whose_fork_ends_with_no_answer_fails_by_name_and_keeps_the_forks_stream() {
         // A fork that exits with success but writes no text (its last reply only thought) must not read as a done ask with
@@ -4616,7 +4656,6 @@ cat <<'STREAM'
         assert!(text.lines.iter().any(|l| l.contains("CHANGED under the ask")), "{text:?}");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
-
 
     /// Wait for the fork a live ask started (its id read from the --json payload or the text answer's first line) to end,
     /// and answer its id.
@@ -5014,7 +5053,7 @@ cat <<'STREAM'
         let dear = serve(&c, &words(&["ask", sid, "what word?"]));
         assert_eq!(dear.rc, 1, "{dear:?}");
         let note = &dear.notes[0];
-        assert!(note.contains("36350 tokens") && note.contains("36000 (experts.ask_max_tokens)") && note.contains("--cold"), "{note}");
+        assert!(note.contains("36350 tokens") && note.contains("over the line of 36000; pass --cold") && note.contains("--cold"), "{note}");
         assert!(!logs.join("args").exists(), "a refusal runs nothing");
         // An unknown word that is no topic and has no transcript refuses by name.
         let none = serve(&c, &words(&["ask", "no-such-session", "q"]));
@@ -5042,20 +5081,20 @@ cat <<'STREAM'
         let resolve = |_: &Knobs, p: &str| -> Result<String, String> {
             if p.len() < 6 { Err("need a session id (or a unique prefix, 6+ chars)".into()) } else { Ok(format!("{p}-0000-full")) }
         };
-        assert_eq!(serve_session(&c, &[], &resolve).lines, vec!["no experts registered".to_owned()]);
-        let reg = serve_session(&c, &words(&["--register", "abcdef", "--domain", "fleet", "--note", "lead"]), &resolve);
+        assert_eq!(session_with_ids(&c, &[], &resolve).lines, vec!["no experts registered".to_owned()]);
+        let reg = session_with_ids(&c, &words(&["--register", "abcdef", "--domain", "fleet", "--note", "lead"]), &resolve);
         assert_eq!(reg.lines, vec!["registered abcdef-0000- as expert: fleet".to_owned()], "{reg:?}");
         let row = table(&global)["abcdef-0000-full"].clone();
         assert_eq!(row["domain"], "fleet");
         assert_eq!(row["harness"], "claude");
         assert_eq!(row["note"], "lead");
-        let short = serve_session(&c, &words(&["--register", "abc", "--domain", "fleet"]), &resolve);
+        let short = session_with_ids(&c, &words(&["--register", "abc", "--domain", "fleet"]), &resolve);
         assert_eq!(short.rc, 1);
-        let refreshed = serve_session(&c, &words(&["--refresh", "abcdef"]), &resolve);
+        let refreshed = session_with_ids(&c, &words(&["--refresh", "abcdef"]), &resolve);
         assert_eq!(refreshed.lines, vec!["refreshed abcdef-0000- (fleet)".to_owned()]);
-        let listed = serve_session(&c, &[], &resolve);
+        let listed = session_with_ids(&c, &[], &resolve);
         assert_eq!(listed.lines[0], "fleet session experts (1):", "{listed:?}");
-        let retired = serve_session(&c, &words(&["--retire", "abcdef", "--to", "fedcba"]), &resolve);
+        let retired = session_with_ids(&c, &words(&["--retire", "abcdef", "--to", "fedcba"]), &resolve);
         assert_eq!(retired.lines, vec!["retired abcdef-0000- (-> fedcba-0000-full)".to_owned()], "{retired:?}");
         let t = table(&global);
         assert_eq!(t["abcdef-0000-full"]["successor"], "fedcba-0000-full");
@@ -5063,7 +5102,7 @@ cat <<'STREAM'
         let _held = LockGuard::try_exclusive(&global.join(format!("{FILE}.lock"))).unwrap();
         let mut busy_ctx = ctx(&global, None, 1_800_000_000.0);
         busy_ctx.knobs.as_mut().unwrap().expiry.lock_wait_s = 0.0;
-        let busy = serve_session(&busy_ctx, &words(&["--refresh", "fedcba"]), &resolve);
+        let busy = session_with_ids(&busy_ctx, &words(&["--refresh", "fedcba"]), &resolve);
         assert_eq!(busy.rc, BUSY_RC, "{busy:?}");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
@@ -5077,7 +5116,7 @@ cat <<'STREAM'
         for i in 0..8 {
             let sid = format!("e{i:05}");
             let domain = format!("proj{i}");
-            let out = serve_session(&c, &words(&["--register", sid.as_str(), "--domain", domain.as_str()]), &resolve);
+            let out = session_with_ids(&c, &words(&["--register", sid.as_str(), "--domain", domain.as_str()]), &resolve);
             assert_eq!(out.rc, 0, "{out:?}");
         }
         // proj0..proj3 are registered projects (proj0's entry carries the pad that keeps the file registry-sized);
@@ -5093,7 +5132,7 @@ cat <<'STREAM'
         assert!(registry_len > 96 * 1024, "the fixture registry is {registry_len} B");
         // Settle every stamp past the racy window, then warm both file caches.
         let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
-        let warm = serve_session(&c, &[], &resolve);
+        let warm = session_with_ids(&c, &[], &resolve);
         assert_eq!(warm.lines[0], "fleet session experts (8):", "{warm:?}");
         assert!(warm.lines.iter().any(|l| l.contains("proj0") && l.contains("commit drift unknown")), "{warm:?}");
         assert!(warm.lines.iter().any(|l| l.contains("proj7")) && !warm.lines.iter().any(|l| l.contains("proj7") && l.contains("commit drift unknown")), "{warm:?}");
@@ -5106,7 +5145,7 @@ cat <<'STREAM'
         };
         // The repeat listing reads neither the expert registry nor the project registry off disk.
         let before = rchar();
-        let again = serve_session(&c, &[], &resolve);
+        let again = session_with_ids(&c, &[], &resolve);
         let read = rchar().saturating_sub(before);
         assert!(read < 48 * 1024, "a repeat listing read {read} B — the {registry_len} B project registry was paid again");
         assert!(again.lines.iter().any(|l| l.contains("proj7") && !l.contains("commit drift unknown")), "{again:?}");
@@ -5115,7 +5154,7 @@ cat <<'STREAM'
         changed.insert("proj7".to_owned(), json!({"path": "/p7"}));
         std::fs::write(&registry_file, json!({"projects": changed}).to_string()).unwrap();
         let before = rchar();
-        let moved = serve_session(&c, &[], &resolve);
+        let moved = session_with_ids(&c, &[], &resolve);
         let reread = rchar().saturating_sub(before);
         assert!(reread > registry_len / 2, "control: a changed {registry_len} B registry read only {reread} B");
         assert!(moved.lines.iter().any(|l| l.contains("proj7") && l.contains("commit drift unknown")), "{moved:?}");
@@ -5190,7 +5229,7 @@ cat <<'STREAM'
             Ok(reply_ref.lock().unwrap().clone())
         });
         let mut c = ctx_over(&global, &state_root, None, last + 60.0, None, None);
-        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demojc".into()));
+        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demokc".into()));
 
         let asked = serve(&c, &words(&["ask", "codex-land", "what holds the queue?", "--json"]));
         assert_eq!(asked.rc, 0, "{asked:?}");
@@ -5215,7 +5254,7 @@ cat <<'STREAM'
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
-    // danger: lost-data: porting an agy expert must refuse a live store, keep the full pack beside it, cut only from the middle under experts.agy_step_max_bytes, and refuse cursor before packing.
+    // danger: lost-data: porting an agy expert must refuse a live store, keep the full pack beside it, cut only from the middle under agy_step_max_bytes, and refuse cursor before packing.
     #[test]
     fn agy_expert_build_ports_middle_cuts_guards_live_store_and_refuses_cursor() {
         let global = scratch("agy-expert");
@@ -5360,7 +5399,6 @@ mod hardening_tests {
             "sessions.cv_tmpdir" => json!(""),
             "experts.claude_bg_host" => json!(false),
             "experts.ask_model" => json!("claude-opus-5-5"),
-            "experts.ask_allowed_tools" => json!(["Read"]),
             "seats.claude_exe" => json!("claude"),
             _ => json!(200),
         }))
@@ -5434,30 +5472,20 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
                 Ok(match key {
                     "sessions.cv_exe" => json!("cv"),
                     "sessions.cv_tmpdir" => json!(""),
-                    "experts.idle_expire_s" => json!(300),
-                    "handoff.experts_lock_wait_s" => json!(2.0),
                     "experts.claude_bg_host" => json!(false),
                     "experts.diff_rebuild_lines" => json!(200),
                     "experts.cross_family_pack_tokens" => json!(8000),
-                    "sessions.cv_timeout_s" => json!(15.0),
                     "sessions.expert_stale_d" => json!(7),
                     "face.max_chars" => json!(48),
                     "experts.ask_model" => json!("claude-opus-5-5"),
-                    "experts.ask_timeout_s" => json!(180),
-                    "experts.ask_allowed_tools" => json!(["Read", "Grep", "Glob"]),
                     "experts.awake_max_s" => json!(3600),
                     other => return Err(format!("unexpected key {other}")),
                 })
             }
         };
-        assert!(Knobs::read(&get_with("sessions.cv_timeout_s", "NaN")).is_err());
-        assert!(Knobs::read(&get_with("handoff.experts_lock_wait_s", "inf")).is_err());
+        assert!(Knobs::read(&get_with("experts.awake_max_s", "NaN")).is_err());
+        assert!(Knobs::read(&get_with("experts.awake_max_s", "inf")).is_err());
         let base = get_with("", "");
-        // A tool list that names no tool (a shell word, a non-list) is an error naming the key, never a wider fork.
-        for bad in [json!(["Read", "rm -rf /"]), json!(["Bash(git log:*"]), json!("Read"), json!([1])] {
-            let read = Knobs::read(&|key: &str| if key == "experts.ask_allowed_tools" { Ok(bad.clone()) } else { base(key) });
-            assert!(read.as_ref().is_err_and(|e| e.contains("experts.ask_allowed_tools")), "{bad} read as {read:?}");
-        }
         let mut custom = Knobs::read(&base).expect("read shipped ask knobs");
         assert_eq!(custom.ask_model, "claude-opus-5-5");
         assert_eq!(custom.ask_timeout_s, 180.0);
@@ -5536,7 +5564,6 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         assert_eq!(read(&global).unwrap().len(), 1);
         std::fs::remove_file(&reg).unwrap();
         assert!(read(&global).unwrap().is_empty());
-        assert!(fleetd_infra::heap::registered().iter().any(|st| st.owner == "seats.experts.registry"));
         let _ = std::fs::remove_dir_all(&global);
     }
 }

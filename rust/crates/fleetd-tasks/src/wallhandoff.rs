@@ -545,7 +545,6 @@ fn reading(rows: Value, seats: Value, pools: Value) -> Value {
         "pools": pools,
         "policy_rev": 1,
         "policy": {
-            "custody.headroom_floor_pct": 5.0,
             "custody.any_project_seats": [],
             "capacity.provider_families": ["anthropic=claude", "codex=codex"],
         },

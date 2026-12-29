@@ -27,6 +27,14 @@ pub const REST_KEY: &str = "skills.rest_listing";
 pub const RENDERED_RESTS: [&str; 2] = ["name-only", "user-invocable-only"];
 /// Claude Code's per-skill listing states (settings.json `skillOverrides`, 2.1.319).
 pub const LISTING_STATES: [&str; 4] = ["on", "name-only", "user-invocable-only", "off"];
+/// Skills no hub holds that are listed at the rest too, unless skills.front names them: those a Claude login syncs, and the longest of Claude Code's own.
+pub const UNSHARED_REST: [&str; 19] = [
+    "anthropic-skills:android-widget-builder", "anthropic-skills:built-in-browser", "anthropic-skills:chrome-browser",
+    "anthropic-skills:computer-use", "anthropic-skills:deep-research", "anthropic-skills:docs", "anthropic-skills:docx",
+    "anthropic-skills:google-workspace", "anthropic-skills:import-memory", "anthropic-skills:iphone-widget-builder",
+    "anthropic-skills:morning", "anthropic-skills:pdf", "anthropic-skills:pptx", "anthropic-skills:skill-creator",
+    "anthropic-skills:xlsx", "artifact-capabilities", "claude-api", "code-review", "dataviz",
+];
 pub const SKILL_LISTING_BUNDLED_CHARS: i64 = 9000;
 pub const SKILL_LISTING_HEADROOM: f64 = 1.25;
 pub const BUDGET_KEY: &str = "skillListingBudgetFraction";
@@ -100,6 +108,9 @@ fn words(settings: &Map<String, Value>, key: &str) -> Vec<String> {
 }
 
 impl Want {
+    /// The skill listing alone: what a home fleet only hooks gets (another family's Claude Code, whose compaction is its seat's).
+    pub fn listing_only(&self) -> Want { Want { listing: self.listing.clone(), ..Want::default() } }
+
     /// The pass's inputs from the fleet settings (the shipped catalog under the host's file) and the skills hub.
     pub fn read(settings: &Map<String, Value>, hub: Option<PathBuf>) -> Want {
         let mut want = Want::default();
@@ -217,9 +228,10 @@ pub fn description(path: &Path) -> String {
 
 pub fn skill_overrides(listing: &Listing, current: &Map<String, Value>) -> Map<String, Value> {
     let mut out = current.clone();
-    for name in skill_names(&listing.hub) {
+    for name in skill_names(&listing.hub).into_iter().chain(UNSHARED_REST.map(str::to_owned)) {
         let held = out.get(&name).and_then(Value::as_str);
-        let ours = held.is_some_and(|s| s == listing.rest || RENDERED_RESTS.contains(&s));
+        // Matching today's setting is not ownership: an explicit on/off must survive a later change or promotion.
+        let ours = held.is_some_and(|s| RENDERED_RESTS.contains(&s));
         if listing.front.contains(&name) || listing.rest == "on" {
             if ours {
                 out.remove(&name);
@@ -331,7 +343,7 @@ fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, 
         if held.get(OVERRIDES_KEY) != doc.get(OVERRIDES_KEY) || held.get(BUDGET_KEY) != doc.get(BUDGET_KEY) {
             let hidden = doc.get(OVERRIDES_KEY).and_then(Value::as_object)
                 .map_or(0, |o| o.values().filter(|v| v.as_str() == Some(listing.rest.as_str())).count());
-            said.push(format!("skill listing: {hidden} hub skill(s) at {} outside {FRONT_KEY}", listing.rest));
+            said.push(format!("skill listing: {hidden} skill(s) at {} outside {FRONT_KEY}", listing.rest));
         }
     }
     if let Some(question) = &want.account_question {

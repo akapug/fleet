@@ -31,6 +31,11 @@ impl MapDuty {
             tasks,
             Some(state_root.join(".state").join("map")),
         ));
+        let held = Arc::downgrade(&index);
+        fleetd_infra::heap::every_pass(move || {
+            held.upgrade()?.rest(fleetd_infra::filecache::IDLE);
+            Some(())
+        });
         Self { index }
     }
 
@@ -76,10 +81,6 @@ impl Duty for MapDuty {
             .unwrap_or("");
         let answer: CliAnswer = map_index::cli::handle(&self.index, &args, cwd);
         Ok(answer.to_value())
-    }
-
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        self.index.census()
     }
 
     /// The concrete duty, so the composition can lend its index to the console (`MapDuty::index`).

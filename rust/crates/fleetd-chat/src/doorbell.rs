@@ -7,7 +7,7 @@ use crate::cursor;
 use crate::deliverable::{hold_row, pair_fyi, pair_row};
 use crate::delivery;
 use crate::error::{ChatError, Result};
-use crate::names::{names_match, owner_header, quoting_header, scrub_cut, MAX_BYTES, OWNER_HEADER, PEER_HEADER, PHONE_MARK, SERVICE_HEADER};
+use crate::names::{names_match, one_line, owner_header, backed_header, scrub_cut, OWNER_HEADER, PEER_HEADER, PHONE_MARK, SERVICE_HEADER, UNPROVEN_HEADER};
 use crate::needs_act;
 use crate::render::{launder, py_str, truthy, whole_command, Row};
 use crate::rows::read_checked;
@@ -24,11 +24,12 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub const HOUR_S: f64 = 3600.0;
+/// Seconds a quiet row or standing-room FYI waits before ringing an idle seat's beacon.
+pub const PAIR_FYI_WAKE_WINDOW_S: f64 = 600.0;
 pub const FIRST_LINE_CHARS: usize = 160;
 pub const NAME_CHARS: usize = 80;
 pub const FULL_TEXT_ID: &str = "fleet store get hook:doorbell";
 const UNCOUNTED: [&str; 5] = ["owner", "direct", "pointed", "catch-up", "hook-missed"];
-const BREAK: &str = " \u{23ce} ";
 const EVENT_KEYS: [&str; 6] = ["key", "room", "at", "kind", "owner", "id"];
 
 /// One wake event handed to [`record`].
@@ -74,7 +75,7 @@ fn same_dev_ino(m: &Map<String, Value>, dev: u64, ino: u64) -> bool { mu64(m, "d
 fn entry_at_idx(st: &DoorbellState, is_u: bool, idx: usize) -> &Map<String, Value> { if is_u { &st.unrung[idx] } else { &st.owed[idx] } }
 
 fn row_is_broadcast(settings: &Settings, row: &Row) -> bool {
-    address::broadcast(mstr_or(row, "text", ""), settings.flag("wake.broadcast_lead_only"), needs_act::owner_message(row, settings))
+    address::broadcast(mstr_or(row, "text", ""), true, needs_act::owner_message(row, settings))
 }
 
 fn state_dir(store: &ChatStore) -> PathBuf {
@@ -218,13 +219,8 @@ fn chars_cut(text: &str, rid: Option<&str>) -> String {
     format!("{head}{suffix}")
 }
 
-/// A text on one line as the doorbell shows it: each line laundered, and [`BREAK`] where he broke it.
-pub(crate) fn join_body(text: &str) -> String {
-    text.split('\n').map(|p| launder(p).trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(BREAK)
-}
-
 fn body_cut(settings: &Settings, text: &str, rid: Option<&str>, byte_cap: Option<usize>) -> (String, bool) {
-    let joined = join_body(text);
+    let joined = one_line(text);
     if let Some(cap) = byte_cap {
         if joined.len() <= cap { return (joined, true); }
         let mut end = cap;
@@ -243,6 +239,16 @@ fn body_cut(settings: &Settings, text: &str, rid: Option<&str>, byte_cap: Option
     (format!("{} (cut, {} more chars{pull})", prefix.trim_end(), chars.len() - cap), false)
 }
 
+fn headline_sources<'a>(after: &str, text: &'a str) -> Vec<std::borrow::Cow<'a, str>> {
+    let mut sources = vec![std::borrow::Cow::Borrowed(text)];
+    if let Some((lead, _)) = after.split_once(", named past the cut: ") {
+        if lead.starts_with('@') && !lead.chars().any(char::is_whitespace) {
+            sources.push(std::borrow::Cow::Owned(format!("{lead}, named past the cut: {text}")));
+        }
+    }
+    sources
+}
+
 /// `(lead_line, shows_row_whole)` (`doorbell._headline`).
 pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool) {
     let Some(row) = rows.first() else { return (line.trim().to_string(), false) };
@@ -254,32 +260,32 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
             let marker = format!(": {his}");
             if let Some(rel) = line[head_len..].find(&marker) {
                 let after = &line[head_len + rel + marker.len()..];
-                let mut sources = vec![std::borrow::Cow::Borrowed(text)];
-                if let Some((lead, _)) = after.split_once(", named past the cut: ") {
-                    if lead.starts_with('@') && !lead.chars().any(char::is_whitespace) {
-                        sources.push(std::borrow::Cow::Owned(format!("{lead}, named past the cut: {text}")));
-                    }
-                }
-                for source in &sources {
-                    let joined = join_body(source);
-                    let matches_rendered = |s: &str| {
-                        let rendered = scrub_cut(s, cap).0;
-                        let rendered_cut = crate::names::row_text(s, rid, cap);
-                        after.starts_with(rendered.as_str()) || after.starts_with(rendered_cut.as_str())
-                    };
-                    if matches_rendered(&joined) || matches_rendered(source) {
-                        let (body, whole) = body_cut(settings, source, rid, Some(cap));
+                for source in headline_sources(after, text) {
+                    let (rendered, rendered_cut) = (scrub_cut(&source, cap).0, crate::names::row_text(&source, rid, cap));
+                    if !rendered.is_empty() && (after.starts_with(rendered.as_str()) || after.starts_with(rendered_cut.as_str())) {
+                        let (body, whole) = body_cut(settings, &source, rid, Some(cap));
                         return (format!("{}{body}", &line[..head_len + rel + marker.len()]), whole);
                     }
                 }
             }
         }
-        let rendered = scrub_cut(text, MAX_BYTES).0;
-        let quoting = line[head_len..].split_once(": ").map_or("", |(_, after)| quoting_header(after));
-        for hdr in ["", PEER_HEADER, SERVICE_HEADER, &format!("{PHONE_MARK} "), quoting] {
-            if let Some(rel) = line[head_len..].find(&format!(": {hdr}{rendered}")) {
-                let (body, whole) = body_cut(settings, text, rid, None);
-                return (format!("{}{body}", &line[..head_len + rel + 2 + hdr.len()]), whole);
+        let quoting = line[head_len..].split_once(": ").map_or("", |(_, after)| backed_header(after));
+        let phone = format!("{PHONE_MARK} ");
+        for hdr in ["", PEER_HEADER, UNPROVEN_HEADER, SERVICE_HEADER, phone.as_str(), quoting] {
+            let marker = format!(": {hdr}");
+            let Some(rel) = line[head_len..].find(&marker) else { continue };
+            let after = &line[head_len + rel + marker.len()..];
+            let after_clean = strip_tail(after).trim_end();
+            let spent = if hdr == UNPROVEN_HEADER || !backed_header(hdr).is_empty() { PEER_HEADER.len() } else { hdr.len() };
+            let act_cap = crate::wake::act_row_bytes(settings).saturating_sub(spent).max(1);
+            for source in headline_sources(after_clean, text) {
+                let whole_rendered = one_line(&source);
+                if whole_rendered.is_empty() { continue; }
+                let act_cut = crate::names::row_text(&source, rid, act_cap);
+                if after_clean == whole_rendered.as_str() || after_clean == act_cut.as_str() {
+                    let (body, whole) = body_cut(settings, &source, rid, None);
+                    return (format!("{}{body}", &line[..head_len + rel + marker.len()]), whole);
+                }
             }
         }
         // A cut row: this header stands beside the cut too, or it would leave none of the row's words.
@@ -385,9 +391,10 @@ pub fn rest_aside(st: &mut DoorbellState) -> Aside {
     Aside { owed: held_owed, unrung: held_unrung }
 }
 
-pub fn restart_aside(st: &mut DoorbellState, allow_rest_pass: bool) -> Aside {
-    let (owed, held_owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(|e| order_passes(e, allow_rest_pass));
-    let (unrung, held_unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(|e| order_passes(e, allow_rest_pass));
+pub fn restart_aside(st: &mut DoorbellState, allow_rest_pass: bool, moving: bool) -> Aside {
+    let passes = |e: &Map<String, Value>| if moving { truthy(e.get("stop_pass")) } else { order_passes(e, allow_rest_pass) };
+    let (owed, held_owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(passes);
+    let (unrung, held_unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(passes);
     (st.owed, st.unrung) = (owed, unrung);
     Aside { owed: held_owed, unrung: held_unrung }
 }
@@ -588,12 +595,12 @@ fn ripe_at(settings: &Settings, st: &DoorbellState, e: &Map<String, Value>, now:
     let mut window = settings.int("chat.wake_coalesce_s") as f64;
     // A row that asks nothing waits the longer window, its debounce inside it, so it rings no later than that.
     if truthy(e.get("quiet")) {
-        window = window.max(settings.int("chat.pair_fyi_wake_window_s") as f64 - settings.number("beacon_doorbell.debounce_s"));
+        window = window.max(PAIR_FYI_WAKE_WINDOW_S - settings.number("beacon_doorbell.debounce_s"));
     }
     let ripe = at + window;
     if let Some(&last) = st.fyi_rung.get(mstr_or(e, "room", "")) {
         if !last.is_finite() || last > now + skew { return None; }
-        return Some(ripe.max(last + settings.int("chat.pair_fyi_wake_window_s") as f64));
+        return Some(ripe.max(last + PAIR_FYI_WAKE_WINDOW_S));
     }
     Some(ripe)
 }
@@ -613,11 +620,11 @@ fn debounce_since(settings: &Settings, st: &DoorbellState, now: f64) -> Option<f
 
 fn held_at(st: &DoorbellState, e: &Map<String, Value>, now: f64) -> f64 { num_val(e.get("held_at")).or(st.since).unwrap_or(now) }
 
-fn urgent_reason(settings: &Settings, w: &[&Map<String, Value>]) -> Option<&'static str> {
+fn urgent_reason(_settings: &Settings, w: &[&Map<String, Value>]) -> Option<&'static str> {
     let w: Vec<_> = w.iter().filter(|e| !truthy(e.get("ahead"))).collect();
     if w.iter().any(|e| truthy(e.get("owner"))) { Some("owner") }
     else if w.iter().any(|e| mstr(e, "kind") == Some("direct") && !truthy(e.get("quiet"))) { Some("direct") }
-    else if settings.flag("beacon_doorbell.pointed_rings_now") && w.iter().any(|e| truthy(e.get("pointed"))) { Some("pointed") }
+    else if w.iter().any(|e| truthy(e.get("pointed"))) { Some("pointed") }
     else { None }
 }
 
@@ -676,6 +683,23 @@ pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool)
     let cap = RINGS_PER_H;
     if cap > 0 && rec.len() >= cap { at = at.max(rec[rec.len() - cap] + HOUR_S); }
     Some(held.map_or(at, |end| at.max(end)))
+}
+
+/// [`due`] and [`next_check`] of a watch that bundles (`--bundle`): a row whose key is in `at_once` rings now, the others
+/// together once the first was held `every` seconds, or at `flush`, just before the watch ends. A running turn's hook still
+/// hands its rows over first.
+pub fn bundle_due(settings: &Settings, st: &DoorbellState, now: f64, busy: bool, at_once: &BTreeSet<String>, every: f64, flush: Option<f64>)
+                  -> (Option<&'static str>, Option<f64>) {
+    let w = waking(&st.unrung);
+    if w.is_empty() { return (due(settings, st, now, false, busy), next_check(settings, st, now, busy)); }
+    let first = |urgent: bool| w.iter().filter(|e| mstr(e, "key").is_some_and(|k| at_once.contains(k)) == urgent)
+        .map(|e| held_at(st, e, now)).reduce(f64::min);
+    let hook = if busy { settings.number("beacon_doorbell.busy_hook_s") } else { 0.0 };
+    let urgent = first(true).map(|t| t + hook);
+    let rest = first(false).map(|t| flush.map_or(t + every, |end| end.min(t + every)));
+    let why = if urgent.is_some_and(|t| t <= now) { Some(if busy { "hook-missed" } else { "direct" }) }
+        else { rest.is_some_and(|t| t <= now).then_some("debounce") };
+    (why, urgent.into_iter().chain(rest).reduce(f64::min))
 }
 
 fn actionable(e: &Map<String, Value>) -> bool { truthy(e.get("owner")) || matches!(mstr(e, "kind"), Some("direct" | "addressed")) }
@@ -741,7 +765,7 @@ const EVENT_WHOLE_CHARS: usize = 500;
 /// Maximum recent doorbell offers retained in state.
 const OFFERS_KEPT: usize = 8;
 
-fn room_pulls(store: &ChatStore, _settings: &Settings, unread: &[&Map<String, Value>], seat: &str) -> String {
+fn room_pulls(store: &ChatStore, settings: &Settings, unread: &[&Map<String, Value>], seat: &str) -> String {
     let mut by_room: BTreeMap<String, Vec<&Map<String, Value>>> = BTreeMap::new();
     for e in unread { by_room.entry(mstr_or(e, "room", "").to_string()).or_default().push(*e); }
     let mut order: Vec<String> = by_room.keys().cloned().collect();
@@ -749,7 +773,7 @@ fn room_pulls(store: &ChatStore, _settings: &Settings, unread: &[&Map<String, Va
     let shown = PULL_ROOMS;
     let mut out: Vec<String> = order.iter().take(shown).map(|room| {
         let group = &by_room[room];
-        let where_ = if room.starts_with(DM_PREFIX) { format!("--dm --seat {seat}") } else { format!("--room {room}") };
+        let where_ = if room.starts_with(DM_PREFIX) { format!("--dm --seat {seat}") } else { format!("--room {}", crate::roomname::shown(settings, room)) };
         let ids: BTreeSet<String> = group.iter().filter_map(|e| mstr(e, "id").filter(|s| !s.is_empty()).map(str::to_string)).collect();
         match pull_start(store, room, &ids) {
             Some(start) => format!("fleet chat read {where_} {start}"),
@@ -831,7 +855,7 @@ pub fn narrow_offer(st: &mut DoorbellState, rid: &str, carried: &BTreeSet<String
 }
 
 /// Confirm the client printed offer `rid`: moves only the offered keys once (`doorbell.rung`).
-pub fn rung(settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) -> bool {
+pub fn rung(_settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) -> bool {
     let Some(pos) = st.offers.iter().position(|(k, _)| k == rid) else { return false };
     let (_, got) = st.offers.remove(pos);
     if !UNCOUNTED.contains(&mstr_or(&got, "why", "")) {
@@ -845,7 +869,7 @@ pub fn rung(settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) ->
     }
     let keys: BTreeSet<String> = got.get("keys").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let window = settings.int("chat.pair_fyi_wake_window_s") as f64;
+    let window = PAIR_FYI_WAKE_WINDOW_S;
     st.fyi_rung.retain(|_, &mut t| now - t < window);
     for e in &st.unrung {
         if mstr(e, "key").is_some_and(|k| keys.contains(k)) && truthy(e.get("fyi")) {

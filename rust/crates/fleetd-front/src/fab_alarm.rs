@@ -652,8 +652,9 @@ fn push_key(host: &dyn Host, service: &str) -> Option<PathBuf> {
     key.is_file().then_some(key)
 }
 
-/// ast.literal_eval of what `fleet settings get` prints: a str, a number, None, a bool or a list of those.
-fn literal(text: &str) -> Option<Value> {
+/// Parse the literal before the source label. Both can contain ` (`; an expired override
+/// renders as `value (default (until … expired))`, so the last opening parenthesis is not the boundary.
+fn setting_literal(text: &str) -> Option<Value> {
     fn parse(c: &[char], i: &mut usize) -> Option<Value> {
         while c.get(*i).is_some_and(|x| x.is_whitespace()) {
             *i += 1;
@@ -722,33 +723,35 @@ fn literal(text: &str) -> Option<Value> {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     let v = parse(&chars, &mut i)?;
-    chars[i..].iter().all(|c| c.is_whitespace()).then_some(v)
+    matches!(&chars[i..], [' ', '(', _, .., ')']).then_some(v)
 }
 
-/// homeroots.fleet_setting(key, seat): one fleet setting's value. Err: FabdUnknown's words, or the CLI's absence
-/// (FileNotFoundError), which the caller reads the same way.
-fn fleet_setting(host: &mut dyn Host, key: &str, seat: &str) -> Result<Value, String> {
+/// Multi-key `settings get` returns one literal per key in request order. Never quote its output in an alarm.
+fn fabd_settings(host: &mut dyn Host, seat: &str) -> Result<Map<String, Value>, String> {
     let cli = fleet_cli(host)?;
     let env: Vec<(String, String)> = push_key(host, seat)
         .map(|k| vec![("FLEETD_KEY_FILE".to_owned(), k.to_string_lossy().into_owned())])
         .unwrap_or_default();
-    let argv = vec![cli, "settings".into(), "get".into(), key.into()];
-    let (rc, out, err) = host.run(&argv, None, &env, Duration::from_secs(30)).map_err(|e| {
-        format!("fleet settings get {key}: {}", match e { RunErr::Os(t) => t, RunErr::Timeout => "TimeoutExpired".into() })
+    let mut argv = vec![cli, "settings".into(), "get".into()];
+    argv.extend(FABD_KEYS.map(str::to_owned));
+    let (rc, out, _) = host.run(&argv, None, &env, Duration::from_secs(30)).map_err(|e| {
+        format!("fleet settings get: {}", match e { RunErr::Os(t) => t, RunErr::Timeout => "TimeoutExpired".into() })
     })?;
-    let line = out.trim();
-    let lead = format!("{key} = ");
-    let parsed = line.strip_prefix(&lead).and_then(|rest| {
-        let open = rest.rfind(" (")?;
-        let tail = &rest[open + 2..];
-        (tail.ends_with(')') && !tail[..tail.len() - 1].contains(['(', ')'])).then(|| &rest[..open])
-    });
-    let Some(value) = parsed.filter(|_| rc == 0) else {
-        let words = if err.trim().is_empty() { out.trim() } else { err.trim() };
-        let tail: String = words.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
-        return Err(format!("fleet settings get {key}: rc {rc}: {tail}"));
-    };
-    literal(value).ok_or_else(|| format!("fleet settings get {key}: unreadable value {}", repr_str(&cut(value, 80))))
+    if rc != 0 {
+        return Err(format!("fleet settings get: rc {rc}"));
+    }
+    let mut lines = out.lines();
+    let mut conf = Map::new();
+    for key in FABD_KEYS {
+        let line = lines.next().ok_or_else(|| format!("fleet settings get {key}: missing answer"))?;
+        let value = line.strip_prefix(&format!("{key} = ")).and_then(setting_literal)
+            .ok_or_else(|| format!("fleet settings get {key}: unreadable value"))?;
+        conf.insert(key.to_owned(), value);
+    }
+    if lines.next().is_some() {
+        return Err("fleet settings get: unexpected extra line".into());
+    }
+    Ok(conf)
 }
 
 /// A file's text through fleetd-infra's state-file door (the final component not followed, a FIFO refused).
@@ -781,10 +784,7 @@ pub(crate) fn hostname() -> String {
 
 /// homeroots.fabd_admin_argv(homeroots.fabd(seat)): the fab client in fabd's domain-admin scope, where fabd runs.
 fn fabd_admin_argv(host: &mut dyn Host, seat: &str) -> Result<Vec<String>, String> {
-    let mut conf = Map::new();
-    for key in FABD_KEYS {
-        conf.insert(key.to_owned(), fleet_setting(host, key, seat)?);
-    }
+    let conf = fabd_settings(host, seat)?;
     let front = conf.get("fabd_node.front_host").cloned().unwrap_or(Value::Null);
     let fhost = if truthy(Some(&front)) { front.clone() } else { conf.get("fabd_node.host").cloned().unwrap_or(Value::Null) };
     let raw = conf.get("fabd_node.root").cloned().unwrap_or(Value::Null);
@@ -2934,18 +2934,24 @@ mod tests {
         assert_eq!(pin_clause_hosts("placement: build1 is not the pinned host build2; io01 is not the pinned host build2; build2 is held"), vec!["build1", "io01"]);
         assert_eq!(reason_pin_wait(Some(&json!("NO_NODE_NOW: placement: build1 is not the pinned host build2; build2 is held (judged 2026-12-11T12:00:00Z)"))).map(|w| w.1), Some("held".to_owned()));
         assert_eq!(utc_minute(1_796_990_519.4), "2026-12-11T12:01Z");
-        assert_eq!(literal("['ssh', '-o', \"BatchMode=yes\"]"), Some(json!(["ssh", "-o", "BatchMode=yes"])));
-        assert_eq!(literal("None"), Some(Value::Null));
+        assert_eq!(setting_literal("['ssh', '-o', \"BatchMode=yes\"] (default)"), Some(json!(["ssh", "-o", "BatchMode=yes"])));
+        assert_eq!(setting_literal("None (override)"), Some(Value::Null));
+        assert_eq!(setting_literal("'/a (b)' (default (until 2026-12-27T00:00:00Z expired))"), Some(json!("/a (b)")));
+        assert_eq!(setting_literal("'host' trailing (default)"), None);
     }
 
     use std::collections::BTreeMap;
 
-    /// A host answering `fleet settings get KEY` from a table, with only the environment it names.
-    struct Settings1(BTreeMap<&'static str, &'static str>, BTreeMap<&'static str, &'static str>);
+    /// A host counting complete fabd settings reads, with only the environment it names.
+    #[derive(Default)]
+    struct Settings1(BTreeMap<&'static str, &'static str>, BTreeMap<&'static str, &'static str>, usize);
     impl Host for Settings1 {
         fn run(&mut self, argv: &[String], _stdin: Option<&str>, _env: &[(String, String)], _t: Duration) -> Result<(i32, String, String), RunErr> {
-            let key = argv.get(3).cloned().unwrap_or_default();
-            Ok(self.0.get(key.as_str()).map_or((1, String::new(), "no key".into()), |v| (0, format!("{key} = {v} (default)\n"), String::new())))
+            assert_eq!(argv[..3], ["/bin/fleet", "settings", "get"]);
+            assert_eq!(argv[3..], FABD_KEYS);
+            self.2 += 1;
+            let out = FABD_KEYS.map(|key| format!("{key} = {} (default)\n", self.0[key])).concat();
+            Ok((0, out, String::new()))
         }
         fn now(&mut self) -> f64 { 0.0 }
         fn down_owner(&mut self, _host: &str) -> String { String::new() }
@@ -2955,7 +2961,7 @@ mod tests {
 
     #[test]
     fn profile_selects_the_cli_and_reports_the_same_override_on_failure() {
-        let mut host = Settings1(BTreeMap::new(), BTreeMap::new());
+        let mut host = Settings1::default();
         assert_eq!(fleet_cli(&host).unwrap(), "/bin/fleet");
         host.1.insert(FLEET_CLI_ENV, "site-cli");
         assert_eq!(fleet_cli(&host).unwrap(), "/bin/site-cli");
@@ -2967,7 +2973,8 @@ mod tests {
     fn an_explicit_fleetd_file_still_precedes_the_profile_override() {
         // Only is_file() matters: use an ordinary file, never a signing key.
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-        let mut host = Settings1(BTreeMap::new(), BTreeMap::from([(PUSH_KEY_FILE_ENV, file)]));
+        let mut host = Settings1::default();
+        host.1.insert(PUSH_KEY_FILE_ENV, file);
         assert_eq!(push_key(&host, ""), Some(PathBuf::from(file)));
         host.1.insert("FLEETD_KEY_FILE", "explicit");
         assert_eq!(push_key(&host, ""), None);
@@ -3027,8 +3034,9 @@ mod tests {
             ("fabd_node.front_host", "'far-box'"), ("fabd_node.host", "''"), ("fabd_node.root", "'{global}/fabd'"),
             ("fabd_node.admin_token", "'state/credentials/domain-admin.token'"), ("fabd_node.ssh", "['ssh']"),
         ]);
-        let mut host = Settings1(settings, BTreeMap::from([("FLEET_HOME", "/home/x/.fleet")]));
+        let mut host = Settings1(settings, BTreeMap::from([("FLEET_HOME", "/home/x/.fleet")]), 0);
         let argv = fabd_admin_argv(&mut host, "").expect("the default root resolves");
+        assert_eq!(host.2, 1, "one settings call for all fabd keys");
         let want = format!("FABD_SOCKET={}/state/run/fabd.sock", fleetd_fab::fabd_node::expand_fleet_path("{global}/fabd", Path::new("/home/x/.fleet/_global")));
         assert_eq!(want, "FABD_SOCKET=/home/x/.fleet/_global/fabd/state/run/fabd.sock");
         assert!(argv.contains(&want), "{argv:?}");

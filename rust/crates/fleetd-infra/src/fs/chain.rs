@@ -130,9 +130,13 @@ pub fn lock_said(path: &Path, deadline: Instant, poll: Duration, held: &str) -> 
 /// Opens the existing lock file read-only without `O_CREAT` (emitting no `IN_CLOSE_WRITE`),
 /// tests `LOCK_SH | LOCK_NB`, and answers `false` when the lock file is absent or uncontended.
 pub fn lock_held(path: &Path) -> bool {
-    let lock_path = sidecar(path, ".lock");
+    flock_held(&sidecar(path, ".lock"))
+}
+
+/// [`lock_held`] for a lock file named as it stands, such as one another program's flock(2) takes.
+pub fn flock_held(lock_path: &Path) -> bool {
     // fail-open-allow: a missing or unreadable sidecar lock means no proven writer hold, so callers fail open
-    let Ok(file) = open_no_follow(&lock_path, OpenOptions::new().read(true), true) else {
+    let Ok(file) = open_no_follow(lock_path, OpenOptions::new().read(true), true) else {
         return false;
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {

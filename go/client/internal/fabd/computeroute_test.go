@@ -182,7 +182,7 @@ func TestComputeRouteColdUnboundCalls(t *testing.T) {
 		t.Fatalf("job-roots cache after job read: err=%v body=%q", err, cache)
 	}
 
-	// Unheld job exits on fabd_route.unknown_exit (90) and refuses cleanly.
+	// Unheld job exits on computeUnknownExitCode (90) and refuses cleanly.
 	if err := os.Chdir(outside); err != nil {
 		t.Fatal(err)
 	}
@@ -547,8 +547,6 @@ func TestComputeRouteWorktreeAmbiguousRemoteAndSettingsUntil(t *testing.T) {
 			"fabd.route": {"value": "land", "until": 1, "prior_present": true, "prior": "test"}
 		}
 	}`)
-	// Custom fabd_route.unknown_exit in fleet global settings.
-	writeRouteFile(t, filepath.Join(home, "_global", "settings.json"), `{"fabd_route.unknown_exit": 91}`)
 
 	s, err := NewRouteState("")
 	if err != nil {
@@ -563,14 +561,8 @@ func TestComputeRouteWorktreeAmbiguousRemoteAndSettingsUntil(t *testing.T) {
 	if routeVal, err := s.Setting(routeKey, "wtproj"); err != nil || routeVal != "test" {
 		t.Fatalf("expired _settings_until fabd.route = %v, %v; want test", routeVal, err)
 	}
-	if exitCode, err := RouteUnknownExit(""); err != nil || exitCode != 91 {
-		t.Fatalf("RouteUnknownExit() = %d, %v; want 91", exitCode, err)
-	}
-
-	// Out-of-range fabd_route.unknown_exit falls back to catalog default 90.
-	writeRouteFile(t, filepath.Join(home, "_global", "settings.json"), `{"fabd_route.unknown_exit": 999}`)
 	if exitCode, err := RouteUnknownExit(""); err != nil || exitCode != 90 {
-		t.Fatalf("RouteUnknownExit(out-of-range) = %d, %v; want 90", exitCode, err)
+		t.Fatalf("RouteUnknownExit() = %d, %v; want 90", exitCode, err)
 	}
 }
 

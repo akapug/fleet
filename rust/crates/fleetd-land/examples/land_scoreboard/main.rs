@@ -1553,6 +1553,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
         trunk: "main".into(),
         secrets: vec!["acted".into()],
         secrets_files: vec![],
+        tests_whole_on: vec![],
         types: vec!["acted".into(), "{part}".into()],
         lints: vec![],
         test: vec!["acted".into(), "{part}".into(), "{program}".into(), "{name}".into()],

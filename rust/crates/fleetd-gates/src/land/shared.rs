@@ -16,7 +16,6 @@ use std::time::Duration;
 pub const RC_REFUSED: i32 = 1;
 pub const RC_USAGE: i32 = 2;
 
-
 /// What a land or meter call printed and its exit code.
 #[derive(Debug, Default)]
 pub struct Answer {
@@ -327,30 +326,6 @@ pub(crate) fn trunk_config_of(where_: &Path) -> TrunkConfig {
         return TrunkConfig::default();
     };
     trunk_config_in(&common)
-}
-
-pub(crate) fn caches_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{peek, Reading};
-    let mut out = Vec::new();
-    let r = Reading::new("gates.lander.trunk_config", "land/shared.rs:TRUNK_CONFIG_CACHE", "CONFIG_CACHE_MAX")
-        .bound(CONFIG_CACHE_MAX);
-    out.push(match peek(&TRUNK_CONFIG_CACHE) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    let r = Reading::new("gates.lander.packed_refs", "land/shared.rs:PACKED_REFS_CACHE", "CONFIG_CACHE_MAX")
-        .bound(CONFIG_CACHE_MAX);
-    out.push(match peek(&PACKED_REFS_CACHE) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    let r = Reading::new("gates.lander.override_doc", "land/shared.rs:OVERRIDE_DOC_CACHE", "CONFIG_CACHE_MAX")
-        .bound(CONFIG_CACHE_MAX);
-    out.push(match peek(&OVERRIDE_DOC_CACHE) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    out
 }
 
 fn ref_exists(where_: &Path, name: &str) -> bool {

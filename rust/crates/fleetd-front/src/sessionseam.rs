@@ -56,9 +56,6 @@ impl Duty for Seam {
     /// would hand it none, and every such call would read as unproven.
     fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] { self.chat.caller_env(request) }
     fn caller_env_filter(&self, request: &Map<String, Value>) -> fleetd_infra::duty::CallerEnv { self.chat.caller_env_filter(request) }
-    /// Duty 9's own readings (the rooms held parsed, the row-index parses, the wait plane, the publisher, the beacons).
-    #[cfg(unix)]
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> { self.chat.census() }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         if call.op != "chat.wait" || call.request.get("follow") == Some(&Value::Bool(true)) {
@@ -225,27 +222,21 @@ impl SessionStartSeam for Seam {
 mod tests {
     use super::*;
 
-    /// The seam is duty 9 in the front's registry: every reading the chat duty reports, the census reads through it.
+    /// The seam is duty 9 in the front's registry, and says whether a chat call is its seat's own run (fleetd_chat::delivery::OWN_CALL).
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_seam_reports_duty_9s_census() {
+    fn the_seam_knows_a_seats_own_chat_call() {
         let root = std::env::temp_dir().join(format!("fleetd-sessionseam-census-{}", std::process::id()));
         let (chat_dir, state_root) = (root.join("chat"), root.join("state"));
         std::fs::create_dir_all(&chat_dir).unwrap();
         std::fs::create_dir_all(&state_root).unwrap();
         let chat = Arc::new(ChatDuty::new(&chat_dir, &state_root));
-        let owners = |r: Vec<fleetd_infra::heap::Reading>| r.into_iter().map(|r| r.owner).collect::<Vec<_>>();
-        let inner = owners(chat.census());
         let (_, duty) = seam(root.join("global"), state_root, Arc::clone(&chat));
-        let outer = owners(duty.census());
-        // Asked through the seam too: whether a chat call is its seat's own run (fleetd_chat::delivery::OWN_CALL).
         for (field, asks) in [("session", true), ("ring", true), ("room", false)] {
             let request = Map::from_iter([(field.to_owned(), Value::String("x".into()))]);
             assert_eq!(duty.caller_env_filter(&request).admits(fleetd_chat::delivery::OWN_CALL), asks, "{field}");
         }
         let _ = std::fs::remove_dir_all(&root);
-        assert!(inner.iter().any(|o| o == "chat.rows.hold"), "{inner:?}");
-        assert_eq!(outer, inner);
     }
 
     #[test]

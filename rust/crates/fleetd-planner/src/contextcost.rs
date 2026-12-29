@@ -605,12 +605,4 @@ impl Reading {
 }
 
 impl Reading {
-    /// The context-cost fold of the proxy-usage ledger: its sessions (values by size alone) kept `retain_s`.
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        let r = fleetd_infra::heap::Reading::new("planner.contextcost.fold", "contextcost.rs:Reading::fold", "contextcost retain_s");
-        match &self.fold {
-            Some(f) => r.entries(f.sessions.len()).bytes(fleetd_infra::heap::shallow_hash(&f.sessions) as u64),
-            None => r,
-        }
-    }
 }

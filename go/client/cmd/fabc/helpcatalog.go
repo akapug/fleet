@@ -54,7 +54,12 @@ func parserHelpPages() map[string]string {
 // continuation instead of keeping a second list of command spellings.
 func scopedSharedHelp(name string) string {
 	if name == "sleep" || name == "down" || name == "up" {
-		return "usage: fab " + name + " HOST (down also accepts --no-poweroff; drain/kill/firmware flags are not served here)\n"
+		// One flag per verb, as cmdPower's own refusal names it (power.go): sleep takes --id B, down --no-poweroff.
+		accepts := "down also accepts --no-poweroff"
+		if name == "sleep" {
+			accepts = "sleep also accepts --id B, your own whole booking to sleep it inside"
+		}
+		return "usage: fab " + name + " HOST (" + accepts + "; drain/kill/firmware flags are not served here)\n"
 	}
 	var lines []string
 	keeping := false

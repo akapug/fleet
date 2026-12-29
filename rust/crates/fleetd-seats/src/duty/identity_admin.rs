@@ -475,7 +475,6 @@ const CHANGED: &str = "The question has changed. Nothing was chosen.";
 impl SeatsDuty {
     pub fn choose_in_pane(&self, call: &Call<'_>, seat: &str, id: &str, choice: &str) -> Result<String, String> {
         use crate::cliprompt::{answer, asking, asks, choices, guarding, stands_on, Answer, DOWN, UP};
-        use crate::host::Settings as _;
         if let Err(ans) = require_manage(self, call, "fleet seat key", Some(seat)) {
             return Err([ans.lines, ans.notes].concat().join(" "));
         }
@@ -516,7 +515,7 @@ impl SeatsDuty {
             if said.rc == 0 { Ok(()) } else { Err([said.lines, said.notes].concat().join(" ")) }
         };
         let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
-        match answer(&prompt, hs.number("seats.pane_busy_s").unwrap_or(10.0), &read, &send, &mut sleep) {
+        match answer(&prompt, self.timings.pane_busy_s.unwrap_or(crate::gather::PANE_BUSY_DEFAULT_S), &read, &send, &mut sleep) {
             Ok(()) if read().is_ok() => Ok(format!("{choice:?} was sent, and the window of {seat} still shows the question. Look there.")),
             Ok(()) => Ok(format!("{seat} has your answer: {choice}.")),
             Err(why) if entered.get() => Err(format!("It is not known whether {seat} took {choice:?}. Look in its window. ({why})")),

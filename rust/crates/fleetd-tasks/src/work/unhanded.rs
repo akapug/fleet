@@ -93,29 +93,6 @@ static TRUNK_HISTORY_CACHE: OnceLock<Mutex<TrunkCache>> = OnceLock::new();
 
 fn trunk_history_cache() -> &'static Mutex<TrunkCache> {
     TRUNK_HISTORY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.work.unhanded_trunk_cache",
-                "work/unhanded.rs:TRUNK_HISTORY_CACHE",
-                "TRUNK_HISTORY_CAP",
-            )
-            .bound(TRUNK_HISTORY_CAP);
-            let Some(held) = TRUNK_HISTORY_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.entries.values().map(|h| {
-                    h.commits.iter().map(|m| {
-                        (m.authored.len()
-                            + m.tasks.iter().map(String::len).sum::<usize>()
-                            + m.landed_lane.as_ref().map_or(0, String::len)
-                            + 64) as u64
-                    }).sum::<u64>() + 128
-                }).sum();
-                r.entries(c.entries.len()).bytes(bytes)
-            })])
-        });
         Mutex::new(TrunkCache::default())
     })
 }

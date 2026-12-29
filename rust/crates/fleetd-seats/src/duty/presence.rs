@@ -1,6 +1,6 @@
 use super::*;
 
-const FACE_USAGE: &str = "usage: fleet seat face <glyph> [--rechoose]\n\
+const FACE_USAGE: &str = "usage: fleet seat face '<glyph>' [--rechoose]\n\
 Claim the one face this seat wears: the calling seat invents its own glyph; --rechoose replants a \
 previously chosen face, once.";
 
@@ -74,7 +74,9 @@ pub(super) fn face(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAns
     match identity::claim(&state_dir, key, &names, &glyph, &rules, now, session) {
         Ok(row) => {
             mirror_face(&duty.register(), &name, &row);
-            let mut answer = CliAnswer::out(0, vec![format!("{name} wears {}", row.face.as_deref().unwrap_or(""))]);
+            let worn = row.face.as_deref().unwrap_or("");
+            let mut answer = CliAnswer::out(0, vec![format!("{name} wears {worn}")]);
+            if worn != glyph.trim() { answer.notes.push(format!("you typed {}: a face is kept in its Unicode NFKC form, which turns some look-alike marks into others", glyph.trim())); }
             agentmint_face(duty, &name, row.face.as_deref(), &mut answer);
             answer
         }
@@ -112,7 +114,7 @@ fn rechoose_refusal(name: &str, err: &FaceError, row: Option<&identity::FaceRow>
         FaceError::RechooseUsed => format!("fleet seat face --rechoose: {name} already re-chose once, from {} to {}; a face is re-chosen once", worn(row, false), worn(row, true)),
         FaceError::RechooseTooLate => format!("fleet seat face --rechoose: {name} planted {} after 2026-11-22T21:45Z, inventing its own face; only a face planted before then may be re-chosen", worn(row, true)),
         FaceError::RechooseSame => format!("fleet seat face --rechoose: {name} already wears {}; name a different face to re-choose", worn(row, true)),
-        FaceError::NoFace => format!("fleet seat face --rechoose: {name} wears no face yet; claim one with `fleet seat face <glyph>`"),
+        FaceError::NoFace => format!("fleet seat face --rechoose: {name} wears no face yet; claim one with `fleet seat face '<glyph>'`"),
         FaceError::Taken { namespace, holder } => taken_line(namespace, holder.as_deref()),
         FaceError::NamesUnread(why) => names_unread_line(why),
         other => format!("fleet seat face: {}", other.word()),
@@ -213,7 +215,7 @@ pub(super) fn agentmint_plan_on_add(duty: &SeatsDuty, register: &Register, seat:
     let worn = worn_faces(duty).0;
     let (face, when) = match face_worn(&worn, seat, record) {
         Some(face) => (format!("{face} already worn"), "at add"),
-        None => ("none until `fleet seat face <glyph>`".to_owned(), "then"),
+        None => ("none until `fleet seat face '<glyph>'`".to_owned(), "then"),
     };
     let sent = match &knobs {
         Err(why) => format!("whether it is sent to the agent service is not known ({why})"),
@@ -230,7 +232,7 @@ pub(super) fn agentmint_plan_on_add(duty: &SeatsDuty, register: &Register, seat:
 fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut CliAnswer) {
     let Some(face) = face.filter(|f| !f.is_empty()) else { return };
     let not_sent = |why: String| format!("agentmint: {seat}'s face is not mirrored: {why}");
-    // The canonical face (identity::validate, the vendored kaomoji-id rule) at the claim's own limit.
+    // The canonical face (identity::validate, the vendored kaomoji_id rule) at the claim's own limit.
     let rules = match face_rules(&duty.global_dir, &duty.state_root) { Ok(rules) => rules, Err(why) => return answer.notes.push(not_sent(why)) };
     let face = match identity::validate(face, rules.max_chars) { Ok(face) => face, Err(err) => return answer.notes.push(not_sent(format!("{face} is no face ({err})"))) };
     let record = match duty.register().get_map(seat) {
@@ -243,7 +245,7 @@ fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut
         Some(Ok(line)) => { answer.lines.push(line); None }
         Some(Err(crate::agentmint::Unsent::ForGood(why))) => { answer.notes.push(why); None }
         Some(Err(crate::agentmint::Unsent::ForNow(why))) => {
-            answer.notes.push(format!("{why}. It is sent again every {} s by itself (agentmint.face_retry_s), or now with `fleet seat agent-mint --faces {seat}`", knobs.face_retry_s));
+            answer.notes.push(format!("{why}. It is sent again every {} s by itself, or now with `fleet seat agent-mint --faces {seat}`", knobs.face_retry_s));
             Some(json!({"face": face, "why": why}))
         }
     };

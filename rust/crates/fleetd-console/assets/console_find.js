@@ -1,4 +1,5 @@
-// Find, on every page. Its results are the links of the Page registry and the choices of the Choices page, read from it once.
+// Find, on every page. Its results are the links of the Page registry, the choices of the Choices page and the agents of
+// the Agents page, each read once.
 // Words are taken in any order, and one that few links hold counts for more, so a whole sentence finds its switch too.
 // Enter opens the link that holds them best; an address, or one word that several links hold, goes to the Map.
 const d = document.querySelector("#palette"), q = d.querySelector("input"), views = d.querySelector(".palette-views");
@@ -10,11 +11,24 @@ function find() {
   const worth = links.map((_, i) => held.reduce((n, h) => n + (h[i] && 1 / h.filter(Boolean).length), 0));
   const most = Math.max(...worth), top = links.filter((_, i) => worth[i] === most);
   best = most && (held.length > 1 || top.length < 2) && top[0];
-  shown = [q, ...links.filter((a, i) => !(a.hidden = held.length > 0 && (!most || worth[i] < most / 2)))];
+  // An agent's whole name is that agent, whatever other links hold it; agents are listed only once he types.
+  best = links.find(a => a.dataset.agent === q.value.trim().toLowerCase()) || best;
+  shown = [q, ...links.filter((a, i) => !(a.hidden = a !== best && (held.length ? !most || worth[i] < most / 2 : !!a.dataset.agent)))];
+}
+
+const part = (tag, text) => Object.assign(document.createElement(tag), {textContent: text});
+
+// Read when Find opens, so no page carries the names; it lists what the Agents page gives this reader.
+function agent(row) {
+  const name = row.dataset.seat, link = part("a", name + " ");
+  link.href = "/seats?seat=" + encodeURIComponent(name);
+  link.dataset.agent = name.toLowerCase();
+  link.append(part("small", "Agent"));
+  views.append(link);
+  links.push(link);
 }
 
 function add(choice) {
-  const part = (tag, text) => Object.assign(document.createElement(tag), {textContent: text});
   const said = [...choice.querySelectorAll("button")].map(b => b.textContent + " " + b.title);
   const link = part("a", choice.querySelector("h3").textContent + " ");
   link.href = "/choices#" + choice.id;
@@ -25,9 +39,11 @@ function add(choice) {
   links.push(link);
 }
 
-const read = fetch("/choices").then(async page => {
-  new DOMParser().parseFromString(await page.text(), "text/html").querySelectorAll("[data-choice]").forEach(add);
-}).catch(() => {}).then(find);
+const each = (address, rows, one) => fetch(address).then(async page => {
+  new DOMParser().parseFromString(await page.text(), "text/html").querySelectorAll(rows).forEach(one);
+}).catch(() => {});
+
+const read = Promise.all([each("/choices", "[data-choice]", add), each("/seats?show=all", "details[data-seat]", agent)]).then(find);
 
 q.oninput = find;
 // Enter pressed before the choices are here waits for them, or it would open a page that holds only one of his words.

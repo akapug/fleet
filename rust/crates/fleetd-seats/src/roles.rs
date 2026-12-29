@@ -23,8 +23,8 @@ pub const MARKER: &str = "# fleet-managed native agent recipe";
 pub const DELEGATION_TOOLS: [&str; 3] = ["Agent", "Task", "Workflow"];
 pub const OVERLAY_CONFIG: &str = "seat-catalog.json";
 pub const ROLE_SECTION: &str = "subagent_roles";
-pub const DESCRIPTION_CHARS_KEY: &str = "culture.agent_description_chars";
-pub const PROMPT_CHARS_KEY: &str = "culture.agent_prompt_chars";
+pub const DESCRIPTION_CHARS: u64 = 180;
+pub const PROMPT_CHARS: u64 = 7600;
 pub const SNIPPETS: &str = "snippets";
 pub const SLOT_KEYS: [(&str, &str); 8] = [
     ("commit_author", "culture.commit_author"),
@@ -32,7 +32,7 @@ pub const SLOT_KEYS: [(&str, &str); 8] = [
     ("lane_brief", "culture.lane_brief"),
     ("tool_guide", "culture.tool_guide"),
     ("land_by_lander", LAND_BY_LANDER_KEY),
-    ("land_by_self", LAND_BY_SELF_KEY),
+    ("land_by_self", ""),
     // Seat-guide-only slots: crate::guide fills them, and any other text that names them gets nothing.
     (crate::guide::PAGE_ONE_SLOT, crate::guide::CONSTITUTION_PATH_KEY),
     (crate::guide::PINNED_RULES_SLOT, "inject.pinned_budget"),
@@ -40,7 +40,7 @@ pub const SLOT_KEYS: [(&str, &str); 8] = [
 /// How finished work reaches main, said once for a guide, a role and a started helper ([`land_words`]): in a project one
 /// lander lands (`land.next.projects` holds it), `{room}` standing for its room, and in any other.
 pub const LAND_BY_LANDER_KEY: &str = "land.words_by_lander";
-pub const LAND_BY_SELF_KEY: &str = "land.words_by_self";
+pub const LAND_BY_SELF_DEFAULT: &str = "Push your own lane when the repository has a remote (without one, commit on your lane), then land it yourself the way this project does: `fleet land enter`, or a plain push to its main with the hooks on, never `--no-verify`.";
 const ROLES_PART: &str = "agents.json";
 const BACKGROUND_STARTERS: [&str; 1] = ["Bash"];
 const BACKGROUND_DOORS: [&str; 2] = ["TaskStop", "TaskOutput"];
@@ -122,15 +122,6 @@ static ROLES_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<RolesCacheEntry>>> 
 
 fn roles_cache() -> &'static std::sync::Mutex<Vec<RolesCacheEntry>> {
     ROLES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new("seats.roles.catalog_cache", "roles.rs:ROLES_CACHE", "parsed roles catalog cache")
-                .bound(ROLES_CACHE_MAX);
-            let Some(held) = ROLES_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         std::sync::Mutex::new(Vec::new())
     })
 }
@@ -248,7 +239,8 @@ pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
             (crate::guide::PAGE_ONE_SLOT | crate::guide::PINNED_RULES_SLOT, _) => String::new(),
             ("tool_guide", _) if v.is_empty() => String::new(),
             ("tool_guide", _) => format!("{v}\n"),
-            ("land_by_lander" | "land_by_self", _) => v.replace("{room}", "<the project's room>"),
+            ("land_by_lander", _) => v.replace("{room}", "<the project's room>"),
+            ("land_by_self", _) => LAND_BY_SELF_DEFAULT.replace("{room}", "<the project's room>"),
             ("commit_author", true) => format!("author {v}"),
             ("commit_author", false) => "authored as the repo's own git config names".to_owned(),
             ("tool_feedback", true) => format!("the tool feedback contact: \u{60}fleet dm {v} -- <the call and its output>\u{60}"),
@@ -264,13 +256,21 @@ pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
     }).collect()
 }
 
+/// Whether the project whose origin is `url` lands through our door (`land.next.projects`).
+pub fn on_land_door(settings: &Map<String, Value>, url: Option<&str>) -> bool {
+    let url = url.map(fleetd_infra::routeread::normalize_remote).filter(|u| !u.is_empty());
+    settings.get("land.next.projects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .filter_map(|row| serde_json::from_str::<Value>(row.split_once('=')?.1).ok()?.get("url")?.as_str().map(fleetd_infra::routeread::normalize_remote))
+        .any(|of| Some(of) == url)
+}
+
 /// How work reaches main in the project whose origin is `url` and whose room is `room`, in this fleet's words.
 pub fn land_words(settings: &Map<String, Value>, url: Option<&str>, room: &str) -> String {
-    let url = url.map(fleetd_infra::routeread::normalize_remote).filter(|u| !u.is_empty());
-    let landed = settings.get("land.next.projects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
-        .filter_map(|row| serde_json::from_str::<Value>(row.split_once('=')?.1).ok()?.get("url")?.as_str().map(fleetd_infra::routeread::normalize_remote))
-        .any(|of| Some(of) == url);
-    let words = settings.get(if landed { LAND_BY_LANDER_KEY } else { LAND_BY_SELF_KEY }).and_then(Value::as_str).unwrap_or("");
+    let words = if on_land_door(settings, url) {
+        settings.get(LAND_BY_LANDER_KEY).and_then(Value::as_str).unwrap_or("")
+    } else {
+        LAND_BY_SELF_DEFAULT
+    };
     words.trim().replace("{room}", if room.is_empty() { "<the project's room>" } else { room })
 }
 
@@ -418,7 +418,7 @@ pub fn snippet_faults(
 pub fn overlong(roles: &BTreeMap<String, Role>, description_chars: u64, prompt_chars: u64) -> Vec<String> {
     let mut out = Vec::new();
     for (key, role) in roles {
-        for (field, text, cap, setting) in [("description", &role.description, description_chars, DESCRIPTION_CHARS_KEY), ("prompt", &role.prompt, prompt_chars, PROMPT_CHARS_KEY)] {
+        for (field, text, cap, setting) in [("description", &role.description, description_chars, "description budget"), ("prompt", &role.prompt, prompt_chars, "prompt budget")] {
             let size = text.chars().count() as u64;
             if size > cap {
                 out.push(format!("role {key:?} {field} is {size} characters, over {setting} {cap}"));
@@ -659,8 +659,7 @@ pub fn prepare(culture: &Path, global: &Path, settings: &Map<String, Value>, rou
         .iter()
         .map(|(k, r)| (k.clone(), if route == GUIDE_ROUTE && !r.omit_claude_md { &guide_slots } else { &recipe_slots }))
         .collect();
-    let num = |k: &str, d: u64| settings.get(k).and_then(Value::as_u64).unwrap_or(d);
-    let mut faults = overlong(&catalog.roles, num(DESCRIPTION_CHARS_KEY, 180), num(PROMPT_CHARS_KEY, 7600));
+    let mut faults = overlong(&catalog.roles, DESCRIPTION_CHARS, PROMPT_CHARS);
     let prompts: BTreeMap<String, String> = roles.iter().map(|(k, r)| (k.clone(), r.prompt.clone())).collect();
     faults.extend(snippet_faults(&prompts, &catalog.snippets, &recipe_slots, &per_role_slots));
     if !faults.is_empty() {

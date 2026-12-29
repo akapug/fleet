@@ -42,6 +42,12 @@ pub fn withdrawn_path(record: &Path) -> PathBuf {
     beside(record, "withdrawn")
 }
 
+/// What he pressed on a card with no word typed (fleetd-chat `ownerproof::dm_with_did`): owner-words.jsonl ->
+/// owner-words.presses.jsonl, beside it and never in it, since a button's words are none of his.
+pub fn presses_path(record: &Path) -> PathBuf {
+    beside(record, "presses")
+}
+
 /// The one owner prompt behind a record row: its stamp and its words.
 pub fn twin_key(at: &str, words: &str) -> Option<String> {
     (!at.is_empty()).then(|| format!("{at}\u{0}{words}"))
@@ -125,6 +131,18 @@ pub fn attributed(row: &serde_json::Map<String, serde_json::Value>) -> Result<st
 pub fn sent_to(row: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
     let word = |k: &str| row.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
     word("to").filter(|_| word("speaker_by") == Some("console") && attributed(row).is_ok())
+}
+
+/// The seat he spoke to by phone, on the row of what was heard there; None on every other row. Those words are context: he
+/// typed none of them, so [`attributed`] gives them to nobody, and whoever shows them says that they were heard.
+pub fn phoned_to(row: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let word = |k: &str| row.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    word("to").filter(|_| word("speaker_by") == Some("console") && word("device") == Some(SentFrom::Phone.word()))
+}
+
+/// How a reader is told of such a row, its record's id cut to `short`.
+pub fn heard_by_phone(short: &str) -> String {
+    format!("heard by phone, record {short}, not typed")
 }
 
 /// A transcript backfill has a session but no seat. Read the same binds as chat ack, but a
@@ -519,6 +537,27 @@ impl WordIndex {
     }
 }
 
+
+/// The one append every writer of the record makes, under its folder's lock where it checks an id first.
+pub fn append_rows(path: &Path, rows: &[serde_json::Value]) -> Result<usize, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let Some(parent) = path.parent() else { return Ok(0) };
+    crate::fs::create_private_dirs(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let body: String = rows.iter().map(|row| crate::pyjson::dumps_spaced_utf8(&crate::pyjson::PyJson::from(row)) + "\n").collect();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true).mode(0o600);
+    let mut fh = crate::fs::open_no_follow(path, &mut opts, true).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !fh.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    fh.write_all(body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(rows.len())
+}
+
 impl crate::heap::HeapSize for WordIndex {
     fn heap_bytes(&self) -> usize {
         let cap = self.prompts.capacity();
@@ -539,26 +578,6 @@ impl crate::heap::HeapSize for WordIndex {
             .fold(0usize, usize::saturating_add);
         table.saturating_add(many_hdr).saturating_add(postings)
     }
-}
-
-/// The one append every writer of the record makes, under its folder's lock where it checks an id first.
-pub fn append_rows(path: &Path, rows: &[serde_json::Value]) -> Result<usize, String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let Some(parent) = path.parent() else { return Ok(0) };
-    crate::fs::create_private_dirs(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let body: String = rows.iter().map(|row| crate::pyjson::dumps_spaced_utf8(&crate::pyjson::PyJson::from(row)) + "\n").collect();
-    let mut opts = std::fs::OpenOptions::new();
-    opts.append(true).create(true).mode(0o600);
-    let mut fh = crate::fs::open_no_follow(path, &mut opts, true).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !fh.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    fh.write_all(body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(rows.len())
 }
 
 #[cfg(test)]

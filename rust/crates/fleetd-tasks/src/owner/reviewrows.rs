@@ -1,11 +1,15 @@
 
-use super::preread::full_tip;
 use fleetd_chat::names::recipient_matches;
 use fleetd_infra::json::truthy;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(crate) type Rows = BTreeMap<String, Value>;
+
+/// 40 or 64 lowercase hex digits.
+pub(super) fn full_tip(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Resolve against all rows, including ended ones. Even an exact id may prefix a second id.
 #[cfg(test)]

@@ -110,7 +110,6 @@ pub struct Standing {
     landed: bool,
 }
 
-fleetd_infra::heap_size!(Standing; at, verdict, missing, commits);
 
 /// What a landing means for a [`Standing`].
 #[derive(Debug, PartialEq)]

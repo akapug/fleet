@@ -164,10 +164,8 @@ impl HealSettings {
     pub fn from_values(values: &Map<String, Value>) -> HealSettings {
         /// Minimum landings before heal stakes a drift claim.
         const HEAL_STAKE_LANDS: i64 = 20;
-        let view = fleetd_infra::settings_read::ShippedView::fleet(values);
-        let num = |key: &str| view.number(key);
         HealSettings {
-            window_days: num("heal.window_days"),
+            window_days: 7.0,
             check_drift_fires: CHECK_DRIFT_FIRES,
             check_real_max: CHECK_REAL_MAX,
             rule_min_fires: RULE_MIN_FIRES,
@@ -176,7 +174,7 @@ impl HealSettings {
             refusal_legit_share: REFUSAL_LEGIT_SHARE,
             pinned_overflow_share: PINNED_OVERFLOW_SHARE,
             drift_bar_fires: 2,
-            drift_bar_window_days: num("heal.drift_bar.window_days"),
+            drift_bar_window_days: 7.0,
             stake_lands: HEAL_STAKE_LANDS,
             max_open: 10,
             answer_hours: 24.0,
@@ -799,19 +797,6 @@ pub fn query(state: &HealState, args: &[String], now: f64, s: &HealSettings, aro
     }
     out.extend(around.loops.unwrap_or_default());
     Ok(out)
-}
-
-fleetd_infra::heap_size!(Check; fires, drift, real, none, drift_episodes, fixes);
-fleetd_infra::heap_size!(Rule; fires, lfires, legit, unmeasured, helped, harm, cells, forces);
-fleetd_infra::heap_size!(Land; sha, by, cost);
-fleetd_infra::heap_size!(SourceRead; name, why, skip_why);
-fleetd_infra::heap_size!(HealState; checks, rules, lands, seen, pinned_turns, pinned_overflow, pinned_held, sources);
-
-impl HealState {
-    /// Entries for the census: checks, rules, lands and seen days.
-    pub fn census_entries(&self) -> usize {
-        self.checks.len() + self.rules.len() + self.lands.len() + self.seen.values().map(HashSet::len).sum::<usize>()
-    }
 }
 
 #[cfg(test)]

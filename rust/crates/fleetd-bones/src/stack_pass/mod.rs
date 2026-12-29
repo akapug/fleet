@@ -290,7 +290,7 @@ pub fn pane_slice_items(look_s: f64, read_at: f64, slices: &[PaneSliceReading], 
         off_rows.extend(unk_rows);
         return vec![StackItem::new(
             "pane slice weight", state,
-            format!("{}: pane seats compete with the desktop at its weight and its page cache and memory are not held inside the slice; cure: remedy pane-weigh (box_weight.pane_watch) sets it at runtime", off_rows.join("; ")),
+            format!("{}: pane seats compete with the desktop at its weight and its page cache and memory are not held inside the slice; cure: remedy pane-weigh sets it at runtime", off_rows.join("; ")),
             PANE_BAR,
         )];
     }
@@ -341,7 +341,7 @@ pub fn tool_scope_items(look_s: f64, read_at: f64, want_high: Option<u64>, want_
     if !off_rows.is_empty() {
         return vec![StackItem::new(
             "tool scope line", LayerState::Broken,
-            format!("{}: a tool's reads evict every seat's file cache; cure: remedy tool-weigh (box_weight.tool_watch) sets it at runtime", few(&off_rows)),
+            format!("{}: a tool's reads evict every seat's file cache; cure: remedy tool-weigh sets it at runtime", few(&off_rows)),
             TOOL_BAR,
         )];
     }

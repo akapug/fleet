@@ -16,6 +16,7 @@ const KNOWN: &[(&[&str], &str)] = &[
     (&["test ended at"], "this test has ended. Set a new end time before starting it again"),
     (&["record names no config home"], "this agent needs its own settings folder. Ask its lead to set one up"),
     (&["goal's time ended"], "its time is over. Press Resume, which opens it again with a new end"),
+    (&["cv is not installed"], "the session tool is not set up on this computer"),
     (&["resting"], "it is at rest. End its rest on its page, then press Resume"),
     (&["is already live"], "it is already running. Relaunch restarts it"),
     (&["at or over the"], "its saved session is too full to open again. Ask an agent to fold it first"),

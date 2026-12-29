@@ -3,12 +3,12 @@
 // start until someone deletes it. Repo memory holds ONLY dated circumstances; base rules live in the fleet store.
 //
 // WHAT IT DOES, on a Write, Edit or MultiEdit of a repo memory FILE (an .md in projects/<slug>/memory at its real path,
-// not a link, not MEMORY.md or a name memory.index_names matches):
+// not a link, not MEMORY.md or a `*_index.md` navigation index):
 //   - PreToolUse: the text the write would leave is read; a frontmatter type memory.refused_types names (a base rule)
-//     is refused toward fleet store add; one with no check: is noted, not refused, while memory.require_check is on.
+//     is refused toward fleet store add; one with no check: is noted, not refused.
 //   - PostToolUse: the file gets whatever it lacks of type, written, by and until; an until later than the one the
 //     write replaced counts a renewal (renewed:); the seat is told what was stamped, which sibling it repeats
-//     (memory.gc.duplicate_similarity) and whether its until is past memory.max_ttl_h.
+//     (Jaccard >= 0.5) and whether its until is past the 720h max TTL.
 // Every other write abstains after the path test, which reads the path off the call's scalars and asks no payload
 // fact: a Write or Edit anywhere else never carries its content into this rule (the tool_input of a big Write is
 // serialized, copied into the engine and parsed there, on the rule's own wall). Nothing here refuses by throwing: what
@@ -36,12 +36,6 @@ export const descriptor: RungDescriptor = {
     "clock.time",
     "seat.chat_name",
     "setting:memory.refused_types",
-    "setting:memory.default_ttl_h",
-    "setting:memory.max_ttl_h",
-    "setting:memory.require_check",
-    "setting:memory.gc.duplicate_similarity",
-    "setting:memory.index_names",
-    "setting:memory.stamp_siblings_max",
     "memory.duplicates",
   ],
   effects: ["memory_stamp_write"],
@@ -385,15 +379,19 @@ function number(v: Json, fallback: number): number {
 }
 
 /** The settings the rung reads, each at its catalog default when it does not read as its type. */
+const DEFAULT_TTL_H = 72;
+const STAMP_SIBLINGS_MAX = 4096;
+const INDEX_NAMES: readonly string[] = ["*_index.md"];
+
 function knobs(host: Host): Knobs {
   return {
     refused: wordList(host.fact("setting", "memory.refused_types")).map((t) => t.toLowerCase()),
-    ttlH: number(host.fact("setting", "memory.default_ttl_h"), 72),
-    maxTtlH: number(host.fact("setting", "memory.max_ttl_h"), 720),
-    requireCheck: truthy(host.fact("setting", "memory.require_check")),
-    duplicateBar: number(host.fact("setting", "memory.gc.duplicate_similarity"), 0.5),
-    indexNames: wordList(host.fact("setting", "memory.index_names")),
-    siblingsMax: number(host.fact("setting", "memory.stamp_siblings_max"), 0),
+    ttlH: DEFAULT_TTL_H,
+    maxTtlH: 720,
+    requireCheck: true,
+    duplicateBar: 0.5,
+    indexNames: INDEX_NAMES,
+    siblingsMax: STAMP_SIBLINGS_MAX,
   };
 }
 
@@ -498,7 +496,7 @@ function dirname(path: string): string {
   return path.slice(0, at).replace(/\/+$/, "") || "/";
 }
 
-/** memorygc.is_index(name): MEMORY.md, or a name one memory.index_names entry matches (exact, or *<suffix>). */
+/** memorygc.is_index(name): MEMORY.md, or a name matching an index pattern (exact, or *<suffix>). */
 function isIndex(name: string, patterns: readonly string[]): boolean {
   return name === INDEX ||
     patterns.some((p) => p === name || (Array.from(p).length > 1 && p.startsWith("*") && name.endsWith(p.slice(1))));
@@ -659,7 +657,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   }
   if (stamped.until !== null && stamped.until - now > k.maxTtlH * 3600) {
     said.push(
-      "[memory] " + name + " lives until " + fmt(stamped.until) + ", past memory.max_ttl_h: a fact meant to last is no " +
+      "[memory] " + name + " lives until " + fmt(stamped.until) + ", past the 720h max TTL: a fact meant to last is no " +
         "circumstance. Put it in the fleet store (`fleet store add`; `--pin` is only for a rule every agent needs in every turn); " +
         "then delete this file.",
     );

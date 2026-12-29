@@ -369,12 +369,9 @@ fn load_owner_rows(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Vec
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(doc) = serde_json::from_str::<Value>(trimmed) else { continue };
-        let text = doc
-            .get("text")
-            .or_else(|| doc.get("words"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(trimmed) else { continue };
+        // Only what a trusted source gives to him is an ask of his.
+        let Ok(text) = fleetd_infra::ownerwords::attributed(&doc) else { continue };
         if text.is_empty() {
             continue;
         }
@@ -383,8 +380,8 @@ fn load_owner_rows(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Vec
             .and_then(Value::as_str)
             .and_then(UtcTimestamp::parse_iso_utc)
             .map_or(0.0, UtcTimestamp::as_unix_f64);
-        let words = content_words(text);
-        rows.push(OwnerRow { at, text: text.to_owned(), words });
+        let words = content_words(&text);
+        rows.push(OwnerRow { at, text: text.into_owned(), words });
     }
     rows
 }
@@ -392,11 +389,6 @@ fn load_owner_rows(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Vec
 fn row_asks_to_wait(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     low.contains("wait") || low.contains("hold") || low.contains("pause") || low.contains("dont start") || low.contains("don't start")
-}
-
-fn hhmm_utc(now_s: f64) -> String {
-    let secs = (now_s.max(0.0) as u64) % 86_400;
-    format!("{:02}:{:02}Z", secs / 3600, (secs % 3600) / 60)
 }
 
 /// Evaluate self-sense sensors for a prompt turn. Returns `None` unless `selfsense.seats` opts the
@@ -449,7 +441,7 @@ pub(crate) fn sense_turn_with_cfg(
 
     let mut lines: Vec<String> = Vec::new();
     let since_suffix = if chunk.truncated_first_read {
-        format!(" (since {})", hhmm_utc(now_s))
+        format!(" (since {})", fleetd_bones::health_passes::clock_hm(now_s))
     } else {
         String::new()
     };

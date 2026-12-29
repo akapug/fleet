@@ -5,9 +5,8 @@
 //! on the second, so no key goes that a read of the screen did not place. The rows, as each of those versions draws
 //! them, and the only ones a key goes into: "Exit Claude Code", "Change login", "Copy to <email> (<name>) and
 //! continue", then "enter to confirm"; and "Copy this session to <email>?" over "Continue", "Go Back", then "enter
-//! to confirm". The pages are read by fleetd_seats::accountpage, from `seats.account_question_pages` (2.1.354's
-//! second page ends "esc to cancel"), with the steps toward the pick; a start's watch reads and walks the same
-//! pages after a rehome.
+//! to confirm". The pages are read by fleetd_seats::accountpage (2.1.354's second page ends "esc to cancel"), with
+//! the steps toward the pick; a start's watch reads and walks the same pages after a rehome.
 //!
 //! Copying shares the conversation with another account, so `autoswitch.account_copy_auto_send` is off as shipped: the seat's
 //! lead is told once, with the exact choice. On, it is answered only for the account the fleet home points at now, and only for
@@ -120,9 +119,9 @@ pub(super) struct UnknownPageSeat<'a> {
 }
 
 impl Pass<'_> {
-    /// The question's pages (`seats.account_question_pages`, fleetd_seats::accountpage): the shipped ones when unset or unread.
+    /// The question's shipped pages (`fleetd_seats::accountpage`).
     pub(super) fn pages(&self) -> Pages {
-        Pages::of(Some(&self.s.get(fleetd_seats::accountpage::KEY))).0
+        Pages::shipped()
     }
 
     fn question_on(&self, screen: &str) -> Option<Question> {
@@ -413,7 +412,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         // A page that did not go is owed: the next pass tells it. A stuck attempt is kept either way, so it is never replayed.
         if kind == "stuck" || (front_told && (told.starts_with("page: ") || told.ends_with("posted"))) {
             let mut row = json!({"binding": bound, "question": id, "kind": kind, "why": why, "source": source, "at": self.now});
-            let kept = drawn(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, self.num("autoswitch.account_question_rows_max").max(0.0) as usize, &pages);
+            const ACCOUNT_QUESTION_ROWS_MAX: usize = 24;
+            let kept = drawn(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, ACCOUNT_QUESTION_ROWS_MAX, &pages);
             if !kept.is_empty() { row["rows"] = json!(kept); }
             if last_enter {
                 row["last_enter"] = json!(true);
@@ -439,7 +439,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         if claude_box_live(screen) || rule::dialog_state(screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize) != "none" {
             return false;
         }
-        let (max, pages) = (self.num("autoswitch.account_question_rows_max").max(0.0) as usize, self.pages());
+        const ACCOUNT_QUESTION_ROWS_MAX: usize = 24;
+        let (max, pages) = (ACCOUNT_QUESTION_ROWS_MAX, self.pages());
         unknown(screen, max, &pages, known).is_some()
     }
 
@@ -449,7 +450,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
             self.forget_unknown(seat, asked);
             return false;
         }
-        let (max, pages) = (self.num("autoswitch.account_question_rows_max").max(0.0) as usize, self.pages());
+        const ACCOUNT_QUESTION_ROWS_MAX: usize = 24;
+        let (max, pages) = (ACCOUNT_QUESTION_ROWS_MAX, self.pages());
         let on = |pane: &DialogPane| unknown(&pane.screen, max, &pages, known);
         let Some(page) = on(pane) else {
             self.forget_unknown(seat, asked);
@@ -524,7 +526,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         if super::resting(&self.root, front, self.now) {
             return (format!("; {FRONT_KEY} {front} rests or is archived, so it was not paged"), true);
         }
-        match self.seams.say(&self.s.text("autoswitch.chat_room"), body, Some(front), Some(&format!("{key}/front"))) {
+        match self.seams.say(super::CHAT_ROOM, body, Some(front), Some(&format!("{key}/front"))) {
             Ok(()) => (format!("; page: {FRONT_KEY} {front}"), true),
             Err(e) => (format!("; page to {FRONT_KEY} {front} failed ({e})"), false),
         }

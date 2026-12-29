@@ -26,16 +26,6 @@ fn oa_setting(settings: &Settings, key: &str) -> Option<Value> {
     settings.get(key).or_else(|| crate::facts::catalog_default(key)).cloned()
 }
 
-/// `int(value)`: an integer, a float truncated, a bool, or a numeric text; None where Python's `int()` raises.
-fn oa_py_int(v: &Value) -> Option<i64> {
-    match v {
-        Value::Bool(b) => Some(i64::from(*b)),
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 /// `owneraskprompt.published_path(seat)`.
 pub(crate) fn published_path(global_dir: &Path, seat: &str) -> PathBuf {
     global_dir.join(PUBLISHED_DIR).join(format!("{}.json", fleetd_infra::text::pk_slug(seat, 60)))
@@ -649,26 +639,18 @@ fn ownerask_scan_repo(repo: &Path, rx: &Regex, rx_pattern: &str, globs: &[String
     Some(out)
 }
 
-/// `list(get(owner_asks.doc_globs))`.
-fn oa_globs(settings: &Settings) -> Option<Vec<String>> {
-    match oa_setting(settings, "owner_asks.doc_globs")? {
-        Value::Array(items) => items.iter().map(|v| v.as_str().map(str::to_string)).collect(),
-        Value::String(s) => Some(s.chars().map(|c| c.to_string()).collect()),
-        Value::Object(m) => Some(m.keys().cloned().collect()),
-        _ => None,
-    }
+/// Built-in owner-ask regex (previously `owner_asks.ask_pattern`).
+const ASK_PATTERN: &str = r"(?i)\b(?:owner (?:decides|to decide|will decide|must decide|has to decide)|open owner decisions?|pending (?:the )?owner|awaiting (?:the )?owner|needs? (?:an |the )?owner(?:'s)? (?:decision|ruling|call))\b";
+
+/// `owneraskcites.pattern`: the compiled owner-ask regex.
+fn oa_rx(_settings: &Settings) -> Option<Regex> {
+    python(ASK_PATTERN).ok()
 }
 
-/// `owneraskcites.pattern(get)`: the compiled `owner_asks.ask_pattern`.
-fn oa_rx(settings: &Settings) -> Option<Regex> {
-    python(&py_str(&oa_setting(settings, "owner_asks.ask_pattern")?)).ok()
-}
-
-fn oa_config_key(settings: &Settings) -> Option<OaConfigKey> {
-    let limit = oa_py_int(&oa_setting(settings, "owner_asks.max_repos")?)?;
-    let globs = oa_globs(settings)?;
-    let raw_pattern = oa_setting(settings, "owner_asks.ask_pattern").map(|v| py_str(&v)).unwrap_or_default();
-    Some((limit, raw_pattern, globs))
+fn oa_config_key(_settings: &Settings) -> Option<OaConfigKey> {
+    let limit = fleetd_infra::owner_wait::OWNER_ASK_MAX_REPOS as i64;
+    let globs: Vec<String> = fleetd_infra::owner_wait::OWNER_ASK_DOC_GLOBS.iter().map(|s| (*s).to_owned()).collect();
+    Some((limit, ASK_PATTERN.to_owned(), globs))
 }
 
 /// `owneraskcites.doc_sites` for one project root.
@@ -758,92 +740,6 @@ type Cards = Arc<Map<String, Value>>;
 fn cards_cache() -> &'static AppendLogCache<Cards> {
     static OA_FOLDS: OnceLock<AppendLogCache<Cards>> = OnceLock::new();
     OA_FOLDS.get_or_init(|| AppendLogCache::new(16))
-}
-
-fn oa_site_bytes(s: &OaSite) -> usize {
-    let set_bytes = |set: &BTreeSet<String>| -> usize {
-        set.len() * (std::mem::size_of::<String>() + 24) + set.iter().map(String::capacity).sum::<usize>()
-    };
-    s.where_str.capacity() + s.text.capacity() + set_bytes(&s.cited) + set_bytes(&s.words)
-}
-
-fn oa_doc_ask_bytes(a: &OaDocAsk) -> usize {
-    let cited_bytes = a.cited.len() * (std::mem::size_of::<String>() + 24)
-        + a.cited.iter().map(String::capacity).sum::<usize>();
-    a.raw.capacity() + a.kt.capacity() + a.kp.capacity() + cited_bytes
-}
-
-fn oa_repo_scans_entries_and_bytes(map: &OaRepoScansMap) -> (usize, usize) {
-    let bytes = map.capacity() * std::mem::size_of::<(PathBuf, OaRepoScan)>()
-        + map
-            .iter()
-            .map(|(repo, scan)| {
-                let globs_bytes = scan.globs.capacity() * std::mem::size_of::<String>()
-                    + scan.globs.iter().map(String::capacity).sum::<usize>();
-                let asks_bytes = scan.asks_by_path.len() * (std::mem::size_of::<String>() + std::mem::size_of::<Vec<OaDocAsk>>() + 32)
-                    + scan
-                        .asks_by_path
-                        .iter()
-                        .map(|(p, asks)| {
-                            p.capacity()
-                                + asks.capacity() * std::mem::size_of::<OaDocAsk>()
-                                + asks.iter().map(oa_doc_ask_bytes).sum::<usize>()
-                        })
-                        .sum::<usize>();
-                repo.as_os_str().len()
-                    + scan.head_oid.capacity()
-                    + scan.rx_pattern.capacity()
-                    + globs_bytes
-                    + asks_bytes
-            })
-            .sum::<usize>();
-    (map.len(), bytes)
-}
-
-fn oa_scans_entries_and_bytes(scans: &(HashMap<PathBuf, OaHeld>, BTreeSet<PathBuf>)) -> (usize, usize) {
-    let sites: usize = scans.0.values().map(|h| h.sites.len()).sum();
-    let bytes: usize = scans.0.capacity() * std::mem::size_of::<(PathBuf, OaHeld)>()
-        + scans
-            .0
-            .iter()
-            .map(|(p, h)| {
-                let key_bytes = h.config_key.1.capacity()
-                    + h.config_key.2.capacity() * std::mem::size_of::<String>()
-                    + h.config_key.2.iter().map(String::capacity).sum::<usize>();
-                p.as_os_str().len()
-                    + key_bytes
-                    + h.sites.capacity() * std::mem::size_of::<OaSite>()
-                    + h.sites.iter().map(oa_site_bytes).sum::<usize>()
-                    + h.stamps.capacity() * std::mem::size_of::<(PathBuf, Option<String>)>()
-                    + h.stamps
-                        .iter()
-                        .map(|(sp, st)| sp.as_os_str().len() + st.as_ref().map_or(0, String::capacity))
-                        .sum::<usize>()
-            })
-            .sum::<usize>();
-    (sites, bytes)
-}
-
-/// The owner-ask scans held per project root, per-repo HEAD-OID scan cache, and held record folds, all with exact bytes.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let scans = Reading::new("hooks.ownerask.scans", "settle/ownerask.rs:HELD", "OA_HELD_SCANS_MAX")
-        .bound(OA_HELD_SCANS_MAX)
-        .read(ownerask_held(), |r, scans| {
-            let (sites, bytes) = oa_scans_entries_and_bytes(scans);
-            r.entries(sites).bytes(bytes as u64)
-        });
-    let repo_scans_base = Reading::new("hooks.ownerask.repo_scans", "settle/ownerask.rs:OA_REPO_SCANS", "OA_REPO_SCANS_MAX")
-        .bound(OA_REPO_SCANS_MAX);
-    let repo_scans = match OA_REPO_SCANS.get() {
-        Some(m) => repo_scans_base.read(m, |r, map| {
-            let (entries, bytes) = oa_repo_scans_entries_and_bytes(map);
-            r.entries(entries).bytes(bytes as u64)
-        }),
-        None => repo_scans_base.entries(0).bytes(0),
-    };
-    let folds = cards_cache().census(Reading::new("hooks.ownerask.folds", "settle/ownerask.rs:OA_FOLDS", "16 ledgers"), |cards| fleetd_infra::heap::json_object_bytes_unsampled(cards));
-    vec![scans, repo_scans, folds]
 }
 
 fn oa_recipient_matches(seat: &str, asker: Option<&Value>) -> bool {
@@ -989,7 +885,7 @@ pub(crate) fn build_ownerask_doc(
     let root = ownerask_project_root(state_root, seat, cwd, home_dir).ok()?;
     let sites = root.as_ref().and_then(|r| ownerask_sites_now(settings, r, false)).unwrap_or_default();
     let stale_days = 14.0_f64;
-    let due_h = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.update_due_h").as_ref()).unwrap_or(24.0);
+    let due_h = 24.0_f64;
     let (stale, stale_meta) = oa_stale(cards, &sites, seat, at, stale_days, due_h);
     let candidates: Vec<OaCandidate> = sites.iter().filter(|s| s.cited.is_empty()).map(|s| OaCandidate {
         where_str: s.where_str.clone(), text: s.text.clone(), words: s.words.clone(),
@@ -1163,7 +1059,7 @@ fn current_publication(ctx: &crate::facts::LiveFactContext, seat: &str) -> Resul
     Ok((*doc).clone())
 }
 
-/// Strict owner provenance (`punt.owner_hook_prompt`), tail-bounded by `punt.prompt_tail_bytes`: the one reader the
+/// Strict owner provenance (`punt.owner_hook_prompt`), tail-bounded to 8 MiB: the one reader the
 /// posture lane shares (`owner_provenance::hook_prompt`).
 fn is_proven_owner(ctx: &crate::facts::LiveFactContext, prompt_text: &str) -> bool {
     super::owner_provenance::hook_prompt(&ctx.payload, prompt_text, &ctx.global_dir, &ctx.settings)
@@ -1178,10 +1074,7 @@ mod tests {
     fn ownerask_held_scans_is_bounded_at_cap() {
         let base = std::env::temp_dir().join(format!("g5-oa-scan-cap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let mut settings = Settings::new();
-        settings.insert("owner_asks.max_repos".into(), serde_json::json!(1));
-        settings.insert("owner_asks.doc_globs".into(), serde_json::json!(["*.md"]));
-        settings.insert("owner_asks.ask_pattern".into(), serde_json::json!(r"\?"));
+        let settings = Settings::new();
         for i in 0..70 {
             let root = base.join(format!("proj-{i}"));
             fs::create_dir_all(&root).unwrap();
@@ -1212,15 +1105,14 @@ mod tests {
 
     #[test]
     fn build_ownerask_doc_reads_python_underscored_float_settings() {
+        assert_eq!(fleetd_infra::json::py_float(Some(&Value::from("2_4.0"))), Some(24.0));
         let dir = std::env::temp_dir().join(format!("ownerask-pyfloat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings::new();
         settings.insert("owner_asks.enabled".into(), Value::from(true));
-        settings.insert("owner_asks.ask_pattern".into(), Value::from(r"\?"));
-        settings.insert("owner_asks.update_due_h".into(), Value::from("2_4.0"));
         let doc = build_ownerask_doc(&dir, &settings, "lead", 100.0, None, None);
-        assert!(doc.is_some(), "shared py_float must accept Python underscored float strings in settings");
+        assert!(doc.is_some(), "ownerask doc builds with default 24h citation window");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1499,15 +1391,11 @@ Ship policy is pending the owner (decide:a1b2c3d4).
         assert_eq!(st_packed_after.cat_file_calls, st_packed_once.cat_file_calls, "unrelated packed-refs append with unchanged HEAD OID must run 0 cat-file calls");
 
         // 8. Custom pattern with bracket class (bypasses PCRE2 prefilter -> falls back to -F -e owner) still works.
-        let mut custom = Settings::new();
-        custom.insert("owner_asks.ask_pattern".into(), Value::String(r"pending [a-z]+ owner".into()));
-        let s8 = ownerask_sites_now(&custom, &repo, true).expect("custom bracket pattern");
-        assert!(s8.iter().any(|s| s.where_str.ends_with("/PLAN.md:2")), "fallback path must match custom bracket pattern: {s8:?}");
-
-        // 9. heap_census reports bounded hooks.ownerask.repo_scans with non-zero bytes.
-        let repo_scans = crate::census_row::of("hooks.ownerask.repo_scans", crate::heap_census);
-        assert!(repo_scans.bound.is_some_and(|b| b > 0), "hooks.ownerask.repo_scans must have finite bound: {repo_scans:?}");
-        assert!(repo_scans.bytes.is_some_and(|b| b > 0), "hooks.ownerask.repo_scans must report live bytes > 0: {repo_scans:?}");
+        let globs: Vec<String> = fleetd_infra::owner_wait::OWNER_ASK_DOC_GLOBS.iter().map(|s| (*s).to_owned()).collect();
+        let bracket_pat = r"pending [a-z]+ owner";
+        let bracket_rx = python(bracket_pat).expect("bracket regex compiles");
+        let s8 = ownerask_scan_repo(&repo, &bracket_rx, bracket_pat, &globs).expect("custom bracket pattern");
+        assert!(s8.iter().any(|(path, ask)| path == "PLAN.md" && ask.line == 2), "fallback path must match custom bracket pattern: {s8:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

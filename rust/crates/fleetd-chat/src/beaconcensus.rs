@@ -167,6 +167,7 @@ pub trait SeatSide: Send + Sync {
     fn guest(&self, _seat: &str) -> bool { false }
     /// A guest whose sessions its own person starts: no row starts one.
     fn guest_reads_itself(&self, _seat: &str) -> bool { false }
+    fn guest_on_our_key(&self, _seat: &str) -> bool { false }
     /// The seat's last proven turn (`state.last_turn`), `None` unread.
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64>;
     /// When the live run's newest turn opened (`state._hook_edges(...)[1]`), `Err` when its hook record is unread.
@@ -660,8 +661,6 @@ struct BacklogSettingsKey {
     broadcast_act_crosses_projects: bool,
     owner_names: Vec<String>,
     lean: bool,
-    urgent_words: Vec<String>,
-    urgent_over_fyi_words: Vec<String>,
 }
 
 /// Settled per-seat backlog census reading, reused while every consulted room, ack, journal, cursor, and backlog setting stays unchanged.
@@ -724,14 +723,12 @@ impl Beacons {
         let s = self.settings.snapshot();
         BacklogSettingsKey {
             rooms_from_index: s.int("beacons.census_rooms_from_index"),
-            pair_room_addressed: s.flag("chat.pair_room_addressed"),
-            broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
+            pair_room_addressed: crate::deliverable::PAIR_ROOM_ADDRESSED,
+            broadcast_lead_only: true,
             broadcast_any_room: true,
             broadcast_act_crosses_projects: true,
             owner_names: crate::needs_act::owner_names(&s),
             lean: s.flag("chat.lean"),
-            urgent_words: s.words("needs_act.urgent_words"),
-            urgent_over_fyi_words: s.words("needs_act.urgent_over_fyi_words"),
         }
     }
 
@@ -1198,9 +1195,7 @@ impl Beacons {
                     // The service's note that an ask was closed rings nobody, as in the stop and the reach pass.
                     m.get("from").and_then(Value::as_str) != Some(crate::pending::ASK_CLOSE)
                         && crate::needs_act::needs_act(&self.settings, m, &names)
-                        && (!restarting
-                            || crate::needs_act::owner_message(m, &self.settings)
-                            || crate::look::direct_order(&self.store, &self.settings, seat, m, now))
+                        && (!restarting || crate::look::passes_restart(&self.store, &self.settings, seat, m, now))
                 })
                 .unwrap_or(true))
             .collect();
@@ -1759,6 +1754,7 @@ impl SeatSide for SeatsReads {
 
     fn guest(&self, seat: &str) -> bool { self.seats.guest_sessions(seat).is_some() }
     fn guest_reads_itself(&self, seat: &str) -> bool { self.seats.guest_sessions(seat) == Some(0) }
+    fn guest_on_our_key(&self, seat: &str) -> bool { self.seats.guest_on_our_key(seat) }
 
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64> {
         let (call, opened, ended) = fleetd_seats::gather::hook_edges(&self.global_dir, session?, now)?;
@@ -1803,10 +1799,6 @@ impl SeatSide for SeatsReads {
 }
 
 impl Beacons {
-    /// The beacon census's held state: duty 2's consumption census over this duty's rooms.
-    pub(crate) fn heap_census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        self.backlog.census("chat.beacons.backlog")
-    }
 }
 
 #[cfg(test)]
@@ -2434,7 +2426,7 @@ mod down_verdict_reuse_tests {
         fs::write(store.room_path("main"), lines).unwrap();
         fs::write(
             global.join("settings.json"),
-            serde_json::to_vec(&json!({"beacons.undrained_s": 600, "wake.broadcast_lead_only": true})).unwrap(),
+            serde_json::to_vec(&json!({"beacons.undrained_s": 600})).unwrap(),
         )
         .unwrap();
         let roster = json!({"seat-a": {"last_seen": 1_797_183_000.0, "session": "11111111-1111-1111-1111-111111111101", "home_room": "main"}});
@@ -2456,7 +2448,7 @@ mod down_verdict_reuse_tests {
         // Unrelated setting write (both immediately inside racy window and after settling) must NOT evict or miss backlog_cache.
         fs::write(
             global.join("settings.json"),
-            serde_json::to_vec(&json!({"beacons.undrained_s": 999, "wake.broadcast_lead_only": true})).unwrap(),
+            serde_json::to_vec(&json!({"beacons.undrained_s": 999})).unwrap(),
         )
         .unwrap();
         let _hot = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_510.0, &[]);
@@ -2468,7 +2460,7 @@ mod down_verdict_reuse_tests {
         // Relevant setting change (chat.owner_names makes r-own an owner @all broadcast) must invalidate immediately.
         fs::write(
             global.join("settings.json"),
-            serde_json::to_vec(&json!({"beacons.undrained_s": 999, "wake.broadcast_lead_only": true, "chat.owner_names": ["alice"]})).unwrap(),
+            serde_json::to_vec(&json!({"beacons.undrained_s": 999, "chat.owner_names": ["alice"]})).unwrap(),
         )
         .unwrap();
         let after = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_530.0, &[]);

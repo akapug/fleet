@@ -184,22 +184,9 @@ pub fn publish(
                     FALLBACK_TAIL_SCAN_BYTES,
                     settings,
                 );
-                super::condense::sync_transcript_withdrawals_bounded(
-                    global_dir,
-                    Some(settings),
-                    session,
-                    transcript,
-                    FALLBACK_TAIL_SCAN_BYTES,
-                );
-                let withdrawn = super::condense::active_withdrawals_bounded(
-                    global_dir,
-                    settings,
-                    session,
-                    Some(transcript),
-                    FALLBACK_TAIL_SCAN_BYTES,
-                );
+                let withdrawn = super::condense::active_withdrawals(global_dir, settings);
                 let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 / 1e9);
-                let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now);
+                let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now, true);
                 let mut words = super::condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
                 super::replies::newest_only(&mut words, knobs.reply_marks());
                 let mut tail = super::condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
@@ -230,7 +217,8 @@ pub fn publish(
                 };
                 // The plugin shortens the long pastes of his older words (register.ts shortOldPastes), never of one still open.
                 let open: Vec<String> = crate::facts::ownerwords::shown_directives(global_dir, settings, now, seat, session);
-                let open: Vec<&str> = open.iter().map(|id| super::render::short_id(id)).collect();
+                let ids = super::render::CarryIds::of(&words);
+                let open: Vec<&str> = open.iter().map(|id| ids.shown(id)).collect();
                 let all = match (open.is_empty(), all.split_once(super::render::OWNER_HEAD)) {
                     (false, Some((before, words))) => format!("{before}HIS OPEN DIRECTIVES among these words, by id: {}\n{}{words}", open.join(", "), super::render::OWNER_HEAD),
                     _ => all,
@@ -327,7 +315,7 @@ fn owner_room(global_dir: &Path, settings: &BTreeMap<String, Value>, state_root:
     if let Some(root) = state_root {
         knobs = knobs.with_state_root(root);
     }
-    let kept = crate::answer_limit::limit(settings, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
+    let kept = crate::answer_limit::limit(None, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
     let cap = match knobs.inline_max_bytes(seat) {
         0 => kept,
         n => n.min(kept),
@@ -582,7 +570,7 @@ pub(crate) fn words_alone(state_root: &Path, global_dir: &Path, settings: &BTree
         owners::capture(global_dir, transcript, Some((meta.len(), meta.ino(), meta.dev())), session, &OwnerReader::new(global_dir)).words
     });
     let words = read.unwrap_or_else(|| owners::cached(global_dir, session));
-    let withdrawn = super::condense::active_withdrawals_bounded(global_dir, settings, session, Some(transcript), FALLBACK_TAIL_SCAN_BYTES);
+    let withdrawn = super::condense::active_withdrawals(global_dir, settings);
     let words = super::condense::substitute_withdrawn_owner_words(&words, &withdrawn);
     // A transcript too long to read here leaves the file behind it: the transcript itself still has every word.
     let whole = carry_path(global_dir, session);
@@ -594,18 +582,11 @@ pub(crate) fn words_alone(state_root: &Path, global_dir: &Path, settings: &BTree
 /// One file's identity and size (`dev, ino, len, mtime_ns`).
 type FileMark = (u64, u64, u64, i64);
 
-/// A transcript's identity and size plus its withdrawal sidecars, as the last whole publish saw them (`_transcript_mark`).
+/// A transcript's identity and size plus the global owner-words sidecar's, as the last whole publish saw them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mark {
     transcript: FileMark,
     global_withdrawn: Option<FileMark>,
-    session_withdrawn: Option<FileMark>,
-}
-
-impl fleetd_infra::heap::HeapSize for Mark {
-    fn heap_bytes(&self) -> usize {
-        0
-    }
 }
 
 fn mark(transcript: &Path) -> Option<FileMark> {
@@ -614,12 +595,8 @@ fn mark(transcript: &Path) -> Option<FileMark> {
     Some((m.dev(), m.ino(), m.len(), mtime_ns))
 }
 
-fn seed_mark(transcript: &Path, global_withdrawn: &Path, session_withdrawn: &Path) -> Option<Mark> {
-    Some(Mark {
-        transcript: mark(transcript)?,
-        global_withdrawn: mark(global_withdrawn),
-        session_withdrawn: mark(session_withdrawn),
-    })
+fn seed_mark(transcript: &Path, global_withdrawn: &Path) -> Option<Mark> {
+    Some(Mark { transcript: mark(transcript)?, global_withdrawn: mark(global_withdrawn) })
 }
 
 fn published() -> &'static Mutex<HashMap<String, Mark>> {
@@ -660,7 +637,6 @@ fn mark_json(m: &Mark) -> Value {
     json!({
         "t": file_mark_json(&m.transcript),
         "g": m.global_withdrawn.as_ref().map(file_mark_json),
-        "s": m.session_withdrawn.as_ref().map(file_mark_json),
     })
 }
 
@@ -668,7 +644,6 @@ fn mark_of(v: &Value) -> Option<Mark> {
     Some(Mark {
         transcript: file_mark_of(v.get("t"))?,
         global_withdrawn: file_mark_of(v.get("g")),
-        session_withdrawn: file_mark_of(v.get("s")),
     })
 }
 
@@ -702,17 +677,6 @@ fn save_seen(state_root: &Path, marks: &HashMap<String, Mark>) {
     });
     let text = fleetd_infra::pyjson::dumps_value(&doc, None, true) + "\n";
     let _ = super::write_text_checked(&seen_file(state_root), &text);
-}
-
-/// What `hook.stats` says of the rules files written and of the marks held.
-pub(crate) fn stats_census() -> [fleetd_infra::heap::Reading; 2] {
-    use fleetd_infra::heap::Reading;
-    [
-        Reading::new("hooks.fallback.rules_written", "powercompact/fallback.rs:RULES_WRITTEN", "RULES_WRITTEN_MAX")
-            .bound(RULES_WRITTEN_MAX)
-            .read(&RULES_WRITTEN, |r, held| r.of(held.as_ref().map_or(0, HashMap::len), held)),
-        Reading::new("hooks.fallback.seen", "powercompact/fallback.rs:SEEN", "SEEN_MAX").bound(SEEN_MAX).read(published(), |r, held| r.of(held.len(), held)),
-    ]
 }
 
 /// The opted-in seats' registered sessions the last sweep found, for the census bound (0 until a sweep).
@@ -775,8 +739,7 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
     let global_withdrawn = super::condense::global_withdrawn_path(global_dir, settings);
     for (_, seat, session, transcript) in found {
         out.seen += 1;
-        let session_withdrawn = super::condense::session_withdrawn_path(global_dir, &session);
-        let now = seed_mark(&transcript, &global_withdrawn, &session_withdrawn);
+        let now = seed_mark(&transcript, &global_withdrawn);
         let owner = folder(state_root).join(format!("{session}{OWNER_SUFFIX}"));
         let last = published().lock().unwrap_or_else(|e| e.into_inner()).get(&session).copied();
         if last.is_some() && last == now && fs::metadata(&owner).is_ok_and(|m| m.len() > 0) {
@@ -788,7 +751,7 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
         left = left.saturating_sub(p.read);
         if p.whole {
             out.published += 1;
-            if let Some(after) = seed_mark(&transcript, &global_withdrawn, &session_withdrawn).or(now) {
+            if let Some(after) = seed_mark(&transcript, &global_withdrawn).or(now) {
                 record_published(session, after);
             }
         } else {
@@ -802,14 +765,6 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
     out
 }
 
-/// The fold fallback's last publish per session: one mark per opted-in seat's registered session, the rest dropped at
-/// each sweep, so the opt-in file's seats bound it.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let reading = fleetd_infra::heap::Reading::new("hooks.powercompact.published", "powercompact/fallback.rs:SEEN", "powercompact opt-in seats")
-        .bound(SWEPT.load(std::sync::atomic::Ordering::Relaxed));
-    vec![reading.read(published(), |r, held| r.of(held.len(), held))]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,7 +776,7 @@ mod tests {
             record_published_in(
                 &mut map,
                 format!("sess-cap-{i}"),
-                Mark { transcript: (1, i as u64, 128, 1_000), global_withdrawn: None, session_withdrawn: None },
+                Mark { transcript: (1, i as u64, 128, 1_000), global_withdrawn: None },
             );
         }
         assert!(!map.is_empty() && map.len() <= SEEN_MAX, "{}", map.len());
@@ -834,14 +789,11 @@ mod tests {
         for s in ["live", "gone-1", "gone-2"] {
             marks.insert(
                 s.into(),
-                Mark { transcript: (1, 2, 3, 4), global_withdrawn: None, session_withdrawn: None },
+                Mark { transcript: (1, 2, 3, 4), global_withdrawn: None },
             );
         }
         keep_sessions(&mut marks, &std::collections::HashSet::from(["live".to_string()]));
         assert_eq!(marks.keys().collect::<Vec<_>>(), vec!["live"]);
-        let r = census().into_iter().next().unwrap();
-        assert_eq!(r.bound_kind, "powercompact opt-in seats");
-        assert!(r.bound.is_some(), "{r:?}");
     }
 
     #[test]
@@ -852,11 +804,11 @@ mod tests {
         let mut marks: HashMap<String, Mark> = HashMap::new();
         marks.insert(
             "sess-a".into(),
-            Mark { transcript: (1, 2, 3, 4), global_withdrawn: Some((5, 6, 7, 8)), session_withdrawn: None },
+            Mark { transcript: (1, 2, 3, 4), global_withdrawn: Some((5, 6, 7, 8)) },
         );
         marks.insert(
             "sess-b".into(),
-            Mark { transcript: (9, 10, 11, 12), global_withdrawn: None, session_withdrawn: Some((13, 14, 15, 16)) },
+            Mark { transcript: (9, 10, 11, 12), global_withdrawn: None },
         );
         save_seen(&root, &marks);
         assert_eq!(load_seen(&root), marks);

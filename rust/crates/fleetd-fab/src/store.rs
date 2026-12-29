@@ -483,19 +483,25 @@ pub struct BookingEndRecord {
 }
 
 impl NodeBooking {
-    /// Whether this booking still holds its node at `now` (either actively draining within its drain cap, or active before its TTL elapses).
     pub fn prior_id(&self) -> String {
         if let Some(id) = self.book_id() { return id.to_owned(); }
         let at = self.created_ms / 1000;
         format!("b{at}-{}", &sha256_hex(format!("{}\0{}\0{at}", self.host, self.owner).as_bytes())[..6])
     }
 
+    /// Whether this booking still holds its node at `now` (either actively draining within its
+    /// drain cap, or active before its TTL elapses).
     pub fn is_live_at(&self, now: u64) -> bool {
-        match self.state {
+        !self.is_planned_at(now) && match self.state {
             BookingState::Draining => self.drain_until_ms.is_none_or(|until| until > now) && self.expires_ms > now,
             BookingState::Active => self.expires_ms > now,
         }
     }
+    /// A round planned for a later hour (`fab book HOST --at TIME`): `created_ms` is that hour, and until it comes the
+    /// booking holds nothing and no sweep reads it. Only a marked one: a caller's clock may be a moment behind a new booking.
+    pub fn is_planned_at(&self, now: u64) -> bool { self.created_ms > now && self.extra.contains_key(PLANNED_KEY) }
+    /// In force or still to come.
+    pub fn stands(&self, now: u64) -> bool { self.is_planned_at(now) || self.is_live_at(now) }
     pub fn is_yielded(&self) -> bool { self.extra.get("yielded").is_some_and(Value::is_object) }
     /// A core booking's count (`fab book HOST --cores N`): placement takes these out of the node's claim capacity.
     pub fn booked_cores(&self) -> Option<u64> { self.extra.get("cores").and_then(Value::as_u64).filter(|c| *c > 0) }
@@ -584,22 +590,31 @@ impl Bookings {
     }
     /// Every booking `host` carries goes with its record: the node's whole list, live or not.
     pub fn remove_host(&mut self, host: &str) { self.0.remove(host); }
-    /// Why `new` cannot stand on its node beside the bookings in force there at `now`, and which of them is in its way, or
-    /// None: one clashes with it (`NodeBooking::clash`), or the cores or memory of all of them come to more than `node` has
+    /// Why `new` cannot stand on its node beside the bookings whose hours it shares (in force at `now` or planned), and
+    /// which of them is in its way, or None: one clashes with it (`NodeBooking::clash`), or the cores or memory of all of them come to more than `node` has
     /// (an unknown count refuses nothing). In the way of a sum is the lowest prio that holds any of it, the latest made first.
     pub fn refusal<'a>(&'a self, new: &NodeBooking, node: Option<&NodeRecord>, now: u64) -> Option<(&'a NodeBooking, String)> {
-        if let Some(hit) = self.live_on(&new.host, now).filter_map(|b| new.clash(b).map(|why| (b, why))).max_by_key(|(b, _)| b.prio()) { return Some(hit); }
+        let (from, to) = (new.created_ms.max(now), new.expires_ms);
+        let shares = move |b: &&NodeBooking| b.stands(now) && b.expires_ms > from && b.created_ms < to;
+        if let Some(hit) = self.on(&new.host).iter().filter(shares).filter_map(|b| new.clash(b).map(|why| (b, why))).max_by_key(|(b, _)| b.prio()) { return Some(hit); }
         if new.is_yielded() { return None; }
         let has = node.map_or((0, 0), |n| (u64::from(n.total_cores), n.memory_total_bytes / crate::BYTES_PER_GIB));
         let cores: fn(&NodeBooking) -> Option<u64> = NodeBooking::booked_cores;
         [(cores, has.0, "cores"), (NodeBooking::booked_mem_gb, has.1, "GB of memory")].into_iter().find_map(|(of, has, unit)| {
             let want = of(new).filter(|_| has > 0)?;
-            let held: u64 = self.holding(&new.host, now).filter_map(of).sum();
-            let last = self.holding(&new.host, now).filter(|b| of(b).is_some()).min_by_key(|b| (b.prio(), std::cmp::Reverse(b.created_ms)))?;
-            (held.saturating_add(want) > has).then(|| (last, format!("bookings hold {held} of its {has} {unit}, and {want} more do not fit")))
+            // The fullest moment of the new one's hours: as they begin, or as a later round begins in them.
+            std::iter::once(from).chain(self.on(&new.host).iter().filter(shares).map(|b| b.created_ms).filter(|&t| t > from)).find_map(|t| {
+                let at = || self.on(&new.host).iter().filter(shares).filter(move |b| !b.is_yielded() && of(b).is_some() && b.created_ms <= t && b.expires_ms > t);
+                let held: u64 = at().filter_map(of).sum();
+                let last = at().min_by_key(|b| (b.prio(), std::cmp::Reverse(b.created_ms)))?;
+                (held.saturating_add(want) > has).then(|| (last, format!("bookings hold {held} of its {has} {unit}, and {want} more do not fit")))
+            })
         })
     }
 }
+
+/// The booking extra that marks a round planned for a later hour (NodeBooking::is_planned_at).
+pub const PLANNED_KEY: &str = "planned";
 
 /// The booking extra that marks a cards-only booking (NodeBooking::holds_cards_only).
 pub const CARDS_ONLY_KEY: &str = "cards_only";
@@ -757,7 +772,8 @@ impl StoreSnapshot {
             .map(|(id, a)| (id.clone(), a.clone())).collect();
         Self {
             settings: self.settings.clone(), jobs, attempts, nodes: self.nodes.clone(), node_holds: self.node_holds.clone(),
-            red_holds: self.red_holds.clone(), bookings: self.bookings.clone(), displaced_bookings: self.displaced_bookings.clone(),
+            under_holds: self.under_holds.clone(), red_holds: self.red_holds.clone(),
+            bookings: self.bookings.clone(), displaced_bookings: self.displaced_bookings.clone(),
             principals: BTreeMap::new(),
             ..Self::new(&self.domain_id, self.writer_epoch, self.writer_instance.clone())
         }

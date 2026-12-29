@@ -148,6 +148,7 @@ impl ProductionRuleHost {
             .get("inject.enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let posture_budget = self.config.setting_usize("inject.posture_budget", 640);
         if !self.prompt_enrichment_allowed(call, prompt, inject_enabled) {
             let no_ending = fleetd_infra::seatkeeps::of_value(self.live_settings().get(fleetd_infra::seatkeeps::KEY), rendered.seat.as_deref())
                 .is_some_and(|kept| !kept.contains("posture"));
@@ -185,7 +186,7 @@ impl ProductionRuleHost {
                     judgment.notes.push(lane);
                 }
             }
-            if inject_enabled && !self.is_stamped_machine(call) && !crate::settle::prompt::bg_result(prompt) {
+            if inject_enabled && posture_budget > 0 && !self.is_stamped_machine(call) && !crate::settle::prompt::bg_result(prompt) {
                 let chat_dir = self.call_chat_dir(call.peer_environ().unwrap_or(&self.config.environ));
                 let notice = crate::prompt_lanes::posture_lane_with_canonical(&self.config.global_dir, Some(&chat_dir), usize::MAX);
                 if let Some(wish) = self.filter_posture_notice(call, prompt, notice, true, &mut rendered) {
@@ -213,7 +214,6 @@ impl ProductionRuleHost {
         }
         let max_bytes = self.config.setting_usize("inject.max_bytes", 200);
         let reflex_budget = self.config.setting_usize("inject.reflex_budget", 840);
-        let posture_budget = self.config.setting_usize("inject.posture_budget", 640);
         let state_budget = self.config.setting_usize("inject.state_budget", 400);
         let mut pinned_cfg = self.effective_pinned_config();
         let jit_budget = self.config.setting_usize("inject.jit_budget", 3200);
@@ -638,6 +638,8 @@ impl ProductionRuleHost {
             || ending_block.is_some()
             || jit_block.is_some();
         let mut state_lane_out: Option<crate::prompt_lanes::StateLane> = None;
+        rendered.his = self.his_words(call, rendered.seat.as_deref());
+        let said = rendered.his.as_ref().map_or(0, |(_, moves)| moves.len());
         let mut state_block = if keep("state") && state_budget > 0 {
             let state_wall = crate::heldwall::step_wall(
                 crate::heldwall::STATE_WALL_MS,
@@ -652,7 +654,7 @@ impl ProductionRuleHost {
             let transcript_owned = call.payload().get("transcript_path").and_then(Value::as_str).map(str::to_string);
             let now_f64 = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
             let (answered, got) = crate::heldwall::state_step().run(session_str, state_wall, move || {
-                let owed = match seat_owned.as_deref() {
+                let mut owed = match seat_owned.as_deref() {
                     Some(seat) => crate::facts::owed_by::counts_for_state(
                         &global_owned,
                         &chat_owned,
@@ -662,6 +664,8 @@ impl ProductionRuleHost {
                     ),
                     None => crate::facts::owed_by::OwedCounts::default(),
                 };
+                // His words are said whole above, so they are not counted here too.
+                owed.chat_pending = owed.chat_pending.saturating_sub(said);
                 let fill = crate::prompt_lanes::fill_clause(
                     &global_owned,
                     &settings_owned,
@@ -767,7 +771,7 @@ impl ProductionRuleHost {
         if let Some((lane, digest)) = pinned_block {
             let lane = if restored.is_empty() { lane } else { crate::answer_limit::unsaid(&lane, &restored) };
             let room = (!restored.is_empty())
-                .then(|| crate::answer_limit::limit(&self.live_settings(), call.harness_words().get("FLEET_AGENT_HARNESS").map_or(crate::answer_limit::CLAUDE, |h| h.trim())))
+                .then(|| crate::answer_limit::limit(self.config.answer_max_chars, call.harness_words().get("FLEET_AGENT_HARNESS").map_or(crate::answer_limit::CLAUDE, |h| h.trim())))
                 .flatten();
             let beside = judgment.notes.iter().chain(staged_notes.iter()).chain([&reflex_block, &posture_block, &ending_block, &state_block, &jit_block].into_iter().flatten()).chain(whisper_block.as_ref().map(|(_, l)| l));
             let used: usize = beside.chain(looked.as_ref()).map(|n| crate::answer_limit::len(n) + 2).sum();
@@ -795,9 +799,6 @@ impl ProductionRuleHost {
             for (id, line) in &reflex_candidate_lines {
                 if delivered_lines.contains(line.as_str()) {
                     rendered.fired_reflex.push(id.clone());
-                    rendered
-                        .score_candidates
-                        .push((format!("reflex:{id}"), crate::fireobserve::note(line)));
                 }
             }
             rendered.reflex = lane.len();
@@ -843,17 +844,12 @@ impl ProductionRuleHost {
         let mut delivered_jit_typed_ids: BTreeSet<&str> = BTreeSet::new();
         if let Some(lane) = jit_block {
             let delivered_lines: BTreeSet<&str> = lane.lines().collect();
-            let mut jit_scores = Vec::new();
             for (id, typed_id, line) in &jit_candidate_lines {
                 if delivered_lines.contains(line.as_str()) {
                     rendered.fired_jit.push(id.clone());
                     delivered_jit_typed_ids.insert(typed_id.as_str());
-                    jit_scores.push((id.clone(), crate::fireobserve::note(line)));
                 }
             }
-            // Place JIT candidates ahead of reflex candidates, preserving delivery order.
-            jit_scores.extend(rendered.score_candidates);
-            rendered.score_candidates = jit_scores;
             rendered.jit = lane.len();
             judgment.notes.push(lane);
         }
@@ -883,6 +879,23 @@ impl ProductionRuleHost {
             }
         }
         Ok(rendered)
+    }
+
+    /// The owner's unread words for this prompt and the moves that mark them shown ([`fleetd_chat::boundary::his_words`]).
+    fn his_words(&self, call: &Call, seat: Option<&str>) -> Option<(String, Vec<Value>)> {
+        let environ = call.peer_environ().unwrap_or(&self.config.environ);
+        let text = |key: &str| call.payload().get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let seam = &self.config.chat.as_ref()?.0;
+        if self.is_stamped_machine(call) || text("agent_id").is_some() {
+            return None;
+        }
+        let session = environ.get("FLEET_CHAT_SESSION").map(String::as_str).filter(|s| !s.is_empty()).or(text("session_id"))?;
+        // The store the spend writes: the seam's, as a tool call's discharge opens it.
+        let root = seam.state_root().unwrap_or(&self.config.global_dir);
+        let store = fleetd_chat::store::ChatStore::new(seam.chat_dir(), root).with_settings_root(&self.config.global_dir);
+        let primary = text("cwd").and_then(|cwd| fleetd_chat::readop::room_of(&store.global_dir, cwd)).unwrap_or_else(|| "main".into());
+        let (lines, moves) = fleetd_chat::boundary::his_words(&store, seat.filter(|s| !s.is_empty())?, session, &primary);
+        (!lines.is_empty()).then(|| (lines.join("\n"), moves))
     }
 
     /// `inject.seat_lookup` (crate::lookup): the seat's program run on this prompt's question. None when the seat has no

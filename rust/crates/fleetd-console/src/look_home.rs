@@ -38,9 +38,14 @@ pub(crate) struct Going {
 }
 
 /// "How it is going": a row an agent, which opens its lane at the box where he writes; then the way to every agent.
-pub(crate) fn going(agents: &[Going]) -> String {
+pub(crate) fn going(agents: &[Going], seats: &serde_json::Value) -> String {
     let mut out = String::from("<h2>How it is going</h2><div class=\"going\">");
-    if agents.is_empty() { out.push_str("<p class=\"sub\">No agent could be read here.</p>"); }
+    if agents.is_empty() {
+        match seats["total"].as_u64() {
+            Some(0) => out.push_str(&no_agents(seats["left"].as_u64().unwrap_or(0))),
+            _ => out.push_str("<p class=\"sub\">No agent could be read here.</p>"),
+        }
+    }
     for a in agents {
         let (class, age) = a.age.as_deref().map_or((" class=\"none\"", ""), |age| ("", age));
         let door = if a.lane { format!("/chat/{}", crate::pages_b2::qenc(&fleetd_chat::store::dm_room(&a.seat))) } else { format!("/seats?seat={}", crate::pages_b2::qenc(&a.seat)) };
@@ -60,7 +65,13 @@ pub(crate) fn going(agents: &[Going]) -> String {
         }
         out.push_str("</div>");
     }
-    out + "</div><p><a href=\"/seats\">All agents</a></p>"
+    out + "</div><p><a class=\"lone\" href=\"/seats\">All agents</a></p>"
+}
+
+/// An agents' list that read and has nobody in it: how many have left, and how to add one (README.md's own commands).
+pub(crate) fn no_agents(left: u64) -> String {
+    let none = match left { 0 => "You have no agents yet.".to_owned(), 1 => "You have no agents now; 1 is archived.".to_owned(), n => format!("You have no agents now; {n} are archived.") };
+    format!(r#"<p class="sub">{none}</p><p class="sub">Start an agent, from your project's folder: <code>fleet seat add app-claude --approve-start</code>, then <code>fleet seat spawn app-claude</code></p>"#)
 }
 
 /// Short facts, each under its name: a line for every value (escaped by its caller).

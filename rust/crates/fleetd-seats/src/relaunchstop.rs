@@ -6,7 +6,14 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub const DRAFT_WAIT: &str = "seats.relaunch_draft_wait_s";
+/// Label passed to `wait_empty` when `--now` waits for a person's draft to clear.
+const DRAFT_WAIT_LABEL: &str = "relaunch draft wait";
+/// Shipped wait for the seat's input box to hold no person's text on `relaunch --now` (120 s).
+pub const DRAFT_WAIT_DEFAULT_S: f64 = 120.0;
+/// Shipped wait for the seat's old process to exit on `relaunch --now` / `stop` (60 s).
+pub const NOW_EXIT_DEFAULT_S: f64 = 60.0;
+/// Shipped poll interval while waiting for the old process to exit on `relaunch --now` (2 s).
+pub const NOW_LOOK_DEFAULT_S: f64 = 2.0;
 pub const ESCAPE: &str = "\u{1b}";
 pub const ENTER: &str = "\r";
 
@@ -34,6 +41,9 @@ pub struct Bounds {
     pub questions: Vec<crate::cliprompt::Prompt>,
 }
 
+/// Shipped settle wait after interrupting a running turn on `relaunch --now` (1 s).
+const RELAUNCH_NOW_SETTLE_S: f64 = 1.0;
+
 impl Bounds {
     /// Every bound, or the first one that does not read (a relaunch then refuses, nothing typed).
     pub fn read(settings: &dyn Settings) -> Result<Bounds, HostError> {
@@ -42,12 +52,12 @@ impl Bounds {
             if v.is_finite() { Ok(v) } else { Err(HostError::unreadable(format!("{key} must be finite"))) }
         };
         Ok(Bounds {
-            draft_wait_s: finite(DRAFT_WAIT)?,
-            settle_s: finite("seats.relaunch_now_settle_s")?,
-            exit_s: finite("seats.relaunch_now_exit_s")?,
-            look_s: finite("seats.relaunch_now_look_s")?,
+            draft_wait_s: DRAFT_WAIT_DEFAULT_S,
+            settle_s: RELAUNCH_NOW_SETTLE_S,
+            exit_s: NOW_EXIT_DEFAULT_S,
+            look_s: NOW_LOOK_DEFAULT_S,
             dialog: settings.text("seats.relaunch_now_dialog")?,
-            tail_lines: finite("seats.pane_tail_lines")?.max(1.0) as usize,
+            tail_lines: crate::gather::PANE_TAIL_LINES_DEFAULT,
             presence_settle_s: finite("seats.presence_settle_s")?,
             questions: crate::cliprompt::guarding(settings),
         })
@@ -383,7 +393,7 @@ impl<'a> Below<'a> {
     }
 }
 
-/// Bounded escalation windows inside `seats.relaunch_now_exit_s` after a pane closes:
+/// Bounded escalation windows inside `NOW_EXIT_DEFAULT_S` after a pane closes:
 /// give pane closure (`SIGHUP`/EOF) a brief window to finish cleanly, then `SIGTERM`, then `SIGKILL` + reap wait.
 const POST_CLOSE_GRACE_S: f64 = 2.0;
 const SIGTERM_GRACE_S: f64 = 5.0;
@@ -433,14 +443,14 @@ fn still_running_err(verb: &str, seat: &str, how: &Stop<'_>, bounds: &Bounds, li
         let raw_pids = live.keys().map(i32::to_string).collect::<Vec<_>>().join(" ");
         let first = live.keys().next().copied().unwrap_or(0);
         return format!(
-            "{verb}: {seat} is still running after {}s, seats.relaunch_now_exit_s ({}); it was sent {} and did not exit, so it is NOT stopped. End it by hand with `kill -9 {raw_pids}` (or `kill -9 -- -{first}` if it leads its process group)",
+            "{verb}: {seat} is still running after {}s ({}); it was sent {} and did not exit, so it is NOT stopped. End it by hand with `kill -9 {raw_pids}` (or `kill -9 -- -{first}` if it leads its process group)",
             bounds.exit_s,
             pid_list(live),
             typed.join(", ")
         );
     }
     format!(
-        "{verb}: {seat} is still running after {}s, seats.relaunch_now_exit_s ({}); it was sent {} and nothing was started, so the seat never runs twice. Once it has ended, `fleet seat relaunch {seat}` starts it; `fleet seat stop {seat}` ends it by its pane",
+        "{verb}: {seat} is still running after {}s ({}); it was sent {} and nothing was started, so the seat never runs twice. Once it has ended, `fleet seat relaunch {seat}` starts it; `fleet seat stop {seat}` ends it by its pane",
         bounds.exit_s,
         pid_list(live),
         typed.join(", ")
@@ -539,14 +549,13 @@ pub(crate) fn wait_pane_leader_ended(
     Ok(below.end(&mut typed))
 }
 
-/// [`stop_first`] on the settings' bounds and the box's own clock.
+/// [`stop_first`] on `bounds` and the box's own clock.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stop_first_now(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, how: &Stop<'_>, still: &dyn Fn() -> Result<(), String>, settings: &dyn Settings, verb: &str) -> Result<Vec<String>, String> {
-    let bounds = Bounds::read(settings).map_err(|e| format!("{verb}: {seat}: {e}; nothing was typed, stopped or started"))?;
+pub(crate) fn stop_first_now(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, how: &Stop<'_>, still: &dyn Fn() -> Result<(), String>, bounds: &Bounds, verb: &str) -> Result<Vec<String>, String> {
     let t0 = std::time::Instant::now();
     let (mut sleep, mut now) = (|s: f64| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.max(0.0))), move || t0.elapsed().as_secs_f64());
     let mut clock = BoxClock { sleep: &mut sleep, now: &mut now };
-    stop_first(host, seat, record, census, proc_root, how, still, &bounds, verb, &mut clock)
+    stop_first(host, seat, record, census, proc_root, how, still, bounds, verb, &mut clock)
 }
 
 /// End `seat`'s live process `how` and wait for it: `Ok(typed)` (what went into its pane) once every one of its processes
@@ -585,7 +594,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             let box_deadline = (clock.now)() + bounds.draft_wait_s.max(0.0);
             let mut screen = None;
             let mut box_free = |typed: &mut Vec<String>, clock: &mut BoxClock<'_>| -> Result<Option<String>, String> {
-                let found = crate::host::wait_empty(host, &handle, box_deadline - (clock.now)(), &why, DRAFT_WAIT, bounds.presence_settle_s, clock).map_err(|e| refused_key(e, typed))?;
+                let found = crate::host::wait_empty(host, &handle, box_deadline - (clock.now)(), &why, DRAFT_WAIT_LABEL, bounds.presence_settle_s, clock).map_err(|e| refused_key(e, typed))?;
                 Ok(match (found, keep) {
                     (BoxWait::Empty, _) => None,
                     (BoxWait::Held(held), _) => Some(held),

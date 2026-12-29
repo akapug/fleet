@@ -1,8 +1,6 @@
-//! THE PAGES ARE A SETTING, `seats.account_question_pages`: each word is `PAGE PART: TEXT`, PAGE `choose` (the first page)
-//! or `confirm` (the second), PART `question`, `signed in`, `option`, `pick` (the option fleet chooses, itself an option in
-//! its place) or `footer` (each a footer the page may draw), `<email>` standing for the address the page names. A list
-//! that does not read, or leaves a page without its question, pick or footer, is said and the shipped pages are read
-//! instead, since a page fleet cannot read is one whose cursor it never proves.
+//! THE SHIPPED PAGES (`SHIPPED_PAGES`): each word is `PAGE PART: TEXT`, PAGE `choose` (the first page) or `confirm`
+//! (the second), PART `question`, `signed in`, `option`, `pick` (the option fleet chooses, itself an option in its place)
+//! or `footer` (each a footer the page may draw), `<email>` standing for the address the page names.
 //!
 //! TWO READERS SHARE THE PAGES AND THE STEPS ([`read`], [`Question::next_key`], [`Question::moved_to`]): the autoswitch
 //! pass (fleetd-planner autoswitch/account_question.rs), which answers the question an account switch leaves, through
@@ -17,8 +15,20 @@ use crate::host::Settings;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-/// The setting.
-pub const KEY: &str = "seats.account_question_pages";
+/// Shipped account-question page definitions for Claude Code 2.1.347–2.1.355+.
+const SHIPPED_PAGES: &[&str] = &[
+    "choose question: This session belongs to another account",
+    "choose signed in: Logged in as <email>",
+    "choose option: Exit Claude Code",
+    "choose option: Change login",
+    "choose pick: Copy to <email> and continue",
+    "choose footer: enter to confirm \u{00b7} esc to exit",
+    "confirm question: Copy this session to <email>?",
+    "confirm pick: Continue",
+    "confirm option: Go Back",
+    "confirm footer: enter to confirm \u{00b7} esc to go back",
+    "confirm footer: enter to confirm \u{00b7} esc to cancel",
+];
 /// What a page's words carry where the account goes.
 pub const EMAIL: &str = "<email>";
 /// The owner's list of seats, projects and login addresses whose question fleet answers for nobody.
@@ -98,7 +108,7 @@ fn squash(text: &str) -> String {
 
 impl Pages {
     /// The pages `words` name, or why they do not read.
-    pub fn parse(words: &[String]) -> Result<Pages, String> {
+    fn parse(words: &[&str]) -> Result<Pages, String> {
         let mut pages = [PageText::default(), PageText::default()];
         let mut picks = [None, None];
         for word in words {
@@ -203,26 +213,14 @@ impl Pages {
         !crate::host::claude_box_live(&lines[head + 1..].join("\n"))
     }
 
-    /// The pages as shipped (fleetd-store shipped_fleet.json).
+    /// The shipped pages (inline `SHIPPED_PAGES`).
     pub fn shipped() -> Pages {
-        let words: Vec<String> = crate::duty::shipped_defaults().get(KEY).and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_str).map(str::to_owned).collect();
-        Pages::parse(&words).unwrap_or_default()
+        Pages::parse(SHIPPED_PAGES).unwrap_or_default()
     }
 
-    /// The pages a setting's value names; the shipped ones, and why, for a value that is unset or does not read.
-    pub fn of(value: Option<&Value>) -> (Pages, Option<String>) {
-        let Some(Value::Array(items)) = value else { return (Pages::shipped(), None) };
-        let words: Vec<String> = items.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-        match Pages::parse(&words) {
-            Ok(pages) => (pages, None),
-            Err(why) => (Pages::shipped(), Some(format!("{KEY} does not read ({why}), so the shipped pages are read"))),
-        }
-    }
-
-    /// [`Pages::of`] as `settings` resolve it.
-    pub fn from_settings(settings: &dyn Settings) -> (Pages, Option<String>) {
-        Pages::of(settings.get(KEY).ok().as_ref())
+    /// The shipped pages (settings parameter retained for existing callers).
+    pub fn from_settings(_settings: &dyn Settings) -> (Pages, Option<String>) {
+        (Pages::shipped(), None)
     }
 
     /// The `(copy, go_on)` option texts for the two pages, with `email` substituted into `choose`'s pick when given.
@@ -972,8 +970,7 @@ pub(crate) mod tests {
         assert_eq!(pages.choose.options.len(), 3, "{pages:?}");
         assert_eq!(pages.choose.options[pages.choose.pick], "Copy to <email> and continue");
         assert_eq!(pages.confirm.options[pages.confirm.pick], "Continue");
-        let (_, why) = Pages::of(Some(&serde_json::json!(["choose question: Q"])));
-        assert!(why.is_some_and(|why| why.contains("does not read")), "a list that leaves a page incomplete is said");
+        assert!(Pages::parse(&["choose question: Q"]).is_err(), "a list that leaves a page incomplete is rejected");
     }
 
     /// TOOTH: both of 2.1.354's pages read with their cursor proven, and its second page's footer is one fleet knows.

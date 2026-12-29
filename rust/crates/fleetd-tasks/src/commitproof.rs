@@ -23,8 +23,13 @@ const COMMIT_MSG_ITEM_MAX: usize = 64 << 10;
 type TouchedCacheKey = (PathBuf, String, bool);
 type TouchedCacheVal = (u64, usize, Vec<String>);
 type MessageCacheKey = (PathBuf, String);
-type MessageCacheVal = (u64, usize, String);
-type FileStamp = Option<(i64, u32, u64, u64)>;
+type MessageCacheVal = (u64, usize, CachedMessage);
+struct CachedMessage {
+    body: String,
+    landed_tip: Option<(Stamp, String)>,
+}
+type Stamp = (i64, u32, u64, u64);
+type FileStamp = Option<Stamp>;
 type TrunkRefStamp = [FileStamp; 11];
 type TrunkRefVal = (u64, usize, TrunkRefStamp, String);
 
@@ -89,35 +94,22 @@ static COMMIT_META_CACHE: OnceLock<Mutex<CommitMetaCache>> = OnceLock::new();
 
 fn commit_meta_cache() -> &'static Mutex<CommitMetaCache> {
     COMMIT_META_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "tasks.commitproof.commit_meta_cache",
-                "commitproof.rs:COMMIT_META_CACHE",
-                "immutable commit touched-files, message, and stat-keyed trunk_ref cache",
-            )
-            .bound(COMMIT_META_CAP)
-            .bound_bytes(COMMIT_META_MAX_BYTES as u64);
-            let Some(held) = COMMIT_META_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                r.entries(c.entry_count()).bytes(c.bytes as u64)
-            })])
-        });
         Mutex::new(CommitMetaCache::default())
     })
 }
 
 fn path_stamp(path: &Path) -> FileStamp {
+    std::fs::symlink_metadata(path).ok().map(metadata_stamp)
+}
+
+fn metadata_stamp(m: std::fs::Metadata) -> Stamp {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
-    let (sec, nsec, len, ino) = (m.mtime(), m.mtime_nsec() as u32, m.len(), m.ino());
+    let stamp = (m.mtime(), m.mtime_nsec() as u32, m.len(), m.ino());
     #[cfg(not(unix))]
-    let (sec, nsec, len, ino) = (0, 0, m.len(), 0);
-    Some((sec, nsec, len, ino))
+    let stamp = (0, 0, m.len(), 0);
+    stamp
 }
 
 fn trunk_ref_stamp(git_dir: &Path, common: &Path) -> Option<TrunkRefStamp> {
@@ -221,6 +213,22 @@ fn cited_path(token: &str, suffixes: &[String]) -> Option<String> {
         .then(|| t.to_owned())
 }
 
+pub(crate) fn root_file_ref(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.is_empty() || b[0] == b'/' || b[0] == b'~' || text.contains("://") {
+        return false;
+    }
+    let clean = text
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')));
+    // A dotfile at the root (`.gitignore`, `.env`): the whole word is the final segment, so it has no stem.
+    if text.starts_with('.') {
+        return text.len() > 1 && clean;
+    }
+    let Some((stem, ext)) = text.rsplit_once('.') else { return false };
+    !stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|c| c.is_ascii_alphanumeric()) && clean
+}
+
 /// The repo-relative path a row's ref names for the commit door, or None when it names none.
 pub(crate) fn named_path(text: &str) -> Option<String> {
     let mut t = text;
@@ -230,7 +238,10 @@ pub(crate) fn named_path(text: &str) -> Option<String> {
         }
         t = path;
     }
-    path_ref(t).then(|| t.to_owned())
+    if path_ref(t) {
+        return Some(t.to_owned());
+    }
+    root_file_ref(t).then(|| t.to_owned())
 }
 
 pub(crate) fn named_paths(row: &Row) -> Vec<String> {
@@ -325,7 +336,7 @@ pub(crate) fn classify_ref(text: &str) -> Option<TaskRef> {
     None
 }
 
-fn slash_word(text: &str) -> bool {
+pub(crate) fn slash_word(text: &str) -> bool {
     text.contains('/')
         && !text.starts_with('/')
         && !text.starts_with('~')
@@ -443,7 +454,8 @@ fn project_repos(
             add(cwd, branch);
         } else if let Some(branch) = extras.iter().find(|(p, _)| same_repo(&cwd, p, &None, &None)).map(|(_, b)| b.clone()) {
             add(cwd, Some(branch));
-        } else if project.is_none() {
+        } else if project.is_none() || registered.as_ref().is_some_and(|dir| vcs::common_of(dir).is_none() && cwd.starts_with(dir)) {
+            // A project registered at a folder that is no repository keeps its checkouts inside it.
             add(cwd, None);
         }
     }
@@ -602,6 +614,24 @@ pub(crate) fn has_close_scope(
     let git = Git { timeout: st.git_timeout };
     add_tracked_paths(&mut paths, row, &repos, &git);
     !paths.is_empty()
+}
+
+/// The refusal for the first of `words` that the spelling cannot read as a ref and no repository of `row` tracks as a
+/// file on its main (`scripts/land-gate` is one, `origin/main` is none).
+pub(crate) fn untracked_ref(root: &Path, st: &crate::settings::Settings, row: &Row, words: &[String]) -> Option<String> {
+    let unread: Vec<Value> = words.iter().filter(|w| classify_ref(w).is_none()).map(|w| Value::from(w.as_str())).collect();
+    if unread.is_empty() {
+        return None;
+    }
+    let fab_home = fab_home_for(root, &st.union_fab_home);
+    let (repos, _) = project_repos(
+        root, &fab_home, row, tagged_project(row).as_deref(), None, None, &st.claims_file, &st.commit_proof_lane_repos,
+    );
+    let mut asked = row.clone();
+    asked.insert("refs".into(), Value::Array(unread));
+    let git = Git { timeout: st.git_timeout };
+    let first = add_tracked_paths(&mut Vec::new(), &asked, &repos, &git).into_iter().next()?;
+    validate_task_ref(&first).err()
 }
 
 fn add_tracked_paths(paths: &mut Vec<String>, row: &Row, repos: &[Where], git: &Git) -> Vec<String> {
@@ -791,6 +821,11 @@ fn lane_prefix_repos(
 
 fn checkout(projects: &serde_json::Map<String, Value>, project: &str) -> Option<PathBuf> {
     projects.get(project).and_then(|r| r.get("path")).and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+/// The one folder `fleet projects list` names for `project` — the registry's own `path` — and no other: an extra repo a project declares is not what the list shows.
+pub fn project_folder(root: &Path, project: &str) -> Option<PathBuf> {
+    checkout(&read_projects(root).ok()?, project)
 }
 
 /// The checkouts a project's commits live in: its registered one and its declared extra ones; none when the registry does
@@ -1054,7 +1089,9 @@ fn prove(root: &Path, project: Option<&str>, tokens: &[String], repos: &[Where],
         match prove_in(&at.path, root, project, tokens, paths, dirs, at.branch.as_deref(), &fit, git, file_bytes) {
             Verdict::Ok(record) => return Ok(Some(record)),
             Verdict::Refused(why) => return Err(format!("commit-citation proof: {why}. {accepted}")),
-            Verdict::NoObject(why) => looked.push(format!("{} ({why})", at.path.display())),
+            // A folder that is no repository holds no commit and is not named.
+            Verdict::NoObject(why) if vcs::common_of(&at.path).is_some() => looked.push(format!("{} ({why})", at.path.display())),
+            Verdict::NoObject(_) => {}
         }
     }
     let named: Vec<String> = tokens.iter().map(|t| text::repr(t)).collect();
@@ -1372,8 +1409,46 @@ pub fn commit_is_row(repo: &Path, sha: &str, git: &Git, row_id: &str, lanes: &[S
     // Only a land merge has a second parent worth reading: a plain commit's own message is the whole reading, and
     // `cat-file` on it would spawn git where the estate spawns none.
     commit_lane(&message)?;
-    let tip = second_parent(repo, sha, git)?;
+    let tip = landed_tip(repo, sha, git)?;
     commit_message(repo, &tip, git).map(|tip_message| commit_of_lane(&tip_message, lanes, Some(row_id)))
+}
+
+/// A row scan can ask about one landing many times. Keep only a successful header read beside
+/// its message, never the row verdict. Packed objects and possible replacement refs still ask Git.
+fn landed_tip(repo: &Path, sha: &str, git: &Git) -> Option<String> {
+    use fleetd_infra::revlist_cache::{packed_refs_has_prefix_status, PackedPrefixStatus};
+    if has_git_bin_override() || !full_sha(sha) {
+        return second_parent(repo, sha, git);
+    }
+    let key = (common_cache_key(repo), sha.to_owned());
+    let stamp = || {
+        let common = &key.0;
+        let object = common.join("objects").join(&sha[..2]).join(&sha[2..]);
+        let metadata = std::fs::symlink_metadata(object).ok()?;
+        if !metadata.is_file()
+            || common.join("reftable").try_exists().ok()?
+            || common.join("refs/replace").try_exists().ok()?
+            || !matches!(packed_refs_has_prefix_status(common, "refs/replace/"), PackedPrefixStatus::Absent | PackedPrefixStatus::Missing)
+        {
+            return None;
+        }
+        Some(metadata_stamp(metadata))
+    };
+    let Some(before) = stamp() else { return second_parent(repo, sha, git) };
+    {
+        let c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((saved, tip)) = c.messages.get(&key).and_then(|(_, _, m)| m.landed_tip.as_ref()) {
+            if *saved == before { return Some(tip.clone()); }
+        }
+    }
+    let tip = second_parent(repo, sha, git)?;
+    if full_sha(&tip) && stamp() == Some(before) {
+        let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, _, m)) = c.messages.get_mut(&key) {
+            m.landed_tip = Some((before, tip.clone()));
+        }
+    }
+    Some(tip)
 }
 
 pub fn subject_names_another_row(repo: &Path, sha: &str, git: &Git, row_id: &str) -> Option<bool> {
@@ -1389,7 +1464,6 @@ pub fn subject_names_another_row(repo: &Path, sha: &str, git: &Git, row_id: &str
             .any(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
     })
 }
-
 
 /// Extracts the landed lane name (`lane/<name>[~<digits>]`) from a non-revert land merge commit message.
 fn land_merge_lane_from_message(body: &str) -> Option<String> {
@@ -1481,6 +1555,10 @@ pub(crate) fn landed_for_row(repo: &Path, id: &str, sha: &str, by: &str) -> bool
     let Some(repo) = normalize_checkout(repo.to_path_buf()) else { return false };
     let Some(trunk_sha) = trunk_tip(&repo) else { return false };
     let git = Git { timeout: std::time::Duration::from_secs(30) };
+    // A merge's own Land-Record names an author even on a local branch. Only trunk grants that authority.
+    if is_ancestor_commit(&repo, sha, &trunk_sha, &git) != Ok(true) {
+        return false;
+    }
     let lanes = bound_lane_names(&[Where { path: repo.clone(), branch: None }], Some(id));
     let Some((_, message)) = land_merge_of(&repo, sha, &trunk_sha, &lanes, Some(id), &git) else { return false };
     message
@@ -1752,7 +1830,7 @@ pub(crate) fn commit_message(repo: &Path, sha: &str, git: &Git) -> Option<String
     let cache_key = (!has_git_bin_override() && full_sha(sha)).then(|| (common_cache_key(repo), sha.to_owned()));
     let body = if let Some(key) = &cache_key {
         let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(msg) = c.messages.get(key).map(|(_, _, m)| m.clone()) {
+        if let Some(msg) = c.messages.get(key).map(|(_, _, m)| m.body.clone()) {
             c.seq = c.seq.wrapping_add(1);
             let seq = c.seq;
             if let Some(slot) = c.messages.get_mut(key) {
@@ -1774,7 +1852,8 @@ pub(crate) fn commit_message(repo: &Path, sha: &str, git: &Git) -> Option<String
             }
             if let Some(key) = cache_key {
                 if ran.out.len() <= COMMIT_MSG_ITEM_MAX {
-                    let entry_bytes = ran.out.len() + 96;
+                    // Reserve the optional parent slot and at most one full SHA-256 hex id up front.
+                    let entry_bytes = ran.out.len() + 96 + std::mem::size_of::<Option<(Stamp, String)>>() + 64;
                     let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
                     if let Some((_, old_b, _)) = c.messages.remove(&key) {
                         c.bytes = c.bytes.saturating_sub(old_b);
@@ -1783,7 +1862,7 @@ pub(crate) fn commit_message(repo: &Path, sha: &str, git: &Git) -> Option<String
                     c.seq = c.seq.wrapping_add(1);
                     let seq = c.seq;
                     c.bytes = c.bytes.saturating_add(entry_bytes);
-                    c.messages.insert(key, (seq, entry_bytes, ran.out.clone()));
+                    c.messages.insert(key, (seq, entry_bytes, CachedMessage { body: ran.out.clone(), landed_tip: None }));
                 }
             }
             ran.out
@@ -1990,7 +2069,7 @@ fn observed_commit_proof(repo: &Path, sha: &str, row_id: &str, observed_shas: &[
 fn message_cites_file_line(repo: &Path, sha: &str, git: &Git) -> Option<String> {
     let text = commit_message(repo, sha, git)?;
     text.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.' || c == ':'))
-        .find(|tok| tok.contains(':') && named_path(tok.split(':').next().unwrap_or("")).is_some())
+        .find(|tok| tok.contains(':') && path_ref(citation_path(tok)))
         .map(str::to_owned)
 }
 
@@ -2316,6 +2395,25 @@ mod close_tests {
     use serde_json::json;
     use std::fs;
 
+    #[test]
+    fn the_closers_checkout_inside_a_project_folder_with_no_repository_is_asked_first() {
+        let home = std::env::temp_dir().join(format!("g5-close-folder-{}", std::process::id()));
+        let (folder, elsewhere) = (home.join("project"), home.join("elsewhere"));
+        for dir in [folder.join("seat"), elsewhere.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            let made = std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
+            assert!(made.success());
+        }
+        fs::write(home.join("registry.json"), serde_json::to_vec(&json!({"projects": {"project-1": {"path": folder}}})).unwrap()).unwrap();
+        let asked = |cwd: &Path| {
+            let (repos, _) = project_repos(&home, &home, &Row::new(), Some("project-1"), cwd.to_str(), None, "claims.json", &[]);
+            repos.into_iter().map(|w| w.path).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&folder.join("seat")).first(), Some(&folder.join("seat")));
+        assert!(!asked(&elsewhere).contains(&elsewhere), "a checkout outside the project folder is not the project's");
+        let _ = fs::remove_dir_all(&home);
+    }
+
     struct Checkout(PathBuf);
 
     impl Drop for Checkout {
@@ -2380,7 +2478,6 @@ mod close_tests {
             let purpose = if strict { Purpose::Close } else { Purpose::Observation };
             commit_proof(&t, row, note, None, self.0.to_str(), &st, &git, purpose, by)
         }
-
     }
 
     #[test]
@@ -2463,7 +2560,7 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`, `mood:SEAT`, `pain:SLUG`).
-        assert!(named_paths(&row(&["claimed:fleet-demojc"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demokc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert!(named_paths(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
         assert!(named_dir_prefixes(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
@@ -2722,11 +2819,11 @@ mod close_tests {
             repo.git(&["branch", "-D", tmp]);
             (merge, tip)
         };
-        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demojc-task-15033~3");
+        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demokc-task-15033~3");
         let (other_merge, other_tip) = land_as("tmp-other", "src/other2.rs", "lane/other-seat-work~3");
-        let lane_row = lanes_only(&["lane/helper-fleet-demojc-task-15033"]);
-        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demojc-task-15033");
-        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demojc-task-15033");
+        let lane_row = lanes_only(&["lane/helper-fleet-demokc-task-15033"]);
+        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demokc-task-15033");
+        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demokc-task-15033");
         assert!(repo.check(&lane_row, &other_merge, true).is_err());
         assert!(repo.check(&lane_row, &other_tip, true).is_err());
 
@@ -2790,6 +2887,31 @@ mod close_tests {
             assert!(repo.check(&row_diff_path, sha, true).is_err(), "plain commit must refuse: {sha}");
             assert!(repo.check(&row_unscoped, sha, true).is_err(), "plain commit (unscoped) must refuse: {sha}");
         }
+    }
+
+    /// danger: refusal: without this test a row that names a root file cannot close on the commit that changed it.
+    #[test]
+    fn a_ref_naming_a_root_file_proves_the_commit_that_changed_it() {
+        let repo = Checkout::new("rootfile");
+        let hit = repo.change("Cargo.toml", "[package]\nname = \"cured\"\n");
+        let other = repo.change("src/a.rs", "elsewhere");
+        let row = Row::from_iter([
+            ("id".to_owned(), json!("task/25787")),
+            ("refs".to_owned(), json!(["Cargo.toml"])),
+        ]);
+        // The root file is a named path: the row declares a close scope and the commit that changed it proves.
+        assert!(repo.scope(&row), "Cargo.toml named no close scope");
+        assert_eq!(named_paths(&row), vec!["Cargo.toml".to_owned()]);
+        assert_eq!(repo.check(&row, &hit, true).unwrap().unwrap()["paths"], json!(["Cargo.toml"]));
+        // THE TOOTH: the same row over a commit that changed another file only still refuses.
+        assert!(repo.check(&row, &other, true).unwrap_err().contains("touches none"));
+        // A root file named in a sentence, not a ref, proves nothing: no ref, no scope.
+        let mentioned = Row::from_iter([
+            ("id".to_owned(), json!("task/25787")),
+            ("criteria".to_owned(), json!(["the cure lands in Cargo.toml"])),
+        ]);
+        assert!(!repo.scope(&mentioned), "a loose word in a criterion named a close scope");
+        assert!(named_paths(&mentioned).is_empty());
     }
 
     #[test]

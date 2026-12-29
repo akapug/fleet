@@ -38,7 +38,6 @@ use crate::shellread::{self, Read as ShellRead, ShellReadConfig};
 use crate::{Event, Object};
 pub(crate) use fleetd_infra::json::truthy;
 
-pub use attribution_clean::census as attribution_clean_census;
 pub use fleetd_infra::shell::is_py_space;
 
 /// Built-in fact names answered directly by [`CallFactHost::read_uncached`].
@@ -58,7 +57,6 @@ pub const BUILTIN_FACT_NAMES: &[&str] = &[
     "path.walk",
     "friction.bypass_prefix",
 ];
-
 
 /// Python truthiness of a JSON value (`payload.get(key) or default`).
 /// The scalars of one hook call, resolved once before any rule runs.
@@ -193,7 +191,7 @@ impl Default for FactCaps {
             ("door.said", 4 << 10), ("door.unread_routes", 4 << 10), ("door.sensor_admit", 4 << 10), ("fab.node", 1 << 10),
             ("subagents.resumes", 1 << 10), ("subagents.full", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
             ("familylanes.share", 4 << 10), ("capacity.sendable", 16 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
-            ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64), ("proxy.qualified_width_bound", 64),
+            ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64),
             ("transcript.inside", 1 << 10), ("transcript.model", 4 << 10), ("pkill.matches_empty", 1 << 10), ("pkill.euid", 64),
             ("pkill.reach", 64), ("ownerwords.find", 16 << 10), ("ownerwords.nearest", 16 << 10), ("ownerwords.asked", 16 << 10), ("ownerwords.names", 4 << 10), ("quote.key", 64),
             ("angles.named", 1 << 10), ("pane.tables", 16 << 10), ("pane.target", 4 << 20), ("pane.agent", 1 << 10),
@@ -243,8 +241,6 @@ pub struct LiveFactContext {
     session_start: Option<(Arc<crate::sessionstart::Caller>, Option<crate::sessionstart::SessionStartSeams>)>,
     /// The daemon's HOME for the seen ledger, distinct from the calling process's HOME in `environ`.
     session_start_home: Option<String>,
-    /// A live Stop's reads record: the Stop facts tap what they answer into it ([`crate::settle::stopreads`]).
-    pub(crate) stop_reads: Option<Arc<crate::settle::stopreads::ReadsRec>>,
     /// The call's staged after-work ([`crate::Call`]): a reader that must write once the answer has left puts it here.
     pub(crate) staged: Option<Arc<std::sync::Mutex<Vec<crate::effects::ValidatedEffect>>>>,
     /// The binding the front proved for the call's key ([`crate::Call`]).
@@ -324,7 +320,6 @@ impl LiveFactContext {
             chat_dir: None,
             session_start: None,
             session_start_home: None,
-            stop_reads: None,
             staged: None,
             bound: None,
             deadline: None,
@@ -347,12 +342,6 @@ impl LiveFactContext {
     /// Read the chat store at `chat_dir` (the chat duty's), where one is wired in.
     pub fn with_chat_dir(mut self, chat_dir: Option<PathBuf>) -> Self {
         self.chat_dir = chat_dir;
-        self
-    }
-
-    /// Record what the Stop facts answer into `rec`, where the call carries one.
-    pub(crate) fn with_stop_reads(mut self, rec: Option<Arc<crate::settle::stopreads::ReadsRec>>) -> Self {
-        self.stop_reads = rec;
         self
     }
 
@@ -724,40 +713,6 @@ impl LiveSettings {
 }
 
 #[cfg(test)]
-mod heap_test {
-    use crate::census_row::{of, within};
-    use fleetd_infra::heap::{Reading, Skip};
-    use std::time::Duration;
-
-    #[test]
-    fn cache_census_retries_only_transient_lock_contention() {
-        let cache = std::sync::Mutex::new(1usize);
-        let mut held = Some(cache.lock().unwrap());
-        let read = || Reading::new("fixture", "cache", "test").read(&cache, |r, n| r.entries(*n));
-        let mut calls = 0;
-        let got = of("fixture", || {
-            calls += 1;
-            let row = read();
-            drop(held.take());
-            vec![row]
-        });
-        assert_eq!(got.entries, 1, "{got:?}");
-        assert_eq!(calls, 2);
-
-        let _held = cache.lock().unwrap();
-        let stuck = within(Duration::ZERO, "fixture", || vec![read()]);
-        assert_eq!(stuck.skipped.as_deref(), Some(Skip::Busy.said()));
-        for row in [Reading::default(), Reading::default().skipped(Skip::OverBudget)] {
-            let expected = row.skipped.clone();
-            let mut once = Some(row);
-            let got = of("", || vec![once.take().expect("must not retry")]);
-            assert_eq!(got.skipped, expected);
-            assert_eq!(got.entries, 0);
-        }
-    }
-}
-
-#[cfg(test)]
 mod live_settings_tests {
     use super::*;
     use serde_json::json;
@@ -828,7 +783,7 @@ mod live_settings_tests {
     /// deadline with no file write, the cache answers what a cold read at the same instant answers.
     #[test]
     fn the_cache_answers_the_cold_reader_at_every_deadline_of_every_timed_shape() {
-        const LINES: &str = "map.budget_lines";
+        const LINES: &str = "chat.search_max_rows";
         let docs = [
             json!({(WIDTH): {"value": 300, "until": 100.0}}),
             json!({(WIDTH): {"value": 300, "until_epoch": 100.0, "until": "1970-01-01T00:03:20Z"}}),
@@ -986,7 +941,6 @@ impl FactBase {
         )
         .with_chat_dir(self.chat_dir.clone())
         .with_session_start(call.session_caller().cloned(), self.session_start.clone(), self.environ.get("HOME").map(String::as_str))
-        .with_stop_reads(call.stop_reads().cloned())
         .with_staged(Arc::clone(call.staged()))
         .with_caller(call.bound().cloned())
         .with_deadline(call.deadline())
@@ -1067,7 +1021,6 @@ impl CallFactHost {
             || BUILTIN_FACT_NAMES.contains(&name)
     }
 
-
     /// Check whether `declared` permits asking `(name, args)`.
     pub fn is_declared(declared: &[String], name: &str, args: &Value) -> bool {
         if declared.iter().any(|entry| entry == name) {
@@ -1138,14 +1091,8 @@ impl CallFactHost {
                     .ok_or_else(|| format!("unknown setting {key:?}"))
             }
             "shell.parse" => {
-                let data = ctx
-                    .settings
-                    .get("shell_parse.data_literal_bytes")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(shellread::DATA_LITERAL_BYTES_DEFAULT);
                 ctx.shell_read()?
-                    .to_json_with_loops_data_within(ctx.caps.cap_for("shell.parse"), data)
+                    .to_json_with_loops_data_within(ctx.caps.cap_for("shell.parse"), shellread::DATA_LITERAL_BYTES_DEFAULT)
                     .map_err(|over| over.to_string())
             }
             "shell.read" => {
@@ -1219,7 +1166,7 @@ impl CallFactHost {
                 }
             }
             "path.stat" => read_stat(args),
-            "path.read" => read_text_with_settings(args, ctx.caps.path_read_max_bytes, &ctx.settings),
+            "path.read" => read_text(args, ctx.caps.path_read_max_bytes),
             "path.sha256" => read_sha256(args),
             "path.entries" => read_entries(args),
             "path.listdir" => read_listdir(args),
@@ -1717,8 +1664,6 @@ pub fn read_stat(args: &Value) -> Result<Value, String> {
 }
 
 const DEFAULT_SCRIPT_CACHE_ENTRIES: usize = 256;
-const MIN_SCRIPT_CACHE_ENTRIES: usize = 1;
-const MAX_SCRIPT_CACHE_ENTRIES: usize = 65_536;
 
 struct CachedScriptText {
     stamp: fleetd_infra::filecache::FileStamp,
@@ -1779,36 +1724,14 @@ fn script_text_cache() -> &'static Mutex<ScriptTextCache> {
     SCRIPT_TEXT_CACHE.get_or_init(|| Mutex::new(ScriptTextCache::default()))
 }
 
-fn script_cache_entries(settings: &BTreeMap<String, Value>) -> usize {
-    settings
-        .get("hub_cost.script_cache_entries")
-        .or_else(|| catalog_default("hub_cost.script_cache_entries"))
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
-        })
-        .map(|n| (n as usize).clamp(MIN_SCRIPT_CACHE_ENTRIES, MAX_SCRIPT_CACHE_ENTRIES))
-        .unwrap_or(DEFAULT_SCRIPT_CACHE_ENTRIES)
-}
-
 /// `path.read`: a bare path reads strict UTF-8 (`{text}`, or `{error: "decode"}`), as `open(path, encoding="utf-8")`,
 /// its bytes held by the resident stat-keyed [`fleetd_infra::filecache`] so an unchanged settled file's repeat reads
 /// across calls and rungs move 0 bytes; `{path, lossy: true}` reads the bytes and decodes them as Python's
 /// `data.decode("utf-8", "replace")` does (each maximal invalid subpart one U+FFFD, `String::from_utf8_lossy`),
 /// answering `{text, bytes}` with the raw byte length, backed by the resident-wide stat-keyed script text cache
-/// bounded by `hub_cost.script_cache_entries`.
+/// bounded to `DEFAULT_SCRIPT_CACHE_ENTRIES` (256).
 pub fn read_text(args: &Value, max_bytes: u64) -> Result<Value, String> {
     read_text_with_cache_cap(args, max_bytes, DEFAULT_SCRIPT_CACHE_ENTRIES)
-}
-
-fn read_text_with_settings(
-    args: &Value,
-    max_bytes: u64,
-    settings: &BTreeMap<String, Value>,
-) -> Result<Value, String> {
-    let cap = script_cache_entries(settings);
-    read_text_with_cache_cap(args, max_bytes, cap)
 }
 
 /// The `path.read` error word for a [`fleetd_infra::filecache::read_bounded`] refusal: its over-bound `InvalidData`
@@ -1825,7 +1748,7 @@ fn filecache_read_error(target: &Path, err: &std::io::Error) -> String {
     }
 }
 
-fn read_text_with_cache_cap(
+pub fn read_text_with_cache_cap(
     args: &Value,
     max_bytes: u64,
     cache_entries: usize,

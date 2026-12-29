@@ -13,8 +13,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// The setting that governs the notes.
-const KEY: &str = "seats.orca_waiting_note";
 /// What fleet wrote, by folder, under the fleet global dir.
 const KEPT: &str = ".state/orca-waiting-notes.json";
 fn read_kept(path: &Path) -> Result<BTreeMap<String, Kept>, String> {
@@ -43,10 +41,8 @@ fn words(n: usize) -> String {
 
 /// The cards waiting per folder; None while no reader is bound.
 fn counted(duty: &SeatsDuty, settings: &Map<String, Value>) -> Result<Option<BTreeMap<String, usize>>, String> {
-    if super::settings::fleet_setting(settings, KEY, &duty.state_root).ok().and_then(|v| v.as_bool()) != Some(true)
-        || !fleetd_bones::panehost::orca_used(&duty.global_dir)
-    {
-        // Off, or no seat here stands in Orca: fleet's own notes are taken away, and with none there Orca is not asked.
+    if !fleetd_bones::panehost::orca_used(&duty.global_dir) {
+        // No seat here stands in Orca: fleet's own notes are taken away, and with none there Orca is not asked.
         return Ok(Some(BTreeMap::new()));
     }
     let Some(read) = duty.waiting.get() else { return Ok(None) };
@@ -66,7 +62,6 @@ fn counted(duty: &SeatsDuty, settings: &Map<String, Value>) -> Result<Option<BTr
     Ok(Some(counts))
 }
 
-// writes: fleet's own
 pub(super) fn pass(duty: &SeatsDuty) -> Result<(), String> {
     let settings = super::settings::read_settings_cached(&duty.global_dir)?;
     let Some(counts) = counted(duty, &settings)? else { return Ok(()) };

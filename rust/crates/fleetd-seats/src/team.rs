@@ -2,7 +2,7 @@
 //! `fleetd_infra::fs::shared_target`, its `projects`) names each project's path; the authored file
 //! (`<global>/registry-authored.json`, else fab's `.fab/_global/registry-authored.json` beside a hub's `_global`) holds
 //! each project's team under its key, or under `<key>/<sha1(path)[..8]>` for a re-registered path. An authored entry
-//! counts only at the project's current location. The policy (`project_state.share_min`, `share_max`, `team_roles`) is
+//! counts only at the project's current location. The team roles (`project_state.team_roles`) are
 //! the caller's settings read (`Policy::of`).
 
 use serde_json::{Map, Value};
@@ -25,13 +25,9 @@ pub struct Policy {
 
 impl Policy {
     /// The policy from settings keys read through `get` (None: the key is unset, its default stands); Err when a key is
-    /// set to a shape the policy cannot hold, or the minimum share exceeds the maximum.
+    /// set to a shape the policy cannot hold.
     pub fn of(get: impl Fn(&str) -> Option<Value>) -> Result<Policy, String> {
-        let int_or = |key: &str, default: i64| match get(key) {
-            None => Ok(default),
-            Some(v) => v.as_i64().ok_or_else(|| format!("{key} is not a whole number")),
-        };
-        let (share_min, share_max) = (int_or("project_state.share_min", 0)?, int_or("project_state.share_max", 100)?);
+        let (share_min, share_max) = (0, 100);
         let roles = match get("project_state.team_roles") {
             None => ROLES_DEFAULT.iter().map(|r| (*r).to_owned()).collect(),
             Some(v) => {
@@ -46,9 +42,6 @@ impl Policy {
                 }
             }
         };
-        if share_min > share_max {
-            return Err("project_state.share_min exceeds project_state.share_max".into());
-        }
         Ok(Policy { share_min, share_max, roles })
     }
 }
@@ -153,39 +146,38 @@ pub(crate) fn registered(global: &Path) -> Result<Map<String, Value>, String> {
     let Some(doc) = read_obj_shared(&path)? else { return Ok(Map::new()) };
     match doc.get("projects") {
         None | Some(Value::Null) => Ok(Map::new()),
-        Some(Value::Object(p)) => Ok(p.clone()),
+        Some(Value::Object(p)) => Ok(with_former_names(global, p.clone())),
         Some(_) => Err("the registry's projects are not a mapping".into()),
     }
 }
 
-/// The registered projects document (`registry.json`) held behind an `Arc`, for batch lookups.
-pub(crate) fn registered_doc_shared(global: &Path) -> Result<Option<Arc<Map<String, Value>>>, String> {
-    let link = global.join("registry.json");
-    let path = fleetd_infra::fs::shared_target(&link).map_err(|e| format!("{} does not read ({e})", link.display()))?;
-    let Some(doc) = read_obj_shared(&path)? else { return Ok(None) };
-    match doc.get("projects") {
-        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(Some(doc)),
-        Some(_) => Err("the registry's projects are not a mapping".into()),
+/// `projects` with the names each had before (`aliases`, which a rename writes in the authored layer alone) in its record,
+/// so that [`registered_as`] leads an old name on for every reader. An authored layer that does not read adds none.
+fn with_former_names(global: &Path, mut projects: Map<String, Value>) -> Map<String, Value> {
+    let doc = authored_doc_shared(global).ok().flatten();
+    for (key, entry) in doc.as_deref().and_then(|d| d.get("projects")).and_then(Value::as_object).into_iter().flatten() {
+        let (Some(names @ Value::Array(_)), Some(Value::Object(rec))) = (entry.get("aliases"), projects.get_mut(key)) else { continue };
+        rec.insert("aliases".into(), names.clone());
     }
+    projects
 }
 
-/// The one project of `projects` registered as `name` (its name, else its key), with its key. None for two of one name.
+/// The one project of `projects` registered as `name` (its name, else its key), with its key; where none is, the one that
+/// had the name before ([`with_former_names`]). None for two of one name.
 pub(crate) fn registered_as<'a>(projects: &'a Map<String, Value>, name: &str) -> Option<(&'a String, &'a Value)> {
-    let mut hits = projects.iter().filter(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key) == name);
+    let now = |key: &str, rec: &Value| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key) == name;
+    let before = |rec: &Value| rec.get("aliases").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)));
+    let mut hits = projects.iter().filter(|(key, rec)| now(key, rec)).peekable();
+    if hits.peek().is_some() { return hits.next().filter(|_| hits.next().is_none()); }
+    let mut hits = projects.iter().filter(|(_, rec)| before(rec));
     hits.next().filter(|_| hits.next().is_none())
 }
 
-/// The key a project answers to now: `name` when the registry holds it, else the one registered project whose authored
-/// record lists it in `aliases` (a rename writes them). This crate cannot call fleetd-tasks' `project_key`.
-fn led_on(global: &Path, projects: &Map<String, Value>, name: &str) -> String {
-    let doc = if projects.contains_key(name) { None } else { authored_doc_shared(global).ok().flatten() };
-    let mut hits = doc.as_deref().and_then(|d| d.get("projects")).and_then(Value::as_object).into_iter().flatten().filter(|(key, entry)| {
-        projects.contains_key(*key) && entry.get("aliases").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
-    });
-    match (hits.next(), hits.next()) {
-        (Some((key, _)), None) => key.clone(),
-        _ => name.to_owned(),
-    }
+/// The key a project answers to now: `name` when the registry holds it, else the project [`registered_as`] leads it on to.
+/// This crate cannot call fleetd-tasks' `project_key`.
+pub(crate) fn led_on(projects: &Map<String, Value>, name: &str) -> String {
+    if projects.contains_key(name) { return name.to_owned(); }
+    registered_as(projects, name).map_or_else(|| name.to_owned(), |(key, _)| key.clone())
 }
 
 /// The room of project `key`: its registered name, else its key.
@@ -364,6 +356,22 @@ pub fn lead(global: &Path, key: &str, policy: &Policy) -> Result<Option<String>,
     Ok(team_of(global, key, policy)?.and_then(|t| Team::lead(&t)))
 }
 
+/// Project `key`'s authored lead, resolving `policy` lazily only when `key` is registered and has an authored team to
+/// validate (so callers on homes with no registry or authored team never read `<global>/settings.json`).
+pub(crate) fn lead_lazy(global: &Path, key: &str, policy: impl FnOnce() -> Result<Policy, String>) -> Result<Option<String>, String> {
+    let projects = registered(global)?;
+    let rec = projects.get(key).ok_or_else(|| format!("project {key} is not registered"))?;
+    let rec_path = rec.get("path").and_then(Value::as_str).unwrap_or("");
+    let Some(doc) = authored_doc_shared(global)? else { return Ok(None) };
+    let authored = doc.get("projects").and_then(Value::as_object).ok_or("the authored registry's projects are not a mapping")?;
+    let Some(said) = authored_entry(authored, key, rec_path)? else { return Ok(None) };
+    if said.get("team").is_none() {
+        return Ok(None);
+    }
+    let policy = policy()?;
+    Ok(team_in_doc(&doc, key, rec_path, &policy)?.and_then(|t| Team::lead(&t)))
+}
+
 /// The team policy this home's settings file holds (`<global>/settings.json`, a missing file the defaults).
 pub fn home_policy(global: &Path) -> Result<Policy, String> {
     let settings = read_obj_shared(&global.join("settings.json"))?;
@@ -387,13 +395,19 @@ pub(crate) fn stand_ins_path(global: &Path) -> std::path::PathBuf {
 
 /// The record that holds for `key` at `now` while `lead` leads it; Err when the file does not read, which is not nobody.
 pub(crate) fn stand_in(global: &Path, key: &str, lead: &str, now: f64) -> Result<Option<Map<String, Value>>, String> {
-    Ok(read_obj(&stand_ins_path(global))?.and_then(|doc| holding(&doc, key, lead, now).cloned()))
+    Ok(read_obj(&stand_ins_path(global))?.and_then(|doc| holding(global, &doc, key, lead, now)))
 }
 
-/// [`stand_in`] in a document already read.
-pub(crate) fn holding<'a>(doc: &'a Map<String, Value>, key: &str, lead: &str, now: f64) -> Option<&'a Map<String, Value>> {
-    doc.get(key)?.as_object().filter(|record| record.get("until").and_then(Value::as_f64).is_some_and(|until| now < until)
-        && record.get("lead").and_then(Value::as_str).is_some_and(|of| of.eq_ignore_ascii_case(lead)))
+/// [`stand_in`] in a document already read: its seat under the name it has now.
+pub(crate) fn holding(global: &Path, doc: &Map<String, Value>, key: &str, lead: &str, now: f64) -> Option<Map<String, Value>> {
+    // Written for the lead under a name it had then: a rename ends no stand-in.
+    let renamed = |of: &str| crate::record::current_names(global).get(&of.to_lowercase()).is_some_and(|now| now.eq_ignore_ascii_case(lead));
+    let mut held = doc.get(key)?.as_object().filter(|record| record.get("until").and_then(Value::as_f64).is_some_and(|until| now < until)
+        && record.get("lead").and_then(Value::as_str).is_some_and(|of| of.eq_ignore_ascii_case(lead) || renamed(of)))?.clone();
+    if let Some(Value::String(seat)) = held.get_mut("seat") {
+        *seat = crate::record::current_name(global, &global.join("fleetd-front"), std::mem::take(seat));
+    }
+    Some(held)
 }
 
 /// Who is told, asked and handed what `lead`, the authored lead of `project` (its key or its name), is: the seat that
@@ -737,6 +751,9 @@ pub fn name_stand_ins(global: &Path, key: &str, members: &mut Vec<Value>, names:
     // The rank is the order NAMED (`at + 1` of the old loop, kept); the place is where the member stands, which for a
     // seat joined by its own record is the end of the list.
     for (rank, name) in names.split(',').filter(|n| *n != "none").enumerate() {
+        if members.iter().any(|m| m["role"] == "lead" && m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(name))) {
+            return Err(format!("{name:?} leads {key}, so it cannot stand in for itself; name another agent of the team"));
+        }
         let found = members.iter().position(|m| m["role"] != "lead" && m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)));
         let at = match found {
             Some(i) => i,
@@ -873,7 +890,7 @@ fn show(global: &Path, args: &[String], now: f64, chart: Option<&ChartFn<'_>>) -
     }
     let unknown = |why: String| (1, format!("fleet team {key}: UNKNOWN: {why}"));
     let projects = registered(global).map_err(unknown)?;
-    let key = &led_on(global, &projects, key);
+    let key = &led_on(&projects, key);
     let Some(project) = projects.get(key.as_str()) else {
         return Err((1, format!("fleet team {key}: no such project. Next: fleet projects list")));
     };
@@ -1027,7 +1044,7 @@ pub fn serve_charted(global: &Path, words: &[String], caller: Option<&Value>, lo
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
-    let key = &registered(global).map_or_else(|_| key.clone(), |p| led_on(global, &p, key));
+    let key = &registered(global).map_or_else(|_| key.clone(), |p| led_on(&p, key));
     let rec_path = match registered(global) {
         Ok(p) => match p.get(key.as_str()).and_then(|r| r.get("path")).and_then(Value::as_str) {
             Some(path) => path.to_owned(),

@@ -166,23 +166,8 @@ impl UnansweredTailCache {
 
 static UNANSWERED_TAIL_CACHE: OnceLock<Mutex<UnansweredTailCache>> = OnceLock::new();
 
-fn unanswered_tail_cache_census() -> fleetd_infra::heap::Reading {
-    let base = fleetd_infra::heap::Reading::new(
-        "console.unanswered.tails",
-        "unanswered.rs:UNANSWERED_TAIL_CACHE",
-        "incremental parsed tail cache for the unanswered ledger",
-    )
-    .bound(TAIL_CACHE_MAX_FILES)
-    .bound_bytes(TAIL_CACHE_MAX_BYTES as u64);
-    match UNANSWERED_TAIL_CACHE.get() {
-        Some(lock) => base.read(lock, |r, c| r.entries(c.entries.len()).bytes(c.bytes as u64)),
-        None => base.entries(0).bytes(0),
-    }
-}
-
 fn tail_cache() -> &'static Mutex<UnansweredTailCache> {
     UNANSWERED_TAIL_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![unanswered_tail_cache_census()]));
         Mutex::new(UnansweredTailCache::default())
     })
 }

@@ -223,9 +223,10 @@ fn fit_rules(mut rows: Vec<Rule>, max: usize) -> String {
     if rows.is_empty() { String::new() } else { text(&rows) }
 }
 
+static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
 /// Name a rule that is not shown, once a process for each reason: every publish renders the group again.
 fn left_out(token: &str, why: &str) {
-    static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let line = format!("{RULES_SETTING}: {token} is not shown: {why}");
     if SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(line.clone()) {
         eprintln!("{line}");
@@ -278,8 +279,20 @@ struct Grant {
 
 #[derive(Clone)]
 struct Record {
-    rows: HashMap<Arc<str>, Arc<str>>,
+    rows: HashMap<Arc<str>, (u64, u32)>,
+    /// The file the places are of, kept open so a record put in its place cannot answer for them.
+    file: Option<Arc<File>>,
     why: Option<&'static str>,
+}
+
+impl Record {
+    /// The row `id` names, None when the record holds none; a line that no longer reads as that row proves nothing.
+    fn row(&self, id: &str) -> Option<Result<Value, &'static str>> {
+        let &(at, len) = self.rows.get(id)?;
+        let line = self.file.as_ref().and_then(|f| pread_exact_range(f, at, len as usize).ok());
+        let row = line.and_then(|l| serde_json::from_slice::<Value>(&l).ok());
+        Some(row.filter(|r| r.get("id").and_then(Value::as_str) == Some(id)).ok_or(UNREADABLE))
+    }
 }
 
 const CACHE_CAP: usize = 16;
@@ -350,8 +363,9 @@ struct HeldRecord {
     rec: Arc<Record>,
 }
 
+static HELD: OnceLock<Mutex<Vec<HeldRecord>>> = OnceLock::new();
+
 fn held() -> &'static Mutex<Vec<HeldRecord>> {
-    static HELD: OnceLock<Mutex<Vec<HeldRecord>>> = OnceLock::new();
     HELD.get_or_init(Default::default)
 }
 
@@ -407,7 +421,7 @@ fn extend_held_record(
         return Ok(None);
     }
     let mut next = (*prev_rec).clone();
-    let tail_end = parse_lines(&tail, &mut next);
+    let tail_end = parse_lines(&tail, prev_end, &mut next);
     let new_end = prev_end + tail_end as u64;
     let rec = Arc::new(next);
     if let Ok(new_probe) = probe_file(&file, new_end) {
@@ -453,10 +467,18 @@ fn snapshot(path: &Path) -> Arc<Record> {
             Err(()) => return Arc::new(unreadable("the record did not read")),
         }
     }
-    let (rec, end, probe) = match read_regular(path) {
-        Ok(bytes) => {
-            let mut parsed = Record { rows: HashMap::new(), why: None };
-            let end = parse_lines(&bytes, &mut parsed);
+    let opened = open_no_follow(path, OpenOptions::new().read(true), true).and_then(|file| {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let bytes = pread_exact_range(&file, 0, meta.len() as usize)?;
+        Ok((file, bytes))
+    });
+    let (rec, end, probe) = match opened {
+        Ok((file, bytes)) => {
+            let mut parsed = Record { rows: HashMap::new(), file: Some(Arc::new(file)), why: None };
+            let end = parse_lines(&bytes, 0, &mut parsed);
             let probe = probe_slice(&bytes[..end]);
             (Arc::new(parsed), end as u64, probe)
         }
@@ -478,27 +500,34 @@ fn store_held(path: &Path, stamp: FileStamp, end: u64, probe: Vec<u8>, rec: Arc<
 }
 
 fn unreadable(why: &'static str) -> Record {
-    Record { rows: HashMap::new(), why: Some(why) }
+    Record { rows: HashMap::new(), file: None, why: Some(why) }
 }
 
 /// `Index._read`/`_add`: every first row by id; a line that does not parse, or holds no id or text, makes the whole
-/// record corrupt (which is no card for any grant); a torn tail is an incomplete record, also no card.
-fn parse_lines(bytes: &[u8], rec: &mut Record) -> usize {
+/// record corrupt (which is no card for any grant); a torn tail is an incomplete record, also no card. `bytes` stand at
+/// `base` in the file.
+fn parse_lines(bytes: &[u8], base: u64, rec: &mut Record) -> usize {
     let end = bytes.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0);
     let incomplete = end < bytes.len();
     let mut corrupt = false;
-    for line in bytes[..end].split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+    let mut next = base;
+    for line in bytes[..end].split(|b| *b == b'\n') {
+        let at = next;
+        next += line.len() as u64 + 1;
+        if line.is_empty() {
+            continue;
+        }
         let row = serde_json::from_slice::<Value>(line).ok().filter(Value::is_object);
-        let (Some(id), Some(_), Ok(line)) = (
+        let (Some(id), Some(_), Ok(len)) = (
             row.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty()),
             row.as_ref().and_then(|r| r.get("text")).and_then(Value::as_str),
-            std::str::from_utf8(line),
+            u32::try_from(line.len()),
         ) else {
             corrupt = true;
             continue;
         };
         if !rec.rows.contains_key(id) {
-            rec.rows.insert(id.into(), line.into());
+            rec.rows.insert(id.into(), (at, len));
         }
     }
     rec.why = if corrupt {
@@ -516,9 +545,10 @@ struct Gone {
     why: Option<&'static str>,
 }
 
+static WITHDRAWALS: OnceLock<SidecarCache<Gone>> = OnceLock::new();
+
 fn withdrawals(record: &Path) -> Arc<Gone> {
-    static CACHE: OnceLock<SidecarCache<Gone>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = WITHDRAWALS.get_or_init(Default::default);
     let path = sidecar(record, ".withdrawn.jsonl");
     let (bytes, stamp, settled) = match read_sidecar_stamped(&path, cache) {
         Sidecar::Hit(hit) => return hit,
@@ -601,9 +631,10 @@ struct Acts {
     complete: bool,
 }
 
+static ACTS: OnceLock<SidecarCache<Acts>> = OnceLock::new();
+
 fn acts(record: &Path) -> Arc<Acts> {
-    static CACHE: OnceLock<SidecarCache<Acts>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = ACTS.get_or_init(Default::default);
     let path = sidecar(record, ".directives.jsonl");
     let (bytes, stamp, settled) = match read_sidecar_stamped(&path, cache) {
         Sidecar::Hit(hit) => return hit,
@@ -661,8 +692,9 @@ fn sidecar(record: &Path, suffix: &str) -> PathBuf {
 /// The first text read per (record path, id), held for the process.
 type Firsts = HashMap<(PathBuf, String), String>;
 
+static FIRSTS: OnceLock<Mutex<Firsts>> = OnceLock::new();
+
 fn firsts() -> &'static Mutex<Firsts> {
-    static FIRSTS: OnceLock<Mutex<Firsts>> = OnceLock::new();
     FIRSTS.get_or_init(Default::default)
 }
 
@@ -695,11 +727,13 @@ fn standing(ident: &str, index: &Record, gone: &Gone, path: &Path) -> Result<Val
     if index.why.is_some() || gone.why.is_some() {
         return Err(UNREADABLE);
     }
-    let Some(line) = index.rows.get(ident) else { return Err(NOT_HIS) };
+    if !index.rows.contains_key(ident) {
+        return Err(NOT_HIS);
+    }
     if gone.ids.contains(ident) {
         return Err(WITHDRAWN);
     }
-    let row: Value = serde_json::from_str(line).map_err(|_| UNREADABLE)?;
+    let row = index.row(ident).ok_or(NOT_HIS)??;
     let text = row.get("text").and_then(Value::as_str).ok_or(UNREADABLE)?;
     let first = firsts()
         .lock()

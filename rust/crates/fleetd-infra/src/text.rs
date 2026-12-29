@@ -1189,3 +1189,9 @@ pub fn pk_slug(s: &str, cap: usize) -> String {
         cut
     }
 }
+
+pub fn slug(s: &str) -> String {
+    let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
+    let out: String = out.trim_matches('-').to_lowercase().chars().take(60).collect();
+    if out.is_empty() { "default".into() } else { out }
+}

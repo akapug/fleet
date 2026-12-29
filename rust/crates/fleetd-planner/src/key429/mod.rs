@@ -29,7 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use transcript::{Asked, Ending, Folds, Minutes4, Nodes, Request, SeatAnswer, HUB};
 
-pub(crate) const SHARE_KEY: &str = "bones.key429.share";
+/// Default key-429 share threshold (1.0%) and per-provider overrides (codex/openai 5.0%, morph 1.0%).
+pub(crate) const DEFAULT_SHARE: f64 = 0.01;
 /// `verdict`'s answers. BELOW_COUNT and FEW are "not judged": too little evidence either way.
 pub(crate) const BREACH: &str = "breach";
 pub(crate) const UNDER: &str = "under";
@@ -983,14 +984,7 @@ pub(crate) fn split_text(row: &Row) -> String {
             row.n429_model.unwrap_or(0), row.n429_overload.unwrap_or(0), if early == 0 { "none".to_owned() } else { early.to_string() })
 }
 
-fn number(v: Option<Value>) -> Option<f64> {
-    match v? {
-        Value::Number(n) => n.as_f64(),
-        _ => None,
-    }
-}
-
-pub(crate) fn line(row: &Row, setting: &dyn Fn(&str) -> Option<Value>, default: f64) -> (f64, Option<String>) {
+pub(crate) fn line(row: &Row) -> (f64, Option<String>) {
     let mut names: Vec<String> = row.families.iter().filter(|f| !f.is_empty()).cloned().collect();
     let words: Vec<String> = names.iter().flat_map(|f| f.split('-').filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>()).collect();
     names.extend(words);
@@ -1000,7 +994,12 @@ pub(crate) fn line(row: &Row, setting: &dyn Fn(&str) -> Option<Value>, default: 
         if !seen.insert(name.clone()) {
             continue;
         }
-        if let Some(got) = number(setting(&format!("bones.key429.share.{name}"))) {
+        let got = match name.as_str() {
+            "morph" => Some(0.01),
+            "codex" | "openai" => Some(0.05),
+            _ => None,
+        };
+        if let Some(got) = got {
             if best.as_ref().is_none_or(|b| got < b.0) {
                 best = Some((got, name));
             }
@@ -1008,7 +1007,7 @@ pub(crate) fn line(row: &Row, setting: &dyn Fn(&str) -> Option<Value>, default: 
     }
     match best {
         Some((s, n)) => (s, Some(n)),
-        None => (number(setting(SHARE_KEY)).unwrap_or(default), None),
+        None => (DEFAULT_SHARE, None),
     }
 }
 
@@ -1099,7 +1098,7 @@ pub(crate) fn key_line(row: &Row, alarm: Option<&Value>) -> String {
                 state += &format!("; {} of {} sources read ({})", row.read, row.of, row.unread.join("; "));
             }
             if let Some(l) = row.line {
-                let name = row.provider.as_ref().map_or_else(|| SHARE_KEY.to_owned(), |p| format!("bones.key429.share.{p}"));
+                let name = row.provider.as_deref().unwrap_or("default");
                 state += &format!("; line {} ({name})", pct(Some(l)));
             }
             match row.verdict.as_deref() {

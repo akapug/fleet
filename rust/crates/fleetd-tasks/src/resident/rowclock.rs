@@ -8,9 +8,11 @@
 //!
 //! OFF: `tasks.first_commit_min` empty (the rollback). Rows outside the horizon are never read into the clock.
 
+use super::asks::{is_hex, is_sha_token};
 use super::idleseat::{Headroom, SeatFacts, SeatHeadroom, Seats};
 use super::{secs, values, Rows, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::health_passes::clock_hm;
 use fleetd_bones::kernel::{Answer, Breach, Obligation, State};
 use fleetd_bones::seat_passes::parse_ts_epoch;
 use fleetd_bones::{Bones, Opener};
@@ -156,15 +158,11 @@ fn s<'a>(row: &'a Map<String, Value>, k: &str) -> &'a str {
     row.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("")
 }
 
-fn is_hex(t: &str) -> bool {
-    t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// A sha-shaped token (asks.rs `is_sha_token`: 7 to 40 lower hex with a digit and a letter) or a fab job id.
 fn proofs(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|tok| {
         tok.strip_prefix("job_").is_some_and(|rest| rest.len() >= 8 && is_hex(rest))
-            || ((7..=40).contains(&tok.len()) && is_hex(tok) && tok.bytes().any(|b| b.is_ascii_digit()) && tok.bytes().any(|b| b.is_ascii_lowercase()))
+            || is_sha_token(tok)
     })
 }
 
@@ -979,11 +977,6 @@ fn obligation_id(c: &Clocked, rung: &str) -> String {
     format!("row-first-commit/{}@{}/{rung}", c.id, c.start.floor() as i64)
 }
 
-fn hm(epoch: f64) -> String {
-    let rem = (epoch.floor() as i64).rem_euclid(86_400);
-    format!("{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60)
-}
-
 fn minutes(s: f64) -> String {
     let m = s / 60.0;
     if (m - m.round()).abs() < 1e-9 { format!("{}", m.round() as i64) } else { format!("{m:.1}") }
@@ -1029,7 +1022,7 @@ impl Look {
             remedy: format!("row-first-commit-{rung}"),
             args: json!({"row": c.id, "owner": c.owner, "project": c.project, "priority": c.priority, "title": c.title,
                          "start": c.start, "window_min": minutes(c.window_s), "rung": rung}),
-            why: format!("{} ({}, {}) filed {} has no first commit: {rung} rung", c.id, c.priority, c.owner, hm(c.start)),
+            why: format!("{} ({}, {}) filed {} has no first commit: {rung} rung", c.id, c.priority, c.owner, clock_hm(c.start)),
             keep_breached: true,
             revisable: None,
             inputs: vec![Input::Job(TICK.into())],
@@ -1220,7 +1213,7 @@ fn page_owner(tell: &Tell, b: &Breach) -> Answer {
     let start = b.args.get("start").and_then(Value::as_f64).unwrap_or(0.0);
     let text = format!(
         "[ACT] @{owner} your {prio} row {row} ({}) has no first commit {win} min after {}: {}. Start it (a commit naming {row}), or hand it off: fab task handoff {row} SEAT. The project lead hears next. fab task show {row}",
-        arg(b, "title"), hm(start), evidence_line(row)
+        arg(b, "title"), clock_hm(start), evidence_line(row)
     );
     match tell(owner, &text, &format!("bones/row-first-commit/{row}@{}/owner", start.floor() as i64)) {
         Ok(()) => Answer::Done(format!("paged @{owner}")),
@@ -1245,7 +1238,7 @@ fn page_lead(tell: &Tell, lead_of: &LeadOf, b: &Breach) -> Answer {
     }
     let text = format!(
         "[ACT] @{lead} {project}'s {prio} row {row} ({}) owned by @{owner} has no first commit since {}; @{owner} was paged and nothing moved: {}. Reassign it (fab task handoff {row} SEAT) or have @{owner} start it; a free seat is offered it next.",
-        arg(b, "title"), hm(start), evidence_line(row)
+        arg(b, "title"), clock_hm(start), evidence_line(row)
     );
     match tell(&lead, &text, &format!("bones/row-first-commit/{row}@{}/lead", start.floor() as i64)) {
         Ok(()) => Answer::Done(format!("paged lead @{lead}")),
@@ -1273,7 +1266,7 @@ fn offer(tell: &Tell, seats: &Seats, headroom: &Headroom, lead_of: &LeadOf, b: &
     let asker = if lead.is_empty() { owner } else { lead.as_str() };
     let text = format!(
         "[ACT] @{seat} offer: {prio} row {row} ({}) has had no first commit since {}; its owner @{owner}{} was paged. You show a free lane: if you take it, say so on the row (fab task comment {row} 'taking it, lane/...') and ask @{asker} to hand it to you (fab task handoff {row} {seat}).",
-        arg(b, "title"), hm(start),
+        arg(b, "title"), clock_hm(start),
         if lead.is_empty() { String::new() } else { format!(" and its lead @{lead}") },
     );
     match tell(&seat, &text, &format!("bones/row-first-commit/{row}@{}/offer", start.floor() as i64)) {

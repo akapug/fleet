@@ -47,6 +47,22 @@ case "$(printf %s "$1")" in
     case "$said" in *stale) sh "$home/sync" >/dev/null 2>&1 || : ;; esac
     exit 0 ;;
   seat-off) exec sh "$home/off" ;;
+  land)
+    # As every agent lands: "fleet land enter" in a branch's folder sends that branch and lands it.
+    if [ $# -eq 2 ] && [ "$2" = enter ]; then
+      branch=$(git symbolic-ref --short HEAD) || exit 1
+      # The branch in the folder push sends from must be this very commit: another checkout's branch of that name is not.
+      here=$(pwd -P) || exit 1
+      case "$here" in
+        "$home"/copies/*) name=${here#"$home/copies/"}; from=$home/copies/${name%%/*} ;;
+        *) from=$(cat "$home/folder") || exit 1 ;;
+      esac
+      tip=$(git rev-parse --verify HEAD) || exit 1
+      [ "$tip" = "$(git -C "$from" rev-parse --verify "refs/heads/$branch")" ] ||
+        { echo "fleet land enter: $branch here is not the tip in $from; nothing sent" >&2; exit 2; }
+      "$0" push "$branch" && exec "$home/fleet-call" land "$branch"
+      exit 1
+    fi ;;
   pull)
     [ $# -le 2 ] || { echo "fleet pull [BRANCH | PROJECT]" >&2; exit 2; }
     if [ $# -eq 2 ] && cut -d' ' -f1 "$home/code.names" 2>/dev/null | grep -qxF -e "$2"; then exec sh "$home/code" "$2"; fi

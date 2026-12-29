@@ -363,7 +363,6 @@ fn a_page_with_no_date_rests_until_the_pools_meter_and_comes_back() {
 #[test]
 fn fresh_undated_refusals_keep_the_quiet_period_even_with_a_short_door_minimum() {
     let e = proxied();
-    fs::write(e.global.join("settings.json"), json!({(walldoor::MIN_KEY): 60}).to_string()).unwrap();
     let now = ended();
     look_recorded(&e, "API Error: Request rejected (429)", now - 1.0, now);
     assert!(matches!(read::rest_record(&e.global, SEAT), Reader::Absent));

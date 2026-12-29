@@ -10,8 +10,8 @@ use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// The setting that turns the kept rings on (shipped on; false is the rollback).
-pub(crate) const SETTING: &str = "chat.wait.persistent_cursor";
+/// Kept offered rings on disk are always enabled.
+const PERSISTENT_CURSOR: bool = true;
 
 /// One read-modify-write of a seat's ring file at a time: the front is the file's one writer.
 static IO: Mutex<()> = Mutex::new(());
@@ -20,8 +20,8 @@ fn path(store: &ChatStore, seat: &str) -> PathBuf {
     store.global_dir.join(".state").join("wake-rings").join(format!("{}.json", seat_key(seat)))
 }
 
-fn on(store: &ChatStore) -> bool {
-    store.settings().flag(SETTING)
+fn on(_store: &ChatStore) -> bool {
+    PERSISTENT_CURSOR
 }
 
 /// The seat's kept rings, `{ring id: ring}`; a missing or unreadable file holds none.

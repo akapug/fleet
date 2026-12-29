@@ -23,7 +23,6 @@ export const descriptor: RungDescriptor = {
     "payload:agent_id",
     "payload:last_assistant_message",
     "setting:state_claim.enabled",
-    "setting:state_claim.subject_words",
     "payload:stop_hook_active",
     "stop.turn_owner",
     "shell.parse",
@@ -242,22 +241,10 @@ function splitWords(text: string): string[] {
 const NON_ASCII = /[^\x00-\x7f]/;
 const PY_EXTRA_SPACE = /[\x1c-\x1f\x85]/;
 
-/** `_words(key)`: the setting's non-blank words, each `str()`ed and stripped (quote_check.ts's). */
-function settingWords(host: Host, key: string): readonly string[] {
-  const value = host.fact("setting", key);
-  if (typeof value === "string") {
-    const stripped = value.trim();
-    return stripped ? [stripped] : [];
-  }
-  if (!truthy(value) || !Array.isArray(value)) return [];
-  const out: string[] = [];
-  for (const item of value) {
-    const text = typeof item === "string" ? item : String(item);
-    const stripped = PY_EXTRA_SPACE.test(text) ? text.replace(PY_TRIM, "") : text.trim();
-    if (stripped) out.push(stripped);
-  }
-  return out;
-}
+const SUBJECT_WORDS: readonly string[] = [
+  "fleet", "fab", "fleetd", "prior", "current", "release", "rule", "rung", "verb", "setting",
+  "lane", "task", "seat", "branch", "main", "duty", "hook", "timer", "row", "commit",
+];
 
 function settingInt(host: Host, key: string): number {
   const value = host.fact("setting", key);
@@ -280,7 +267,7 @@ function alternation(phrases: readonly string[]): string {
 }
 
 function pyEscape(text: string): string {
-  return text.replace(/[\\^$.*+?()[\]{}| -]/g, (ch) => "\\" + ch);
+  return text.replace(/[\\^$.*+?()[\]{}| ]/g, (ch) => "\\" + ch);
 }
 
 /** `_clip(text, n)`: Python's slice and rstrip with an ellipsis, a code-point count (quote_check.ts's). */
@@ -601,7 +588,7 @@ function targetOf(
   // A task is owned by its id, never by a phrase about it.
   if (hit.read === "assigned") return null;
   if (hit.read === "stuck") {
-    // A seat is one joined identifier (`fleet-demonc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
+    // A seat is one joined identifier (`fleet-demoqc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
     return JOINED_WORD.test(phrase) && isSeatToken(phrase) ? { text: phrase, command: false } : null;
   }
   if (hit.read === "live" || hit.read === "exists") {
@@ -872,8 +859,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   const getSubjectRe = (): RegExp | null => {
     if (!subjectLoaded) {
       subjectLoaded = true;
-      const subjectWords = settingWords(host, "state_claim.subject_words");
-      subjectRe = subjectWords.length > 0 ? new RegExp(alternation(subjectWords), "giu") : null;
+      subjectRe = SUBJECT_WORDS.length > 0 ? new RegExp(alternation(SUBJECT_WORDS), "giu") : null;
     }
     return subjectRe;
   };

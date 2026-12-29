@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PASS_ID: &str = "timer:kernel:tick:plan-lead-tick";
-pub const PASS_DOC: &str = "the lead's hourly row: up to 5 (free seat, waiting row) pairs, the seats' helper places, each pool's room and pace, and the custody proposals awaiting apply, told per project group — runnext.tick_seat or the plan project's lead for its own group, each other project's lead for its own; a lead is also told of an always-on seat that has had free places and no row for runnext.starved_after_s; with neither a pair nor such a seat it says nothing";
+pub const PASS_DOC: &str = "the lead's hourly row: up to 5 (free seat, waiting row) pairs, the seats' helper places, each pool's room and pace, and the custody proposals awaiting apply, told per project group — runnext.tick_seat or the plan project's lead for its own group, each other project's lead for its own; a lead is also told of an always-on seat that has had free places and no row for an hour; with neither a pair nor such a seat it says nothing";
 
 pub type Pull = Arc<dyn Fn(usize) -> Value + Send + Sync>;
 pub type Digest = Arc<dyn Fn() -> Value + Send + Sync>;
@@ -74,7 +74,7 @@ pub struct SeatRoom {
     pub cap: Option<i64>,
     /// Duty 2's verdict as `live_of` judged it: Some(true) only for a seat that can take work.
     pub live: Option<bool>,
-    /// The seat's family as its memo wrote it (None: unread); `runnext.tier_fill` matches it against the teammate families.
+    /// The seat's family as its memo wrote it (None: unread); tier-fill matches it against the teammate families.
     pub family: Option<String>,
     /// Its role takes no offers (`seats.role_traits` `offers:off`, the one resolver): it is never paired (a lead's own place
     /// count always reads free), and its places still count.
@@ -115,7 +115,7 @@ pub struct Pair {
     pub id: String,
     pub title: String,
     pub why: String,
-    /// The repo paths the row cites ([`cited_paths`]), empty when it cites none or `runnext.stale_target_check` is off.
+    /// The repo paths the row cites ([`cited_paths`]), empty when it cites none.
     pub cites: Vec<String>,
 }
 
@@ -139,7 +139,8 @@ pub struct Match {
     pub pairs: Vec<Pair>,
     pub look_pairs: Vec<LookPair>,
     pub handoffs: Vec<(Option<String>, String)>,
-    pub dropped_looks: Vec<String>,
+    /// Looks already asked of a seat that no seat not yet asked has a free place for: told to the lead as "nobody free".
+    pub nobody_free: BTreeSet<String>,
 }
 
 pub struct Group {
@@ -487,14 +488,10 @@ fn match_pairs_with_looks_and_tries(
     let work_default = s.text("tasks.work_default");
     let cite_suffixes = s.words("runnext.stale_target_suffixes");
     const STALE_TARGET_MAX_PATHS: usize = 8;
-    let cite_max = if s.flag("runnext.stale_target_check") {
-        STALE_TARGET_MAX_PATHS
-    } else {
-        0
-    };
+    let cite_max = STALE_TARGET_MAX_PATHS;
     let offerable = |row: &Value| !row_id(row).is_empty()
         && !recent.contains(row_id(row))
-        && row.as_object().is_none_or(|m| fleetd_tasks::resident::offer::is_waiting(m, now).is_none())
+        && !row.as_object().is_some_and(|m| no_work_now(m, now))
         && clear.why_not_offer(row, now).is_none();
     let carried_of = |seat: &str| -> Option<&BTreeSet<String>> {
         match carried.get(seat) {
@@ -567,12 +564,8 @@ fn match_pairs_with_looks_and_tries(
             for row in held.unwrap_or_default() {
                 let Some(map) = row.as_object().filter(|_| owner(row) == Some(seat.name.as_str())) else { continue };
                 if carried_of(&seat.name).is_some_and(|rows| rows.contains(row_id(row))) { continue }
-                // The excess is judged on every ready row; only a free one is handed over.
-                let begin = pass.may_begin(map, &seat.name, &project, seat.family.as_deref(), s, now);
-                if begin == crate::board::Begin::Free {
+                if pass.may_begin(map, &seat.name, &project, seat.family.as_deref(), s, now) == crate::board::Begin::Free {
                     could_start.insert(row_id(row));
-                }
-                if begin != crate::board::Begin::No {
                     could += 1;
                 }
             }
@@ -595,10 +588,9 @@ fn match_pairs_with_looks_and_tries(
         *left -= 1;
         true
     }).collect();
-    // Work moves down the tier list: with `runnext.tier_fill` on, a free always-on seat (a family of
-    // `capacity.teammate_families`) is paired before a frontier seat, whatever their rooms.
-    let tier = teammate_families(s);
-    let tier_first = |seat: &SeatRoom| s.flag("runnext.tier_fill") && always_on(&tier, seat);
+    // Work moves down the tier list: a free always-on seat is paired before a frontier seat, whatever their rooms.
+    let tier = teammate_families();
+    let tier_first = |seat: &SeatRoom| always_on(&tier, seat);
     free.sort_by(|a, b| tier_first(b).cmp(&tier_first(a)).then_with(|| b.room.cmp(&a.room)).then_with(|| a.name.cmp(&b.name)));
     let mut left = n;
     let mut used_rows: BTreeSet<String> = BTreeSet::new();
@@ -674,11 +666,6 @@ fn match_pairs_with_looks_and_tries(
     }
 
     let (looks_per_seat, look_repeat_s, look_max_tries) = look_knobs(s);
-    for r in look_owed {
-        if let Some(line) = r.as_object().and_then(|m| fleetd_tasks::close_proposal::look_drop_line(m, now)) {
-            out.dropped_looks.push(line);
-        }
-    }
     if look_owed.is_empty() || looks_per_seat == 0 {
         return out;
     }
@@ -717,9 +704,6 @@ fn match_pairs_with_looks_and_tries(
         let exp = expert_areas.get(&seat.name.to_ascii_lowercase()).filter(|_| seat.room != Some(0) && seat.family.as_deref().is_some_and(|f| !f.trim().is_empty()));
         (lt != LookTier::None || exp.is_some()).then_some((seat, pkey, lt, exp))
     }).collect();
-    if look_free.is_empty() {
-        return out;
-    }
     let mut look_queue: Vec<(&Value, String, bool, bool, f64, LookInfo)> = look_owed
         .iter()
         .filter_map(|r| {
@@ -782,7 +766,7 @@ fn match_pairs_with_looks_and_tries(
         }
         let Some(sf) = seat.family.as_deref() else { return false };
         if *is_proposal {
-            if exp.is_none() {
+            if exp.is_none() && !matches!(seat_tier, LookTier::FirstRank) {
                 return false;
             }
             let proposer = r["close_proposal"]["by"].as_str().unwrap_or("");
@@ -832,14 +816,6 @@ fn match_pairs_with_looks_and_tries(
             t.seats.iter().any(|prev| fleetd_bones::seat_passes::lifecycle::same_seat(prev, seat_name, seat_aliases))
         })
     };
-    let is_current_holder = |seat_name: &str, id: &str| -> bool {
-        look_tries.get(id).is_some_and(|t| {
-            !t.escalated
-                && t.seats
-                    .last()
-                    .is_some_and(|h| fleetd_bones::seat_passes::lifecycle::same_seat(h, seat_name, seat_aliases))
-        })
-    };
     loop {
         let mut any = false;
         for (seat, seat_pkey, seat_tier, exp) in &look_free {
@@ -853,33 +829,24 @@ fn match_pairs_with_looks_and_tries(
                 if used_looks.contains(id) || !base_eligible(seat, seat_pkey, *seat_tier, *exp, item) {
                     return false;
                 }
-                if item.3 && !area_matches(*exp, item.0) {
-                    let other_area = look_free.iter().any(|(other, opkey, otier, oexp)| {
-                        !fleetd_bones::seat_passes::lifecycle::same_seat(&other.name, &seat.name, seat_aliases)
-                            && sent_this_pass.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
-                            && held_by_seat.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
-                            && !already_tried(&other.name, id)
-                            && area_matches(*oexp, item.0)
-                            && base_eligible(other, opkey, *otier, *oexp, item)
-                    });
-                    if other_area {
-                        return false;
+                if item.3 {
+                    let wants_expert = exp.is_none();
+                    let wants_area = exp.is_some() && !area_matches(*exp, item.0);
+                    if wants_expert || wants_area {
+                        let better_peer = look_free.iter().any(|(other, opkey, otier, oexp)| {
+                            !fleetd_bones::seat_passes::lifecycle::same_seat(&other.name, &seat.name, seat_aliases)
+                                && sent_this_pass.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
+                                && held_by_seat.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
+                                && !already_tried(&other.name, id)
+                                && if wants_expert { oexp.is_some() } else { area_matches(*oexp, item.0) }
+                                && base_eligible(other, opkey, *otier, *oexp, item)
+                        });
+                        if better_peer {
+                            return false;
+                        }
                     }
                 }
-                if !already_tried(&seat.name, id) {
-                    return seat_held < looks_per_seat;
-                }
-                let other_untried = look_free.iter().any(|(other, opkey, otier, oexp)| {
-                    !fleetd_bones::seat_passes::lifecycle::same_seat(&other.name, &seat.name, seat_aliases)
-                        && sent_this_pass.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
-                        && held_by_seat.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
-                        && !already_tried(&other.name, id)
-                        && base_eligible(other, opkey, *otier, *oexp, item)
-                });
-                if other_untried {
-                    return false;
-                }
-                is_current_holder(&seat.name, id) || seat_held < looks_per_seat
+                seat_held < looks_per_seat && !already_tried(&seat.name, id)
             };
             let peer_cmd_open = matches!(seat_tier, LookTier::FirstRank)
                 && look_free.iter().any(|(other, opkey, otier, _)| {
@@ -915,7 +882,6 @@ fn match_pairs_with_looks_and_tries(
                 let ev = row.as_object().and_then(fleetd_tasks::close_proposal::look_event).map(str::to_owned);
                 (by, info.claimed_seen.clone(), ev)
             };
-            let retrying_own = is_current_holder(&seat.name, &id);
             used_looks.insert(id.clone());
             out.look_pairs.push(LookPair {
                 seat: seat.name.clone(),
@@ -928,20 +894,24 @@ fn match_pairs_with_looks_and_tries(
                 proposal: *is_proposal,
             });
             *sent_this_pass.entry(seat.name.as_str()).or_default() += 1;
-            if !retrying_own {
-                *held_by_seat.entry(seat.name.as_str()).or_default() += 1;
-            }
+            *held_by_seat.entry(seat.name.as_str()).or_default() += 1;
             any = true;
         }
         if !any {
             break;
         }
     }
+    out.nobody_free = look_queue.iter().filter_map(|item| {
+        let id = row_id(item.0);
+        (!used_looks.contains(id) && (look_tries.contains_key(id) || item.3)).then(|| id.to_owned())
+    }).collect();
     out
 }
 
-fn teammate_families(s: &Settings) -> Vec<String> {
-    s.words("capacity.teammate_families").iter().map(|f| f.to_lowercase()).collect()
+const TEAMMATE_FAMILIES: [&str; 3] = ["savant", "qwen4", "devin"];
+
+fn teammate_families() -> Vec<String> {
+    TEAMMATE_FAMILIES.iter().map(|f| (*f).to_owned()).collect()
 }
 
 /// Whether the seat is of an always-on family (its memo's family word, else its name).
@@ -1159,53 +1129,44 @@ pub(crate) fn offer_key(row: &Value) -> OfferKey {
 
 /// One row whose close proposal waits for an answer.
 struct CloseAsk {
-    /// Whether the proposal holds the row off its seat's lists now; past its `hold_until` it is only still unanswered.
-    held: bool,
     id: String,
-    at: f64,
+    at: Option<f64>,
 }
 
-/// Every held row whose owner proposed its close and nobody answered, oldest proposal first. One past its `hold_until` is
-/// back on the seat's list and still named here: the lead's answer is what ends it.
 fn close_asks(held: &[Value], root: &Path, seat_aliases: &BTreeMap<String, String>) -> Vec<CloseAsk> {
     let mut proj_cache: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
     let mut out: Vec<CloseAsk> = held.iter().filter_map(|row| {
-        let who = owner(row)?;
-        let project = row["project"].as_str().map(str::trim).filter(|p| !p.is_empty());
-        row.get("close_proposal").filter(|p| p.is_object())?;
-        let project_key = project.and_then(|p| {
-            proj_cache
-                .entry(p.to_owned())
-                .or_insert_with(|| fleetd_tasks::custodyserve::project_key(root, Some(p)))
-                .clone()
-        });
-        let mut waits = |row: &Value| row.as_object().is_some_and(|row| {
-            fleetd_bones::seat_passes::awaiting_close_confirmation(
-                row,
-                who,
-                seat_aliases,
-                |p| {
-                    Some(p) == project
-                        || project_key.as_ref().is_some_and(|want| {
-                            proj_cache
-                                .entry(p.to_owned())
-                                .or_insert_with(|| fleetd_tasks::custodyserve::project_key(root, Some(p)))
-                                .as_ref()
-                                == Some(want)
-                        })
-                },
-                |by| fleetd_tasks::actuator::is_project_lead_with_aliases(root, project, by, seat_aliases),
-            )
-        });
-        let mut unbounded = row.clone();
-        unbounded["close_proposal"]["hold_until"] = json!(f64::MAX);
-        waits(&unbounded).then(|| CloseAsk {
-            held: waits(row),
+        let map = row.as_object()?;
+        if fleetd_tasks::record::closed(map) {
+            return None;
+        }
+        let proposal = map.get("close_proposal").filter(|p| p.is_object())?;
+        let project = map.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
+        let prop_proj = proposal.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
+        if let (Some(rp), Some(pp)) = (project, prop_proj) {
+            if rp != pp {
+                let rkey = proj_cache
+                    .entry(rp.to_owned())
+                    .or_insert_with(|| fleetd_tasks::custodyserve::project_key(root, Some(rp)))
+                    .clone();
+                let pkey = proj_cache
+                    .entry(pp.to_owned())
+                    .or_insert_with(|| fleetd_tasks::custodyserve::project_key(root, Some(pp)))
+                    .clone();
+                if rkey.is_none() || rkey != pkey {
+                    return None;
+                }
+            }
+        }
+        if !fleetd_tasks::close_proposal::proposal_unanswered(map, Some(root), seat_aliases) {
+            return None;
+        }
+        Some(CloseAsk {
             id: row_id(row).to_owned(),
-            at: row["close_proposal"]["at"].as_f64().unwrap_or_default(),
+            at: proposal.get("at").and_then(Value::as_f64).filter(|t| t.is_finite()),
         })
     }).collect();
-    out.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    out.sort_by(|a, b| a.at.unwrap_or_default().total_cmp(&b.at.unwrap_or_default()).then_with(|| a.id.cmp(&b.id)));
     out
 }
 
@@ -1230,6 +1191,10 @@ const MOVED_ID: &str = "moved:";
 const FINISHED_ROW_MIN: usize = 5;
 /// The finished rows that count names, oldest first.
 const FINISHED_ROW_NAMES: usize = 10;
+fn no_work_now(row: &Map<String, Value>, now: f64) -> bool {
+    fleetd_tasks::resident::offer::is_waiting(row, now).is_some() || fleetd_tasks::resident::liveseen::awaits_look(row, now)
+}
+
 /// How they mark a row named on the "needs a brief" list.
 const BRIEF_ID: &str = "brief:";
 const LOOK_SENT_ID: &str = "look_sent:";
@@ -1257,8 +1222,7 @@ pub fn dry_moves(root: &Path, now: f64, fill: fleetd_tasks::resident::lanefill::
     })).collect();
     let doc = json!({"state": "ok", "seats": seats});
     let tasks = fleetd_tasks::Tasks::open(root);
-    let statuses = s.words("capacity.held_statuses");
-    let rows = tasks.select(|pick| pick(&|r| crate::board::open_status(r, &statuses)))?;
+    let rows = tasks.select(|pick| pick(&crate::board::open_status))?;
     let moves: Arc<Mutex<Vec<String>>> = Arc::default();
     let told = Arc::clone(&moves);
     let hand: crate::rowmove::Hand = Arc::new(move |row: &Value, to: &str, _: &str| {
@@ -1272,7 +1236,7 @@ pub fn dry_moves(root: &Path, now: f64, fill: fleetd_tasks::resident::lanefill::
     }
     let (seats, register) = tick.rooms(&s, now)?;
     let mut kept = tick.kept.moved.clone();
-    let doors = crate::rowmove::Doors { root, fill: &fill, hand: &hand };
+    let doors = crate::rowmove::Doors { root, fill: &fill, hand: &hand, move_rows: crate::rowmove::MOVE_ROWS_DEFAULT };
     let look = crate::rowmove::look_at(&doors, &s, &seats, &rows, &mut kept, now, Some(&register), None, true);
     let mut out = vec![format!("worker or not, a free place by the measured value: {}", takers.join(", "))];
     out.extend(look.waited.iter().filter(|w| w.id.is_empty()).map(|w| format!("{}: {}", w.from, w.why)));
@@ -1288,6 +1252,10 @@ pub struct Tick {
     start: Option<f64>,
     sent: bool,
     kept: Kept,
+    pub first_tick_s: f64,
+    pub pair_repeat_s: f64,
+    pub starved_after_s: f64,
+    pub move_rows: usize,
     /// Non-None when `.state/planlead.json` exists but could not be read or parsed (fail closed: send none, write none).
     state_err: Option<String>,
     skipped_unset_said: bool,
@@ -1300,6 +1268,10 @@ pub struct Tick {
 }
 
 impl Tick {
+    const TICK_FIRST_S: f64 = 600.0;
+    const PAIR_REPEAT_S: f64 = 43_200.0;
+    const STARVED_AFTER_S: f64 = 3600.0;
+
     pub fn new(root: &Path, reads: Reads) -> Tick {
         // The saved timestamp guards against duplicate sends in poll. It is not a fire on
         // this mount: keep the first-wait minute cadence until both waits have elapsed.
@@ -1308,8 +1280,10 @@ impl Tick {
             Err(why) => (Kept::default(), Some(why)),
         };
         let move_waited = kept.move_waited.clone();
-        Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept, state_err,
-               skipped_unset_said: false, quiet: false, quiet_why: None, move_unheard: Vec::new(), move_waited, last_cases: (0, 0), last: None }
+        Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept, first_tick_s: Self::TICK_FIRST_S,
+               pair_repeat_s: Self::PAIR_REPEAT_S, starved_after_s: Self::STARVED_AFTER_S,
+               move_rows: crate::rowmove::MOVE_ROWS_DEFAULT, state_err, skipped_unset_said: false, quiet: false,
+               quiet_why: None, move_unheard: Vec::new(), move_waited, last_cases: (0, 0), last: None }
     }
 
     fn check_state(&mut self) -> Result<(), String> {
@@ -1341,7 +1315,7 @@ impl Tick {
     pub fn poll(&mut self, s: &Settings, at: f64) -> Option<bool> {
         // The list's helper counts have a longer budget than the spawn door's, whose 0.7 s stands inside a 2 s hook: a
         // cold read of 800 transcripts took 2 s on a loaded hub and left that seat unread, so never offered.
-        crate::census::with_count_budget(s.number("runnext.count_budget_s").unwrap_or(10.0), || {
+        crate::census::with_count_budget(crate::census::HOURLY_COUNT_BUDGET_S, || {
             fleetd_tasks::resident::lanefill::with_pass_scope(|| self.fire(s, at))
         })
     }
@@ -1360,9 +1334,9 @@ impl Tick {
                 eprintln!("planlead: {why}");
             }
             (false, (false, why))
-        } else if at - start < s.number("runnext.tick_first_s").unwrap_or(600.0) {
+        } else if at - start < self.first_tick_s {
             self.skipped_unset_said = false;
-            (false, (false, "before runnext.tick_first_s".to_owned()))
+            (false, (false, "before first tick".to_owned()))
         } else if let Err(why) = self.check_state() {
             self.skipped_unset_said = false;
             self.quiet = true;
@@ -1376,7 +1350,7 @@ impl Tick {
             (false, (false, format!("last row sent at {}; next at tick_s after it", last as i64)))
         } else {
             self.skipped_unset_said = false;
-            let repeat_s = s.number("runnext.pair_repeat_s").unwrap_or(43_200.0).max(0.0);
+            let repeat_s = self.pair_repeat_s;
             self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
             let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
             let waited_before = self.kept.move_waited.clone();
@@ -1467,7 +1441,7 @@ impl Tick {
         if project.trim().is_empty() && tick_seat.trim().is_empty() {
             return None;
         }
-        if at - start < s.number("runnext.tick_first_s").unwrap_or(600.0) {
+        if at - start < self.first_tick_s {
             return None;
         }
         if let Err(why) = self.check_state() {
@@ -1481,7 +1455,7 @@ impl Tick {
         }
 
         // Judge only the freed rows, not all rows.
-        let repeat_s = s.number("runnext.pair_repeat_s").unwrap_or(43_200.0).max(0.0);
+        let repeat_s = self.pair_repeat_s;
         self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
         let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
         let waited_before = self.kept.move_waited.clone();
@@ -1654,8 +1628,7 @@ impl Tick {
             self.kept.held_lanes.clear();
             return (crate::rowmove::Look::default(), None);
         };
-        let statuses = s.words("capacity.held_statuses");
-        let (Ok((seats, register)), Ok(rows)) = (self.rooms(s, at), read(&|pick| pick(&|r| crate::board::open_status(r, &statuses)))) else {
+        let (Ok((seats, register)), Ok(rows)) = (self.rooms(s, at), read(&|pick| pick(&crate::board::open_status))) else {
             self.move_unheard.clear();
             self.move_waited.clear();
             self.kept.move_waited.clear();
@@ -1670,7 +1643,7 @@ impl Tick {
             }
             self.move_unheard = unheard;
         }
-        let doors = crate::rowmove::Doors { root: &self.root, fill, hand };
+        let doors = crate::rowmove::Doors { root: &self.root, fill, hand, move_rows: self.move_rows };
         let look = crate::rowmove::look_report_with(
             &doors,
             s,
@@ -1708,8 +1681,7 @@ impl Tick {
             self.kept.held_lanes.clear();
             return (crate::rowmove::Look::default(), None);
         };
-        let statuses = s.words("capacity.held_statuses");
-        let (Ok((seats, register)), Ok(all_rows)) = (self.rooms(s, at), read(&|pick| pick(&|r| crate::board::open_status(r, &statuses)))) else {
+        let (Ok((seats, register)), Ok(all_rows)) = (self.rooms(s, at), read(&|pick| pick(&crate::board::open_status))) else {
             self.move_unheard.clear();
             self.move_waited.clear();
             self.kept.move_waited.clear();
@@ -1731,7 +1703,7 @@ impl Tick {
             }
             self.move_unheard = unheard;
         }
-        let doors = crate::rowmove::Doors { root: &self.root, fill, hand };
+        let doors = crate::rowmove::Doors { root: &self.root, fill, hand, move_rows: self.move_rows };
         let look = crate::rowmove::look_report_with(
             &doors,
             s,
@@ -1802,12 +1774,11 @@ impl Tick {
         if !self.move_unheard.is_empty() {
             unread.push(format!("runnext.move_seats names nobody: {} (it reads bare seat names)", self.move_unheard.join(", ")));
         }
-        let statuses = s.words("capacity.held_statuses");
         let held = match reused_rows {
             Some(rows) => Some(rows),
             None => self.reads.rows.as_ref()
                 .map(|read| {
-                    let (got, spent) = fleetd_bones::clock::Spent::of(|| read(&|pick| pick(&|r| crate::board::open_status(r, &statuses))));
+                    let (got, spent) = fleetd_bones::clock::Spent::of(|| read(&|pick| pick(&crate::board::open_status)));
                     if let Some(bytes) = spent.read {
                         fleetd_bones::clock::note_read("held_rows", bytes);
                     }
@@ -1856,22 +1827,25 @@ impl Tick {
             }).collect(),
             _ => Vec::new(),
         };
-        // Of those, the lead is told what waits for its word: the held close proposals. A cure on main waits for the
-        // version, and its owner ends it then. -> (since, id), oldest first
         let mut fin_groups: BTreeMap<Option<String>, Vec<(f64, String)>> = BTreeMap::new();
-        for (id, g, since) in fin.iter().filter(|(id, _, _)| asks.iter().any(|a| a.held && a.id == *id)) {
-            fin_groups.entry(g.clone()).or_default().push((*since, id.clone()));
+        let ask_by_id: BTreeMap<&str, &CloseAsk> = asks.iter().map(|a| (a.id.as_str(), a)).collect();
+        for row in held.as_deref().unwrap_or_default() {
+            let id = row_id(row);
+            if let Some(ask) = ask_by_id.get(id) {
+                let since = ask.at.unwrap_or(at);
+                fin_groups.entry(key(row["project"].as_str())).or_default().push((since, id.to_owned()));
+            }
         }
         fin_groups.values_mut().for_each(|rows| rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))));
         let fin_due = fin_groups.values().any(|rows| rows.len() >= FINISHED_ROW_MIN);
         let mut skip = recent.clone();
-        skip.extend(asks.iter().filter(|a| a.held).map(|a| a.id.clone()));
+        skip.extend(asks.iter().map(|a| a.id.clone()));
         skip.extend(fin.iter().map(|(id, _, _)| id.clone()));
         let seats = seats.unwrap_or_default();
         // Nothing is offered while the judge of a clear row does not read.
         let clear = crate::rowmove::Clear::of(&self.root, s).map_err(|why| unread.push(format!("which rows are clear UNKNOWN ({why})"))).ok();
         // A finished row is no row the seat can take.
-        let mut closing: BTreeSet<String> = asks.iter().filter(|a| a.held).map(|a| a.id.clone()).collect();
+        let mut closing: BTreeSet<String> = asks.iter().map(|a| a.id.clone()).collect();
         closing.extend(fin.iter().map(|(id, _, _)| id.clone()));
         let carried = self.carried_map(&seats, at);
         for (seat, read) in &carried {
@@ -1966,12 +1940,23 @@ impl Tick {
         if let Some(paused) = paused.as_ref() {
             for r in &look_owed {
                 let id = row_id(r);
-                let Some(t) = self.kept.look_tries.get(id) else { continue };
-                if t.escalated || t.seats.len() < look_max_tries || at - t.last_at < look_repeat_s {
-                    continue;
-                }
                 let Some(map) = r.as_object() else { continue };
                 let is_proposal = !fleetd_tasks::record::closed(map) && map.get("close_proposal").is_some_and(Value::is_object);
+                let nobody = m.nobody_free.contains(id);
+                let tried = self.kept.look_tries.get(id);
+                match tried {
+                    Some(t) => {
+                        if t.escalated || (t.seats.len() < look_max_tries && !nobody) || at - t.last_at < look_repeat_s {
+                            continue;
+                        }
+                    }
+                    None => {
+                        let prop_at = r["close_proposal"]["at"].as_f64().filter(|t| t.is_finite()).unwrap_or(at);
+                        if !is_proposal || !nobody || at - prop_at < look_repeat_s {
+                            continue;
+                        }
+                    }
+                }
                 if !is_proposal
                     && (!fleetd_tasks::close_proposal::provisional_look_owed_at(map, at)
                         || !fleetd_tasks::close_proposal::look_event_ready_with_aliases(map, Some(&seat_aliases)))
@@ -1989,9 +1974,15 @@ impl Tick {
                         .or_else(|| r.get("closed").and_then(|c| c.get("by")).and_then(Value::as_str))
                         .unwrap_or("another seat")
                 };
-                let tries_n = t.seats.len();
-                let try_noun = if tries_n == 1 { "try" } else { "tries" };
-                let line = format!("{id} ({} by {closer}; unanswered after {tries_n} {try_noun}: {})", if is_proposal { "proposed" } else { "ended" }, t.seats.join(", "));
+                let line = match tried {
+                    Some(t) => {
+                        let tries_n = t.seats.len();
+                        let try_noun = if tries_n == 1 { "try" } else { "tries" };
+                        let said = if nobody { "nobody free" } else { "unanswered" };
+                        format!("{id} ({} by {closer}; {said} after {tries_n} {try_noun}: {})", if is_proposal { "proposed" } else { "ended" }, t.seats.join(", "))
+                    }
+                    None => format!("{id} (proposed by {closer}; nobody free after 0 tries)"),
+                };
                 escalated_looks.push((id.to_owned(), proj.map(str::to_owned), line));
             }
             escalated_looks.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2007,7 +1998,7 @@ impl Tick {
         let (rooms, pools_spent) = fleetd_bones::clock::Spent::of(|| {
             crate::pools::read_pools(&s.path(&self.root, "planner.pace_record"), at,
                                      s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
-                                     s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says))
+                                     crate::vendorread::MAX_AGE_S, Some(&says))
         });
         if let Some(bytes) = pools_spent.read {
             fleetd_bones::clock::note_read("pools", bytes);
@@ -2098,8 +2089,8 @@ impl Tick {
                         None => String::new(),
                     };
                     format!(
-                        "- {} (ended by {}{ev_part}): claimed seen: {}; {}; a plain no opens it again: fab task reopen {} --because \"<reason>\"",
-                        lp.id, lp.closer, lp.claimed_seen, cmd_part, lp.id
+                        "- {} (ended by {}{ev_part}): claimed seen: {}; {}; record your look: fab task comment {} 'SEEN: I ran <what you typed>, it said \"<what came back>\"'; a plain no opens it again: fab task reopen {} --because \"<reason>\"",
+                        lp.id, lp.closer, lp.claimed_seen, cmd_part, lp.id, lp.id
                     )
                 }
             }).collect();
@@ -2138,8 +2129,7 @@ impl Tick {
                 format!(" Needs a brief ({}): {}.", briefs.len(), briefs.join("; "))
             };
             let escalated_clause = if escalated_looks.is_empty() { String::new() } else {
-                let try_noun = if look_max_tries == 1 { "try" } else { "tries" };
-                format!(" Looks unanswered after {look_max_tries} {try_noun} ({}): {}.", escalated_looks.len(), escalated_looks.join("; "))
+                format!(" Looks now yours ({}): {}. Record each look: fab task comment ID 'SEEN: I ran <what you typed>, it said \"<what came back>\"'.", escalated_looks.len(), escalated_looks.join("; "))
             };
             let only_idle = pairs.is_empty() && hand.is_empty();
             let idle = if idle.is_empty() { String::new() } else {
@@ -2210,7 +2200,7 @@ impl Tick {
                 continue;
             }
             let id = row_id(row);
-            if id.is_empty() || recent.contains(&format!("{BRIEF_ID}{id}")) {
+            if id.is_empty() || recent.contains(&format!("{BRIEF_ID}{id}")) || no_work_now(map, at) {
                 continue;
             }
             let (check, verdict) = fleetd_tasks::brief::gate_row_cached(
@@ -2269,14 +2259,14 @@ impl Tick {
     fn idle_lines(&mut self, s: &Settings, at: f64, (seats, register): (&[SeatRoom], &BTreeMap<String, crate::capacity::Seat>),
                   clear: &crate::rowmove::Clear, held: &[Value], queued: &[Value],
                   closing: &BTreeSet<String>, aliases: &BTreeMap<String, String>, carried: &CarriedMap) -> Vec<(String, String, String)> {
-        let after = s.number("runnext.starved_after_s").unwrap_or(3600.0);
+        let after = self.starved_after_s;
         if after <= 0.0 {
             self.kept.starved.clear();
             return Vec::new();
         }
         let again = 21_600.0_f64;
         self.kept.asked.retain(|_, when| at - *when < again);
-        let tier = teammate_families(s);
+        let tier = teammate_families();
         let projects = s.words("runnext.projects");
         // No row of its own: the seat alone, against every row, is paired with nothing (no peer's hand-off counted).
         let idle: Vec<&SeatRoom> = seats.iter().filter(|seat| {
@@ -2474,7 +2464,6 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Default settings: runnext.plan_project="" and runnext.tick_seat=""
-        std::fs::write(dir.join(crate::settings::OVERRIDES), json!({"runnext.tick_first_s": 0}).to_string()).unwrap();
         let s = Settings::load(&dir).unwrap();
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let told_c = told.clone();
@@ -2495,6 +2484,7 @@ mod hardening_w3_tests {
             })),
             ..Reads::default()
         });
+        tick.first_tick_s = 0.0;
         assert_eq!(tick.poll(&s, 1000.0), None, "unset plan_project must skip cleanly (not fail)");
         assert!(tick.skipped_unset_said);
         assert!(tick.last.as_ref().unwrap().1.contains("runnext.plan_project"));
@@ -2505,7 +2495,7 @@ mod hardening_w3_tests {
         // Configured plan_project sends to the project's lead and clears the skip latch.
         std::fs::write(
             dir.join(crate::settings::OVERRIDES),
-            json!({"runnext.tick_first_s": 0, "runnext.plan_project": "alpha"}).to_string(),
+            json!({"runnext.plan_project": "alpha"}).to_string(),
         )
         .unwrap();
         let s2 = Settings::load(&dir).unwrap();
@@ -2528,7 +2518,7 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(crate::settings::OVERRIDES),
-            json!({"runnext.tick_first_s": 0, "runnext.tick_s": 3600, "runnext.plan_project": "alpha"}).to_string()).unwrap();
+            json!({"runnext.tick_s": 3600, "runnext.plan_project": "alpha"}).to_string()).unwrap();
         let s = Settings::load(&dir).unwrap();
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let fail_beta = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2561,6 +2551,7 @@ mod hardening_w3_tests {
             }
         };
         let mut tick = Tick::new(&dir, reads(&told, &fail_beta));
+        tick.first_tick_s = 0.0;
         assert_eq!(tick.poll(&s, 1000.0), Some(true));
         {
             let dms = told.lock().unwrap();
@@ -2575,6 +2566,7 @@ mod hardening_w3_tests {
         fail_beta.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(dir.join(".state/planlead.json"));
         let mut tick = Tick::new(&dir, reads(&told, &fail_beta));
+        tick.first_tick_s = 0.0;
         let before = told.lock().unwrap().len();
         assert_eq!(tick.poll(&s, 2000.0), Some(true), "alpha's group still goes out");
         {
@@ -2614,7 +2606,7 @@ mod hardening_w3_tests {
             "created": now, "due": now + 7200.0,
             "comments": [{"by": "lead-a", "text": "wrong: hangs\ncause: rust/crates/foo/src/a.rs:10\nkeep: keep error codes\ntest: fab test --crate foo\nask: if format differs"}]
         });
-        let m = match_pairs(&[qwen], None, Some(&[unbriefed, briefed]), &s, &clear, 2, now + 5.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        let m = match_pairs(std::slice::from_ref(&qwen), None, Some(&[unbriefed.clone(), briefed]), &s, &clear, 2, now + 5.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
         assert_eq!(m.pairs.len(), 1);
         assert_eq!(m.pairs[0].id, "task/9202", "unbriefed task/9201 skipped on tier 2 qwen4");
 
@@ -2634,6 +2626,18 @@ mod hardening_w3_tests {
             })),
             ..Reads::default()
         });
+        let cured = |id: &str| json!({"id": id, "kind": "task", "state": "open", "project": "project-a", "owner": "worker-q",
+            "next": "cured on main by d88a8fb9c63: the pin now reads null", "criteria": ["green on main"], "created": now});
+        let mut waits = cured("task/26302");
+        waits["after"] = json!(["live:d88a8fb9c632dca79e51d5f7b3b049b3c1992ddc"]);
+        let mut open = cured("task/9203");
+        open["id"] = json!("task/9203");
+        let mut unbriefed_held = unbriefed.clone();
+        unbriefed_held["owner"] = json!("worker-q");
+        let asked = Tick::new(&dir, Reads::default()).needs_brief_lines(&s, now + 5.0, std::slice::from_ref(&qwen), None,
+            &[waits, open, unbriefed_held], &BTreeSet::new(), &fleetd_tasks::finished::Finished::empty(&dir, now + 5.0));
+        assert_eq!(asked.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["task/9201"], "a cured row is asked no brief");
+
         tick.check_tier_brief_floor(&s, now + 10.0);
         tick.check_tier_brief_floor(&s, now + 20.0);
         let dms = told.lock().unwrap();
@@ -2689,7 +2693,7 @@ mod hardening_w3_tests {
             "closed": {"by": "seat-gem", "at": now, "look": {"state": "ended, look owed", "by": "seat-gem", "family": "gemini", "at": now, "due_by": now + 30.0 * 86_400.0, "look_event": ev}}});
         // Event-waiting row must NEVER be paired before "EVENT CAME: ..." or closer SEEN:.
         let m_29 = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), std::slice::from_ref(&ev_row), &s, &clear, 2, now + 29.0 * 86_400.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
-        assert!(m_29.pairs.len() == 1 && m_29.pairs[0].id == "task/9300" && m_29.look_pairs.is_empty() && m_29.dropped_looks.is_empty(), "{:?}", m_29.look_pairs);
+        assert!(m_29.pairs.len() == 1 && m_29.pairs[0].id == "task/9300" && m_29.look_pairs.is_empty(), "{:?}", m_29.look_pairs);
         let mut ev_came = ev_row.clone();
         ev_came["comments"] = json!([{"by": "seat-gem", "at": now + 100.0, "text": "note\nevent came: switched to acct2"}]);
         let m_came = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), std::slice::from_ref(&ev_came), &s, &clear, 2, now + 200.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
@@ -2699,7 +2703,7 @@ mod hardening_w3_tests {
         let m_seen = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), std::slice::from_ref(&ev_seen), &s, &clear, 2, now + 200.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
         assert_eq!(m_seen.look_pairs[0].id, "task/9310", "ending agent SEEN unlocks look pairing: {:?}", m_seen.look_pairs);
         let m_30 = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(&[]), Some(&[]), std::slice::from_ref(&ev_row), &s, &clear, 2, now + 30.0 * 86_400.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
-        assert!(m_30.look_pairs.is_empty() && m_30.dropped_looks.len() == 1 && m_30.dropped_looks[0].contains(ev), "{:?}", m_30.dropped_looks);
+        assert!(m_30.look_pairs.is_empty(), "{:?}", m_30.look_pairs);
         let mut prose = mk_owed("task/9311", now - 60.0);
         prose["comments"] = json!([{"by": "seat-gem", "at": now - 50.0, "text": "SEEN: I ran `fleet seat stop fleet-x` and `systemctl restart fleetd`"}]);
         assert!(extract_look_info(&prose).command.is_none() && !extract_look_info(&prose).qwen_devin_runnable);
@@ -2713,16 +2717,17 @@ mod hardening_w3_tests {
         let m_info = extract_look_info(&moment);
         assert!(m_info.command.as_deref() == Some("`fleet q idle-seat` (must hold \"seat idle now\")"), "{:?}", m_info.command);
         let mut by_name = moment.clone();
-        by_name["look_must"] = json!("fleet-demonc-qwen-2");
+        by_name["look_must"] = json!("fleet-demoqc-qwen-2");
         assert!(extract_look_info(&by_name).command.is_none(), "a must that is a seat's name proves the clock, not the work");
         // (2)(3)(4)(5)(6) Per-seat cap, single-seat retry/escalation, fail-closed full_rows & state, look settings.
-        std::fs::write(dir.join(crate::settings::OVERRIDES), json!({"runnext.tick_first_s": 0, "runnext.plan_project": "project-a"}).to_string()).unwrap();
+        std::fs::write(dir.join(crate::settings::OVERRIDES), json!({"runnext.plan_project": "project-a"}).to_string()).unwrap();
         let sl = Settings::load(&dir).unwrap();
         let t1 = BTreeMap::from([("task/9301".into(), LookTry { last_at: now - 10.0, seats: vec!["rev-claude".into()], escalated: false })]);
         let f = std::slice::from_ref(&other_fam);
         let (e, b) = (BTreeSet::new(), BTreeMap::new());
         assert!(match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now, &e, &e, &t1, None, &b, &Default::default()).look_pairs.is_empty());
-        assert_eq!(match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now + 10_800.0, &e, &e, &t1, None, &b, &Default::default()).look_pairs[0].id, "task/9301");
+        let again = match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now + 10_800.0, &e, &e, &t1, None, &b, &Default::default());
+        assert!(again.look_pairs.iter().all(|p| p.id != "task/9301") && again.nobody_free.contains("task/9301"), "never the same seat twice");
         let told = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let tc = Arc::clone(&told);
         let mut tk = Tick::new(&dir, Reads {
@@ -2733,12 +2738,49 @@ mod hardening_w3_tests {
             full_rows: Some(Arc::new(|_| Err("io".into()))),
             ..Reads::default()
         });
+        tk.first_tick_s = 0.0;
         assert!(tk.poll(&sl, now).is_none() && told.lock().unwrap().is_empty() && tk.last.as_ref().unwrap().1.contains("look full rows UNKNOWN"));
-        tk.kept.look_tries.insert("task/9301".into(), LookTry { last_at: now - 11_000.0, seats: vec!["rev-claude".into(), "rev-claude".into()], escalated: false });
-        assert!(tk.poll(&sl, now + 10.0) == Some(true) && told.lock().unwrap().iter().any(|(to, r)| to == "lead-a" && r.contains("task/9301")));
+        tk.kept.look_tries.insert("task/9301".into(), LookTry { last_at: now - 11_000.0, seats: vec!["rev-claude".into()], escalated: false });
+        let row = mk_owed("task/9301", now - 500.0);
+        tk.reads.full_rows = Some(Arc::new(move |_| Ok([("task/9301".to_owned(), row.clone())].into_iter().collect())));
+        assert!(tk.poll(&sl, now + 10.0) == Some(true) && told.lock().unwrap().iter().any(|(to, r)| to == "lead-a" && r.contains("task/9301 (ended by") && r.contains("nobody free after 1 try") && !r.contains("unanswered")));
+        let non_owner_prop = json!({
+            "id": "task/9320", "kind": "task", "state": "open", "owner": "seat-qwen", "project": "project-a",
+            "title": "non-owner prop", "ev": "comment", "by": "seat-qwen",
+            "close_proposal": {"by": "seat-gem", "project": "project-a", "at": now - 20_000.0, "reason": "met", "hold_until": now + 86_400.0}
+        });
+        let legacy_prop = json!({
+            "id": "task/9321", "kind": "task", "status": "open", "owner": "seat-gem", "project": "project-a",
+            "title": "legacy prop",
+            "close_proposal": {"by": "seat-gem", "project": "project-a", "at": now - 20_000.0, "reason": "met", "hold_until": now + 86_400.0}
+        });
+        let claude_prop = json!({
+            "id": "task/9322", "kind": "task", "state": "open", "owner": "rev-claude", "project": "project-a",
+            "title": "claude prop", "ev": "close_proposal", "by": "rev-claude",
+            "close_proposal": {"by": "rev-claude", "project": "project-a", "at": now - 20_000.0, "reason": "met", "hold_until": now + 86_400.0}
+        });
+        let ca = close_asks(&[non_owner_prop.clone(), legacy_prop.clone(), claude_prop.clone()], &dir, &b);
+        let ca_ids: Vec<&str> = ca.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ca_ids, ["task/9320", "task/9321", "task/9322"], "non-owner and legacy close_proposals must enter close_asks: {ca_ids:?}");
+        let gem_worker = SeatRoom {
+            name: "peer-gem".into(), project: Some("project-a".into()),
+            room: Some(2), running: Some(0), parked: None, cap: Some(2),
+            live: Some(true), family: Some("gemini".into()), no_offers: false, posture: crate::board::LoadPosture::open(),
+        };
+        let m_prop = match_pairs_with_looks_and_tries(&[gem_worker, other_fam.clone()], Some(&[]), Some(&[]), std::slice::from_ref(&claude_prop), &sl, &clear, 2, now, &e, &e, &BTreeMap::new(), None, &b, &Default::default());
+        assert_eq!(m_prop.look_pairs.len(), 1, "claude proposal must route to cross-family FirstRank seat when no non-claude expert exists: {:?}", m_prop.look_pairs);
+        assert_eq!((m_prop.look_pairs[0].seat.as_str(), m_prop.look_pairs[0].id.as_str()), ("peer-gem", "task/9322"));
+        let cp = claude_prop.clone();
+        tk.reads.rows = Some(Arc::new(move |sel| Ok(sel(&|k| [cp.clone()].into_iter().filter(|r| r.as_object().is_some_and(k)).collect()))));
+        tk.kept.look_tries.clear();
+        tk.kept.last_sent = None;
+        told.lock().unwrap().clear();
+        assert_eq!(tk.poll(&sl, now), Some(true));
+        assert!(told.lock().unwrap().iter().any(|(to, r)| to == "lead-a" && r.contains("task/9322") && r.contains("Looks now yours") && r.contains("fab task comment ID 'SEEN: I ran ")), "0-try proposal standing >= look_repeat_s with nobody eligible must escalate to lead: {:?}", told.lock().unwrap());
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         std::fs::write(dir.join(".state/planlead.json"), "{cut").unwrap();
         let mut bad = Tick::new(&dir, Reads { tell: Some(Arc::new(|_, _, _| panic!("no send"))), ..Reads::default() });
+        bad.first_tick_s = 0.0;
         assert!(read_state(&dir).is_err() && bad.poll(&sl, now) == Some(false) && std::fs::read_to_string(dir.join(".state/planlead.json")).unwrap() == "{cut");
         let _ = std::fs::remove_dir_all(&dir);
     }

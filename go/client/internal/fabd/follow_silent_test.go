@@ -149,6 +149,56 @@ func TestSilentSaysNamesTheHungTest(t *testing.T) {
 	if !strings.Contains(said, "no change of state for") {
 		t.Fatalf("the silent line lost the silence: %q", said)
 	}
+	// The shape a parallel cargo run leaves: pretty.rs writes the start line only single-threaded, so a hung test is
+	// known only by the watchdog's line at 60 s, exactly as the cut log of job_7567b6a7687ef9cd9b868b3e ends.
+	s.tail = func() string {
+		return "test config::anchor_settings_default_to_the_fixed_values ... ok\n" +
+			"test runtime_tests::a_fresh_start_that_fails has been running for over 60 seconds\n"
+	}
+	now = now.Add(time.Minute) // another minute of silence since the last word
+	s.observe(job, now, false)
+	if !s.due(now) {
+		t.Fatal("a minute of silence is not due")
+	}
+	if said = captureErr(t, func() { s.word(asked, now) }); !strings.Contains(said, "runtime_tests::a_fresh_start_that_fails") {
+		t.Fatalf("the silent line does not name the test libtest says is still running: %q", said)
+	}
+	// The control: that same test ended after its warning, so its name must not be spoken.
+	s3 := newSilentSays(time.Minute)
+	s3.observe(job, t0, true)
+	s3.tail = func() string {
+		return "test runtime_tests::a_fresh_start_that_fails has been running for over 60 seconds\n" +
+			"test runtime_tests::a_fresh_start_that_fails ... ok\n"
+	}
+	now3 := t0.Add(time.Minute)
+	s3.observe(job, now3, false)
+	var said3 string
+	said3 = captureErr(t, func() { s3.word(asked, now3) })
+	if strings.Contains(said3, "names it:") {
+		t.Fatalf("a test that ended after its warning must not be named: %q", said3)
+	}
+	if !strings.Contains(said3, "no change of state for") {
+		t.Fatalf("the silent line lost the silence: %q", said3)
+	}
+	// A parallel run warns of several at once and ends one of them: the one still hanging is named, and the one that
+	// ended is not (the shape job_7567b6a7687ef9cd9b868b3e left, three warned, none ended).
+	s4 := newSilentSays(time.Minute)
+	s4.observe(job, t0, true)
+	s4.tail = func() string {
+		return "test runtime_tests::a_phone_keeps_its_base_over_restarts has been running for over 60 seconds\n" +
+			"test runtime_tests::a_watched_member_stores_the_same_rows has been running for over 60 seconds\n" +
+			"test runtime_tests::a_watched_member_stores_the_same_rows ... ok\n"
+	}
+	now4 := t0.Add(time.Minute)
+	s4.observe(job, now4, false)
+	var said4 string
+	said4 = captureErr(t, func() { s4.word(asked, now4) })
+	if !strings.Contains(said4, "runtime_tests::a_phone_keeps_its_base_over_restarts") {
+		t.Fatalf("the test still hanging is not named: %q", said4)
+	}
+	if strings.Contains(said4, "a_watched_member_stores_the_same_rows") {
+		t.Fatalf("the test that ended is still named: %q", said4)
+	}
 	// A log that names no test leaves the silence as it was.
 	s2 := newSilentSays(time.Minute)
 	s2.observe(job, t0, true)

@@ -619,18 +619,12 @@ fn trailer(body: &str) -> (Option<Row>, &str) {
     (None, body)
 }
 
-fn is_hex12(s: &str) -> bool {
-    s.len() == 12
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// restorejournal.restored_row's reconstruction of an unsigned record: (from, text).
 fn restored(body: &str) -> (String, String) {
     let mut body = body;
     if let Some(at) = body.rfind(" {event-id:") {
         let tail = &body[at + 11..];
-        if tail.len() == 13 && tail.ends_with('}') && is_hex12(&tail[..12]) {
+        if tail.len() == 13 && tail.ends_with('}') && fleetd_infra::crypto::is_lower_hex(&tail[..12], 12) {
             body = &body[..at];
         }
     }

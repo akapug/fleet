@@ -13,8 +13,8 @@
 use super::*;
 use crate::host::{tab_of, GroupMove, HadPane, HostError, PaneHost, TabGroup, TabGroups};
 
-/// The tier words, left to right; empty places no tab.
-const TIER_GROUPS_KEY: &str = "seats.orca_tier_groups";
+/// The tier words, left to right.
+const TIER_GROUPS: &[&str] = &["paced", "scheduled", "always-on"];
 
 /// Where the seat's tab was last left ([`crate::record::TAB_GROUP`]).
 #[derive(Clone, PartialEq)]
@@ -58,8 +58,7 @@ struct Around {
 impl Around {
     /// None: the setting is empty, or the seat has no tier it names.
     fn read(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Option<Self> {
-        let order = setting_words_of(&DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }, TIER_GROUPS_KEY);
-        if order.is_empty() { return None; }
+        let order: Vec<String> = TIER_GROUPS.iter().map(|w| (*w).to_owned()).collect();
         let table = crate::tiers::load_tier_table(&duty.global_dir);
         let rank = |seat: &str, record: &Map<String, Value>| {
             let tier = crate::tiers::seat_tier(&table, seat, record)?;
@@ -113,14 +112,15 @@ impl Around {
         let into = |group: &TabGroup| (group.id != here.id).then(|| GroupMove::Into(group.id.clone()));
         let by_tier = |to: Option<GroupMove>| Plan { to, by_hand: false };
         let tier_here = self.tier_of(here, key);
-        if tier_here == Some(self.own) { return by_tier(None); }
         if let Some(last) = last.filter(|p| p.by_hand) {
-            if back { return Plan { to: None, by_hand: true }; }
+            // Only the same tab back among its tier shows a hand returned it. A new tab opens wherever Orca is active.
+            if back { return Plan { to: None, by_hand: tier_here != Some(self.own) }; }
             // Its old tab is gone: the new one goes to the seats the hand had put it with, while they stand.
             if let Some(group) = now.groups.iter().find(|g| self.holds(g, key, &last.mates)) { return Plan { to: into(group), by_hand: true }; }
         } else if back && last.is_some_and(|p| self.order[self.own].eq_ignore_ascii_case(&p.tier)) {
             return by_tier(None);
         }
+        if tier_here == Some(self.own) { return by_tier(None); }
         let told: Vec<(usize, &TabGroup, usize)> = now.groups.iter().enumerate().filter_map(|(at, g)| Some((at, g, self.tier_of(g, key)?))).collect();
         let own = told.iter().rev().filter(|(_, _, tier)| *tier == self.own).max_by_key(|(_, g, _)| self.count(g, key, self.own));
         // Its group tells no other tier and stands in its tier's place in the order: it is its tier's group already.

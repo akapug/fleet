@@ -43,7 +43,7 @@ func TestTheAgentTakesItsOwnKeyInsteadOfTheAdministrators(t *testing.T) {
 	touch(filepath.Join(global, KeyDir, "stale.json"))
 	named := touch(filepath.Join(far, "named.json"), `{"name":"named"}`)
 	touch(filepath.Join(global, KeyDir, "taken.json"), `{"name":"muse"}`)
-	touch(filepath.Join(global, KeyDir, "torn.json"), `{"seed_hex":"5ec`)
+	touch(filepath.Join(global, KeyDir, "torn.json"), `{"seed_hex":"not-for-print`)
 	for link, to := range map[string]string{filepath.Join(global, KeyDir, "linked.json"): muse, filepath.Join(far, "linked.json"): farMuse} {
 		if err := os.Symlink(to, link); err != nil {
 			t.Fatal(err)
@@ -88,7 +88,7 @@ func TestTheAgentTakesItsOwnKeyInsteadOfTheAdministrators(t *testing.T) {
 			env[Chosen] = strings.TrimPrefix(c.chosen, "none")
 		}
 		own, why := instead(c.cgroup, global, func(k string) (string, bool) { v, ok := env[k]; return v, ok })
-		if own != c.own || (why != "") != (c.says != "") || !strings.Contains(why, c.says) || strings.Contains(why, "5ec") {
+		if own != c.own || (why != "") != (c.says != "") || !strings.Contains(why, c.says) || strings.Contains(why, "not-for-print") {
 			t.Errorf("%s: own %q why %q, want %q and %q", c.what, own, why, c.own, c.says)
 		}
 	}

@@ -806,49 +806,6 @@ pub(super) fn tasks_of(ctx: &LiveFactContext) -> Result<Arc<Tasks>, String> {
     Ok(tasks)
 }
 
-/// Non-blocking heap census readings of the held `refocus_goal` task folds and goal cursor cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::duty::Duty;
-    use fleetd_infra::heap::{shallow_hash, Reading};
-    let mut out = Vec::with_capacity(2);
-    let base = Reading::new(
-        "hooks.refocus_goal.records",
-        "facts/refocus_goal.rs:TASKS_CACHE",
-        "follow_goal_cache bound",
-    )
-    .bound(TASKS_CACHE_MAX);
-    out.push(match TASKS_CACHE.get() {
-        None => base.entries(0).bytes(0),
-        Some(cache) => base.read(cache, |r, held| {
-            let folds: u64 = held.values().flat_map(|t| t.census()).filter_map(|r| r.bytes).sum();
-            r.entries(held.len()).bytes(shallow_hash(held) as u64 + folds)
-        }),
-    });
-    let cur_base = Reading::new(
-        "hooks.refocus_goal.cursors",
-        "facts/refocus_goal.rs:GOAL_CURSOR_CACHE",
-        "GOAL_CURSOR_CACHE_MAX (64) incremental transcript goal cursors",
-    )
-    .bound(GOAL_CURSOR_CACHE_MAX);
-    out.push(match GOAL_CURSOR_CACHE.get() {
-        None => cur_base.entries(0).bytes(0),
-        Some(cache) => cur_base.read(cache, |r, held| {
-            let bytes: u64 = held
-                .entries
-                .iter()
-                .map(|((s, p), e)| {
-                    (s.capacity()
-                        + p.as_os_str().len()
-                        + e.tail_probe.capacity()
-                        + std::mem::size_of::<GoalCursorEntry>()) as u64
-                })
-                .fold(0u64, u64::saturating_add);
-            r.entries(held.entries.len()).bytes(bytes)
-        }),
-    });
-    out
-}
-
 fn pick_goal_from_rows(
     mine: Vec<&Map<String, Value>>,
     seat: &str,

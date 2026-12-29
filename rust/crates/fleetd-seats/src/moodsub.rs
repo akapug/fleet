@@ -9,7 +9,7 @@
 
 use fleetd_infra::filecache::FileStamp;
 use crate::bodies::{num, on, text, words, Seams, Setting};
-use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::clock::{hold, Body, Ctx, Input, JsonlCursor, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
 use fleetd_bones::{Bones, Opener};
 use fleetd_infra::time::UtcTimestamp;
@@ -41,8 +41,13 @@ pub struct MoodDoors {
     pub rows_watch: Option<Vec<PathBuf>>,
 }
 const HELPER_WAIT_S: u64 = 1800;
+/// Known pain slugs extracted from check-in blocker text when no explicit `pain:<slug>` is given.
+const KNOWN_PAINS_DEFAULT: &[&str] = &["replay", "release-moves", "compaction", "gate-timeout"];
+pub const NO_CAUSE_PAINS: &[&str] = &["slug", "other", "misc", "none"];
 /// A rating at or under this is unhappy when `mood.obligation_low_rating` is not set.
 const LOW_RATING: f64 = 3.0;
+/// Measured mood state-to-level mapping (1 very unhappy to 5 happy).
+pub const MEASURED_LEVELS_DEFAULT: &[&str] = &["flowing=4", "grinding=2", "stuck=1", "idle=4", "walled=3", "blocked-on-owner=3"];
 const DEFAULT_RECHECK_MESSAGE: &str = "The cure for pain:%(slug)s is in live release %(release)s. Rate it: `fleet seat mood set <word> --rating 1-5`: does it still pain you?";
 const MEASURED: &str = ".measured";
 /// The span a measured reading is scored over, and how new it may be to read as the seat plainly working
@@ -455,13 +460,19 @@ fn level(report: Option<&Report>, happy: &BTreeSet<String>, unhappy: &BTreeSet<S
     Some(r.rating.unwrap_or(if happy.contains(&r.word) { 4 } else if unhappy.contains(&r.word) { 2 } else { 3 }))
 }
 
-/// {state: level} from `mood.measured_levels` words `state=1..5`.
+/// {state: level} from `state=1..5` words.
 pub fn measured_levels(words: &[String]) -> BTreeMap<String, i64> {
     words.iter().filter_map(|w| {
         let (state, value) = w.split_once('=')?;
         let lvl: i64 = value.trim().parse().ok().filter(|l| (1..=5).contains(l) && value.trim().bytes().all(|b| b.is_ascii_digit()))?;
         Some((state.trim().to_owned(), lvl))
     }).collect()
+}
+
+/// Default {state: level} map from [`MEASURED_LEVELS_DEFAULT`].
+pub fn default_measured_levels() -> BTreeMap<String, i64> {
+    let words: Vec<String> = MEASURED_LEVELS_DEFAULT.iter().map(|s| (*s).to_owned()).collect();
+    measured_levels(&words)
 }
 
 pub fn measured_working(cause: Option<&str>, at: f64, now: f64, window_s: f64) -> bool {
@@ -507,7 +518,9 @@ pub fn pains_of(text: &str) -> Vec<String> {
             out.insert(lower[start..end].to_owned());
         }
     }
-    out.remove("slug");
+    for word in NO_CAUSE_PAINS {
+        out.remove(*word);
+    }
     out.into_iter().collect()
 }
 
@@ -751,10 +764,10 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
     let state_dir = global.join(".state");
     let fresh_s = num(s, "mood.fresh_s", 86_400.0);
     let low_bar = num(s, "mood.obligation_low_rating", LOW_RATING) as i64;
-    let known = words(s, "mood.known_pains");
+    let known: Vec<String> = KNOWN_PAINS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
     let happy: BTreeSet<String> = crate::mood::HAPPY_WORDS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
-    let unhappy: BTreeSet<String> = words(s, "mood.unhappy_words").into_iter().collect();
-    let levels = measured_levels(&words(s, "mood.measured_levels"));
+    let unhappy: BTreeSet<String> = crate::mood::UNHAPPY_WORDS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
+    let levels = default_measured_levels();
     let mdir = state_dir.join("seat-mood");
     let listed: Vec<String> = std::fs::read_dir(&mdir).into_iter().flatten().flatten()
         .filter_map(|e| e.file_name().to_str().map(str::to_owned)).collect();
@@ -1169,8 +1182,7 @@ fn kept_releases(global: &Path, s: &Setting) -> Result<Vec<(f64, String)>, Strin
 
 fn phrase(shared: &Shared, seat: Option<&str>, now: f64) -> Option<String> {
     let s = &shared.seams.setting;
-    let want_clause = s("mood.state_clause").as_bool().unwrap_or(true);
-    if !want_clause || !on(s, "alive.mood") || !is_lead_seat(s, seat) {
+    if !on(s, "alive.mood") || !is_lead_seat(s, seat) {
         return None;
     }
     let st = shared.refresh(now);
@@ -1279,6 +1291,58 @@ impl OwnedCache {
             self.cured_entries.insert(slug.to_owned(), res.clone());
         }
         res
+    }
+}
+
+/// Which appended task rows can end one agent's obligation. The union's ledgers take a line every few seconds from
+/// everybody, and folding the rows for each cost 64 ms a wake with the answer "unchanged".
+struct RowWake {
+    seat_refs: [String; 2],
+    pains: Vec<String>,
+    cursors: BTreeMap<PathBuf, JsonlCursor>,
+    /// Every row that named the seat or a pain at the last read, open or not: an append may carry only what changed. None
+    /// until the rows read.
+    named: Option<BTreeSet<String>>,
+}
+
+impl RowWake {
+    fn new(shared: &Shared, seat: &str, pains: &[String]) -> Arc<Mutex<RowWake>> {
+        let watched = shared.doors.rows_watch.iter().flatten().map(|path| (path.clone(), JsonlCursor::default()));
+        Arc::new(Mutex::new(RowWake {
+            seat_refs: [format!("seat:{seat}"), format!("mood:{seat}")],
+            pains: pains.iter().map(|p| p.to_lowercase()).collect(),
+            cursors: watched.collect(),
+            named: None,
+        }))
+    }
+
+    fn names(seat_refs: &[String], pains: &[String], row: &Map<String, Value>) -> bool {
+        if seat_refs.iter().any(|r| has_ref(row, r)) {
+            return true;
+        }
+        let refs = || row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        pains.iter().any(|p| refs().any(|r| r.to_lowercase().contains(p.as_str())) || title_contains_lower(row, p))
+    }
+
+    /// The task rows, marking where each ledger stood before them: what lands meanwhile is looked at on its own wake.
+    fn rows(&mut self, shared: &Shared) -> Result<Union, String> {
+        for (path, cursor) in &mut self.cursors {
+            cursor.sync(path);
+        }
+        self.named = None;
+        let rows = shared.rows()?;
+        let named = rows.iter().filter(|(_, row)| Self::names(&self.seat_refs, &self.pains, row)).map(|(id, _)| id.clone());
+        self.named = Some(named.collect());
+        Ok(rows)
+    }
+
+    fn wants(&mut self, trigger: &str) -> bool {
+        let Some((path, named)) = trigger.strip_prefix("file:").map(Path::new).zip(self.named.as_ref()) else { return true };
+        let (seat_refs, pains) = (&self.seat_refs, &self.pains);
+        self.cursors.get_mut(path).is_none_or(|cursor| cursor.any_relevant(path, |row| {
+            row.contains_key("continued_as") || Self::names(seat_refs, pains, row)
+                || row.get("id").and_then(Value::as_str).is_some_and(|id| named.contains(id))
+        }))
     }
 }
 
@@ -1494,12 +1558,29 @@ impl Shared {
         }
     }
 
+    fn now(&self, seat: &str) -> String { crate::record::current_name(&self.global, &self.state_root, seat.to_owned()) }
+
+    /// The rows of [`ROUTES`], a seat's under the name it has now: a rename makes no standing blocker news. A sent ask's
+    /// keys ([`ASK_SENT`]) stay as they are: what closes it looks for the name its row says.
+    fn kept_routes(&self) -> Map<String, Value> {
+        let (mut rows, mut former) = (Map::new(), Vec::new());
+        for (key, row) in read_rows(&self.global, ROUTES) {
+            let (head, seat) = key.split_at(key.rfind(['/', ':']).map_or(0, |at| at + 1));
+            let now = if head.contains("pain:") || head == ASK_SENT { seat.to_owned() } else { self.now(seat) };
+            if now == seat { rows.insert(key, row); continue; }
+            // A comment's cause holds the seat in small letters ([`cause_key_for`]).
+            former.push((if head.starts_with(COMMENT_KEY) { format!("{head}{}", now.to_lowercase()) } else { format!("{head}{now}") }, row));
+        }
+        for (key, row) in former { rows.entry(key).or_insert(row); }
+        rows
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn route(&self, tag: &str, kind: &str, name: &str, words: &str, at: f64, to: &Result<String, String>, body: &str) -> Result<(), String> {
         let (Ok(to), Some(tell)) = (to, &self.seams.tell) else { return Ok(()) };
         let _held = hold(&self.routes);
-        let who = if kind == "pain" { format!("pain:{name}") } else { name.to_owned() };
-        let mut rows = read_rows(&self.global, ROUTES);
+        let who = if kind == "pain" { format!("pain:{name}") } else { self.now(name) };
+        let mut rows = self.kept_routes();
         if rows.get(&who).and_then(|r| r["words"].as_str()) == Some(words) {
             return Ok(());
         }
@@ -1513,7 +1594,7 @@ impl Shared {
     fn reply(&self, seat: &str, id: &str, owner: &str) -> Result<(), String> {
         let Some(tell) = self.seams.tell.as_ref().filter(|_| owner != seat && on(&self.seams.setting, "alive.mood")) else { return Ok(()) };
         let _held = hold(&self.routes);
-        let mut rows = read_rows(&self.global, ROUTES);
+        let mut rows = self.kept_routes();
         let Some(entry) = rows.get_mut(seat).filter(|r| r["row"] != id) else { return Ok(()) };
         let words = entry["words"].as_str().unwrap_or_default();
         tell(seat, &format!("[FYI] @{seat} what you reported ({words}) has an owner: {id} (@{owner})"),
@@ -1525,7 +1606,7 @@ impl Shared {
     fn forget_routes(&self, st: &MoodState, open_rows: Option<&Union>) -> Result<(), String> {
         let cleared_asks: Vec<String> = {
             let _held = hold(&self.routes);
-            let rows = read_rows(&self.global, ROUTES);
+            let rows = self.kept_routes();
             rows.keys()
                 .filter_map(|who| who.strip_prefix(ASK_SENT))
                 .filter(|seat| !st.ask_stale.iter().any(|a| a.seat.eq_ignore_ascii_case(seat)))
@@ -1543,7 +1624,7 @@ impl Shared {
         }
         let write_res = {
             let _held = hold(&self.routes);
-            let mut rows = read_rows(&self.global, ROUTES);
+            let mut rows = self.kept_routes();
             let before = rows.len();
             rows.retain(|who, _| {
                 if let Some(slug) = who.strip_prefix("pain:") {
@@ -1567,7 +1648,8 @@ impl Shared {
                     return st.ask_stale.iter().any(|a| a.seat.eq_ignore_ascii_case(seat))
                         || failed_asks.contains(&seat.to_lowercase());
                 }
-                st.flagged.iter().any(|f| f.seat == *who) || st.low_ratings.iter().any(|l| l.seat == *who)
+                // Halfway through a rename its mood file may still have the old name.
+                st.flagged.iter().map(|f| &f.seat).chain(st.low_ratings.iter().map(|l| &l.seat)).any(|seat| self.now(seat) == *who)
             });
             if rows.len() == before { Ok(()) } else { write_rows(&self.global, ROUTES, &rows) }
         };
@@ -1582,13 +1664,13 @@ impl Shared {
         let key = format!("{COMMENT_KEY}{row_id}:{cause_key}");
         {
             let _held = hold(&self.routes);
-            if read_rows(&self.global, ROUTES).contains_key(&key) {
+            if self.kept_routes().contains_key(&key) {
                 return Ok(());
             }
         }
         comment(row_id, text)?;
         let _held = hold(&self.routes);
-        let mut rows = read_rows(&self.global, ROUTES);
+        let mut rows = self.kept_routes();
         rows.insert(key, json!({"row": row_id, "cause": cause_key, "text": text}));
         write_rows(&self.global, ROUTES, &rows)
     }
@@ -1596,7 +1678,7 @@ impl Shared {
     fn record_ask_recipient(&self, seat: &str, to: &str) -> Result<(), String> {
         let key = format!("{ASK_SENT}{}", seat.to_lowercase());
         let _held = hold(&self.routes);
-        let mut rows = read_rows(&self.global, ROUTES);
+        let mut rows = self.kept_routes();
         let mut list: Vec<String> = rows
             .get(&key)
             .and_then(|v| v.get("to"))
@@ -1619,7 +1701,7 @@ impl Shared {
         let key = format!("{ASK_SENT}{}", seat.to_lowercase());
         let mut recipients: Vec<String> = {
             let _held = hold(&self.routes);
-            read_rows(&self.global, ROUTES)
+            self.kept_routes()
                 .get(&key)
                 .and_then(|v| v.get("to"))
                 .and_then(Value::as_array)
@@ -1647,7 +1729,7 @@ impl Shared {
         }
         if !closed.is_empty() {
             let _held = hold(&self.routes);
-            let mut rows = read_rows(&self.global, ROUTES);
+            let mut rows = self.kept_routes();
             if let Some(remaining) = rows.get(&key).and_then(|v| v.get("to")).and_then(Value::as_array) {
                 let left: Vec<String> = remaining
                     .iter()
@@ -1698,7 +1780,7 @@ impl Shared {
         let first = self.owned_seat(rows, seat)?;
         let Some(words) = blocker else { return Some(first) };
         let _held = hold(&self.routes);
-        let mut kept = read_rows(&self.global, ROUTES);
+        let mut kept = self.kept_routes();
         let pains = pains_of(words);
         let other = |id: &str| {
             kept_words(&kept, seat, id).is_some_and(|w| w != words && !pains_of(w).iter().any(|p| pains.contains(p)))
@@ -1752,7 +1834,7 @@ impl Shared {
     /// Whether `seat` was already told a row has these words ([`Shared::reply`]).
     fn had_row(&self, seat: &str, words: &str) -> bool {
         let _held = hold(&self.routes);
-        read_rows(&self.global, ROUTES).get(seat).is_some_and(|r| r["words"].as_str() == Some(words) && r["row"].is_string())
+        self.kept_routes().get(seat).is_some_and(|r| r["words"].as_str() == Some(words) && r["row"].is_string())
     }
 
     fn owned_pain_for(&self, rows: &Union, slug: &str, seats: &[String]) -> Option<(String, String)> {
@@ -1822,7 +1904,7 @@ impl Shared {
     fn seat_report_state(&self, seat: &str, now: f64) -> Option<(Report, bool)> {
         let s = &self.seams.setting;
         let fresh_s = num(s, "mood.fresh_s", 86_400.0);
-        let levels = measured_levels(&words(s, "mood.measured_levels"));
+        let levels = default_measured_levels();
         let state_dir = self.global.join(".state");
         let mdir = state_dir.join("seat-mood");
         let mut cache = hold(&self.cache);
@@ -1902,7 +1984,7 @@ impl Shared {
 
     fn seat_is_low(&self, seat: &str, now: f64) -> bool {
         let s = &self.seams.setting;
-        let unhappy: BTreeSet<String> = words(s, "mood.unhappy_words").into_iter().collect();
+        let unhappy: BTreeSet<String> = crate::mood::UNHAPPY_WORDS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
         let low_bar = num(s, "mood.obligation_low_rating", LOW_RATING) as i64;
         if held_aside(&self.global, seat, now) {
             return false;
@@ -1916,7 +1998,8 @@ impl Shared {
     fn seat_is_flagged(&self, seat: &str, now: f64) -> bool {
         let s = &self.seams.setting;
         self.seat_report_state(seat, now).is_some_and(|(r, _)| {
-            let pains = extract_pains(&r, &words(s, "mood.known_pains"));
+            let known: Vec<String> = KNOWN_PAINS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
+            let pains = extract_pains(&r, &known);
             (r.blocker.is_some() || !pains.is_empty())
                 && !owes_nobody(r.rating, &pains)
                 && blocker_current(&self.global, s, seat, r.at, now, num(s, "mood.fresh_s", 86_400.0))
@@ -1977,7 +2060,7 @@ impl Shared {
         const UNANSWERED_ASKS_BAR: usize = 2;
         let stale_s = CHECKIN_STALE_S;
         let ask_bar = UNANSWERED_ASKS_BAR;
-        let levels = measured_levels(&words(s, "mood.measured_levels"));
+        let levels = default_measured_levels();
         let state_dir = self.global.join(".state");
         let mdir = state_dir.join("seat-mood");
         let mut cache = hold(&self.cache);
@@ -2045,7 +2128,7 @@ impl Shared {
         if let (Ok(None), Some(Ok(rows))) = (found, rows) {
             if let Some((id, owner)) = self.owned_seat(rows, seat) {
                 let _held = hold(&self.routes);
-                if let Some(words) = kept_words(&read_rows(&self.global, ROUTES), seat, &id) {
+                if let Some(words) = kept_words(&self.kept_routes(), seat, &id) {
                     let words: String = words.chars().take(80).collect();
                     return format!("{id} (@{owner}) has an earlier one: {words}; this one has no row");
                 }
@@ -2104,13 +2187,15 @@ struct KeyContext {
 
 impl Sub {
     /// Open a seat's own mood obligation.
-    fn open_for(&self, ob: Obligation, found: &Result<Option<(String, String)>, String>) -> Result<bool, String> {
-        if matches!(found, Ok(None)) { self.opener.obligate_over_discharged(ob) } else { self.opener.obligate(ob) }
+    fn open_for(&self, ob: Obligation, wake: &Arc<Mutex<RowWake>>, found: &Result<Option<(String, String)>, String>) -> Result<bool, String> {
+        let wake = Arc::clone(wake);
+        let wants: Option<fleetd_bones::kernel::Wants> = Some(Box::new(move |trigger| hold(&wake).wants(trigger)));
+        if matches!(found, Ok(None)) { self.opener.obligate_over_discharged(ob, wants) } else { self.opener.obligate_waking(ob, wants) }
     }
 
     fn key_with_context(&self, st: &MoodState) -> KeyContext {
-        let n = num(&self.shared.seams.setting, "mood.obligation_seats", 3.0) as usize;
-        let pains: Vec<(String, usize)> = st.pain_seats.iter().filter(|(_, v)| v.len() >= n).map(|(k, v)| (k.clone(), v.len())).collect();
+        const OBLIGATION_SEATS: usize = 3;
+        let pains: Vec<(String, usize)> = st.pain_seats.iter().filter(|(_, v)| v.len() >= OBLIGATION_SEATS).map(|(k, v)| (k.clone(), v.len())).collect();
         let mut lows: Vec<(String, i64)> = st.low_ratings.iter().map(|l| (l.seat.clone(), l.rating)).collect();
         lows.sort();
         let mut flagged: Vec<(String, Vec<String>, Option<String>, bool)> = st.flagged.iter()
@@ -2174,10 +2259,10 @@ impl Sub {
     ) -> Vec<String> {
         let s = &self.shared.seams.setting;
         let fleet = fleet_owner(s);
-        let n = num(s, "mood.obligation_seats", 3.0) as usize;
+        const OBLIGATION_SEATS: usize = 3;
         let mut failed = Vec::new();
         let low_seats: BTreeSet<&str> = st.low_ratings.iter().map(|l| l.seat.as_str()).collect();
-        let has_pains_bar = st.pain_seats.values().any(|v| v.len() >= n);
+        let has_pains_bar = st.pain_seats.values().any(|v| v.len() >= OBLIGATION_SEATS);
         let has_flagged = st.flagged.iter().any(|f| !low_seats.contains(f.seat.as_str()));
         let keeper = (!st.low_ratings.is_empty() || has_flagged || !st.ask_stale.is_empty() || has_pains_bar)
             .then(|| self.shared.keeper_of_agents(now))
@@ -2211,7 +2296,7 @@ impl Sub {
         let unowned_hint = |found: &Result<Option<(String, String)>, String>, seat: &str| {
             if matches!(found, Ok(None)) { format!(" (a row with --ref mood:{seat} owns it)") } else { String::new() }
         };
-        for (slug, seats) in st.pain_seats.iter().filter(|(_, v)| v.len() >= n) {
+        for (slug, seats) in st.pain_seats.iter().filter(|(_, v)| v.len() >= OBLIGATION_SEATS) {
             let found = match rows.as_ref() {
                 Some(Ok(r)) => Ok(self.shared.owned_pain_for(r, slug, seats)),
                 Some(Err(e)) => Err(e.clone()),
@@ -2236,7 +2321,7 @@ impl Sub {
                         return Ok(Some(format!("owned row exists: {id} (@{owner})")));
                     }
                     let cur = seats.len();
-                    Ok((cur < n).then(|| format!("fewer than {n} seats name pain:{slug_d} ({cur} seats)")))
+                    Ok((cur < OBLIGATION_SEATS).then(|| format!("fewer than {OBLIGATION_SEATS} seats name pain:{slug_d} ({cur} seats)")))
                 }),
             };
             let body = format!("pain:{slug} named by {} seats ({}); {info}. Obligation {PREFIX_PAIN}{slug}", seats.len(), sorted.join(", "));
@@ -2265,6 +2350,8 @@ impl Sub {
             let to = self.shared.hearer(&found, &low.seat, &owner);
             let why = format!("@{} rated {}/5 ({reason}); {info}{}", low.seat, low.rating, unowned_why(&owner));
             let (shared, seat_d, blocker_d, pains_d) = (Arc::clone(&self.shared), low.seat.clone(), low.blocker.clone(), low.pains.clone());
+            let wake = RowWake::new(&self.shared, &low.seat, &low.pains);
+            let wake_d = Arc::clone(&wake);
             let ob = Obligation {
                 id: format!("{PREFIX_LOW}{}", low.seat), owner: owner_name(&owner),
                 deadline: at + Duration::from_secs(HELPER_WAIT_S),
@@ -2279,7 +2366,7 @@ impl Sub {
                         return Ok(None);
                     }
                     if shared.seams.rows.is_some() {
-                        let rows = shared.rows()?;
+                        let rows = hold(&wake_d).rows(&shared)?;
                         if shared.owned_mood(&rows, &seat_d, blocker_d.as_deref(), &pains_d).is_some() {
                             return Ok(None);
                         }
@@ -2288,7 +2375,7 @@ impl Sub {
                 }),
             };
             let body = format!("@{} rated {}/5 ({reason}); {info}. Obligation {PREFIX_LOW}{}", low.seat, low.rating, low.seat);
-            if let Err(e) = self.open_for(ob, &found).and_then(|_| self.shared.route("ACT", "low", &low.seat, &reason, low.at, &to, &body)) {
+            if let Err(e) = self.open_for(ob, &wake, &found).and_then(|_| self.shared.route("ACT", "low", &low.seat, &reason, low.at, &to, &body)) {
                 failed.push(format!("{PREFIX_LOW}{}: {e}", low.seat));
             } else if let Ok(Some((ref row_id, _))) = found {
                 let cause = cause_key_for(&low.seat, &low.pains);
@@ -2323,12 +2410,15 @@ impl Sub {
             let why = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{}", f.seat, unowned_why(&owner));
             let shared = Arc::clone(&self.shared);
             let blocker_d = f.blocker.clone();
+            let wake = RowWake::new(&self.shared, &f.seat, &f.pains);
+            let wake_d = Arc::clone(&wake);
             let ob = Obligation {
                 id: format!("{PREFIX_BLOCKER}{}", f.seat), owner: owner_name(&owner), deadline,
                 remedy: REMEDY.into(), args: json!({"seat": f.seat, "rating": f.rating, "pains": f.pains, "lead": owner.as_ref().ok()}), why: why.clone(),
                 keep_breached: false, revisable: None, inputs: seat_inputs(&seat_d),
                 discharge: Box::new(move |t| {
-                    if let Ok(rows) = shared.rows() {
+                    let read = hold(&wake_d).rows(&shared);
+                    if let Ok(rows) = read {
                         let words = shared.blocker_now(&seat_d, crate::bodies::epoch(t), blocker_d.as_deref());
                         if let Some((id, owner)) = shared.owned_blocker(&rows, &seat_d, words.as_deref(), &pains_d, &debtor) {
                             shared.reply(&seat_d, &id, &owner)?;
@@ -2344,7 +2434,7 @@ impl Sub {
             let body = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{ends}", f.seat);
             // A check-in whose row was already said to the seat owes nothing again, over a restart or the row's close.
             let had = matches!(owned, Ok(None)) && self.shared.had_row(&f.seat, &reason);
-            let opened = if news || had { Ok(false) } else { self.open_for(ob, &owned) };
+            let opened = if news || had { Ok(false) } else { self.open_for(ob, &wake, &owned) };
             if matches!(opened, Ok(true)) {
                 self.opener.opened_since(&format!("{PREFIX_BLOCKER}{}", f.seat), fleetd_infra::time::safe_system_time(f.at));
             }
@@ -2477,11 +2567,40 @@ impl Body for Sub {
 struct Projection {
     shared: Arc<Shared>,
     last: Option<String>,
+    /// When it last folded, and how the files that say something stood then.
+    folded: Option<(std::time::Instant, Vec<(std::ffi::OsString, FileStamp)>)>,
+}
+
+/// How often a fold is made for nothing but measured readings: every agent's every answer writes one. A check-in,
+/// an ask or the history is folded at once.
+const MEASURED_EVERY: Duration = Duration::from_secs(10);
+
+impl Projection {
+    /// The history, each check-in and each asked mark, by stamp.
+    fn said(&self) -> Vec<(std::ffi::OsString, FileStamp)> {
+        let state = self.shared.global.join(".state");
+        let entries = std::fs::read_dir(state.join("seat-mood")).into_iter().flatten().flatten();
+        let said = entries.filter(|e| Path::new(&e.file_name()).extension().is_some_and(|x| x == "json" || x == "asked"));
+        let history = ["seat-mood.jsonl", "seat-mood.jsonl.1"].map(|name| state.join(name));
+        let mut said: Vec<_> = said.map(|e| e.path()).chain(history)
+            .filter_map(|path| Some((path.file_name()?.to_owned(), FileStamp::from_meta(&std::fs::symlink_metadata(&path).ok()?)))).collect();
+        said.sort_by(|a, b| a.0.cmp(&b.0));
+        said
+    }
 }
 
 impl Body for Projection {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(num(&self.shared.seams.setting, "bones.poll_s", 60.0).max(1.0)));
+        let said = self.said();
+        if let Some((at, before)) = self.folded.as_ref().filter(|_| ctx.trigger.starts_with("dir:")) {
+            let left = MEASURED_EVERY.saturating_sub(at.elapsed());
+            if !left.is_zero() && *before == said {
+                ctx.wake_in(left);
+                return Outcome::Unchanged;
+            }
+        }
+        self.folded = Some((std::time::Instant::now(), said));
         let st = self.shared.refresh(crate::bodies::epoch(ctx.now));
         // Print EVERY field the subscription's key reads (counts, pain seats, low ratings, flagged seats, unanswered
         // asks): a fold where only an omitted field moved once answered Unchanged and never woke `fire`.
@@ -2548,7 +2667,7 @@ impl Shared {
             let entry = programs.entry(program_of(record.as_ref())).or_default();
             *entry = (entry.0 + a, entry.1 + n);
         }
-        let known = words(&self.seams.setting, "mood.known_pains");
+        let known: Vec<String> = KNOWN_PAINS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
         let (mut rated, mut fives) = (0u64, 0u64);
         let mut missing: BTreeMap<String, u64> = BTreeMap::new();
         for (row, _) in &st.said {
@@ -2667,7 +2786,7 @@ pub fn mount_with_doors(bones: &Bones, global: &Path, state_root: &Path, chat_di
     let state = global.join(".state");
     let inputs = vec![Input::File(state.join("seat-mood.jsonl")), Input::Dir(state.join("seat-mood"))];
     bones.project("mood", 2, Mount { inputs, due_in: None, at_start: true, doc: "seat mood rollup and pain obligations".into(),
-                                     body: Box::new(Projection { shared, last: None }) })
+                                     body: Box::new(Projection { shared, last: None, folded: None }) })
 }
 
 /// The instant of an epoch, for a test's clock.
@@ -3108,7 +3227,7 @@ fn friction_window(
     let base = state.join("friction.jsonl");
     let bypass_prefix = text(setting, "friction.bypass_prefix");
     let bypass_prefix = if bypass_prefix.is_empty() { "bypass:".to_owned() } else { bypass_prefix };
-    let retain_days = num(setting, "friction.retain_days", 29.0).max(0.0) as i64;
+    let retain_days: i64 = 29;
     let excluded = vec!["ax-sandbox-".to_owned()];
     // The verb windows whole days; the row's `mood.ask_facts_days` may be fractional, so the file window
     // rounds UP (a superset — each row's own `ts` still decides the count, exactly as the census folds it).
@@ -3281,7 +3400,7 @@ mod sub_cache_tests {
         let sub = Sub { shared: Arc::clone(&shared), opener: bones.opener(), last_key: None };
 
         let mut st = MoodState::default();
-        st.pain_seats.insert("slow-land".to_owned(), vec!["seat-alpha".to_owned()]);
+        st.pain_seats.insert("slow-land".to_owned(), vec!["seat-alpha".to_owned(), "seat-beta".to_owned(), "seat-gamma".to_owned()]);
         st.pain_named.insert(("slow-land".to_owned(), "seat-alpha".to_owned()), named);
         st.low_ratings.push(Low {
             seat: "seat-alpha".to_owned(),
@@ -3481,10 +3600,11 @@ mod sub_cache_tests {
 
         // An agent on another computer: its record and its own check-in, no meter.
         std::fs::write(seats.join("far-agent.json"), json!({"name": "far-agent"}).to_string()).unwrap();
+        std::fs::create_dir_all(global.join("remote-seat/gates")).unwrap();
+        std::fs::write(global.join("remote-seat/gates/far-agent.json"), "{}").unwrap();
         std::fs::write(mdir.join("far-agent.json"), json!({"word": "content", "at": now - 30.0}).to_string()).unwrap();
 
         let setting: Setting = Arc::new(|k: &str| match k {
-            "mood.measured_levels" => json!(["flowing=4"]),
             "seats.guest_sessions" => json!(["far-agent=1"]),
             _ => Value::Null,
         });
@@ -3618,13 +3738,10 @@ mod sub_cache_tests {
             ("real-seat", json!({"seat": "real-seat", "title": "worker"})),
         ] {
             std::fs::write(sdir.join(format!("{seat}.json")), rec.to_string()).unwrap();
-            std::fs::write(mdir.join(format!("{seat}.measured")), json!({"state": "quiet", "at": now - 60.0}).to_string()).unwrap();
+            std::fs::write(mdir.join(format!("{seat}.measured")), json!({"state": "walled", "at": now - 60.0}).to_string()).unwrap();
             std::fs::write(mdir.join(format!("{seat}.asked")), json!({"at": now - 10.0, "asks": [now - 100.0, now - 10.0]}).to_string()).unwrap();
         }
-        let setting: Setting = Arc::new(|k: &str| match k {
-            "mood.measured_levels" => json!(["quiet=3"]),
-            _ => Value::Null,
-        });
+        let setting: Setting = Arc::new(|_k: &str| Value::Null);
         let shared = Shared::new(&root, &root, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default());
         assert!(shared.cannot_answer("standin-a", now), "test-marked seat must not be asked for mood");
         assert!(shared.cannot_answer("standin-b", now), "TEST-titled seat must not be asked for mood");

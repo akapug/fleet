@@ -33,7 +33,7 @@ impl super::MapIndex {
         region: Option<&str>,
     ) -> QueryResult {
         let t0 = Instant::now();
-        let budget = budget.unwrap_or_else(|| self.int_setting("map.budget_lines"));
+        let budget = budget.unwrap_or(super::DEFAULT_BUDGET_LINES);
         let key_name = if deadline_s.is_none() {
             "map.wall_budget_s"
         } else {
@@ -512,12 +512,14 @@ impl super::MapIndex {
         {
             let b = Instant::now();
             /// Maximum HTTP response body bytes accepted for a box map fetch.
+            const BOX_MAP_TIMEOUT_S: f64 = 2.0;
             const BOX_MAP_MAX_BYTES: usize = 1_048_576;
+            const BOX_MAP_STALE_AFTER_S: f64 = 2100.0;
             let policy = boxmap::Policy {
                 url: self.str_setting("map.box_map.url"),
-                timeout_s: self.float_setting("map.box_map.timeout_s"),
+                timeout_s: BOX_MAP_TIMEOUT_S,
                 max_bytes: BOX_MAP_MAX_BYTES,
-                stale_after_s: self.float_setting("map.box_map.stale_after_s"),
+                stale_after_s: BOX_MAP_STALE_AFTER_S,
             };
             match boxmap::read(&policy) {
                 Err(_) if policy.url.is_empty() => avail.push(SourceRecord::unknown("boxes", STATE_NOT_SET_UP, "map.box_map.url names no box map".into(), 0)),

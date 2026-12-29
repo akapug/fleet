@@ -845,7 +845,7 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
     // TOO NARROW TO READ: only the missing prompt depends on rows a narrow screen cuts or wraps, so a screen under
     // `seats.orca_pane_min_cols` (its width read off the screen, fleetd_bones `screen_cols`) says nothing of it.
     if let Some(cols) = fleetd_bones::seat_passes::screen_cols(tail).filter(|cols| *cols < settings.min_cols) {
-        return Some((NARROW.to_owned(), format!("its pane is {cols} columns wide, under {MIN_COLS_KEY} {}: too narrow to read whether it shows a prompt ({head})", settings.min_cols)));
+        return Some((NARROW.to_owned(), format!("its pane is {cols} columns wide, under min {} cols: too narrow to read whether it shows a prompt ({head})", settings.min_cols)));
     }
     Some(("frozen".to_owned(), format!("its pane shows no prompt: {head}")))
 }
@@ -1571,14 +1571,13 @@ impl ApiSettings {
     /// The settings as `get` answers each key; a key it does not answer keeps the shipped default.
     pub fn read(get: impl Fn(&str) -> Option<serde_json::Value>) -> ApiSettings {
         let d = ApiSettings::default();
-        let num = |key: &str, default: f64| get(key).and_then(|v| v.as_f64()).unwrap_or(default);
         ApiSettings {
             api_errors: API_ERRORS_BAR,
             api_no_success_s: API_NO_SUCCESS_S,
             overload_broken_after_s: d.overload_broken_after_s,
-            errored_min: num("bones.seathealth.errored_min", d.errored_min),
-            transient_resume_after_s: num("seat.transient_error_resume_after_s", d.transient_resume_after_s),
-            dated_wait_grace_s: num("bones.seathealth.dated_wait_grace_s", d.dated_wait_grace_s),
+            errored_min: d.errored_min,
+            transient_resume_after_s: d.transient_resume_after_s,
+            dated_wait_grace_s: d.dated_wait_grace_s,
             vendor_reset_zone: get("seats.vendor_reset_zone")
                 .and_then(|v| v.as_array().map(|ws| ws.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect()))
                 .unwrap_or(d.vendor_reset_zone),
@@ -2084,7 +2083,7 @@ pub struct Asked {
     pub choices: Vec<crate::cliprompt::Choice>,
     /// When a look first read it.
     pub since: f64,
-    /// Fleet has an answer of its own for it, so it waits on a person only once it has stood `seats.prompt_stall_s`.
+    /// Fleet has an answer of its own for it, so it waits on a person only once it has stood `prompt_stall_s` (60 s).
     pub answered: bool,
 }
 
@@ -2140,11 +2139,7 @@ pub struct PaneSettings {
     pub agy_signin: bool,
 }
 
-/// The one width under which a pane is too narrow to read: the pane host fits a narrower one (host/orca/fit.rs), and a
-/// narrower one still seen with no prompt row is unread here, never frozen.
-pub const MIN_COLS_KEY: &str = "seats.orca_pane_min_cols";
-
-/// The shipped [`MIN_COLS_KEY`]: the widest row the pane grammar must see whole to judge a pane, Claude Code's spinner
+/// Minimum readable pane width: the widest row the pane grammar must see whole to judge a pane, Claude Code's spinner
 /// (`✻ Pondering… (4m 32s · ↓ 114.0k tokens)`, 39 columns), fits; Devin's status bar (42 and up) already wraps below it.
 pub const MIN_COLS_DEFAULT: usize = 40;
 
@@ -2290,7 +2285,7 @@ where
                         format!("{words}; its answer `{}` was already tried", prompt.spelled)
                     };
                 } else if reply.last_at > 0.0 && now - reply.last_at < settings.prompt_repeat_s {
-                    words = format!("{words}; its answer `{}` is not typed again inside seats.blocking_prompt_repeat_s", prompt.spelled);
+                    words = format!("{words}; its answer `{}` is not typed again within {:.0} s of the last try", prompt.spelled, settings.prompt_repeat_s);
                 } else if let Some(answer_fn) = answer.as_mut() {
                     match answer_fn(seat, prompt) {
                         Ok(said) => {
@@ -2317,7 +2312,7 @@ where
         Some(prior) => {
             let prior = prior.clone();
             if kind == "error" { return firing_read(Some(words), Some(prior.since)); }
-            // A CLI's own question the pane keeps showing reads blocked after `seats.prompt_stall_s`, not the frozen
+            // A CLI's own question the pane keeps showing reads blocked after `prompt_stall_s` (60 s), not the frozen
             // pane's minutes: a permission or trust dialog is the seat waiting on a person, so it pages far sooner.
             let stall_s = if kind == "prompt" { settings.prompt_stall_s } else { settings.pane_min_s };
             if now - prior.since < stall_s {
@@ -2419,7 +2414,7 @@ where
         return waits(&format!("; its own hooks read a turn running ({turn}), so no esc is pressed"));
     }
     if reply.last_at > 0.0 && now - reply.last_at < settings.prompt_repeat_s {
-        return waits("; esc brought it back before and is not pressed again inside seats.blocking_prompt_repeat_s");
+        return waits(&format!("; esc brought it back before and is not pressed again within {:.0} s of the last try", settings.prompt_repeat_s));
     }
     match look() {
         (Some(again), _) if again == tail => {}
@@ -2955,7 +2950,7 @@ pub fn wall_region(tail: &str, pattern: &str, window: usize) -> Result<String, S
     let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
     let Some(at) = lines[..end].iter().rposition(|l| rx.is_match(l)) else { return Err("the pane tail shows no wall".into()) };
     if end - at > window {
-        return Err(format!("its newest wall line is {} lines up the pane, past seats.wall_tail_lines ({window}): newer output followed it", end - at));
+        return Err(format!("its newest wall line is {} lines up the pane, more than 16 lines: newer output followed it", end - at));
     }
     let below = &lines[at + 1..end];
     let newer = below[own_wrap(&lines[at], below)..].iter().take_while(|l| !chrome_rule(l)).filter(|l| !l.trim().is_empty()).count();
@@ -3134,8 +3129,6 @@ fn banner_digest(banner: &str) -> String {
     fleetd_infra::crypto::sha256_hex(banner.as_bytes())[..16].to_owned()
 }
 
-fleetd_infra::heap_size!(ApiRow; sign, session);
-fleetd_infra::heap_size!(ApiState; seats, retry, retry_s, provider);
 
 #[cfg(test)]
 mod v1_tests {
@@ -3222,7 +3215,7 @@ mod prompt_block_tests {
         pane_reading(watch, "grok-seat", at, settings, &mut look, &mut owed, Some(answer), None)
     }
 
-    /// TOOTH: the captured grok permission screen, held still, reads blocked at the CLI's own question once `seats.prompt_stall_s` has passed — confirmed by one fresh re-read, the question named in the reading — while a composer, a working screen and transcript prose never read blocked.
+    /// TOOTH: the captured grok permission screen, held still, reads blocked at the CLI's own question once `prompt_stall_s` has passed — confirmed by one fresh re-read, the question named in the reading — while a composer, a working screen and transcript prose never read blocked.
     #[test]
     fn a_permission_prompt_screen_reads_blocked_and_a_working_screen_does_not() {
         let grok = crate::cliprompt::GROK_PERMISSION;
@@ -3235,9 +3228,9 @@ mod prompt_block_tests {
         assert!(first.reading.as_deref().is_some_and(|r| r.contains("a person answers it")),
             "the named-only row says a person answers it; nothing here types: {first:?}");
         let early = read(&mut watch, grok, 1100.0, &settings);
-        assert_eq!(early.firing, Some(false), "inside seats.prompt_stall_s the stretch does not fire: {early:?}");
+        assert_eq!(early.firing, Some(false), "inside prompt_stall_s the stretch does not fire: {early:?}");
         let past = read(&mut watch, grok, 1301.0, &settings);
-        assert_eq!(past.firing, Some(true), "the question held past seats.prompt_stall_s fires after the confirming re-read: {past:?}");
+        assert_eq!(past.firing, Some(true), "the question held past prompt_stall_s fires after the confirming re-read: {past:?}");
         assert_eq!(past.since, Some(1000.0), "the episode opened at the first look: {past:?}");
         assert!(past.reading.as_deref().is_some_and(|r| r.starts_with("blocked at a CLI prompt")), "the page's words: {past:?}");
 
@@ -3267,7 +3260,7 @@ mod prompt_block_tests {
     }
 
     /// TOOTH (the SHIPPED seats.blocking_prompts): an unapproved start's pane at a folder-trust page (both wordings) or the
-    /// bypass-permissions warning reads blocked and fires after seats.prompt_stall_s, and the typer the sensor would answer
+    /// bypass-permissions warning reads blocked and fires after prompt_stall_s, and the typer the sensor would answer
     /// through is never called: no key is sent from the shipped defaults.
     #[test]
     fn shipped_trust_and_bypass_pages_read_blocked_and_never_reach_the_typer() {
@@ -3289,7 +3282,7 @@ mod prompt_block_tests {
             let first = read_answer(&mut watch, page, 1000.0, &settings, &mut answer);
             assert!(first.reading.as_deref().is_some_and(|r| r.contains("blocked at a CLI prompt") && r.contains(said)), "{said}: {first:?}");
             let past = read_answer(&mut watch, page, 1000.0 + settings.prompt_stall_s + 1.0, &settings, &mut answer);
-            assert_eq!(past.firing, Some(true), "{said}: held past seats.prompt_stall_s it pages: {past:?}");
+            assert_eq!(past.firing, Some(true), "{said}: held past prompt_stall_s it pages: {past:?}");
             assert_eq!(typed.get(), 0, "{said}: the sensor never typed");
         }
     }
@@ -3387,6 +3380,69 @@ mod prompt_block_tests {
         assert!(pane_mark(DEVIN_IDLE_1219, &neither).is_some_and(|(k, _)| k == "frozen"), "no marker and no chrome: the bar is the row found");
         // Another CLI's seat is read against its own word only: Devin's prompt on a grok seat's pane is no grok prompt.
         assert!(crate::cliprompt::markers_for(&idle_words(), Some("grok")).iter().all(|m| !m.contains("Ask Devin")));
+
+        let pi_rec: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "harness": "vendor-cli",
+            "family": "anthropic-api-opus",
+            "agent_cmd": "env FLEET_MODEL_FAMILY=anthropic-api-opus python3 -I /opt/pi-local/pi_local.py seat --pi /usr/local/bin/pi /opt/pi-local/recipes/seat.json /tmp/demo-pi/pi"
+        })).unwrap();
+        let pi_cli = crate::recipe::program_row(&pi_rec).map(|f| f.cli.unwrap_or(f.name));
+        assert_eq!(pi_cli, Some("pi"), "a pi_local vendor-cli record resolves to the pi program row");
+        // Keyed merge: a host settings.json overriding only agy/antigravity still inherits shipped pi=.
+        let mut host_map: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "seats.vendor_cli_idle_marker": ["agy=\\? for shortcuts\\Z", "antigravity=\\? for shortcuts\\Z"]
+        })).unwrap();
+        fleetd_infra::settings_keyed::merge_shipped(&mut host_map, fleetd_infra::settings_read::shipped_fleet_json());
+        let merged_words: Vec<String> = serde_json::from_value(host_map[crate::cliprompt::IDLE_KEY].clone()).unwrap();
+        let pi = crate::cliprompt::markers_for(&merged_words, pi_cli);
+        assert!(!pi.is_empty(), "pi must ship a seats.vendor_cli_idle_marker word and survive keyed host overrides");
+        let shipped_prompts: Vec<crate::cliprompt::Prompt> = crate::duty::shipped_defaults()[crate::cliprompt::KEY]
+            .as_array().unwrap().iter().filter_map(|v| crate::cliprompt::Prompt::parse(v.as_str()?)).collect();
+        let pi_settings = PaneSettings { idle: pi.clone(), prompts: shipped_prompts, ..pane_settings() };
+        let rule = "─".repeat(80);
+        let api_400 = r#" Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"credit balance too low"}}"#;
+        let pi_idle_after_400 = format!(
+            "{api_400}\n\
+             Auto-compaction failed: Summarization failed: 400\n\
+             {rule}\n\n{rule}\n\
+             ~/work/demo/demo-pi (detached)\n\
+             ↑581k ↓350k R32M W1.8M $29.845 15.3%/1.0M (auto)                 claude-opus-5-6 • medium\n"
+        );
+        let pi_idle_local = format!(
+            "{rule}\n\n{rule}\n\
+             ~/work/demo/demo-local (detached)\n\
+             ↑5.9M ↓1.7M R394M CH99.1% 51.7%/164k (auto)                      qwen4-35b-a3b • high\n"
+        );
+        let pi_idle_fresh = format!("{rule}\n\n{rule}\n~/work/demo (main)\n0.0%/1.0M (auto)                                                 claude-opus-5-6 • medium\n");
+        let pi_idle_sub = format!("{rule}\n\n{rule}\n~/work/demo (main)\n$0.000 (sub) 0.0%/1.0M (auto)                                    claude-opus-5-6 • medium\n");
+        let pi_idle_post_compact = format!("{rule}\n\n{rule}\n/srv/demo\n?/1.0M (auto)                                                    claude-opus-5-6 • medium\n");
+        let pi_idle_narrow = format!("{}\n\n{}\n~/work/demo\n↑2.1M ↓1.6M R84M W9.2M CH99.6% $102.700 ...\n", "─".repeat(48), "─".repeat(48));
+        for (name, pane) in [
+            ("after-400", &pi_idle_after_400),
+            ("local", &pi_idle_local),
+            ("fresh", &pi_idle_fresh),
+            ("fresh-sub", &pi_idle_sub),
+            ("post-compact", &pi_idle_post_compact),
+            ("narrow-stats", &pi_idle_narrow),
+        ] {
+            assert!(crate::cliprompt::at_idle_prompt(pane, &pi, PaneChrome::shipped()).is_some(), "pi idle ({name}) must match at_idle_prompt");
+            assert_eq!(pane_mark(pane, &pi_settings), None, "pi idle ({name}) must not be marked broken");
+        }
+        // Negative teeth: working, compacting, draft, trust dialog with footer, blocking question, bare error, shell.
+        let pi_working = format!("── ⠋ Working {}\n\n{rule}\n~/work/demo (detached)\n↑581k ↓350k 15.3%/1.0M (auto)  claude-opus-5-6 • medium\n", "─".repeat(67));
+        let pi_compacting = format!("── ⠋ Auto-compacting... (escape to cancel) {}\n\n{rule}\n~/work/demo (detached)\n↑581k ↓350k 95.1%/1.0M (auto)  claude-opus-5-6 • medium\n", "─".repeat(37));
+        let pi_draft = format!("{rule}\nhalf typed reply\n{rule}\n~/work/demo (detached)\n↑581k ↓350k 15.3%/1.0M (auto)  claude-opus-5-6 • medium\n");
+        let pi_trust = format!("{rule}\n Project trust\n /srv/demo\n > Trust /srv/demo\n   Do not trust\n ↑↓ navigate  enter save  esc cancel\n{rule}\n~/work/demo (detached)\n0.0%/1.0M (auto)  claude-opus-5-6 • medium\n");
+        let pi_question = format!("{rule}\n Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit\n{rule}\n~/work/demo (detached)\n0.0%/1.0M (auto)  claude-opus-5-6 • medium\n");
+        for (name, pane) in [("working", &pi_working), ("compacting", &pi_compacting), ("draft", &pi_draft), ("trust", &pi_trust), ("question", &pi_question)] {
+            assert!(crate::cliprompt::at_idle_prompt(pane, &pi, PaneChrome::shipped()).is_none(), "pi {name} must NOT match at_idle_prompt");
+        }
+        assert!(pane_mark(&pi_trust, &pi_settings).is_some(), "pi trust dialog must still be named");
+        assert!(pane_mark(&pi_question, &pi_settings).is_some_and(|(k, _)| k == "prompt"), "pi blocking question must still be named prompt");
+        assert!(pane_mark("API Error: 500 internal_server_error\n", &pi_settings).is_some_and(|(k, _)| k == "error"), "bare API error must still be named error");
+        assert!(pane_mark("user@host:~/work/demo$ \n", &pi_settings).is_some_and(|(k, _)| k == "error"), "shell prompt must still be named error");
+        // No widening for other CLIs.
+        assert!(crate::cliprompt::at_idle_prompt(&pi_idle_after_400, &devin, PaneChrome::shipped()).is_none(), "devin must not inherit pi's idle rule");
     }
 
     const DEVIN_NARROW_1222: &str = concat!(
@@ -3454,7 +3510,7 @@ mod prompt_block_tests {
             let read = still_looks(pane, &pane_settings());
             assert_eq!(read[0].firing, Some(true), "{name}: a narrow pane's own error still pages at once: {read:?}");
         }
-        // A wide pane with no prompt is read as it was: frozen, paged past bones.seathealth.pane_min.
+        // A wide pane with no prompt is read as it was: frozen, paged past pane_min_s (10 min).
         let wide = format!("{}\nsome output that stopped\n{}\n", "─".repeat(80), "─".repeat(80));
         assert!(still_looks(&wide, &pane_settings()).iter().any(|r| r.firing == Some(true) && r.reading.as_deref().is_some_and(|w| w.contains("its pane shows no prompt"))));
     }
@@ -3510,13 +3566,13 @@ mod prompt_block_tests {
         let gone = read_answer(&mut watch, "work output\n\u{276f} \n", 1200.0, &settings, &mut answer);
         assert!(!gone.reading.as_deref().is_some_and(|r| r.contains("blocked at a CLI prompt")), "a working pane is not blocked: {gone:?}");
         let back = read_answer(&mut watch, grok, 1300.0, &settings, &mut answer);
-        assert_eq!(typed.borrow().len(), 1, "inside seats.blocking_prompt_repeat_s the same question is not re-typed: {back:?}");
-        assert!(back.reading.as_deref().is_some_and(|r| r.contains("blocking_prompt_repeat_s")),
+        assert_eq!(typed.borrow().len(), 1, "inside the repeat window the same question is not re-typed: {back:?}");
+        assert!(back.reading.as_deref().is_some_and(|r| r.contains("is not typed again within") && !r.contains("blocking_prompt_repeat_s")),
             "the reading names the repeat bound: {back:?}");
 
         // Past the window the reappearance is a fresh dialog: the answer may be typed again.
         let later = read_answer(&mut watch, grok, 2000.0, &settings, &mut answer);
-        assert_eq!(typed.borrow().len(), 2, "past seats.blocking_prompt_repeat_s the answer may be typed again: {later:?}");
+        assert_eq!(typed.borrow().len(), 2, "past the repeat window the answer may be typed again: {later:?}");
 
         // A NAMED-ONLY row never gets keys, even with the typer bound: it reads blocked and pages for a person.
         let named_only = PaneSettings { prompts: vec![named], ..settings };

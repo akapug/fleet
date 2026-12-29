@@ -4,9 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-#[path = "../../../testsupport/census_row.rs"]
-mod census_row;
 pub mod admission;
 pub mod agy_signin;
 pub mod atrest;
@@ -70,6 +67,8 @@ pub mod harnesskeys;
 mod hangrestart;
 pub mod handstop;
 pub mod helperdoor;
+pub mod agyledger;
+pub mod followers;
 pub mod home;
 pub mod isolated_exec;
 pub mod seathome;
@@ -139,24 +138,6 @@ pub mod who;
 pub mod working;
 
 use std::fmt;
-
-/// The crate's process-wide memos no duty holds, for the front's heap census: the pty leaders per Orca daemon log and
-/// the stat-stamped Claude identity cache.
-pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = host::leaders::census();
-    out.extend(host::ratelimits::census());
-    out.extend(reservepark::census());
-    out.extend(gather::census());
-    out.extend(who::census());
-    out.extend(working::census());
-    out.extend(carry::census());
-    out.extend(exemptions::census());
-    out.extend(devinstore::census());
-    out.extend(devinlive::census());
-    out.extend(opencodestore::census());
-    out.extend(identity::census());
-    out
-}
 
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "seats, identity, sessions/fold";

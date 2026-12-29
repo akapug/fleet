@@ -8,7 +8,6 @@
 //!
 //! The bound is `hooks.answer_max_chars`, HARNESS=characters rows; a harness with no row has no known bound.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,9 +18,10 @@ use serde_json::{json, Value};
 use crate::effects::ValidatedEffect;
 use crate::{Event, Judgment, Object, Verdict};
 
-pub const LIMIT_KEY: &str = "hooks.answer_max_chars";
 /// The harness whose hook calls arrive with no adapter.
 pub(crate) const CLAUDE: &str = "claude";
+/// Default character bound Claude Code keeps of one hook answer's `additionalContext`.
+pub(crate) const CLAUDE_MAX_CHARS: usize = 10_000;
 /// The guard an answer past its bound is counted under in the friction ledger.
 pub const GUARD: &str = "hook-answer";
 /// The held notes an answer took: they wait again when it never reached the seat ([`settle`]).
@@ -77,10 +77,13 @@ pub(crate) fn explain_once(state_root: &Path, event: Event, payload: &Object, ju
 /// Two answers of one session (parallel tool calls) never take or keep the same notes.
 static HOLDING: Mutex<()> = Mutex::new(());
 
-/// The characters `harness` keeps of one answer's context; None when no row names it.
-pub(crate) fn limit(settings: &BTreeMap<String, Value>, harness: &str) -> Option<usize> {
-    let rows = settings.get(LIMIT_KEY).or_else(|| crate::facts::catalog_default(LIMIT_KEY));
-    crate::duty::token_budget(rows, harness).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+/// The characters `harness` keeps of one answer's context; None when the harness has no known bound.
+pub(crate) fn limit(override_max: Option<usize>, harness: &str) -> Option<usize> {
+    if harness.eq_ignore_ascii_case(CLAUDE) {
+        Some(override_max.unwrap_or(CLAUDE_MAX_CHARS)).filter(|n| *n > 0)
+    } else {
+        None
+    }
 }
 
 /// A text's length as Claude Code measures it: JavaScript's, UTF-16 units.

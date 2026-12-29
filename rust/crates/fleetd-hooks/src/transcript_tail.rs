@@ -1,9 +1,9 @@
 //! Under the harness's append-only transcript contract, repeated hook calls on a growing session
 //! transcript (`PreToolUse` `turn_door`, `UserPromptSubmit` `owner_provenance` / `ownerwords` /
-//! `prompt_hold`, `Stop` `saiddone.turn` / `turn_door`, `state_claim.session_read`,
-//! `adapters::tail_json_objects`) advance the held tail window from its end offset by reading only
+//! `prompt_hold`, `Stop` `saiddone.turn` / `turn_door`, `state_claim.session_read`)
+//! advance the held tail window from its end offset by reading only
 //! `punt.tail_hold_verify_bytes` (overlap check) plus newly appended bytes instead of re-reading
-//! the full 8 MiB `punt.prompt_tail_bytes` window on every hook.
+//! the full 8 MiB transcript tail window on every hook.
 //!
 //! Safety & parity invariants:
 //! - Eviction-only cache: `punt.tail_hold_bytes` bounds held memory only, never truncating a read.
@@ -34,9 +34,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::filecache::FileStamp;
-use fleetd_infra::heap::Reading;
 use fleetd_infra::transcript::{
-    put_warm_tail, read_full_tail, read_tail_if_warm_with, read_warm_suffix_with, tail_cache_census,
+    put_warm_tail, read_full_tail, read_tail_if_warm_with, read_warm_suffix_with,
     MAX_HOLD_BYTES, MAX_TAIL_ENTRIES as MAX_ENTRIES,
 };
 pub use fleetd_infra::transcript::{
@@ -52,15 +51,6 @@ pub const DEFAULT_IDLE_S: u64 = 180;
 pub const DEFAULT_IDLE: Option<Duration> = Some(Duration::from_secs(DEFAULT_IDLE_S));
 
 const RACY_NS: i64 = 2_000_000_000;
-
-/// Process-wide heap census reading for the unified transcript tail windows, prompt offset index,
-/// and turn-door prompt memo.
-pub(crate) fn census() -> Vec<Reading> {
-    let mut out = crate::settle::turn_door::census();
-    out.push(tail_cache_census("hooks.transcript_tail.windows", "transcript.rs:TAIL_CACHE"));
-    out.push(prompt_index_census());
-    out
-}
 
 /// Read `punt.tail_hold_bytes` from `settings` (or catalog default when absent; non-int/negative -> 0).
 pub fn hold_bytes(settings: &BTreeMap<String, Value>) -> usize {
@@ -348,30 +338,10 @@ impl PromptIndexCache {
 static PROMPT_INDEX: OnceLock<Mutex<PromptIndexCache>> = OnceLock::new();
 
 fn prompt_index() -> &'static Mutex<PromptIndexCache> {
-    PROMPT_INDEX.get_or_init(Default::default)
-}
-
-fn prompt_index_census() -> Reading {
-    let reading = Reading::new(
-        "hooks.transcript_tail.prompt_index",
-        "transcript_tail.rs:PROMPT_INDEX",
-        "offset-only promptId transcript index (>= 3600 s idle TTL)",
-    )
-    .bound(MAX_ENTRIES)
-    .bound_bytes(PROMPT_INDEX_MAX_BYTES as u64);
-    let Some(c) = PROMPT_INDEX.get() else {
-        return reading.entries(0).bytes(0);
-    };
-    match fleetd_infra::heap::peek(c) {
-        Ok(mut held) => {
-            let idle = held.last_idle;
-            held.prune_idle(Instant::now(), idle);
-            reading
-                .entries(held.entries.len())
-                .bytes(held.total_bytes as u64)
-        }
-        Err(why) => reading.skipped(why),
-    }
+    PROMPT_INDEX.get_or_init(|| {
+        fleetd_infra::heap::sweep_static(prompt_index, |held| held.prune_idle(Instant::now(), held.last_idle));
+        Mutex::default()
+    })
 }
 
 /// Index every complete `\n`-terminated line in `raw` (whose byte 0 is at `base_offset`),
@@ -722,6 +692,28 @@ mod tests {
         }
     }
 
+    /// `read_tail_default` must refuse a symlink (`open_no_follow` + `is_file()`), never follow it,
+    /// and read a regular file whole.
+    #[test]
+    fn read_tail_default_refuses_symlinks_and_reads_a_regular_file() {
+        let scratch = Scratch::new("refuse-symlink");
+        let file = scratch.0.join("transcript.jsonl");
+        let body = "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n";
+        fs::write(&file, body).unwrap();
+        let link = scratch.0.join("link.jsonl");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let err = read_tail_default(&link, 4096).expect_err("must refuse symlink");
+        assert!(
+            fleetd_infra::fs::is_symlink_error(&err),
+            "symlink refusal must be an ELOOP no-follow error, got {err:?}"
+        );
+
+        let read = read_tail_default(&file, u64::MAX).expect("regular file reads");
+        assert_eq!(read.as_slice(), body.as_bytes());
+        assert!(!read.truncated, "a whole small file is not truncated");
+    }
+
     #[test]
     fn a_kept_offset_answers_only_while_it_is_still_one_whole_line() {
         let dir = Scratch::new("whole-line");
@@ -774,19 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn census_reports_bounded_and_idle_ttl_setting_parses() {
-        let scratch = Scratch::new("census-bound");
-        let p = scratch.0.join("c.jsonl");
-        fs::write(&p, vec![b'c'; 8192]).unwrap();
-        let _ = read_tail_with(&p, 8192, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        let row = crate::census_row::of("hooks.transcript_tail.windows", census);
-        assert_eq!(row.bound, Some(MAX_ENTRIES));
-        let bound_b = row.bound_bytes.expect("finite bound_bytes");
-        let reported_b = row.bytes.expect("reported bytes");
-        assert!(
-            reported_b <= bound_b + (MAX_ENTRIES as u64) * 192,
-            "census bytes {reported_b} exceeded bound {bound_b}"
-        );
+    fn idle_ttl_setting_parses() {
         assert_eq!(idle_ttl(&BTreeMap::new()), Some(Duration::from_secs(DEFAULT_IDLE_S)));
     }
 
@@ -802,7 +782,7 @@ mod tests {
         assert_eq!(
             first.as_slice().as_ptr(),
             second.as_slice().as_ptr(),
-            "a 12 MiB window inside a 64 MiB hold must be served from cache"
+            "a 12 MiB window inside a 32 MiB hold must be served from cache"
         );
     }
 

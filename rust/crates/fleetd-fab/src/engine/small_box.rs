@@ -420,17 +420,22 @@ impl JobEngine {
             );
             return Some((words, json!({ "reason": "no_eligible_nodes", "exclude_hosts": req.exclude_hosts })));
         }
-        let check_cores = hard || self.is_local_only_installation(snap, req);
-        let core_min = if check_cores { min_cores } else { 0 };
-        if eligible.iter().any(|n| self.node_static_fits(n, req.pin_host.as_deref(), &req.exclude_hosts, core_min, mem_need, scratch_ask, requires, hard, req_exec, false)) {
+        if eligible.iter().any(|n| self.node_static_fits(n, req.pin_host.as_deref(), &req.exclude_hosts, min_cores, mem_need, scratch_ask, requires, hard, req_exec, false)) {
             return None;
         }
-        if check_cores && !eligible.iter().any(|n| n.total_cores == 0 || n.total_cores >= min_cores) {
+        if !eligible.iter().any(|n| n.total_cores == 0 || n.total_cores >= min_cores) {
             let widest = eligible.iter().map(|n| n.total_cores).max().unwrap_or(0);
+            let mut known: Vec<&NodeRecord> = eligible.to_vec();
+            known.sort_unstable_by(|a, b| a.host.cmp(&b.host));
+            let each = known
+                .iter()
+                .map(|n| format!("{} has {} threads", n.host, n.total_cores))
+                .collect::<Vec<_>>()
+                .join(", ");
             let words = format!(
-                "no eligible node has {min_cores} threads (ask {min_cores}:{max_cores}, largest eligible node has {widest} threads): this job can never start. Ask at most {widest} cores (--cores N, or MIN:MAX with MIN at most {widest})"
+                "no box has {min_cores} threads (ask {min_cores}:{max_cores}; {each}, largest has {widest}): this job can never start. Ask at most {widest} cores (--cores N, or MIN:MAX with MIN at most {widest})"
             );
-            return Some((words, json!({ "reason": "insufficient_cores", "max_node_cores": widest, "min_cores": min_cores, "max_cores": max_cores })));
+            return Some((words, json!({ "reason": "insufficient_cores", "max_node_cores": widest, "min_cores": min_cores, "max_cores": max_cores, "boxes": known.iter().map(|n| (n.host.as_str(), n.total_cores)).collect::<Vec<_>>() })));
         }
         if mem_need > 0 && !eligible.iter().any(|n| n.memory_total_bytes == 0 || mem_need <= n.memory_total_bytes) {
             let max_mem = eligible.iter().map(|n| n.memory_total_bytes).max().unwrap_or(0);

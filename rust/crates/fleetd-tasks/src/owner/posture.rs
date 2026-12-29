@@ -34,6 +34,7 @@ pub(crate) fn command(t: &Tasks, verb: &str, args: &[String], seat: Option<&str>
     };
     let p = Posture {
         root: t.root(),
+        chat: t.chat_dir(),
         st: &st,
     };
     let mut say = Say::default();
@@ -60,6 +61,8 @@ pub(crate) fn command(t: &Tasks, verb: &str, args: &[String], seat: Option<&str>
 
 struct Posture<'a> {
     root: &'a Path,
+    /// The one chat store the console and every prompt read the flag from; `<root>/chat` is another folder on a live hub.
+    chat: PathBuf,
     st: &'a Settings,
 }
 
@@ -76,16 +79,12 @@ enum Notice {
 }
 
 impl Posture<'_> {
-    fn chat(&self) -> PathBuf {
-        self.root.join(&self.st.chat_dir)
-    }
-
     fn marker(&self) -> PathBuf {
-        owneraway::path(&self.chat())
+        owneraway::path(&self.chat)
     }
 
     fn notice_path(&self) -> PathBuf {
-        self.chat().join(&self.st.notice_file)
+        self.chat.join(&self.st.notice_file)
     }
 
     fn away(&self, say: &mut Say, args: &[String], seat: Option<&str>, t: &Tasks) -> i32 {
@@ -109,7 +108,7 @@ impl Posture<'_> {
         }
         if !args.is_empty() {
             let since = fs::metadata(self.marker()).ok().map(|m| mtime(&m));
-            let lifted = match owneraway::lift(&self.chat()) {
+            let lifted = match owneraway::lift(&self.chat) {
                 Ok(lifted) => lifted,
                 Err(why) => {
                     say.err(&why);
@@ -159,7 +158,7 @@ impl Posture<'_> {
             Some(name) => (name, "key"),
             None => ("an unnamed process", "underived"),
         };
-        Ok(match owneraway::declare(&self.chat(), who, prov)? {
+        Ok(match owneraway::declare(&self.chat, who, prov)? {
             owneraway::Declared::Published => None,
             owneraway::Declared::Standing(standing) => Some(standing),
         })
@@ -235,7 +234,7 @@ impl Posture<'_> {
     }
 
     fn status_lines(&self) -> [String; 2] {
-        let first = match owneraway::read(&self.chat()) {
+        let first = match owneraway::read(&self.chat) {
             owneraway::Flag::Away { by, via, since } => {
                 let ts = since.map(clock::iso);
                 let where_ = match via.as_deref() {
@@ -798,7 +797,7 @@ pub(crate) fn report_lines(t: &Tasks, st: &Settings, since: f64) -> Result<Vec<S
         r.refresh()?;
         report(r, st, since, until)
     })?;
-    lines.push(Posture { root: t.root(), st }.quiet_line(since, until));
+    lines.push(Posture { root: t.root(), chat: t.chat_dir(), st }.quiet_line(since, until));
     Ok(lines)
 }
 
@@ -1111,7 +1110,7 @@ mod hardening_w3_tests {
         let notes_dir = dir.join("know-your-user").join("notes");
         std::fs::create_dir_all(&notes_dir).unwrap();
         let st = Settings::from_values(&Map::new()).unwrap();
-        let posture = Posture { root: &dir, st: &st };
+        let posture = Posture { root: &dir, chat: dir.join("chat"), st: &st };
 
         let real_tx = dir.join("tx.jsonl");
         let link_tx = dir.join("tx-link.jsonl");
@@ -1151,7 +1150,7 @@ mod hardening_w3_tests {
         let proj = dir.join("proj-a");
         std::fs::create_dir_all(&proj).unwrap();
         let st = Settings::from_values(&Map::new()).unwrap();
-        let posture = Posture { root: &dir, st: &st };
+        let posture = Posture { root: &dir, chat: dir.join("chat"), st: &st };
 
         let row = serde_json::json!({
             "type": "assistant",

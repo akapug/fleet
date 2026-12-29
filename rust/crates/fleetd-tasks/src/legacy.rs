@@ -209,8 +209,10 @@ impl Write {
         let (priority, project) = (flag(&got.opts, "priority").map(str::to_owned), flag(&got.opts, "project").map(str::to_owned));
         let (add_labels, remove_labels) = crate::update::label_args(got);
         let ref_paths = crate::update::ref_asked(got);
-        // task/6062: `standdown ID --end WHY` takes a hold off, so its text is the flag's and it stands alone.
-        let end = verb == "standdown" && got.opts.contains_key("end");
+        // task/6062: `standdown` shares one argument check with native `update::standdown` so routed rows refuse
+        // `--end` mixed with `--until`/`--ends`/text and oversized reasons the same way native rows do.
+        let standdown_args = (verb == "standdown").then(|| crate::update::check_standdown_args(got, by)).transpose()?;
+        let end = standdown_args.as_ref().is_some_and(|(ended, _)| ended.is_some());
         let note = match verb {
             "update" if !ref_paths.is_empty() => "ref update".to_owned(),
             "update" if project.is_some() => "project move".to_owned(),
@@ -218,14 +220,14 @@ impl Write {
             "update" => format!("priority {}", priority.as_deref().unwrap_or_default()),
             "observed" => flag(&got.opts, "evidence").unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
             "claim" => String::new(),
-            "standdown" if end => flag(&got.opts, "end").unwrap_or("").to_owned(),
+            "standdown" => match standdown_args {
+                Some((Some(why), _)) => why,
+                Some((None, reason)) => reason,
+                None => String::new(),
+            },
             _ => got.text.join(" "),
         };
-        if end && note.trim().is_empty() {
-            return Err("--end needs the reason the hold ended".to_owned());
-        }
-        let ends_alone = verb == "standdown" && !end && flag(&got.opts, "ends").map(str::trim).filter(|t| !t.is_empty()).is_some();
-        if verb != "claim" && note.trim().is_empty() && !(ends_alone) {
+        if verb != "claim" && verb != "standdown" && note.trim().is_empty() {
             return Err(format!("a {verb} needs nonempty {}", if verb == "observed" { "evidence" } else { "text" }));
         }
         Ok(Write {

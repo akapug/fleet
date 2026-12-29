@@ -16,6 +16,9 @@ const ANSWER_MARGIN: Duration = Duration::from_secs(3);
 /// How long one read of the seat register serves the refresher's per-seat asks within a pass.
 const REGISTER_MEMO: Duration = Duration::from_secs(5);
 
+/// Each seat's record, by name.
+type Records = BTreeMap<String, Map<String, Value>>;
+
 /// Duty 1's `fleet precompute`.
 pub struct PrecomputeDuty {
     refresher: Arc<PrecomputeRefresher>,
@@ -100,19 +103,19 @@ pub fn refresher_with_homes(
         .helper_census()
         .cloned()
         .unwrap_or_else(|| fleetd_planner::census::helper_census(global));
-    type Memo = Option<(Instant, Arc<BTreeMap<String, Map<String, Value>>>)>;
+    type Memo = Option<(Instant, Arc<Records>)>;
     let memo: Arc<Mutex<Memo>> = Arc::new(Mutex::new(None));
-    let read = Arc::new(move || -> Arc<BTreeMap<String, Map<String, Value>>> {
+    let read = Arc::new(move || -> Result<Arc<Records>, String> {
         let mut held = memo.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, records)) = held.as_ref().filter(|(at, _)| at.elapsed() < REGISTER_MEMO) { return Arc::clone(records); }
-        let records = Arc::new(seats.records().unwrap_or_default());
+        if let Some((_, records)) = held.as_ref().filter(|(at, _)| at.elapsed() < REGISTER_MEMO) { return Ok(Arc::clone(records)); }
+        let records = Arc::new(seats.records()?);
         *held = Some((Instant::now(), Arc::clone(&records)));
-        records
+        Ok(records)
     });
     let names_read = Arc::clone(&read);
-    let seat_names: SeatNamesFn = Arc::new(move || names_read().keys().cloned().collect());
+    let seat_names: SeatNamesFn = Arc::new(move || Ok(names_read()?.keys().cloned().collect()));
     let helpers: fleetd_bones::precompute::HelpersFn = Arc::new(move |seat: &str| helpers_of(&helper_duty, &helper_census, seat));
-    let seat_record: SeatRecordFn = Arc::new(move |seat: &str| read().get(seat).cloned());
+    let seat_record: SeatRecordFn = Arc::new(move |seat: &str| read().ok()?.get(seat).cloned());
     let (tell, target_setting) = (crate::landtell::bones(chat_dir, state_root), Arc::clone(&setting));
     let post: PostFn = Arc::new(move |text: &str, key: &str| {
         let pick = |k: &str| target_setting(k).and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.trim().is_empty());
@@ -156,21 +159,21 @@ pub fn latch_with_homes(
     // reader's `move` takes the only handle.
     let seats_for_turn = Arc::clone(&seats);
     let door = Arc::clone(&seats);
-    type Memo = Option<(Instant, Arc<BTreeMap<String, Map<String, Value>>>)>;
+    type Memo = Option<(Instant, Arc<Records>)>;
     let memo: Arc<Mutex<Memo>> = Arc::new(Mutex::new(None));
-    let read = Arc::new(move || -> Arc<BTreeMap<String, Map<String, Value>>> {
+    let read = Arc::new(move || -> Result<Arc<Records>, String> {
         let mut held = memo.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, records)) = held.as_ref().filter(|(at, _)| at.elapsed() < REGISTER_MEMO) {
-            return Arc::clone(records);
+            return Ok(Arc::clone(records));
         }
-        let records = Arc::new(seats.records().unwrap_or_default());
+        let records = Arc::new(seats.records()?);
         *held = Some((Instant::now(), Arc::clone(&records)));
-        records
+        Ok(records)
     });
     let detector_names = Arc::clone(&read);
-    let detector_names: SeatNamesFn = Arc::new(move || detector_names().keys().cloned().collect());
+    let detector_names: SeatNamesFn = Arc::new(move || Ok(detector_names()?.keys().cloned().collect()));
     let detector_records = Arc::clone(&read);
-    let detector_record: SeatRecordFn = Arc::new(move |seat: &str| detector_records().get(seat).cloned());
+    let detector_record: SeatRecordFn = Arc::new(move |seat: &str| detector_records().ok()?.get(seat).cloned());
     let detector = fleetd_bones::precompute::Detector::new(
         detector_setting,
         detector_names,
@@ -211,7 +214,7 @@ pub fn latch_with_homes(
         })
     };
     let read_turn = latch_reader(
-        move |session| read().iter()
+        move |session| read().ok()?.iter()
             .find(|(_, rec)| rec.get("session").and_then(Value::as_str) == Some(session))
             .map(|(seat, _)| seat.clone()),
         move || fleetd_seats::atrest::latch_turns(Arc::clone(&seats_for_turn)),
@@ -247,11 +250,10 @@ pub fn latch_with_homes(
     /// Seconds between latch-source polls.
     const LATCH_EVERY_S: u64 = 60;
     let every = std::time::Duration::from_secs(LATCH_EVERY_S);
-    let again = setting.clone();
     let window = setting.clone();
     let limit = fleetd_bones::latch::Limit {
         file: global.join(".state").join("latch-relaunch.json"),
-        again_s: Arc::new(move || again.num("bones.latch.relaunch_again_s").unwrap_or(86_400.0)),
+        again_s: Arc::new(|| 86_400.0),
         outcome_window: Arc::new(move || window.num("bones.latch.outcome_window").unwrap_or(6.0)),
     };
     fleetd_bones::latch::mount(bones, every, detect, seat_record, read_turn, confirm, relaunch, limit, page)
@@ -372,7 +374,7 @@ mod tests {
             dir.to_path_buf(),
             dir.join("proc"),
             setting,
-            Arc::new(Vec::new),
+            Arc::new(|| Ok(Vec::new())),
             Arc::new(|_| None),
             Arc::new(|_, _| true),
             Arc::new(|_, _, _, _| Ok(0)),

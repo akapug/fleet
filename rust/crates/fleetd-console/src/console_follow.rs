@@ -810,6 +810,7 @@ fn spawn_headless_chromium(bin: &Path, extra: &[&str]) -> Result<(BrowserGuard, 
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
     fleetd_infra::nofile::restore_in_child(&mut cmd);
+    fleetd_infra::calmnet::hears_no_network_change(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         let _ = std::fs::remove_dir_all(&profile_dir);
         format!("spawn browser {}: {e}", bin.display())
@@ -2354,6 +2355,7 @@ mod hardening_tests {
     #[test]
     fn split_word_eval_runs_in_a_real_browser_red_on_a_narrow_cell_green_on_plain_words() {
         let Some((bin, _engine)) = find_browser_binary(None) else {
+            crate::console_follow::hands::no_browser_here();
             assert!(std::env::var_os("FAB_JOB_ID").is_none(), "NOT RUN: this box has no headless browser; ask for one by its build: fab test --require browser=NAME (fab nodes --json lists them)");
             eprintln!("SKIPPED: split_word_eval_runs_in_a_real_browser_red_on_a_narrow_cell_green_on_plain_words — no headless chromium binary on this host");
             return;

@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// The most one pull hands out, in megabytes.
-pub const PULL_KEY: &str = "seats.guest_pull_mb";
+pub const GUEST_PULL_MB: u64 = 512;
 /// The projects whose code a member on a computer of this fleet's own may read: `PROJECT`, or `PROJECT=FOLDER` where the copy is
 /// laid out without that folder. A project goes by its name, else by its checkout's folder; `own` stands for the member's.
 pub const CODE_KEY: &str = "seats.far_code_projects";
@@ -129,10 +129,13 @@ impl Gate {
         Ok(Reply { bundle: Some(bundle), err: format!("origin/{name} at {tip}\n"), ..Reply::said(0, String::new()) })
     }
 
-    /// `what` of `clone` as a bundle at `path`, open and already off the disk's list. One over [PULL_KEY] is refused before it is packed.
+    /// `what` of `clone` as a bundle at `path`, open and already off the disk's list. One over [GUEST_PULL_MB] is refused before it is packed.
     fn bundled(&self, clone: &Path, held: LockGuard, path: &Path, name: &str, what: &[&str]) -> Result<(std::fs::File, LockGuard), String> {
-        let cap = setting_or_shipped(&self.global, PULL_KEY)?.as_u64().ok_or(format!("{PULL_KEY} does not read"))?;
-        let too_big = |bytes: u64| if bytes > cap << 20 { Err(format!("{name} is {} MB; one pull brings at most {cap} MB ({PULL_KEY})", bytes >> 20)) } else { Ok(()) };
+        #[cfg(test)]
+        let cap = self.pull_cap_mb.unwrap_or(GUEST_PULL_MB);
+        #[cfg(not(test))]
+        let cap = GUEST_PULL_MB;
+        let too_big = |bytes: u64| if bytes > cap << 20 { Err(format!("{name} is {} MB; one pull brings at most {cap} MB", bytes >> 20)) } else { Ok(()) };
         let size = self.git(clone, &[&["rev-list", "--objects", "--disk-usage"], what].concat(), work::FETCH)?.1;
         too_big(size.parse().map_err(|_| format!("git did not say how big {name} is"))?)?;
         let _gone = super::push::Landed(path);

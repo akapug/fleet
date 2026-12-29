@@ -21,10 +21,7 @@ use crate::render::{ago_words, esc};
 const SOURCE_PATH: &str = "<in-process map index>";
 pub(crate) const NOT_BOUND: &str = "the map index is not bound to this console";
 const MAX_QUERY: usize = 200;
-/// The longest region list one `?source=` draw shows.
-const ROWS_SHOWN: usize = 300;
-/// The longest `unknown` list one box card names before it counts the rest.
-const UNKNOWN_SHOWN: usize = 6;
+const ROWS_SHOWN: usize = 100;
 
 /// The front's map index behind the page, with the regions read held `console.map_ttl_s` (shared by Home and the page)
 /// and the last box map that read, kept so a failed read never draws an empty land.
@@ -149,7 +146,8 @@ fn home_href(row: &Value) -> String {
     match kind {
         "project" => format!("/projects?q={}", qenc(name)),
         "lanes" => format!("/lanes?project={}", qenc(name)),
-        "room" => format!("/chat/{}", qenc(name)),
+        // A visitor's row carries no name, only its address.
+        "room" => format!("/chat/{}", qenc(if name.is_empty() { address.trim_start_matches("room:") } else { name })),
         "chat" if address.starts_with("room:") => {
             let room = address["room:".len()..].rsplit_once(':').map_or(&address["room:".len()..], |(r, _)| r);
             format!("/chat/{}", qenc(room))
@@ -164,11 +162,10 @@ fn home_href(row: &Value) -> String {
 fn hit_rows<'a>(rows: impl Iterator<Item = &'a Value>) -> String {
     let body: String = rows.map(|r| {
         let shown = if s(r, "address").is_empty() { s(r, "name") } else { s(r, "address") };
-        let drill = if s(r, "drill").is_empty() { String::new() } else { format!("<code>{}</code>", esc(s(r, "drill"))) };
-        format!(r#"<tr><td><a href="{}"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{drill}</td></tr>"#,
+        format!(r#"<tr><td><a href="{}"><code>{}</code></a></td><td>{}</td><td>{}</td></tr>"#,
             esc(&home_href(r)), esc(shown), esc(if s(r, "kind") == "verb" { "command" } else { s(r, "kind") }), esc(s(r, "gist")))
     }).collect();
-    format!(r#"<div class="scroll"><table class="cols"><thead><tr><th>Address</th><th>Kind</th><th>Gist</th><th>Drill</th></tr></thead><tbody>{body}</tbody></table></div>"#)
+    format!(r#"<div class="scroll"><table class="cols"><thead><tr><th>Address</th><th>Kind</th><th>About</th></tr></thead><tbody>{body}</tbody></table></div>"#)
 }
 
 fn search_html(found: &Value) -> String {
@@ -201,7 +198,7 @@ fn search_html(found: &Value) -> String {
 }
 
 /// The map's freshness, from the boxes source record the reader carries (`envelope_age_s`, `stale_after_s`,
-/// `producer.sources`): STALE past `stale_after_s`, DEGRADED when an upstream source failed, the age always.
+/// `producer.sources`): says the map is old past `stale_after_s`, that a part did not answer when one failed, the age always.
 fn freshness_html(src: &Value, age: Option<f64>) -> String {
     let stale = src["stale_after_s"].as_f64();
     let failed: Vec<String> = src["failed"].as_array().into_iter().flatten().map(|f| {
@@ -210,18 +207,18 @@ fn freshness_html(src: &Value, age: Option<f64>) -> String {
     }).collect();
     let mut notes = Vec::new();
     match (age, stale) {
-        (None, _) => notes.push("DEGRADED: the map is stamped ahead of this host's clock, so its age is UNKNOWN".to_owned()),
-        (Some(a), Some(st)) if a > st => notes.push(format!("STALE: the map is {} old, stale after {}", ago(a), ago(st))),
+        (None, _) => notes.push("The map's time is ahead of this computer's clock, so its age is not known".to_owned()),
+        (Some(a), Some(st)) if a > st => notes.push(format!("The map is old: read {} ago, and it should be no older than {}", ago(a), ago(st))),
         _ => {}
     }
     if !failed.is_empty() {
-        notes.push(format!("DEGRADED: upstream source failed: {}; each box keeps its last good values, with their ages", failed.join("; ")));
+        notes.push(format!("Not all of it is new: {} did not answer; each box keeps its last good values, with their ages", failed.join("; ")));
     }
     if notes.is_empty() && src["degraded"] == true { notes.push("Something is missing on this map".to_owned()); }
     let age_line = match (age, stale) {
-        (Some(a), Some(st)) => format!("map {} old, stale after {}", ago(a), ago(st)),
+        (Some(a), Some(st)) => format!("map {} old, and it should be no older than {}", ago(a), ago(st)),
         (Some(a), None) => format!("map {} old", ago(a)),
-        _ => "map age UNKNOWN".to_owned(),
+        _ => "age of the map not known".to_owned(),
     };
     let banner = if notes.is_empty() { String::new() } else { format!(r#"<p class="notice warn" data-map-banner>{}</p>"#, esc(&notes.join(". "))) };
     format!(r#"{banner}<p class="sub">{}</p>"#, esc(&age_line))
@@ -316,8 +313,7 @@ fn purposes_html(b: &Value) -> String {
         }
         if let Some(p) = proj.and_then(|m| m.get(k)) {
             let mut m = measured(p, "predicted_tok_s");
-            if let Some(bar) = num(&p["bar_tok_s"]) { m.push(format!("bar {bar}")); }
-            if let Some(gap) = num(&p["gap_tok_s"]) { m.push(format!("gap {gap}")); }
+            if let Some(bar) = num(&p["bar_tok_s"]) { m.push(format!("(aim {bar})")); }
             if !s(p, "blocker").is_empty() { m.push(format!("blocked: {}", s(p, "blocker"))); }
             if !m.is_empty() { said.push(format!("projected {}", m.join(" "))); }
         }
@@ -354,12 +350,10 @@ fn box_card(row: &Value, map_age: Option<f64>) -> String {
         _ => {}
     }
     let role = b["role"].get("role").and_then(Value::as_str).filter(|r| !r.is_empty()).map_or_else(String::new, |r| format!(r#"<p class="sub">role: {}</p>"#, esc(r)));
-    let unread = if unknown.is_empty() {
-        String::new()
-    } else {
-        let more = unknown.len().saturating_sub(UNKNOWN_SHOWN);
-        let shown = unknown.iter().take(UNKNOWN_SHOWN).copied().collect::<Vec<_>>().join(", ");
-        format!(r#"<p class="sub">not read: {}{}</p>"#, esc(&shown), if more > 0 { format!(" and {more} more") } else { String::new() })
+    // The record's own field names tell a reader nothing: they are counted, and named on hover.
+    let unread = match unknown.len() {
+        0 => String::new(),
+        n => format!(r#"<p class="sub" title="{}">{} about this computer not read</p>"#, esc(&unknown.join(", ")), if n == 1 { "1 fact".to_owned() } else { format!("{n} facts") }),
     };
     // A card says what the box is and how much it holds; each booking, server and projection is one press away.
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
@@ -381,19 +375,19 @@ fn boxes_html(doc: &Value) -> String {
     let mut out = r#"<h2 id="boxes">Boxes <small>the physical box map, one card per box</small></h2>"#.to_owned();
     let now = now_s();
     if src["state"] == fleetd_store::map_index::STATE_NOT_SET_UP {
-        out.push_str(&format!(r#"<p class="sub">Not set up: {}.</p>"#, esc(s(src, "reason"))));
+        out.push_str(&format!(r#"<p class="sub" title="{}">Not set up: {NO_BOXES}.</p>"#, esc(s(src, "reason"))));
         return out;
     }
     let (src, rows): (&Value, Vec<&Value>) = if src["readable"] == true {
         (src, doc["regions"].as_array().into_iter().flatten().filter(|r| r["source"] == "boxes").collect())
     } else {
-        out.push_str(&format!(r#"<p class="notice warn" data-map-banner>Box map UNKNOWN: {}</p>"#, esc(s(src, "reason"))));
+        out.push_str(&format!(r#"<p class="notice warn" data-map-banner>The box map was not read: {}</p>"#, esc(s(src, "reason"))));
         let last = &doc["last_good_boxes"];
         if !last.is_object() {
             out.push_str(r#"<p class="sub">No box is drawn: the box map did not read, which is not an empty fleet.</p>"#);
             return out;
         }
-        let since = last["read_at"].as_f64().filter(|at| *at <= now).map_or_else(|| "age UNKNOWN".to_owned(), |at| format!("{} ago", ago(now - at)));
+        let since = last["read_at"].as_f64().filter(|at| *at <= now).map_or_else(|| "at a time not known".to_owned(), |at| format!("{} ago", ago(now - at)));
         out.push_str(&format!(r#"<p class="notice warn">Showing the last box map this console read, {since}; nothing newer read.</p>"#));
         (&last["source"], last["rows"].as_array().into_iter().flatten().collect())
     };
@@ -405,6 +399,9 @@ fn boxes_html(doc: &Value) -> String {
     out.push_str(&format!(r#"<div class="nodes">{cards}</div>"#));
     out
 }
+
+/// The box map's own reason names a setting key; the page says this and keeps the key in the title.
+const NO_BOXES: &str = "no list of your computers has been given to fleet";
 
 /// What a source's rows are called on the page: its tile's name and the noun under its count, in plain words.
 fn source_words(name: &str) -> (&str, &str) {
@@ -425,26 +422,53 @@ fn source_words(name: &str) -> (&str, &str) {
     }
 }
 
-fn regions_html(doc: &Value, picked: &str) -> String {
+/// The noun under a count of one.
+fn one_of(noun: &str) -> String {
+    match noun {
+        "boxes" => "box".into(),
+        "rooms and meetings" => "room or meeting".into(),
+        "active projects with branches" => "active project with branches".into(),
+        _ => noun.strip_suffix("ies").map_or_else(|| noun.strip_suffix('s').unwrap_or(noun).to_owned(), |head| format!("{head}y")),
+    }
+}
+
+fn regions_html(doc: &Value, query: &Map<String, Value>) -> String {
+    let picked = query.get("source").and_then(Value::as_str).unwrap_or("").trim();
     let sources = doc["sources"].as_array().map_or(&[][..], Vec::as_slice);
     let tiles: String = sources.iter().map(|src| {
         let name = s(src, "source");
         let unset = src["state"] == fleetd_store::map_index::STATE_NOT_SET_UP;
         let (label, noun) = source_words(name);
         let (big, sub) = if src["readable"] == true {
-            (num(&src["count"]).unwrap_or_else(|| "0".into()), noun.to_owned())
+            let count = num(&src["count"]).unwrap_or_else(|| "0".into());
+            let noun = if count == "1" { one_of(noun) } else { noun.to_owned() };
+            (count, noun)
         } else if unset {
-            ("not set up".to_owned(), s(src, "reason").to_owned())
+            ("not set up".to_owned(), if name == "boxes" { NO_BOXES.to_owned() } else { s(src, "reason").to_owned() })
         } else {
             ("not read".to_owned(), if s(src, "reason").is_empty() { "not read".to_owned() } else { s(src, "reason").to_owned() })
         };
-        crate::pages_b1::tile(&format!("/map?source={}", qenc(name)), label, &big, &sub, src["readable"] != true && !unset)
+        crate::pages_b1::tile(&format!("/map?source={}#list", qenc(name)), label, &big, &sub, src["readable"] != true && !unset)
     }).collect();
     let mut out = format!(r#"<h2>Sources</h2><div class="tiles">{tiles}</div>"#);
     if !picked.is_empty() {
         let rows: Vec<&Value> = doc["regions"].as_array().into_iter().flatten().filter(|r| s(r, "source") == picked).collect();
-        let more = if rows.len() > ROWS_SHOWN { format!(" (the first {ROWS_SHOWN})") } else { String::new() };
-        out.push_str(&format!("<h3>{} <small>{}{more}</small></h3>{}", esc(source_words(picked).0), rows.len(), hit_rows(rows.into_iter().take(ROWS_SHOWN))));
+        // A list still being built or not read is not an empty one.
+        if let Some(src) = sources.iter().find(|r| s(r, "source") == picked && r["readable"] != true) {
+            let why = Some(s(src, "reason")).filter(|w| !w.is_empty()).unwrap_or("not read");
+            return out + &format!(r#"<h3 id="list">{}</h3><p class="notice warn">Not read just now: {}.</p>"#, esc(source_words(picked).0), esc(why));
+        }
+        out.push_str(&format!("<h3 id=\"list\">{} <small>{}</small></h3>", esc(source_words(picked).0), rows.len()));
+        // A visitor's rows can come without name and address: say so once, not as empty lines.
+        let total = rows.len();
+        let rows: Vec<&Value> = rows.into_iter().filter(|r| !s(r, "address").is_empty() || !s(r, "name").is_empty()).collect();
+        if rows.len() < total {
+            out.push_str(&format!(r#"<p class="sub">Sign in to read the names of {}.</p>"#, if rows.is_empty() { "these".to_owned() } else { format!("{} more", total - rows.len()) }));
+        }
+        let (shown, nav) = crate::pages_b2::row_window(&rows, query, "map_page", "/map", ROWS_SHOWN);
+        let nav = nav.replace("\">Previous", "#list\">Previous").replace("\">Next", "#list\">Next");
+        if !shown.is_empty() { out.push_str(&hit_rows(shown.iter().copied())); }
+        out.push_str(&nav);
     }
     out
 }
@@ -457,8 +481,7 @@ pub(crate) fn draw(data: &PageData, query: &Map<String, Value>) -> String {
     }
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
     let form = format!(r#"<form class="find" method="get" action="/map"><input name="q" value="{}" aria-label="Search the map" placeholder="Search tasks, docs and chat"><button type="submit" class="pill">Search</button></form>"#, esc(s(doc, "q")));
-    let picked = query.get("source").and_then(Value::as_str).unwrap_or("").trim();
-    format!("{head}{form}{}{}{}", search_html(&doc["search"]), boxes_html(doc), regions_html(doc, picked))
+    format!("{head}{form}{}{}{}", search_html(&doc["search"]), boxes_html(doc), regions_html(doc, query))
 }
 
 #[cfg(test)]
@@ -479,11 +502,11 @@ mod tests {
             draw(&data, &Map::new())
         };
         for html in [render(held), render(fallback)] {
-            assert!(html.contains("data-map-banner>STALE:"), "age froze at the successful read: {html}");
+            assert!(html.contains("data-map-banner>The map is old: read "), "age froze at the successful read: {html}");
             assert!(html.contains("id=\"box-worker\"") && !html.contains("state 2s old") && !html.contains("read, 0s ago"));
         }
         let mut skewed = src;
         skewed["envelope_age_s"] = Value::Null;
-        assert!(render(json!({"sources": [skewed]})).contains("map age UNKNOWN"));
+        assert!(render(json!({"sources": [skewed]})).contains("age of the map not known"));
     }
 }

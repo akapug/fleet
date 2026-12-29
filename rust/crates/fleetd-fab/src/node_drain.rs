@@ -22,6 +22,8 @@ pub const FROM_KEY: &str = "hold_from";
 pub const OWNER_PREFIX: &str = "owner:";
 /// Job submit field (kept in `JobRecord.extra`): this job is the return canary of that drain generation.
 pub const CANARY_KEY: &str = "drain_canary";
+/// How far a node's clock may stand from the hub's when it returns to work.
+const CLOCK_OFF_MAX_S: i64 = 60;
 /// The tag a projected marker line ends with: only a marker carrying it is fabd's to rewrite or remove.
 pub const MARKER_TAG: &str = "[fabd node hold]";
 pub const NO_END_S: u64 = 253_402_300_799;
@@ -32,13 +34,29 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("node.drain_poll_s", "how often `fab node drain` and `fab node return` read the node while they wait"),
     ("node.drain_ttl_s", "how long a `fab node drain` hold lasts before it ends by itself (`fab node maintain`: never)"),
     ("node.red_hold_ttl_s", "how long a RED hold (`fab node drain --red-hold`, land and gate work only) lasts before it ends by itself"),
-    ("node.return_probe", "the health probe `fab node return` runs first, argv with {node} (run with FAB_FORCE=1: the maintenance's own probe)"),
-    ("node.return_canary_command", "the canary job `fab node return` places on the node, argv"),
+    ("node.return_canary_command", "the canary job `fab node return` and a planned restart place on the node, argv: exit 0 when the node has what every job needs"),
     ("node.return_canary_cores", "the canary job's cores"),
     ("node.return_canary_wait_s", "how long `fab node return` waits for its canary to finish"),
     ("node.maint_marker_check_s", "how often fabd rereads the markers it projects even when no hold changed, so one deleted or edited by hand comes back"),
     ("node.maint_marker_dir", "where fabd writes each held node's maintenance marker from its hold record, every round (<dir>/<host>: '<expiry> [drain_gen=<G>] <reason> (by <holder>) [fabd node hold]', the format fab-suite, hw-vitals, box-booking and disk-watch read; live: ~/.fab/fab-maint); empty: none, the default, so a test's fabd never writes the operator's markers"),
 ];
+
+/// The canary: that it ran and ended proves the node answers and its runner works, and it reads the rest every job needs.
+/// The hot store: a room on the root disk, below a path /etc/fstab mounts something at, says that mount is missing. A room
+/// is often bound to another name, so its path on the disk is the mount table's.
+/// Memory: no memory controller has counted an uncorrected error since the boot (a node without ECC reads none).
+/// The clock is the probe's to read ([`refuse_return`]).
+const RETURN_CANARY: &str = r##"r=$(realpath -- "$FAB_JOB_SCRATCH") || exit 1
+if [ -r /etc/fstab ] && [ "$(stat -c %d -- "$r")" = "$(stat -c %d /etc/fstab)" ]; then
+  at=$(awk -v p="$r/" '{ m = $5; sub("/$", "", m); if (index(p, m "/") == 1 && length(m) >= n) { n = length(m); t = $4; sub("/$", "", t); t = t substr(p, n + 1) } } END { print t }' /proc/self/mountinfo)
+  while read -r d m _ o _; do
+    case "$d,$o" in '#'*|*noauto*) continue;; esac
+    case "$m" in /?*) case "$at" in "$m"/*) echo "the hot store is not mounted: $m"; exit 1;; esac;; esac
+  done </etc/fstab
+fi
+for f in /sys/devices/system/edac/m?/m?[0-9]*/ue_count; do
+  [ ! -e "$f" ] || [ "$(cat "$f")" = 0 ] || { echo "bad memory: $f reads $(cat "$f")"; exit 1; }
+done"##;
 
 fn default_of(key: &str) -> Value {
     match key {
@@ -46,9 +64,7 @@ fn default_of(key: &str) -> Value {
         "node.drain_poll_s" => json!(30),
         "node.drain_ttl_s" => json!(4 * 3600),
         "node.red_hold_ttl_s" => json!(6 * 3600),
-        // Check just the returning node. Set node.return_probe to the installed fab-suite path and its arguments.
-        "node.return_probe" => json!([crate::node_defaults::RETURN_PROBE_EXE, "--check", "{node}"]),
-        "node.return_canary_command" => json!(["bash", "-c", "true"]),
+        "node.return_canary_command" => json!(["bash", "-c", RETURN_CANARY]),
         "node.return_canary_cores" => json!(1),
         "node.return_canary_wait_s" => json!(900),
         "node.maint_marker_check_s" => json!(30),
@@ -61,7 +77,7 @@ pub fn setting(snap: &StoreSnapshot, config: &FabConfig, key: &str) -> Value {
     snap.settings.get(key).or_else(|| config.extra.get(key)).cloned().unwrap_or_else(|| default_of(key))
 }
 
-/// Every drain setting as one object, for the client that waits, probes and places the canary.
+/// Every drain setting as one object, for the client that waits and places the canary.
 pub fn settings_doc(snap: &StoreSnapshot, config: &FabConfig) -> Value {
     Value::Object(SETTINGS.iter().map(|(k, _)| ((*k).to_owned(), setting(snap, config, k))).collect())
 }
@@ -369,6 +385,10 @@ pub fn refuse_return(snap: &StoreSnapshot, node: &str, gen: &str, canary_job: &s
     if !proven {
         let seen = snap.jobs.get(canary_job).map_or_else(|| "no such job".to_owned(), |j| format!("{:?} on {}, canary of {}", j.state, j.assigned_host.as_deref().unwrap_or("no node"), canary_of(j).unwrap_or("no drain")));
         return Some(stale(node, format!("CANARY_UNPROVEN: {canary_job} is not a succeeded canary of {gen} on {node} ({seen}); {node} stays held"), "CANARY_UNPROVEN"));
+    }
+    // Read by the last probe that answered; none read says nothing against the node.
+    if let Some(off) = snap.nodes.get(node).and_then(|n| n.extra.get(crate::probe::CLOCK_OFF_KEY)?.as_i64()).filter(|s| s.abs() > CLOCK_OFF_MAX_S) {
+        return Some(stale(node, format!("CLOCK_WRONG: {node}'s clock is {off} s from the hub's; {node} stays held: set it, then return it again"), "CLOCK_WRONG"));
     }
     None
 }

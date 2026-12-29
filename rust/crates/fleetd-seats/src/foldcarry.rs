@@ -268,13 +268,10 @@ pub fn snapshot_home(home: &Path, entries: &[&str], session: &str, into: &Path) 
 /// A section's text cut to `budget` bytes: its head and its end, the cut said.
 fn clip(section: &str, budget: usize) -> String {
     if section.len() <= budget { return section.to_owned(); }
-    let head = floor(section, budget * 2 / 3);
-    let tail = ceil(section, section.len() - budget / 3);
+    let head = section.floor_char_boundary(budget * 2 / 3);
+    let tail = section.ceil_char_boundary(section.len() - budget / 3);
     format!("{}\n\n[... {} bytes cut here; the whole section is in the pack]\n\n{}", &section[..head], tail - head, &section[tail..])
 }
-
-fn floor(s: &str, mut at: usize) -> usize { while !s.is_char_boundary(at) { at -= 1; } at }
-fn ceil(s: &str, mut at: usize) -> usize { while !s.is_char_boundary(at) { at += 1; } at }
 
 /// Where each of cv's heads starts: the first line starting with it, at or after `from`.
 fn head_at(pack: &str, head: &str, from: usize) -> Option<usize> {
@@ -321,7 +318,7 @@ pub fn compose(pack: &str, cap: usize, source: &str, pack_path: &Path) -> String
             out.push_str(body);
         } else {
             let first = body.find('\n').map_or(body.len(), |n| n + 1);
-            let mut cut = ceil(body, body.len() - room.min(body.len() - first));
+            let mut cut = body.ceil_char_boundary(body.len() - room.min(body.len() - first));
             cut += body[cut..].find('\n').map_or(0, |n| n + 1);
             out.push_str(&body[..first]);
             out.push_str(&format!("\n[... the older {} bytes of the timeline are in the pack; its newest part follows]\n\n", cut - first));

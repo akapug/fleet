@@ -134,7 +134,7 @@ func pushedChecks(args []string, w io.Writer) int {
 	if _, err := git(*root, "cat-file", "-e", *tip); err != nil {
 		return unjudged(err)
 	}
-	log := newGitCmd(*root, "-c", "core.quotepath=off", "log", "--root", "--cc", "-p", "-U0", "--text", "--find-renames", "--no-textconv",
+	log := newGitCmd(*root, "-c", "core.quotepath=off", "log", "--root", "--cc", "--raw", "-p", "-U0", "--text", "--find-renames", "--no-textconv",
 		"--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--format=%x01%H", "--ignore-missing", "--stdin", "--")
 	log.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	var logSaid strings.Builder
@@ -1649,12 +1649,11 @@ func unquoteDiffPath(rest string) string {
 	return rest
 }
 
-// parseAdded reads git log -p -U0 --cc under \x01<sha> commit lines. In a merge's combined hunk a line is the merge's
-// own when no parent holds it: every column is '+'.
 func parseAdded(log string) []addedFile {
 	var files []addedFile
 	var cur *addedFile
 	commit, width, line := "", 0, 0
+	own := map[string]int{} // The entries of a merge's own paths, by path, for its patch to be read into.
 	header := func(rest string, both bool) {
 		if rest = unquoteDiffPath(rest); strings.HasPrefix(rest, "b/") {
 			rest = rest[len("b/"):]
@@ -1662,18 +1661,28 @@ func parseAdded(log string) []addedFile {
 			// "a/P b/P": one name when the commit did not rename it, and "rename to" replaces it when it did.
 			rest = rest[len(rest)-(len(rest)-5)/2:]
 		}
-		files = append(files, addedFile{commit: commit, path: rest})
-		cur, width = &files[len(files)-1], 0
+		i, known := own[rest]
+		if !known {
+			i, files = len(files), append(files, addedFile{commit: commit, path: rest})
+		}
+		cur, width = &files[i], 0
 	}
 	for _, text := range strings.Split(log, "\n") {
 		switch {
 		case strings.HasPrefix(text, "\x01"):
 			commit, cur = text[1:], nil
+			clear(own)
 		case strings.HasPrefix(text, "diff --git "):
 			header(text[len("diff --git "):], true)
 		case strings.HasPrefix(text, "diff --cc "):
 			header(text[len("diff --cc "):], false)
 		case cur == nil:
+			if head, path, ok := strings.Cut(text, "\t"); ok && strings.HasPrefix(head, "::") &&
+				strings.Trim(head[strings.LastIndexByte(head, ' ')+1:], "ACR") == "" {
+				path = unquoteDiffPath(path)
+				own[path] = len(files)
+				files = append(files, addedFile{commit: commit, path: path, created: true})
+			}
 		case strings.HasPrefix(text, "@@"):
 			width = len(text) - len(strings.TrimLeft(text, "@")) - 1
 			for _, field := range strings.Fields(text)[1:] {

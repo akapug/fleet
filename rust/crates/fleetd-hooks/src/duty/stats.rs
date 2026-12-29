@@ -136,7 +136,6 @@ pub(super) struct StatsInner {
     pub(super) deadline: u64,
     pub(super) failed: u64,
     pub(super) inflight_full: u64,
-    pub(super) queue_full: u64,
     pub(super) after_only: u64,
     pub(super) after_only_duplicate: u64,
     pub(super) after_only_failed: u64,
@@ -261,7 +260,6 @@ impl StatsInner {
             "failed": self.failed,
             "inflight": inflight,
             "inflight_full": self.inflight_full,
-            "queue_full": self.queue_full,
             "abandoned": apart.abandoned_total,
             "abandoned_running": apart.abandoned_running,
             "abandoned_rejected": apart.rejected_total,
@@ -390,26 +388,7 @@ impl RingSet {
         }
         true
     }
-
-    pub(super) fn len(&self) -> usize {
-        self.order.len()
-    }
-
-    pub(super) fn heap_bytes(&self) -> u64 {
-        let slots = self
-            .order
-            .capacity()
-            .saturating_add(self.index.capacity())
-            .saturating_mul(std::mem::size_of::<Arc<str>>());
-        let strings: usize = self
-            .order
-            .iter()
-            .map(|s| s.len().saturating_add(2 * std::mem::size_of::<usize>()))
-            .sum();
-        slots.saturating_add(strings) as u64
-    }
 }
-
 
 impl HooksDuty {
     pub(super) fn handle_stats(&self) -> Result<Value, Refusal> {
@@ -439,7 +418,6 @@ impl HooksDuty {
             out.insert("interpreter".into(), interpreter());
             out.insert("after_waiting".into(), after_waiting);
             out.insert("after_slow_waiting".into(), after_slow_waiting);
-            out.insert("fire_observation".into(), self.fire_observer.stats());
             out.insert(
                 "afterfx_inflight".into(),
                 json!(self.afterfx_inflight.lock().unwrap_or_else(|e| e.into_inner()).len()),

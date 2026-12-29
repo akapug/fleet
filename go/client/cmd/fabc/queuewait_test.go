@@ -40,7 +40,7 @@ func TestQueuedWaitReportsNativeUpdatesAndTerminalDeparture(t *testing.T) {
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	if len(lines) != 4 || strings.Contains(lines[2], "ETA") || !strings.Contains(lines[2], "SUCCEEDED") || lines[3] != "fab: job job ended: SUCCEEDED, exit 0" {
+	if len(lines) != 4 || strings.Contains(lines[2], "ETA") || !strings.Contains(lines[2], "SUCCEEDED") || lines[3] != "fab: job job ended: SUCCEEDED, on node_test, exit 0" {
 		t.Fatalf("queue evidence survived departure: %q", stderr)
 	}
 	if len(s.Seen()) != 3 {
@@ -53,9 +53,10 @@ func TestWaitDistinguishesJobFailureFromInfrastructureFailure(t *testing.T) {
 		name, class, reason, ending string
 		exit, wantExit              int
 	}{
-		{"job wall", "test", "WALL_EXCEEDED: ran past its 720s wall", "FAILED, job failure: WALL_EXCEEDED: ran past its 720s wall", -1, 1},
-		{"command exit", "test", "", "FAILED, exit 1, job failure", 1, 1},
-		{"node loss", "infra", "node lost during execution", "FAILED, infra failure: node lost during execution", -1, 1},
+		{"job wall", "test", "WALL_EXCEEDED: ran past its 720s wall", "FAILED, on node_test, tree 1e358fd1260a, job failure: WALL_EXCEEDED: ran past its 720s wall", -1, 1},
+		{"command exit", "test", "", "FAILED, on node_test, tree 1e358fd1260a, exit 1, job failure", 1, 1},
+		{"node loss", "infra", "node lost during execution", "FAILED, on node_test, tree 1e358fd1260a, infra failure: node lost during execution", -1, 1},
+		{"compile error", "test", "error[E0599]: no method named `read_view` found (crates/x/y.rs:1:2)", "FAILED, on node_test, tree 1e358fd1260a, exit 101, job failure: error[E0599]: no method named `read_view` found (crates/x/y.rs:1:2)", 101, 101},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupEnv(t, func(op string, fields map[string]any) map[string]any {
@@ -63,6 +64,8 @@ func TestWaitDistinguishesJobFailureFromInfrastructureFailure(t *testing.T) {
 				case "job.wait":
 					return map[string]any{"ok": true, "job": fabdtest.Job("FAILED", map[string]any{
 						"job_id": fields["job"], "failure_class": tc.class, "exit_code": tc.exit, "reason": tc.reason,
+						// The box the job ran on, and the tree it ran in 12 signs of its hash.
+						"node": "node_test", "tree": "1e358fd1260aaa5522bbcc2dd791a738",
 					})}
 				case "job.log":
 					return map[string]any{"ok": true, "text": "", "next": 0, "eof": true, "total": 0}
@@ -74,6 +77,9 @@ func TestWaitDistinguishesJobFailureFromInfrastructureFailure(t *testing.T) {
 			if code != tc.wantExit || !strings.Contains(out, "job job ended: "+tc.ending) ||
 				!strings.Contains(stderr, "fab job log job > FILE") {
 				t.Fatalf("exit=%d out=%q stderr=%q; want exit=%d and terminal line %q", code, out, stderr, tc.wantExit, tc.ending)
+			}
+			if !strings.Contains(out, "tree 1e358fd1260a") {
+				t.Fatalf("the end never named the tree that was tested: %q", out)
 			}
 		})
 	}

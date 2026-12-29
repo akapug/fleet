@@ -202,66 +202,79 @@ fn contains_no_build(text: &str) -> bool {
     })
 }
 
-/// Whether any `kind:` line names a code-job kind (`build`, `cure`, `guard`, `path`, `login`,
-/// `deletion`, `long-build`, case-insensitive, word-bounded across `,`, `/`, `;`, `+`, `|` lists)
-/// or any line starts with `change:`. Such a row is NEVER a read job, whatever else it says.
-fn has_code_job_marker(blocks: &[String]) -> bool {
-    for block in blocks {
-        for raw_line in block.lines() {
-            let line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
-            let lower = line.to_ascii_lowercase();
-            if let Some(rest) = lower.strip_prefix("change:") {
-                if !matches!(rest.trim(), "none" | "no" | "n/a") {
-                    return true;
-                }
-            }
-            if let Some(rest) = lower.strip_prefix("kind:") {
-                for seg in rest.split([',', '/', ';', '+', '|']) {
-                    let lead = seg
-                        .trim()
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                        .next()
-                        .unwrap_or("");
-                    if matches!(
-                        lead,
-                        "build" | "cure" | "guard" | "path" | "login" | "deletion" | "long-build"
-                    ) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+/// The same aliases identify a field at the start of a line and after a spaced slash.
+fn brief_field(line: &str) -> Option<(&'static str, &str)> {
+    let (name, value) = line.split_once(':')?;
+    let key = match name.to_ascii_lowercase().as_str() {
+        "kind" => "kind",
+        "change" => "change",
+        "input" | "inputs" => "input",
+        "same shape" | "same-shape" => "same shape",
+        "what is wrong" | "wrong" | "fault" | "problem" | "symptom" | "bug" => "wrong",
+        "cause" | "root cause" | "where" => "cause",
+        "what must not change" | "must not change" | "do not change" | "keep" | "untouched"
+        | "invariant" | "invariants" | "leave alone" => "keep",
+        "done when" | "decide" | "criterion" => "decide",
+        "run" | "test" | "deciding test" | "command" | "verify" | "check" => "test",
+        "stuck" | "when to ask" | "ask" | "ask if" | "ask when" | "stop if" | "stop when"
+        | "escalate" | "if not" | "if-not" => "ask",
+        _ => return None,
+    };
+    Some((key, value))
 }
 
-/// Whether any `kind:` line names `read` (case-insensitive, word-bounded).
-fn has_read_kind_marker(blocks: &[String]) -> bool {
-    for block in blocks {
-        for raw_line in block.lines() {
-            let line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
-            let lower = line.to_ascii_lowercase();
-            if let Some(rest) = lower.strip_prefix("kind:") {
-                for seg in rest.split([',', '/', ';', '+', '|']) {
-                    let lead = seg
-                        .trim()
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                        .next()
-                        .unwrap_or("");
-                    if lead == "read" {
-                        return true;
+/// Only split a labelled line before another brief label. `read / cure` stays a KIND list.
+fn brief_fields(text: &str) -> impl Iterator<Item = (&'static str, &str)> {
+    text.lines().flat_map(|raw| {
+        let line = raw.trim().trim_start_matches(['-', '*', ' ']).trim();
+        let mut next = brief_field(line);
+        std::iter::from_fn(move || {
+            let (key, value) = next.take()?;
+            for (i, sep) in value.match_indices(" / ") {
+                if let Some(field) = brief_field(value[i + sep.len()..].trim_start()) {
+                    next = Some(field);
+                    return Some((key, value[..i].trim()));
+                }
+            }
+            Some((key, value.trim()))
+        })
+    })
+}
+
+/// A change line naming no change: a no-word that ends its clause, or one that says nothing is in the repository.
+fn says_no_change(value: &str) -> bool {
+    let low = value.to_ascii_lowercase();
+    let clause = low.split([',', ';', ':', '.', '(', '[']).next().unwrap_or("").trim();
+    matches!(clause.trim_end_matches(" in the repository"), "none" | "no" | "nothing" | "n/a" | "reading only")
+}
+
+/// Code kinds and real changes override any read marker, including in a mixed KIND list.
+fn read_only_marker(blocks: &[String]) -> Option<bool> {
+    let mut read = None;
+    for (key, value) in blocks.iter().flat_map(|block| brief_fields(block)) {
+        match key {
+            "change" if !says_no_change(value) => return Some(false),
+            "change" => read = Some(true),
+            "kind" => {
+                for seg in value.to_ascii_lowercase().split([',', '/', ';', '+', '|']) {
+                    let lead = seg.trim().split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').next();
+                    match lead {
+                        Some("build" | "cure" | "guard" | "path" | "login" | "deletion" | "long-build") => return Some(false),
+                        Some("read") => read = Some(true),
+                        _ => {}
                     }
                 }
             }
+            _ => {}
         }
     }
-    false
+    read
 }
 
 /// Whether `row` is a read, count, or list job that owes three read-job parts (input path, deciding command/form, when to ask).
 fn is_read_count_list_in(row: &Map<String, Value>, blocks: &[String]) -> bool {
-    if has_code_job_marker(blocks) {
-        return false;
+    if let Some(read_only) = read_only_marker(blocks) {
+        return read_only;
     }
     if fleetd_bones::seat_passes::lifecycle::read_only_row(row) {
         return true;
@@ -277,10 +290,6 @@ fn is_read_count_list_in(row: &Map<String, Value>, blocks: &[String]) -> bool {
             })
     };
     if has_tag(row.get("refs")) || has_tag(row.get("labels")) {
-        return true;
-    }
-    // Explicit read-job markers in filed text (title, next, note, trusted comments): `KIND: read` or `no build`.
-    if has_read_kind_marker(blocks) {
         return true;
     }
     if blocks.iter().any(|b| contains_no_build(b)) {
@@ -422,24 +431,6 @@ fn row_text_blocks_filtered(
         }
     }
     (blocks, self_brief_ignored)
-}
-
-fn has_labelled_line<S: AsRef<str>>(blocks: &[S], labels: &[&str]) -> Option<String> {
-    for block in blocks {
-        for raw_line in block.as_ref().lines() {
-            let line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
-            let lower = line.to_ascii_lowercase();
-            for label in labels {
-                if let Some(rest) = lower.strip_prefix(label) {
-                    let tail = rest.trim();
-                    if !tail.is_empty() {
-                        return Some(line[label.len()..].trim().to_owned());
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 const PLACE_EXTS: [&str; 20] = [
@@ -607,7 +598,7 @@ fn row_shape_text(row: &Map<String, Value>) -> String {
 }
 
 pub fn text_has_same_shape(text: &str) -> bool {
-    has_labelled_line(&[text], &["same shape:", "same-shape:"]).is_some()
+    brief_fields(text).any(|(key, value)| key == "same shape" && !value.is_empty())
 }
 
 fn same_shape_matches<'a>(
@@ -805,29 +796,19 @@ fn inspect_with_authors(
     let title = row.get("title").and_then(Value::as_str).unwrap_or("").trim();
     let next = row.get("next").and_then(Value::as_str).unwrap_or("").trim();
 
-    let has_input_path = has_labelled_line(&blocks, &["input:", "inputs:"])
-        .is_some_and(|v| has_path_token(&v) || v.contains('/'))
+    let fields: Vec<_> = blocks.iter().flat_map(|block| brief_fields(block))
+        .filter(|(_, value)| !value.is_empty()).collect();
+    let field = |name: &str| fields.iter().find_map(|&(key, value)| (key == name).then_some(value));
+    let has_input_path = field("input").is_some_and(|v| has_path_token(v) || v.contains('/'))
         || has_path_token(&all_text);
 
-    let has_wrong = has_labelled_line(
-        &blocks,
-        &["what is wrong:", "wrong:", "fault:", "problem:", "symptom:", "bug:"],
-    )
-    .is_some()
+    let has_wrong = field("wrong").is_some()
         || (title.chars().count() >= 15 && next.chars().count() >= 15);
 
     let has_cause_file_line = has_file_line_citation(&all_text)
-        || has_labelled_line(&blocks, &["cause:", "root cause:", "where:"])
-            .is_some_and(|v| has_file_line_citation(&v));
+        || field("cause").is_some_and(has_file_line_citation);
 
-    let has_must_not_change = has_labelled_line(
-        &blocks,
-        &[
-            "what must not change:", "must not change:", "do not change:",
-            "keep:", "untouched:", "invariant:", "invariants:", "leave alone:",
-        ],
-    )
-    .is_some()
+    let has_must_not_change = field("keep").is_some()
         || [
             "must not change", "do not change", "must stay", "leave untouched",
             "keep unchanged", "stays untouched", "do not touch",
@@ -845,22 +826,11 @@ fn inspect_with_authors(
                     .get("criteria")
                     .and_then(Value::as_array)
                     .is_some_and(|arr| arr.iter().any(|c| c.as_str().is_some_and(|s| !s.trim().is_empty())))
-                || has_labelled_line(&blocks, &["done when:", "decide:", "criterion:"]).is_some()))
-        || has_labelled_line(
-            &blocks,
-            &["run:", "test:", "deciding test:", "command:", "verify:", "check:"],
-        )
-        .is_some()
+                || field("decide").is_some()))
+        || field("test").is_some()
         || has_test_file_or_cmd(&blocks, &refs);
 
-    let has_when_to_ask = has_labelled_line(
-        &blocks,
-        &[
-            "stuck:", "when to ask:", "ask:", "ask if:", "ask when:",
-            "stop if:", "stop when:", "escalate:", "if not:", "if-not:",
-        ],
-    )
-    .is_some()
+    let has_when_to_ask = field("ask").is_some()
         || [
             "when to ask", "stop and ask", "stop and say so",
             "ask before", "ask if ", "ask when ", "escalate if",
@@ -869,7 +839,7 @@ fn inspect_with_authors(
         .any(|p| all_lower.contains(p));
 
     let has_draft_test = !read_only && detects_draft_test(&blocks, &refs);
-    let has_same_shape = has_labelled_line(&blocks, &["same shape:", "same-shape:"]).is_some();
+    let has_same_shape = field("same shape").is_some();
 
     BriefCheck {
         read_only,
@@ -1092,9 +1062,9 @@ pub fn handoff_note_with(
                     ""
                 };
                 let form = if check.read_only {
-                    "Add a comment with labelled lines (INPUT: path, DONE WHEN: / RUN:, STUCK:)."
+                    "Add a comment with labelled lines (INPUT: path, DONE WHEN: / RUN:, STUCK:). What a helper works from stands in the row's comment, not in a file; a later change is a new comment."
                 } else {
-                    "Add a comment with labelled lines (wrong:, cause: file:line, change:, keep:, test:/run:/check:, ask:/stuck:; note — same shape: ids or the search that found none)."
+                    "Add a comment with labelled lines (wrong:, cause: file:line, change:, keep:, test:/run:/check:, ask:/stuck:; note — same shape: ids or the search that found none). What a helper works from stands in the row's comment, not in a file; a later change is a new comment."
                 };
                 Some(format!(
                     "note: {to} ({fam}) needs a brief before fleet starts {id} (missing: {}){self_note}; owed by {owed} — stands on \"needs a brief\". {form}{draft_ask}",
@@ -1139,6 +1109,8 @@ pub struct LandOutcome {
     pub at_ms: u64,
     /// True if taken out of main (`out.is_some()`) or sent back (`Back`).
     pub came_back: bool,
+    /// For a change that entered main, when it was taken out again (0 while it stands); None for one sent back.
+    pub out_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1570,8 +1542,8 @@ mod tests {
         record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/101", &with_brief, true).unwrap();
         record_code_start(&dir, now + 5.0, "worker-q", "qwen4", "project-a", "task/102", &no_brief, true).unwrap();
         let lands = vec![
-            LandOutcome { branch: "lane/helper-worker-q-task-101".into(), author: "worker-q".into(), at_ms: (now as u64 + 60) * 1000, came_back: false },
-            LandOutcome { branch: "lane/helper-worker-q-task-102".into(), author: "worker-q".into(), at_ms: (now as u64 + 60) * 1000, came_back: true },
+            LandOutcome { branch: "lane/helper-worker-q-task-101".into(), author: "worker-q".into(), at_ms: (now as u64 + 60) * 1000, came_back: false, out_at_ms: Some(0) },
+            LandOutcome { branch: "lane/helper-worker-q-task-102".into(), author: "worker-q".into(), at_ms: (now as u64 + 60) * 1000, came_back: true, out_at_ms: None },
         ];
         let sum = daily_summary(&dir, now + 120.0, 80, Some(&lands));
         assert_eq!((sum.begun, sum.with_brief, sum.with_draft_test, sum.without_brief), (2, 1, 1, 1));
@@ -1614,9 +1586,9 @@ mod tests {
     #[test]
     fn draft_only_comment_markers_and_frontier_digit_families() {
         let words = tier_brief_words(&Map::new());
-        // Frontier digit-suffixed families (e.g. live demold seat, gpt5) stay tier 1 (Policy::None),
+        // Frontier digit-suffixed families (e.g. live demond seat, gpt5) stay tier 1 (Policy::None),
         // while gptoss must NOT match gpt and stays Policy::Brief.
-        assert_eq!(policy_for_family(Some("demold"), &words), Policy::None);
+        assert_eq!(policy_for_family(Some("demond"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gpt5"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gptoss"), &words), Policy::Brief);
 
@@ -1640,6 +1612,35 @@ mod tests {
     }
 
     #[test]
+    fn compact_brief_matches_multiline_at_start() {
+        let dir = std::env::temp_dir().join(format!("brief-slash-{}", std::process::id()));
+        let words = tier_brief_words(&Map::new());
+        let gate = |by: &str, text: &str| {
+            let row = row_map(json!({"id":"task/24873", "owner":"worker", "title":"Parser",
+                "comments":[{"by":by, "text":text}]}));
+            gate_row(&dir, &row, Some("qwen4"), &words, 0.0, 1_800_000_000.0)
+        };
+        let code = "KIND: cure\nwrong: hangs\ncause: src/parser.rs:42\nchange: exit\nkeep: flags\ntest: smoke\nask: unclear";
+        let read = "INPUT: /srv/jobs/items.md\nKIND: read\nCHANGE: none\nRUN: count\nSTUCK: unclear";
+        for (text, read_only, stop) in [
+            (code.to_owned(), false, false),
+            (code.replace("keep: flags", "keep:"), false, true),
+            (read.to_owned(), true, false),
+            (read.replace("none", "edit parser"), false, true),
+            (read.replace("read", "read / cure"), false, true),
+            (read.replace("/srv/jobs/items.md", "items"), true, true),
+        ] {
+            let multiline = gate("lead", &text);
+            assert_eq!((multiline.0.read_only, multiline.1.blocks_start()), (read_only, stop), "{text}");
+            assert_eq!(gate("lead", &text.replace('\n', " / ")), multiline, "{text}");
+        }
+        let (check, verdict) = gate("worker", &code.replace('\n', " / "));
+        assert!(check.self_brief_ignored && verdict.blocks_start());
+        assert!(!gate("lead", "compare x / ask: unclear").0.has_when_to_ask);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn read_job_and_kind_read_three_parts() {
         let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("g5-15046-read-15058-{}", std::process::id()));
@@ -1651,7 +1652,7 @@ mod tests {
             "id": "task/25058",
             "kind": "task",
             "state": "open",
-            "owner": "fleet-demonc-qwen-2",
+            "owner": "fleet-demoqc-qwen-2",
             "priority": "P2",
             "created": now,
             "title": "Switches that ship off, first 35: does the help text say what ends that?",
@@ -1659,7 +1660,7 @@ mod tests {
             "criterion": "python3 /srv/fleet/journal/2026-12-25-qwen-supply/grade.py 08-off-switches-a ends with both parts kept, and one comment on task/24079 names the findings file and the counts",
             "refs": ["task/24079"],
             "comments": [{
-                "by": "fleet-demoxc-expert",
+                "by": "fleet-demobd-expert",
                 "at": now,
                 "text": "ROW: task/25058. task/24079 waits: 71 overdue switches, \"end\" = check whether it has happened, \"nothing\" = delete or turn on.\n\
 INPUT: /srv/fleet/journal/2026-12-25-qwen-supply/jobs/08-off-switches-a/input.md, 35 items in parts A and B. All you need stands in it; run none of the commands in it.\n\
@@ -1680,7 +1681,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_ok = row_map(json!({
             "id": "task/25059",
             "kind": "task",
-            "owner": "fleet-demonc-qwen-2",
+            "owner": "fleet-demoqc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1696,7 +1697,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_missing_stuck = row_map(json!({
             "id": "task/25060",
             "kind": "task",
-            "owner": "fleet-demonc-qwen-2",
+            "owner": "fleet-demoqc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1725,29 +1726,29 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let self_briefed = row_map(json!({
             "id": "task/25061",
             "kind": "task",
-            "owner": "fleet-demonc-qwen-2",
+            "owner": "fleet-demoqc-qwen-2",
             "created": now,
             "title": "Fix parser",
             "next": "patch it",
             "comments": [{
-                "by": "fleet-demonc-qwen-2",
+                "by": "fleet-demoqc-qwen-2",
                 "at": now + 1.0,
                 "text": "wrong: parser drops blank lines\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags must not change\nrun: cargo test -p foo\nstuck: if schema differs"
             }]
         }));
         let (ck_self, v_self) = gate_row(&dir, &self_briefed, Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_self.self_brief_ignored, "cheap seat self-briefing must set self_brief_ignored");
-        assert!(v_self.blocks_start(), "fleet-demonc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
-        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demonc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
+        assert!(v_self.blocks_start(), "fleet-demoqc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
+        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demoqc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
         assert!(
             self_note.contains("do not count until a stronger seat answers"),
             "handoff note must explain why cheap-seat lines did not count: {self_note}"
         );
 
-        // Once a stronger seat answers on the row AFTER fleet-demonc-qwen-2's brief comment, it counts and passes!
+        // Once a stronger seat answers on the row AFTER fleet-demoqc-qwen-2's brief comment, it counts and passes!
         let mut endorsed = self_briefed.clone();
         endorsed.get_mut("comments").unwrap().as_array_mut().unwrap().push(json!({
-            "by": "fleet-demoxc-expert",
+            "by": "fleet-demobd-expert",
             "at": now + 5.0,
             "text": "confirmed, go ahead"
         }));
@@ -1765,7 +1766,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let now = 1_800_000_000.0;
         let _ = live_since(&dir, now - 60.0);
         let mk = |id: &str, crit: Option<&str>, by: &str, text: &str| {
-            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demonc-qwen-2", "created": now,
+            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demoqc-qwen-2", "created": now,
                 "title": "Fix parser timeout", "next": "patch parser", "comments": [{"by": by, "at": now, "text": text}]});
             if let Some(c) = crit { m["criterion"] = json!(c); }
             row_map(m)
@@ -1773,9 +1774,9 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
         // (1) Prose criterion alone must stop code jobs; concrete command in criterion passes.
         let base_txt = "wrong: loops on trailing bytes\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags\nask: if schema differs";
-        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demoxc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demobd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1.read_only && v1.blocks_start() && ck1.missing() == vec!["the test or command that decides"]);
-        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demoxc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demobd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1_ok.read_only && ck1_ok.complete() && !v1_ok.blocks_start());
 
         // (2) KIND: cure/long-build, change:, or "no build on the hub" must stay a CODE job; KIND: read (no build) stays read.
@@ -1786,11 +1787,11 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
             ("task/25066", "change: update bar.rs\nINPUT: /srv/jobs/bar.rs\nRUN: fab test -p fleetd-tasks (no build on the hub)\nSTUCK: ask"),
             ("task/25069", "wrong: bug\ncause: rust/crates/foo/src/bar.rs:42\nrun: fab test -p foo (no build on the hub)\nask: if unclear"),
         ] {
-            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demoxc-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
+            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demobd-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
             assert!(!ck.read_only && v.blocks_start(), "{id} must stay a stopped CODE job: {ck:?} {v:?}");
         }
         let read_txt = "KIND: read (no build)\nINPUT: /srv/jobs/items.md\nDONE WHEN: counts printed\nSTUCK: ask";
-        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demoxc-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demobd-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_rp.read_only && ck_rp.complete() && !v_rp.blocks_start());
 
         // (3) PassCache reads each author seat at most once per pass (and pre-seeded hits memory directly).
@@ -1824,7 +1825,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let claude_seat = dir.join("seats").join("claude-writer.json");
         std::fs::write(&claude_seat, json!({"seat": "claude-writer", "family": "anthropic"}).to_string()).unwrap();
         let claude_row = row_map(json!({
-            "id": "task/25167", "kind": "task", "owner": "fleet-demonc-qwen-2", "created": now,
+            "id": "task/25167", "kind": "task", "owner": "fleet-demoqc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "claude-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1838,7 +1839,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let qwen_seat = dir.join("seats").join("qwen-writer.json");
         std::fs::write(&qwen_seat, json!({"seat": "qwen-writer", "family": "qwen4"}).to_string()).unwrap();
         let qwen_row = row_map(json!({
-            "id": "task/25168", "kind": "task", "owner": "fleet-demonc-qwen-2", "created": now,
+            "id": "task/25168", "kind": "task", "owner": "fleet-demoqc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "qwen-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1854,8 +1855,8 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
     fn a_read_only_row_is_a_read_job_and_its_owners_brief_counts() {
         let words = tier_brief_words(&Map::new());
         let row = |title: &str, next: &str, text: &str| {
-            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demonc-qwen-2", "title": title, "next": next,
-                "comments": [{"by": "fleet-demonc-qwen-2", "text": text}]}))
+            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demoqc-qwen-2", "title": title, "next": next,
+                "comments": [{"by": "fleet-demoqc-qwen-2", "text": text}]}))
         };
         let check = |r: &Map<String, Value>| inspect_with_authors(r, Some("qwen4"), &words, &mut |_| None);
         let read = check(&row(
@@ -1866,6 +1867,9 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         assert!(read.read_only && read.complete() && !read.self_brief_ignored, "{read:?}");
         // Behind its tags, and with a later word that reads like an edit, the title still says read.
         assert!(check(&row("[probe] Read only: which rows would we delete or change first", "see the comment", "")).read_only);
+        for (change, reads) in [("nothing; reading only", true), ("nothing in the repository: reading only, no lane", true), ("nothing but the text of the refusal", false), ("no longer print the sha", false)] {
+            assert_eq!(check(&row("which test still sees it, table 01", &format!("change: {change}"), "")).read_only, reads, "{change}");
+        }
         // The owner's own comment never makes its code job a read job.
         let code = check(&row("Fix parser", "patch it", "KIND: read\ninput: /srv/a.md\ncheck: one line\nask: if unclear"));
         assert!(!code.read_only && code.self_brief_ignored && code.missing().len() == 5, "{code:?}");
@@ -1880,25 +1884,25 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let _ = live_since(&dir, now - 60.0);
 
         let held_close = row_map(json!({
-            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demonc-qwen-2", "project": "proj",
+            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demoqc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
-            "ev": "close_proposal", "by": "fleet-demonc-qwen-2", "at": now,
-            "close_proposal": {"by": "fleet-demonc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "ev": "close_proposal", "by": "fleet-demoqc-qwen-2", "at": now,
+            "close_proposal": {"by": "fleet-demoqc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(matches!(gate_row(&dir, &held_close, Some("qwen4"), &words, 48.0, now + 10.0).1, GateVerdict::Allow));
 
         let superseded = row_map(json!({
-            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demonc-qwen-2", "project": "proj", "lead": "lead-a",
+            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demoqc-qwen-2", "project": "proj", "lead": "lead-a",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [],
             "ev": "comment", "by": "lead-a", "at": now + 5.0,
             "comments": [{"by": "lead-a", "at": now + 5.0, "text": "needs fix"}],
-            "close_proposal": {"by": "fleet-demonc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "close_proposal": {"by": "fleet-demoqc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(gate_row(&dir, &superseded, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start());
 
         let sha = "c".repeat(40);
         let cured = row_map(json!({
-            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demonc-qwen-2", "project": "proj",
+            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demoqc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
             "observed": {"by": "trunk-meter", "rank": "measured", "ts": now,
                          "commit": {"repo": "/repo", "sha": sha, "trunk": "origin/main"}},

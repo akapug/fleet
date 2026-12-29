@@ -4,6 +4,7 @@ pub mod file_store;
 #[path = "../../../../testsupport/wait.rs"]
 pub mod wait;
 
+use fleetd_infra::test_built_once::built_once;
 use fleetd_fab::{FabError, FabService};
 use serde_json::{json, Value};
 use std::fs;
@@ -195,9 +196,7 @@ pub fn prior_fabc() -> PathBuf {
         .get_or_init(|| {
             let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
             fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            let out = tmp.join(format!("fabc-{}", std::process::id()));
-            go_build(&kept_client_source()?, "./cmd/fabc", &out)?;
-            Ok(out)
+            built_once(tmp.join("fabc-go"), |out| go_build(&kept_client_source()?, "./cmd/fabc", out))
         })
         .clone()
         .unwrap_or_else(|why| panic!("the fabc client: {why}"))
@@ -208,10 +207,9 @@ pub fn fabclient() -> PathBuf {
     static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
-            let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fabclient-{}", std::process::id())).join("fabclient");
+            let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fabclient-go").join("fabclient");
             fs::create_dir_all(out.parent().expect("a directory")).map_err(|e| format!("create {}: {e}", out.display()))?;
-            go_build(&kept_client_source()?, "./cmd/fabclient", &out)?;
-            Ok(out)
+            built_once(out, |out| go_build(&kept_client_source()?, "./cmd/fabclient", out))
         })
         .clone()
         .unwrap_or_else(|why| panic!("this tree's fabclient: {why}"))

@@ -18,11 +18,11 @@ document.addEventListener('click', async ev => {
   let ok = false, unknown = false, message = '';
   try {
     const resp = await fetch('/api/owner/experts', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Fleet-Page': key}, body: JSON.stringify(body)});
-    const a = await resp.json().catch(() => ({error: 'Outcome UNKNOWN: the console reply was incomplete (' + resp.status + ').', code: 'unknown'}));
+    const a = await resp.json().catch(() => ({error: 'The answer was cut off, so it is not known whether this was done. Look here again before pressing twice.', code: 'unknown'}));
     ok = resp.ok && !a.error; unknown = a.code === 'unknown';
     message = ok ? (a.said || 'Done.') : (a.error || 'Not done.');
     say(message, !ok);
-  } catch (_e) { unknown = true; message = 'Outcome UNKNOWN: no answer from the console. Read the refreshed page before pressing again.'; say(message, true); }
+  } catch (_e) { unknown = true; message = 'No answer from fleet, so it is not known whether this was done. Look here again before pressing twice.'; say(message, true); }
   if (ok || unknown) {
     try { if (typeof refresh === 'function') await refresh(); else location.reload(); } catch (_e) { location.reload(); }
     if (message) say(message, !ok);

@@ -118,7 +118,6 @@ enum CarryRow {
     Assistant(String),
 }
 
-
 #[derive(Clone, Debug)]
 struct CachedCarryRow {
     start: u64,
@@ -802,38 +801,6 @@ struct FoldScanCache {
 
 static FOLD_SCAN_CACHE: LazyLock<Mutex<FoldScanCache>> = LazyLock::new(|| Mutex::new(FoldScanCache::default()));
 
-/// Non-blocking heap census readings for `seats.carry.fold_scan` and `seats.carry.rows`.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let fold_scan = fleetd_infra::heap::Reading::new(
-        "seats.carry.fold_scan",
-        "carry.rs:FOLD_SCAN_CACHE",
-        "FOLD_SCAN_CACHE_CAP (64) incremental transcript compact_boundary cursors",
-    )
-    .bound(FOLD_SCAN_CACHE_CAP)
-    .read(&FOLD_SCAN_CACHE, |r, c| {
-        let bytes: u64 = c
-            .entries
-            .iter()
-            .map(|(p, (_, s))| {
-                let seen_b: usize = s.seen.iter().map(|(u, _)| u.capacity() + 32).sum();
-                (std::mem::size_of::<FoldScan>() + p.as_os_str().len() + s.proof.capacity() + s.head.capacity() + seen_b) as u64
-            })
-            .fold(0u64, u64::saturating_add);
-        r.entries(c.entries.len()).bytes(bytes)
-    });
-    let carry_rows = fleetd_infra::heap::Reading::new(
-        "seats.carry.rows",
-        "carry.rs:CARRY_CACHE",
-        "CARRY_MEMO_CAP (64) / CARRY_CACHE_MAX_BYTES (16 MiB) incremental transcript carry rows",
-    )
-    .bound(CARRY_MEMO_CAP)
-    .bound_bytes(CARRY_CACHE_MAX_BYTES as u64)
-    .read(&CARRY_CACHE, |r, c| {
-        r.entries(c.entries.len()).bytes(c.total_bytes as u64)
-    });
-    vec![fold_scan, carry_rows]
-}
-
 /// Clone the cached incremental [`FoldScan`] for `transcript`, or a fresh default on miss.
 pub fn cached_fold_scan(transcript: &Path) -> FoldScan {
     let mut cache = FOLD_SCAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1124,7 +1091,6 @@ pub fn record_fold_score(store: &Path, row: &Value) -> std::io::Result<FoldScore
     std::io::Write::write_all(&mut log, line.as_bytes())?;
     Ok(outcome)
 }
-
 
 #[cfg(test)]
 mod fold_scan_tests {
@@ -1586,11 +1552,6 @@ mod ring_fault_tests {
         assert!(scan3.read_for(&t, asked_at));
         assert_eq!(scan3.marks(asked_at), FoldMarks { fold: None, after: Some(FIRST_FOLD.into()) });
 
-        let hc = crate::heap_census();
-        assert!(
-            hc.iter().any(|r| r.owner == "seats.carry.fold_scan"),
-            "heap_census must report seats.carry.fold_scan"
-        );
         let _ = fs::remove_dir_all(&d);
     }
 }
@@ -1623,10 +1584,9 @@ mod carry_cache_bound_tests {
     }
 
     #[test]
-    fn carry_cache_bounds_entries_bytes_oversized_and_reports_census() {
+    fn carry_cache_bounds_entries_bytes_and_oversized() {
         let d = temp_dir("bounds");
         let max_entries: usize = 64;
-        let max_bytes: u64 = 16 << 20;
 
         // 1. Entry count cap: 80 distinct small transcripts must not exceed 64 cached entries.
         let small_budget = 64 * 1024;
@@ -1725,13 +1685,6 @@ mod carry_cache_bound_tests {
                 "oversized entry bypass must not evict existing small cached entries"
             );
         }
-
-        // 4. Heap census reports seats.carry.rows with explicit entry + byte bounds.
-        let reading = crate::census_row::of("seats.carry.rows", crate::heap_census);
-        assert_eq!(reading.bound, Some(max_entries));
-        assert_eq!(reading.bound_bytes, Some(max_bytes));
-        assert!(reading.entries <= max_entries);
-        assert!(reading.bytes.unwrap_or(u64::MAX) <= max_bytes);
 
         let _ = fs::remove_dir_all(&d);
     }

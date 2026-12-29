@@ -1,6 +1,5 @@
 //! The resident fold's cache is a strictly bounded, racy-clean process-wide LRU
-//! (`MAX_FOLD_CACHE_ENTRIES`, `MAX_FOLD_CACHE_BYTES`, registered in `fleetd_infra::heap::register`
-//! under `store.registry.fold_cache`). Every cached entry stores both source witnesses
+//! (`MAX_FOLD_CACHE_ENTRIES`, `MAX_FOLD_CACHE_BYTES`). Every cached entry stores both source witnesses
 //! (including symlink identity when a source is a file link) and the full `Resolutions`
 //! dependency table, and serves only once both sources are past the 2-second racy window
 //! (`fleetd_infra::time::unix_now_ns`) and every witness still matches unchanged. Any
@@ -1153,25 +1152,8 @@ fn now_ns() -> Option<i128> {
 
 fn fold_cache() -> &'static Mutex<FoldCache> {
     FOLD_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![fold_cache_census()]));
         Mutex::new(FoldCache::default())
     })
-}
-
-/// Heap-census reading for `registry_read.rs:FOLD_CACHE` (reported via `fleetd_infra::heap::registered`).
-fn fold_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "store.registry.fold_cache",
-        "registry_read.rs:FOLD_CACHE",
-        "MAX_FOLD_CACHE_ENTRIES / MAX_FOLD_CACHE_BYTES",
-    )
-    .bound(MAX_FOLD_CACHE_ENTRIES)
-    .bound_bytes(MAX_FOLD_CACHE_BYTES as u64);
-    let Some(cache) = FOLD_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
 }
 
 fn estimate_pyjson_bytes(root: &PyJson) -> usize {
@@ -1641,15 +1623,6 @@ mod fold_cache_tests {
             after_auth_cold,
             "repeat authored_snapshot() must hit cache"
         );
-
-        // Heap census registration is live and bounded.
-        let readings = fleetd_infra::heap::registered();
-        let entry = readings
-            .iter()
-            .find(|r| r.owner == "store.registry.fold_cache")
-            .expect("store.registry.fold_cache registered in heap census");
-        assert_eq!(entry.bound, Some(MAX_FOLD_CACHE_ENTRIES));
-        assert_eq!(entry.bound_bytes, Some(MAX_FOLD_CACHE_BYTES as u64));
 
         // Live edit of authored layer immediately invalidates (even with same clock).
         fs::write(

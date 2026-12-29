@@ -226,12 +226,12 @@ mod tests {
         put(wanted, "");
         put(lingers, "");
         let (global, proc) = (root.join("global"), root.join("proc"));
-        put("global/settings.json", &json!({"seats.start.argv": ["--key", "hush"], "seats.pane_tail_lines": 7}).to_string());
+        put("global/settings.json", &json!({"seats.start.argv": ["--key", "hush"], "seats.beaconless_grace_s": 7}).to_string());
         let mut booted = Booted::here(&global, &proc, Some(a.clone()));
         {
             let watch = Watch::open();
             let file = crate::duty::read_settings_cached(&global).unwrap();
-            for key in ["seats.start.argv", "seats.pane_tail_lines", "seats.no_such_key"] {
+            for key in ["seats.start.argv", "seats.beaconless_grace_s", "seats.no_such_key"] {
                 note(key, value(&file, crate::duty::shipped_defaults(), key));
             }
             booted.add(watch.read());
@@ -270,7 +270,7 @@ mod tests {
 
         // A later release ships another default: the machine reads it at its next boot unless its own file sets the key.
         let mut shipped = crate::duty::shipped_defaults().clone();
-        for (key, says) in [("seats.no_such_key", "seats.no_such_key"), ("seats.seat_wake", "seats.seat_wake"), ("seats.pane_tail_lines", "")] {
+        for (key, says) in [("seats.no_such_key", "seats.no_such_key"), ("seats.seat_wake", "seats.seat_wake"), ("seats.beaconless_grace_s", "")] {
             let was = shipped.insert(key.to_owned(), json!("another default"));
             let why = unproven_by(Some(&kept), &global, &proc, &shipped).join("; ");
             assert!(if says.is_empty() { why.is_empty() } else { why.ends_with(says) }, "a changed default of {key}: {why}");
@@ -291,7 +291,7 @@ mod tests {
         put("proc/sys/kernel/random/boot_id", "boot-2\n");
         assert!(judge(&kept).contains("this boot"));
         put("proc/sys/kernel/random/boot_id", "boot-1\n");
-        put("global/settings.json", &json!({"seats.start.argv": ["--key", "other"], "seats.pane_tail_lines": 7, "not.read": 1}).to_string());
+        put("global/settings.json", &json!({"seats.start.argv": ["--key", "other"], "seats.beaconless_grace_s": 7, "not.read": 1}).to_string());
         assert!(judge(&kept).ends_with("1 setting(s) the boot pass read stand otherwise now: seats.start.argv"), "{}", judge(&kept));
         put("global/settings.json", "{broken");
         assert!(judge(&kept).contains("do not read now"));

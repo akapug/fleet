@@ -14,7 +14,7 @@ func TestHoldWritesNameTheirSeat(t *testing.T) {
 		case "node.drain":
 			return map[string]any{"ok": true, "node": fields["node"], "gen": "d1-aa", "running": []any{},
 				"hold": map[string]any{"holder": "root", "gen": "d1-aa", "kind": "maintain", "reason": "ram"},
-				"settings": map[string]any{"node.drain_wait_s": 60, "node.drain_poll_s": 1, "node.return_probe": []any{"probe", "{node}"},
+				"settings": map[string]any{"node.drain_wait_s": 60, "node.drain_poll_s": 1,
 					"node.return_canary_command": []any{"bash", "-c", "true"}, "node.return_canary_cores": 1, "node.return_canary_wait_s": 60}}
 		case "job.submit":
 			return map[string]any{"ok": true, "job": "job_canary"}
@@ -26,7 +26,7 @@ func TestHoldWritesNameTheirSeat(t *testing.T) {
 	if code := run([]string{"node", "maintain", "box-a", "--reason", "ram"}); code != 0 {
 		t.Fatalf("node maintain exit %d", code)
 	}
-	fakeProbe(t, 0)
+	noSleep(t)
 	if code := run([]string{"node", "return", "box-a"}); code != 0 {
 		t.Fatalf("node return exit %d", code)
 	}

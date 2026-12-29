@@ -1,7 +1,7 @@
 //! THE RECORD. One file, `{"version": 1, "takes": {<id>: {"at": <epoch>, "session": ..., "seat": ..., "root": ...}}}`,
 //! kept beside its lock `<path>.lock`. Every read and write is one read-modify-write under that lock
 //! ([`under_lock`]), so two hook processes never both read the same count. A take is pruned once it is past
-//! `subagent_cap.reservation_ttl_s` (its launch never produced a record) or once its subagent's own harness record
+//! A take is pruned once it is past [`RESERVATION_TTL_S`] (120 s; its launch never produced a record) or once its subagent's own harness record
 //! appeared in the tree it named (the census counts it from then on, so counting it twice would refuse a lane the
 //! census already sees).
 //!
@@ -20,8 +20,8 @@ pub const FILE: &str = "spawn-reservations.json";
 pub const VERSION: i64 = 1;
 /// The record's whole-file bound: past it nothing is read, so a corrupted or hostile file can never cost a hook more.
 pub const MAX_BYTES: u64 = 64 << 10;
-/// The setting bounding a take's life: the TTL a launch's reservation is pruned at.
-pub const TTL_KEY: &str = "subagent_cap.reservation_ttl_s";
+/// Lifetime in seconds after which an unsettled spawn reservation expires.
+pub const RESERVATION_TTL_S: f64 = 120.0;
 /// Whether spawn lane reservations are active.
 pub const RESERVE_LANES_ENABLED: bool = true;
 /// The lock wait, the effects journal's own default.

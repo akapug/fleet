@@ -126,7 +126,7 @@ pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&P
         }
         ParsedReleaseCommand::FollowStatus => follower::status(&s, now).map(|doc| {
             let last = [&doc["last"]["said"], &doc["last"]["why"]].into_iter().find_map(Value::as_str).unwrap_or("nothing yet");
-            (true, format!("follow status: {}\nlast: {}: {last}", doc["says"].as_str().unwrap_or_default(), doc["last"]["action"].as_str().unwrap_or("none")))
+            (true, format!("follow status of Fleet's releases ({}; no other project's live state is read here): {}\nlast: {}: {last}", s.repo.display(), doc["says"].as_str().unwrap_or_default(), doc["last"]["action"].as_str().unwrap_or("none")))
         }),
         _ => follower::status(&s, now).map(|doc| (true, serde_json::to_string_pretty(&doc).unwrap_or_default())),
     };
@@ -136,9 +136,9 @@ pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&P
     }
 }
 
-fn prove(s: &ReleaseFollowerSettings, global: &Path) -> Result<Proof, String> {
-    let wait = crate::tick::setting(global, "release.follow.breakglass_front_s").as_u64().unwrap_or(5);
-    let mut host = RealHost { timeout_s: wait, lag_page: &|_, _, _| Err("a proof pages nobody".to_owned()) };
+fn prove(s: &ReleaseFollowerSettings, _global: &Path) -> Result<Proof, String> {
+    const WAIT_S: u64 = 5;
+    let mut host = RealHost { timeout_s: WAIT_S, lag_page: &|_, _, _| Err("a proof pages nobody".to_owned()) };
     let offline = |front: &str| match crate::tick::proved_offline(&s.front_state_root, crate::tick::key_file().as_deref()) {
         Ok(caller) => Ok(Proof { caller, by: format!("offline: {front}") }),
         Err(why) => Err(format!("{front}; {why}")),

@@ -16,7 +16,8 @@ impl ProductionRuleHost {
     /// The seat's cap as `subagent_cap.ts` reads it (measured `subagent_cap.qualification.cap`, else `subagent_cap.limit`):
     /// `None` when it does not read (the rule defers), or when it reads 0 (a walled pool: the rule refuses with its own
     /// words and mood blocker, so this guard takes no lane ahead of it).
-    pub(super) fn spawn_reserve_limit(&self, call: &Call, seat: Option<&str>) -> Option<i64> {
+    /// Beside it, the number its whole login shares, where that is what the cap comes from.
+    pub(super) fn spawn_reserve_limit(&self, call: &Call, seat: Option<&str>) -> Option<(i64, Option<crate::spawnreserve::Login>)> {
         let seat = seat.filter(|s| !s.is_empty())?;
         let mut host = self.fact_host(call);
         let mut ask = |fact: &str| host.read(fact, &Value::String(seat.to_owned())).ok();
@@ -25,14 +26,15 @@ impl ProductionRuleHost {
                 return None;
             }
             if let Some(cap) = qual.get("cap").and_then(Value::as_i64) {
-                return (cap > 0).then_some(cap);
+                return (cap > 0).then_some((cap, None));
             }
         }
         let limit = ask("subagent_cap.limit")?;
         if limit.get("not_moved").is_some() || limit.get("raised").is_some() {
             return None;
         }
-        limit.get("limit").and_then(Value::as_i64).filter(|&cap| cap > 0)
+        let cap = limit.get("limit").and_then(Value::as_i64).filter(|&cap| cap > 0)?;
+        Some((cap, crate::spawnreserve::Login::of(&limit)))
     }
 
     /// The fact host of this call, as the hosted rules read it: every live reader and every fact another duty serves.
@@ -402,16 +404,17 @@ impl ProductionRuleHost {
                 Ok(crate::spawnreserve::ReserveRowResult::Held | crate::spawnreserve::ReserveRowResult::Full) | Err(_) => (None, None),
             }
         };
-        let Some(cap) = cap_opt else { return rows_alone() };
+        let Some((cap, login)) = cap_opt else { return rows_alone() };
         // The census is sampled INSIDE the record's lock (the closure below), so the count the decision uses is the
         // one at the decision: a count sampled before the lock can go stale while another launch's record appears.
         let mut sampled: Option<Option<i64>> = None;
-        let census = || {
+        let census = |_| {
             *sampled.get_or_insert_with(|| self.census_live(call, cap, seat))
         };
-        let outcome = crate::spawnreserve::reserve_with_rows(
+        let outcome = crate::spawnreserve::reserve_counted(
             &self.config.state_root,
             cap,
+            login.as_ref(),
             census,
             payload,
             seat,
@@ -445,14 +448,15 @@ impl ProductionRuleHost {
                     )
                 } else if live >= cap {
                     format!(
-                        "subagent cap (spawn): seat {} has {live} live subagent(s) (subagents on disk and launch reservations), cap {cap}: this spawn would make {}, over the cap [source: subagent_cap.limit]. Drain existing children through land; kill none. {tail}",
+                        "subagent cap (spawn): not started. Start it again when one of your helpers ends (its answer comes to you), or give its work to one of them; kill none. Seat {} has {live} live subagent(s) (subagents on disk and launch reservations), cap {cap}: this spawn would make {}, over the cap [source: subagent_cap.limit]. {tail}",
                         seat.unwrap_or("?"),
                         live.saturating_add(1),
                     )
                 } else {
                     format!(
-                        "subagent cap (spawn): seat {} may run {cap} helper(s) at once and {live} run now; starts sent with this one or just before it took the rest [source: subagent_cap.limit], so this one is not started. Start it again when one of them ends, or give its work to one of them. {tail}",
+                        "subagent cap (spawn): not started. Start it again when one of them ends, or give its work to one of them: seat {} may run {cap} helper(s) at once and {live} run now, and starts sent with this one or just before it{} took the rest [source: subagent_cap.limit]. {tail}",
                         seat.unwrap_or("?"),
+                        if login.is_some() { ", its own or those of the other agents on its login," } else { "" },
                     )
                 };
                 (None, Some(reason))

@@ -510,11 +510,6 @@ pub fn owner_stats(state_root: &Path) -> serde_json::Value {
     })
 }
 
-/// True once [`warm`] has completed for `state_root`.
-pub fn is_warm(state_root: &Path) -> bool {
-    stats_for(state_root).warmups > 0
-}
-
 /// Clear all cached JIT lenses, parsed-file cache, and telemetry (useful for tests or explicit cache invalidation).
 pub fn clear_cache() {
     let mut guard = held();
@@ -843,74 +838,6 @@ fn next_expiry_shared(rows: &[Arc<StoreEntry>], now: f64) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// The resolved store lanes held per lens (store root, scope), from the lock-free snapshot each change to the held map
-/// writes ([`held_snapshot`]), plus the bounded parsed-file caches (`PARSED_FILES`, one per `state_root`, summed),
-/// read non-blocking.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let s = held_snapshot();
-    let lanes = fleetd_infra::heap::Reading::new("store.jit.lanes", "store_jit.rs:HELD", "store.held_lenses")
-        .entries(s.lenses)
-        .bytes(s.bytes);
-    let parsed_base = fleetd_infra::heap::Reading::new(
-        "store.jit.parsed_files",
-        "store_jit.rs:PARSED_FILES",
-        "PARSED_FILE_CACHE_MAX",
-    )
-    .bound(PARSED_FILE_CACHE_MAX);
-    // The parsed-file cache is partitioned per `state_root`; the census reports the sum across roots.
-    let parsed = match PARSED_FILES.get() {
-        Some(lock) => parsed_base.read(lock, |r, caches| {
-            fleetd_infra::heap::take_sampled();
-            let entry_size =
-                std::mem::size_of::<(ParsedFileKey, (u64, Option<Arc<StoreEntry>>))>() + 1;
-            let mut entries = 0usize;
-            let mut bytes = 0u64;
-            for cache in caches.roots.values() {
-                let table_bytes = cache.map.capacity().saturating_mul(entry_size) as u64;
-                let items_bytes = fleetd_infra::heap::sampled(
-                    cache.map.len(),
-                    cache.map.iter(),
-                    |(((path, _), _, scope), (_, entry))| {
-                        let entry_b = entry.as_ref().map_or(0, |e| {
-                            (2 * std::mem::size_of::<usize>())
-                                .saturating_add(std::mem::size_of::<StoreEntry>())
-                                .saturating_add(e.heap_bytes())
-                        });
-                        path.capacity()
-                            .saturating_add(scope.capacity())
-                            .saturating_add(entry_b)
-                    },
-                );
-                entries = entries.saturating_add(cache.map.len());
-                bytes = bytes.saturating_add(table_bytes).saturating_add(items_bytes as u64);
-            }
-            r.entries(entries).bytes(bytes)
-        }),
-        None => parsed_base.entries(0).bytes(0),
-    };
-    let parsed_roots_base = fleetd_infra::heap::Reading::new(
-        "store.jit.parsed_roots",
-        "store_jit.rs:PARSED_FILES",
-        "PARSED_FILE_ROOTS_MAX",
-    )
-    .bound(PARSED_FILE_ROOTS_MAX);
-    let parsed_roots = match PARSED_FILES.get() {
-        Some(lock) => parsed_roots_base.read(lock, |r, caches| r.entries(caches.roots.len())),
-        None => parsed_roots_base.entries(0),
-    };
-    let stats_roots_base = fleetd_infra::heap::Reading::new(
-        "store.jit.stats_roots",
-        "store_jit.rs:STATS",
-        "STATS_ROOTS_MAX",
-    )
-    .bound(STATS_ROOTS_MAX);
-    let stats_roots = match STATS.get() {
-        Some(lock) => stats_roots_base.read(lock, |r, stats| r.entries(stats.roots.len())),
-        None => stats_roots_base.entries(0),
-    };
-    vec![lanes, parsed, parsed_roots, stats_roots]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,10 +993,9 @@ mod tests {
         let path = prior(&premises, "chrono-crystal-sync", "chrono crystal", "");
         settle(&path);
         let now = time::now();
-        assert!(!is_warm(&state_root));
+        assert_eq!(stats_for(&state_root).warmups, 0);
 
         let report = warm(&state_root, &[], now);
-        assert!(is_warm(&state_root));
         assert_eq!(report.lenses_warmed, 1);
         assert_eq!(report.total_candidates, 1);
 
@@ -1327,45 +1253,6 @@ mod tests {
     fn the_held_lane_count_is_default_held_lenses() {
         let (state_root, _) = root("heldcap");
         assert_eq!(held_lenses(&state_root), DEFAULT_HELD_LENSES);
-        let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
-    }
-
-    #[test]
-    fn store_jit_census_reports_bounded_parsed_file_cache() {
-        let (state_root, premises) = root("parsed-census");
-        let file = prior(&premises, "parsed-census-item", "census cache", "");
-        settle(&file);
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let got = lane_ids(&state_root, "alpha", "check census cache", now);
-        assert_eq!(got, ["parsed-census-item"]);
-
-        // Retry briefly if a sibling parallel test (e.g. the 200-file r6 rebuild test)
-        // momentarily holds the process-global PARSED_FILES lock while census() calls try_lock().
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let parsed = loop {
-            let readings = census();
-            let reading = readings
-                .into_iter()
-                .find(|r| r.owner == "store.jit.parsed_files")
-                .expect("missing store.jit.parsed_files in store_jit::census()");
-            if reading.skipped.is_none() || std::time::Instant::now() >= deadline {
-                break reading;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert_eq!(parsed.skipped, None, "expected non-skipped reading: {parsed:?}");
-        assert_eq!(parsed.bound, Some(PARSED_FILE_CACHE_MAX), "{parsed:?}");
-        assert!(
-            parsed.entries >= 1 && parsed.entries <= PARSED_FILE_CACHE_MAX,
-            "expected 1..={PARSED_FILE_CACHE_MAX} cached parsed files: {parsed:?}"
-        );
-        assert!(
-            parsed.bytes.is_some_and(|b| b > 0),
-            "expected non-zero bytes for store.jit.parsed_files: {parsed:?}"
-        );
         let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
     }
 }

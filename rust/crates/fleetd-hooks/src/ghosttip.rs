@@ -1,6 +1,5 @@
 //! Reads:
 //! - `away.ghost_tip_seats`
-//! - `away.ghost_tip_log`
 //! - `away.ghost_tip_max_chars`
 //! - `away.ghost_tip_next_max_bytes`
 
@@ -44,27 +43,8 @@ pub(crate) fn enabled(settings: &Settings, seat: Option<&str>) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(seat)))
 }
 
-pub(crate) fn log_path(global_dir: &Path, home: Option<&str>, settings: &Settings) -> Option<PathBuf> {
-    let raw = setting(settings, "away.ghost_tip_log")
-        .and_then(Value::as_str)
-        .unwrap_or("away-ghost-tips.jsonl")
-        .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        home.map(|h| PathBuf::from(h).join(rest))
-            .unwrap_or_else(|| PathBuf::from(raw))
-    } else if raw == "~" {
-        home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(raw))
-    } else {
-        PathBuf::from(raw)
-    };
-    Some(if expanded.is_absolute() {
-        expanded
-    } else {
-        global_dir.join(expanded)
-    })
+pub(crate) fn log_path(global_dir: &Path, _home: Option<&str>, _settings: &Settings) -> Option<PathBuf> {
+    Some(global_dir.join("away-ghost-tips.jsonl"))
 }
 
 pub(crate) fn max_chars(_settings: &Settings) -> usize {

@@ -721,6 +721,7 @@ impl FabService {
             LocalProcessExecutor::new(config.data_dir.join("results"), config.default_job_timeout_secs)
                 .with_poll(Duration::from_millis(config.executor_poll_ms))
                 .with_stop_policy(config)
+                .with_user_scopes()
                 .with_env_allowlist(config.child_env_allowlist.clone())
                 .with_local_cpu_weight(config.local_cpu_weight)
                 .with_local_cgroup_root(config.local_cgroup_root.clone())
@@ -1225,10 +1226,6 @@ impl FabService {
             .unwrap_or_else(|| actor.to_owned())
     }
 
-    /// Serve a single framed connection (1 `hello` + 1 `op` over `u32` BE frames).
-    pub fn serve_stream<S: WireStream>(&self, stream: &mut S) -> Result<(), FabError> {
-        self.serve_stream_with_slot(stream, None)
-    }
 
     fn resolve_wire_actor(&self, proved_key: Option<&str>, hello_principal: Option<&str>, claimed_actor: Option<&str>) -> Result<String, FabError> {
         let key_principal = match proved_key {
@@ -1761,17 +1758,6 @@ fn fab_request_writes(request: &Map<String, Value>) -> bool {
 }
 
 impl Duty for FabService {
-    /// Fab's resident memory: the engine's per-job maps, the source index, the scratch entries and the connection
-    /// accounting.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        let mut out = self.engine.census();
-        out.push(self.sources.census());
-        out.push(fleetd_infra::heap::Reading::new("fab.conn_accounting", "lib.rs:ConnAccounting", "open connections").read(&self.conn_accounting, |r, conns| {
-            r.entries(conns.principal_conns.len() + conns.job_waits.len())
-                .bytes(fleetd_infra::heap::bytes_of(&conns.principal_conns) + fleetd_infra::heap::bytes_of(&conns.job_waits))
-        }));
-        out
-    }
 
     fn number(&self) -> u8 {
         3

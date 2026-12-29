@@ -30,9 +30,11 @@ pub struct T3WaiterConfig {
     pub env: BTreeMap<String, String>,
 }
 
+/// Maximum seconds one `t3 thread send` wake delivery from the T3 host-side waiter may run before being killed.
+pub const T3_SEND_TIMEOUT_S: f64 = 300.0;
+
 impl T3WaiterConfig {
-    /// Build a waiter config from settings (`seats.t3_exe`, `seats.t3_base_dir`,
-    /// `seats.t3_send_timeout_s`, `seats.t3_fleet_exe`).
+    /// Build a waiter config from settings (`seats.t3_exe`, `seats.t3_base_dir`, `seats.t3_fleet_exe`).
     pub fn from_settings(
         settings: &dyn Settings,
         seat: &str,
@@ -50,17 +52,7 @@ impl T3WaiterConfig {
         let base_raw = text_or(settings, "seats.t3_base_dir", "", true)?;
         let base_dir = (!base_raw.trim().is_empty()).then_some(base_raw);
         let fleet_exe = text_or(settings, "seats.t3_fleet_exe", "fleet", false)?;
-        let send_timeout_s = match settings.get("seats.t3_send_timeout_s") {
-            Ok(v) => v
-                .as_f64()
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .ok_or_else(|| {
-                    HostError::unreadable(format!(
-                        "setting seats.t3_send_timeout_s must be a positive finite number (got {v})"
-                    ))
-                })?,
-            Err(_) => 300.0,
-        };
+        let send_timeout_s = T3_SEND_TIMEOUT_S;
         Ok(Self {
             seat: seat.to_owned(),
             thread_id: thread_id.to_owned(),

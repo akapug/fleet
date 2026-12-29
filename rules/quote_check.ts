@@ -146,7 +146,7 @@ function alternation(phrases: readonly string[]): string {
 }
 
 function pyEscape(text: string): string {
-  return text.replace(/[\\^$.*+?()[\]{}|]/g, (ch) => "\\" + ch);
+  return text.replace(/[\\^$.*+?()[\]{}| ]/g, (ch) => "\\" + ch);
 }
 
 /** `_QUOTES`: straight or curly doubles anywhere; singles only where they do not sit inside a word. */
@@ -654,12 +654,19 @@ function noteLines(host: Host, text: string, workerDirected: boolean, most: numb
   for (const [sentence, quoted, hasRule] of attributions(host, text, workerDirected).slice(0, most)) {
     let lines = [TAG + " you attribute to the owner: " + clip(sentence, cap)];
     let own = false;
+    let heard = false;
     let unread: string | null = null;
     for (const span of quoted) {
       const found = host.fact("ownerwords.find", span, transcriptPath);
       if (found.not_moved) return { notes: [], not_moved: found.not_moved };
       if (found.why !== null) {
         unread = found.why;
+        continue;
+      }
+      if (found.hit && found.hit.heard) {
+        // He said it by phone and typed nothing: his words all the same, and whoever passes them on as his is told how they came.
+        heard = true;
+        lines.push('  "' + clip(span, 80) + '": ' + found.hit.heard + " (" + when(found.hit.at) + "). Say that he said it by phone.");
         continue;
       }
       if (found.hit && found.hit.doubt) {
@@ -694,11 +701,12 @@ function noteLines(host: Host, text: string, workerDirected: boolean, most: numb
     if (unread !== null) {
       lines = [lines[0]];
       own = false;
+      heard = false;
     }
     if (own) lines.push("  Quote his words or label this as yours.");
     // The latch id is a stock Python blake2b digest the rule cannot recompute (no crypto, no BigInt): the host answers it.
     const key = host.fact("quote.key", splitWords(sentence.toLowerCase()).join(" "));
-    out.push({ key, lines, unread, status: unread !== null ? "UNKNOWN" : own ? "attested" : "observed" });
+    out.push({ key, lines, unread, status: unread !== null ? "UNKNOWN" : own || heard ? "attested" : "observed" });
   }
   return { notes: out };
 }

@@ -694,21 +694,6 @@ static BG_SCAN_CACHE: std::sync::OnceLock<std::sync::Mutex<BgScanCache>> = std::
 
 fn bg_scan_cache() -> &'static std::sync::Mutex<BgScanCache> {
     BG_SCAN_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.foldswitch.running_bg_cache",
-                "foldswitch.rs:BG_SCAN_CACHE",
-                "BG_SCAN_CACHE_CAP",
-            )
-            .bound(BG_SCAN_CACHE_CAP);
-            let Some(held) = BG_SCAN_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, cache| {
-                r.entries(cache.entries.len()).bytes(cache.total_bytes as u64).estimate()
-            })])
-        });
         std::sync::Mutex::new(BgScanCache::default())
     })
 }

@@ -86,6 +86,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const CAPACITY_TIMEOUT: Duration = Duration::from_secs(15);
 /// The wait for the reuse counter's latch: a count is not worth a longer hold of the push.
 const REUSE_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// Oldest kept verdict a re-push may stand on before rerunning its whole selection: a tip waits up to an hour in a train.
+const REUSE_MAX_AGE_S: u64 = 7200;
 
 #[derive(Clone, Debug)]
 pub struct RungSettings {
@@ -165,7 +167,7 @@ impl Default for RungSettings {
             plain_unchecked: "allow".into(),
             not_the_tree: ZERO_RUN_REFUSE.into(),
             reuse: true,
-            reuse_age_s: 3600,
+            reuse_age_s: REUSE_MAX_AGE_S,
             destination: None,
             fab_home: None,
             fleet_home: None,
@@ -226,9 +228,6 @@ impl RungSettings {
             s.not_the_tree = v;
         }
         s.reuse = over(&doc, "push.tests_reuse", at).is_none_or(|v| v.as_bool() == Some(true));
-        if over(&doc, "push.tests_reuse_max_age_s", at).is_some() {
-            s.reuse_age_s = int("push.tests_reuse_max_age_s", 1, 86400).unwrap_or(0) as u64;
-        }
         if let Some(hosts) = over(&doc, "push.tests_exclude_hosts", at).and_then(Value::as_array) {
             if hosts.iter().all(Value::is_string) {
                 s.exclude_hosts = hosts.iter().filter_map(Value::as_str).map(str::to_owned).collect();

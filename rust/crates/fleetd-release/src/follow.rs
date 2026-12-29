@@ -20,8 +20,6 @@ impl FollowSettings {
     pub const DEFAULT_BREAK_GLASS_MAX_TTL_SECS: u64 = 604_800;
     pub const DEFAULT_BREAK_GLASS_LOCK_WAIT_SECS: u64 = 300;
     pub const DEFAULT_BREAK_GLASS_LEDGER_FILENAME: &'static str = "break-glass.jsonl";
-    /// The front's unit: `release.follow.front_unit`'s default.
-    pub const DEFAULT_FRONT_UNIT: &'static str = "fleet-fleetd-current.service";
 }
 
 impl Default for FollowSettings {

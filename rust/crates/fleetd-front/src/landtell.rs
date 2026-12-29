@@ -8,7 +8,7 @@
 
 use fleetd_chat::error::ChatError;
 use fleetd_chat::store::{dm_room, ChatStore};
-use fleetd_gates::land::ports::{ActClose, RoomPost};
+use fleetd_gates::land::ports::{ActClose, GreenHeads, RoomPost};
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The machine sender a land's conflict DM is written from (VERIFY).
 const LAND: &str = "auto-land";
 /// The machine sender the bones kernel's wakes are written from (STATUS).
-const BONES: &str = "bones";
+pub(crate) const BONES: &str = "bones";
 const AUTOSWITCH: &str = "autoswitch";
 const SEAT_EVENTS: &str = "seat-events";
 
@@ -151,20 +151,7 @@ impl ActCloseCache {
 fn act_close_cache() -> &'static Arc<Mutex<ActCloseCache>> {
     static CACHE: OnceLock<Arc<Mutex<ActCloseCache>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let inner = Arc::new(Mutex::new(ActCloseCache::default()));
-        let weak = Arc::downgrade(&inner);
-        fleetd_infra::heap::register(move || {
-            let cache = weak.upgrade()?;
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "front.landtell.act_close",
-                "landtell.rs:ACT_CLOSE_CACHE",
-                "ACT_CLOSE_ROOM_CAP / ACT_CLOSE_MAX_BYTES",
-            )
-            .bound(ACT_CLOSE_ROOM_CAP)
-            .bound_bytes(ACT_CLOSE_MAX_BYTES as u64)
-            .read(&cache, |r, c| r.entries(c.rooms.len()).bytes(c.total_bytes as u64))])
-        });
-        inner
+        Arc::new(Mutex::new(ActCloseCache::default()))
     })
 }
 
@@ -312,7 +299,7 @@ impl ActClose for ActCloseDoor {
             if !back && !refusal_for_lane(after_mark, lane) { continue }
             if already_acked(&store, &acks, &row.id, &row.seat) { continue }
             let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, None, None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, None, None);
             if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
         }
         if let Err(why) = self.close_cures(&store, &acker, lane, sha, by) {
@@ -355,11 +342,53 @@ impl ActClose for ActCloseDoor {
             if !matches { continue }
             if already_acked(&store, &acks, &row.id, &row.seat) { continue }
             let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, None, None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, None, None);
             if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
+
+    /// `green` is one look at the project's log: when each test that is red there began, and when each last answered
+    /// green. A test in neither, or a log that could not be read, is no green: nothing ends then.
+    fn close_reds(&self, room: &str, project: &str, green: &GreenHeads) -> Result<(), String> {
+        let store = ChatStore::new(&self.chat_dir, &self.state_root).with_settings_root(&self.global);
+        let settings = fleetd_chat::settings::Settings::new(&self.global);
+        let rows = sender_act_rows(&store, room, LAND)?;
+        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, room);
+        if let Some(why) = ack_fault {
+            return Err(why);
+        }
+        let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
+        let mut failed = Vec::new();
+        for row in rows {
+            let Some((test, asked)) = red_asked(&row.text, &row.ts) else { continue };
+            if !row.text.contains(&format!("fleet land, {project}:")) {
+                continue;
+            }
+            // Red now is red, also with a green since: a hunt answers green on the commits before the guilty one.
+            if green.red.iter().any(|(named, _)| named == test) {
+                continue;
+            }
+            let Some((_, greened)) = green.green.iter().find(|(named, _)| named == test) else { continue };
+            if *greened < asked {
+                continue;
+            }
+            if already_acked(&store, &acks, &row.id, &row.seat) {
+                continue;
+            }
+            let args = [row.id.clone(), "done".to_owned()];
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some("main is green again"), None);
+            if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+}
+
+fn red_asked<'a>(text: &'a str, ts: &str) -> Option<(&'a str, u64)> {
+    let (test, _) = text.split_once(" makes the test ")?.1.split_once(" red and is still on ")?;
+    let test = test.trim();
+    let asked = fleetd_infra::time::parse_ts_epoch(ts)? as u64;
+    (!test.is_empty()).then_some((test, asked))
 }
 
 impl ActCloseDoor {
@@ -379,7 +408,7 @@ impl ActCloseDoor {
             let ours = red_on.is_some_and(|(on, _)| no_newer(on.strip_prefix("main: went out: ").unwrap_or(on), lane));
             if !ours || already_acked(store, &acks, &row.id, &row.seat) { continue }
             let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, None, None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, None, None);
             if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
@@ -461,7 +490,7 @@ impl ActCloseDoor {
                 continue;
             }
             let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, Some(&why), None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(&why), None);
             if rc != 0 {
                 failed.push(format!("{}: {}", row.id, notes.join(" ")));
             }
@@ -500,11 +529,11 @@ fn text_mentions_lane(text: &str, lane: &str) -> bool {
     })
 }
 
-pub(crate) type CloseRefusals = Arc<dyn Fn(&str, &str, Option<&str>, &str) -> Result<(), String> + Send + Sync>;
+pub(crate) type CloseRefusals = Arc<dyn Fn(&str, &str, &str, &str) -> Result<(), String> + Send + Sync>;
 
 pub(crate) fn refusal_notice_close(chat_dir: &Path, state_root: &Path, global: &Path) -> CloseRefusals {
     let (chat_dir, state_root, global) = (chat_dir.to_path_buf(), state_root.to_path_buf(), global.to_path_buf());
-    Arc::new(move |granter: &str, caller: &str, project: Option<&str>, why: &str| {
+    Arc::new(move |granter: &str, caller: &str, said_at: &str, why: &str| {
         if granter.is_empty() || caller.is_empty() {
             return Ok(());
         }
@@ -523,10 +552,9 @@ pub(crate) fn refusal_notice_close(chat_dir: &Path, state_root: &Path, global: &
             return Err(fault);
         }
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
-        let team_tag = project.map(|p| format!("(team:{p})"));
         let mut failed = Vec::new();
         for row in rows {
-            if !row.seat.eq_ignore_ascii_case(granter) || already_acked(&store, &acks, &row.id, &row.seat) {
+            if !row.seat.eq_ignore_ascii_case(granter) || row.ts.as_str() > said_at || already_acked(&store, &acks, &row.id, &row.seat) {
                 continue;
             }
             let Some(after) = row
@@ -537,19 +565,11 @@ pub(crate) fn refusal_notice_close(chat_dir: &Path, state_root: &Path, global: &
             else {
                 continue;
             };
-            let Some((refused_seat, rest)) = parse_refusal_notice_body(after) else {
+            if !parse_refusal_notice_body(after).is_some_and(|(refused, _)| refused.eq_ignore_ascii_case(caller)) {
                 continue;
-            };
-            if !refused_seat.eq_ignore_ascii_case(caller) {
-                continue;
-            }
-            if let Some(tag) = team_tag.as_deref() {
-                if !has_team_tag(rest, tag) {
-                    continue;
-                }
             }
             let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, Some(why), None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(why), None);
             if rc != 0 {
                 failed.push(format!("{}: {}", row.id, notes.join(" ")));
             }
@@ -622,7 +642,7 @@ pub fn mood_ask_close(chat_dir: &Path, state_root: &Path, global: &Path) -> flee
                 continue;
             }
             let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, Some(why), None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(why), None);
             if rc != 0 {
                 failed.push(format!("{}: {}", row.id, notes.join(" ")));
             }
@@ -726,7 +746,7 @@ fn bones_asks_close(chat_dir: &Path, state_root: &Path, global: &Path, opens: fn
             }
             let Some(why) = over(&row.text, &row.ts) else { continue };
             let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, Some(&why), None, None, None);
+            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(&why), None);
             if rc != 0 {
                 failed.push(format!("{}: {}", row.id, notes.join(" ")));
             }
@@ -791,6 +811,22 @@ pub fn friction_post(chat_dir: &Path, state_root: &Path) -> fleetd_hooks::fricti
 impl RoomPost for MachineTell {
     fn post(&self, room: &str, text: &str, key: &str) -> Result<(), String> {
         self.post_room(room, text, Some(key))
+    }
+
+    fn post_dm(&self, seat: &str, text: &str, key: &str) -> Result<(), String> {
+        let lane = self.store.resolve_dm_target(&dm_room(seat)).map_err(|e| e.to_string())?;
+        self.post_room(&lane, text, Some(key))
+    }
+
+    fn post_at(&self, room: &str, text: &str, key: &str, ts: &str) -> Result<(), String> {
+        let seed = fleetd_chat::agreement::load_machine_seed(&self.store).map_err(|e| format!("the machine key does not read: {e}"))?;
+        let mut opts = fleetd_chat::post::PostOptions { row_key: Some(key.to_owned()), ts_override: Some(ts.to_owned()), sign_seed: seed, ..Default::default() };
+        opts.origin = Some("fleetd".into());
+        told(fleetd_chat::post::post(&self.store, room, self.sender, text, &opts))
+    }
+
+    fn helper_line(&self, seat: &str, helper: &str, key: &str, line: Option<&str>) -> Result<bool, String> {
+        fleetd_chat::boundary::helper_line(&self.store, seat, helper, key, line).map_err(|e| e.to_string())
     }
 }
 
@@ -979,6 +1015,7 @@ mod tests {
 
     #[test]
     fn act_close_only_acks_open_refusals_for_the_landed_lane() {
+        use crate::landtell::GreenHeads;
         use fleetd_chat::store::ChatStore;
         let root = std::env::temp_dir().join(format!("g5-landtell-actclose-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -996,7 +1033,11 @@ mod tests {
         post("k-conflict-b", "[ACT] @bob fleet land, shop: not landed: lane/b (11111111): it conflicts with main in a.rs (changed there by lane/a)\nnext: merge main into the branch, commit, and enter again");
         post("k-taken-out", "[ACT] @ann fleet land, shop: lane/a went out of main by 22222222: dee: it is slow. Next: commit the cure on THE SAME branch lane/a and enter it: the door then brings the whole change back with it.");
         post("k-taken-out-test", "[ACT] @ann fleet land, shop: lane/a went out of main by 22222223: the test t/slow is red with it in job_1 on box-a and job_2 on box-b; green without it in job_3 on box-c. Next: commit the cure on THE SAME branch lane/a and enter it: the door then brings the whole change back with it.");
-        post("k-hunted", "[ACT] @ann fleet land, shop: lane/a makes the test t/slow red and is still on main. Next: enter its cure, or fleet land undo lane/a WHY");
+        let post_at = |key: &str, ts: &str, text: &str| poster.post_at(room, text, key, ts).unwrap();
+        post_at("land-told/shop/41-1798466110445-a1b2c3d4", "2026-12-28T05:44:00Z", "[ACT] @ann fleet land, shop: lane/a makes the test t/slow red and is still on main. Next: enter its cure, or fleet land undo lane/a WHY");
+        // The same ask of another project in this same room, and one of this project whose red stands: both keep theirs.
+        post_at("land-told/other/41-1798466110445-b2c3d4e5", "2026-12-28T05:44:00Z", "[ACT] @ann fleet land, other: lane/z makes the test t/slow red and is still on main. Next: enter its cure, or fleet land undo lane/z WHY");
+        post_at("land-told/shop/52-1798466110999-c3d4e5f6", "2026-12-28T05:48:00Z", "[ACT] @ann fleet land, shop: lane/b makes the test t/fast red and is still on main. Next: enter its cure, or fleet land undo lane/b WHY");
         post("k-pre-blocked", "[ACT] @ann fleet land, shop: not landed: lane/a (33333333): the type check is red when merged onto main at aaaaaaaa; its own words are in box-a job job_1\nnext: read box-a job job_1, cure it, commit, and enter again");
         post("k-pre-done", "[ACT] @ann fleet land, shop: not landed: lane/a (44444444): the check behind main is red when merged onto main at aaaaaaaa; its own words are in box-a job job_2\nnext: read box-a job job_2, cure it, commit, and enter again");
         post("k-tilde", "[ACT] @ann fleet land, shop: not landed: lane/a~2 (55555555): its failure would be silent or permanent (guard)\nnext: read it first");
@@ -1023,6 +1064,8 @@ mod tests {
         let taken_out = id_of("went out of main by 22222222");
         let taken_out_test = id_of("went out of main by 22222223");
         let hunted = id_of("makes the test t/slow red");
+        let hunted_other = id_of("fleet land, other: lane/z makes the test");
+        let hunted_standing = id_of("makes the test t/fast red");
         let pre_blocked = id_of("(33333333)");
         let pre_done = id_of("(44444444)");
         let tilde = id_of("(55555555)");
@@ -1032,20 +1075,16 @@ mod tests {
 
         let settings = fleetd_chat::settings::Settings::new(&global);
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
-        let (_, notes, rc) = acker.render_with(
+        let (_, notes, rc) = acker.render(
             &[pre_blocked.clone(), "blocked".into()],
             "ann",
             Some("waiting on rebase"),
             None,
-            None,
-            None,
         );
         assert_eq!(rc, 0, "pre-ack blocked failed: {notes:?}");
-        let (_, notes, rc) = acker.render_with(
+        let (_, notes, rc) = acker.render(
             &[pre_done.clone(), "done".into(), "--task".into(), "task/99".into()],
             "ann",
-            None,
-            None,
             None,
             None,
         );
@@ -1090,6 +1129,32 @@ mod tests {
         let (acts_after, fault_after) = fleetd_chat::pending::ack_acts(&store, room);
         assert!(fault_after.is_none(), "unexpected ack fault: {fault_after:?}");
         assert_eq!(acts_after.len(), before_count, "second close must not append duplicate acks: {acts_after:?}");
+
+        let asked = fleetd_infra::time::parse_ts_epoch("2026-12-28T05:44:00Z").unwrap() as u64;
+        let greened = asked + 600;
+        let named = |green: Vec<(&str, u64)>| GreenHeads { green: green.into_iter().map(|(n, at)| (n.to_owned(), at)).collect(), red: vec![] };
+        door.close_reds(room, "shop", &GreenHeads { red: vec![("t/slow".to_owned(), asked + 1)], green: vec![] }).unwrap();
+        door.close_reds(room, "shop", &GreenHeads { red: vec![("t/slow".to_owned(), asked - 60)], ..named(vec![("t/slow", greened)]) }).unwrap();
+        door.close_reds(room, "shop", &named(vec![("t/slow", asked - 1)])).unwrap();
+        door.close_reds(room, "shop", &Default::default()).unwrap();
+        door.close_reds(room, "shop", &GreenHeads { red: vec![("t/fast".to_owned(), asked + 240)], green: vec![] }).unwrap();
+        let (kept, _) = fleetd_chat::pending::ack_acts(&store, room);
+        let kept_for = |rid: &str| kept.iter().filter(|a| a.get("ack").and_then(|v| v.as_str()) == Some(rid)).count();
+        assert_eq!(kept_for(&hunted), 0, "a red main still holds keeps its ask: {kept:?}");
+        assert_eq!(kept_for(&hunted_other), 0, "another project's row in this room keeps its ask: {kept:?}");
+        assert_eq!(kept_for(&hunted_standing), 0, "a red still waiting on its answer keeps its ask: {kept:?}");
+        assert_eq!(kept_for(&taken_out), 1, "a row of another kind is never touched: {kept:?}");
+
+        // The green at or after the moment the ask was written ends it, whoever cured it.
+        door.close_reds(room, "shop", &named(vec![("t/slow", greened)])).unwrap();
+        let (after_reds, fault_reds) = fleetd_chat::pending::ack_acts(&store, room);
+        assert!(fault_reds.is_none(), "unexpected ack fault: {fault_reds:?}");
+        let acked = |rid: &str| after_reds.iter().filter(|a| a.get("ack").and_then(|v| v.as_str()) == Some(rid)).count();
+        assert_eq!(acked(&hunted), 1, "the ask of a red main no longer holds ends: {after_reds:?}");
+        assert_eq!(acked(&hunted_other), 0, "another project's row still keeps its ask: {after_reds:?}");
+        assert_eq!(acked(&hunted_standing), 0, "a red that stands still keeps its ask: {after_reds:?}");
+        assert_eq!(acked(&taken_out), 1, "a row of another kind is never touched: {after_reds:?}");
+        assert_eq!(acked(&pre_blocked), 1, "a refusal ask of another kind is never touched: {after_reds:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1209,14 +1274,14 @@ mod tests {
         assert!(!has("aaaaaaaaaaaa"));
         let id = fleetd_chat::read::read_room_all(&store, &room).unwrap().iter().find(|r| r.text.as_deref().is_some_and(|t| t.contains("aaaaaaaaaaaa"))).and_then(|r| r.id.clone()).unwrap();
         let settings = fleetd_chat::settings::Settings::new(&global);
-        let (_, said, rc) = fleetd_chat::ackop::Acker { store: &store, settings: &settings }.render_with(&[id], "keeper", None, None, None, None);
+        let (_, said, rc) = fleetd_chat::ackop::Acker { store: &store, settings: &settings }.render(&[id], "keeper", None, None);
         assert!(rc == 0 && has("aaaaaaaaaaaa") && !has("bbbbbbbbbbbb"), "an ack with no more words is enough: {said:?}");
         (desk.close)("keeper", "bbbbbbbbbbbb", "main is green again").unwrap();
         assert!(has("bbbbbbbbbbbb"), "the closed row is no longer owed");
         // The word is what the seat itself writes into its ack; another seat's ack of the row is refused and says nothing.
         tell("keeper", &format!("[ACT] @keeper {}cccccccccccc: suite:x.rs::a", fleetd_actuators::cure_up::OPENS), "c").unwrap();
         let id = fleetd_chat::read::read_room_all(&store, &room).unwrap().iter().find(|r| r.text.as_deref().is_some_and(|t| t.contains("cccccccccccc"))).and_then(|r| r.id.clone()).unwrap();
-        let ack = |seat: &str, note: Option<&str>| fleetd_chat::ackop::Acker { store: &store, settings: &settings }.render_with(std::slice::from_ref(&id), seat, note, None, None, None).2;
+        let ack = |seat: &str, note: Option<&str>| fleetd_chat::ackop::Acker { store: &store, settings: &settings }.render(std::slice::from_ref(&id), seat, note, None).2;
         assert_ne!(ack("seat-b", Some("take cccccccccccc")), 0);
         assert_eq!((ack("keeper", None), (desk.said)("keeper", "cccccccccccc").unwrap()), (0, vec![String::new()]));
         assert_eq!((ack("keeper", Some("take cccccccccccc")), (desk.said)("keeper", "cccccccccccc").unwrap()), (0, vec![String::new(), "take cccccccccccc".to_owned()]));
@@ -1241,7 +1306,9 @@ mod tests {
             fleetd_chat::pending::ack_acts(&st2, &dm_lead).0.iter().any(|a| a.get("ack").and_then(|v| v.as_str()) == Some(rid.as_str()))
         };
         assert!(has_ack("(team:proj-alpha)\n") && !has_ack("(team:other-proj)") && !has_ack("other-seat was refused"));
-        super::refusal_notice_close(&c2, &s2, &g2)("lead-seat", "seat-out", None, "declined").unwrap();
+        super::refusal_notice_close(&c2, &s2, &g2)("lead-seat", "seat-out", "2026-12-27T00:00:00Z", "declined").unwrap();
+        assert!(!has_ack("(team:other-proj)"), "an ask made after the word is a new one");
+        super::refusal_notice_close(&c2, &s2, &g2)("lead-seat", "seat-out", "9999", "declined").unwrap();
         assert!(has_ack("(team:other-proj)") && !has_ack("other-seat was refused"));
         let _ = std::fs::remove_dir_all(&r2);
         let _ = std::fs::remove_dir_all(&root);

@@ -3,11 +3,10 @@ name = "fleetd-actuators"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Current Duty 14: fire trajectories, actuators, secrets/notify, clarity, and the model-reader doors."
+description = "Fleet Duty 14: fire trajectories, actuators, secrets/notify, clarity, and the model-reader doors."
 autotests = false
 
 [dependencies]
-base64ct = { version = "=1.8.3", features = ["alloc"] }
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-land = { path = "../fleetd-land" }

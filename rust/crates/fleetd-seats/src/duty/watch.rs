@@ -24,7 +24,7 @@
 //! Every bound is a setting (`watch.*` in the shipped catalog). An event never blocks the output copy and never changes
 //! the exit code.
 
-use super::settings::{shipped_bounds, DutyHostSettings};
+use super::settings::DutyHostSettings;
 use crate::host::{self, Settings as _};
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::duty::CliAnswer;
@@ -42,13 +42,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const USAGE: &str = "usage: fleet watch [--to SEAT] [--stall S] [--dry-run] -- COMMAND [ARGS...]
        fleet watch --pane HANDLE [--host NAME] [--to SEAT] [--stall S] [--dry-run]
 Runs COMMAND in this terminal as you typed it (its exit code is this verb's) and tells SEAT in chat when it ERRORS
-(exits non-zero), STALLS (prints nothing for watch.stall_s seconds: once per quiet spell, at most 3
+(exits non-zero), STALLS (prints nothing for 300s by default: once per quiet spell, at most 3
 a run) or FINISHES (exits 0). Each row names the log under watch.log_dir that holds the whole output, so SEAT can read
 it live (tail -f); a row quotes at most 20 lines and 2000 bytes of it.
 --pane watches a pane you already have, read through the pane host (HANDLE: a tmux session name or an Orca terminal
 handle; --host, else FLEET_METAHARNESS, else seats.pane_host names the host): STALL when its screen has not moved for
-watch.stall_s seconds, ENDED when it goes away. A pane gives no exit code, so a pane share never says ERROR.
-SEAT defaults to watch.default_seat; --stall S stands in for watch.stall_s for this watch, within that setting's bounds.
+300s by default, ENDED when it goes away. A pane gives no exit code, so a pane share never says ERROR.
+SEAT defaults to watch.default_seat; --stall S overrides the stall seconds for this watch (0.5..=86400).
 --dry-run says each row on stderr and sends none.";
 
 /// The kept client's environment word that names the pane host in effect ([`host::METAHARNESS_ENV`]).
@@ -136,6 +136,11 @@ struct Knobs {
     retention_days: f64,
 }
 
+/// Default seconds a watched command or pane may stay quiet before STALLS is posted.
+const STALL_S: f64 = 300.0;
+const STALL_MIN_S: f64 = 0.5;
+const STALL_MAX_S: f64 = 86_400.0;
+
 impl Knobs {
     fn read(global: &Path) -> Result<Knobs, String> {
         let s = DutyHostSettings { global, state_root: global };
@@ -144,7 +149,7 @@ impl Knobs {
         let text = |key: &str| s.text(key).map_err(|e| named(key, e));
         Ok(Knobs {
             default_seat: text("watch.default_seat")?.trim().to_owned(),
-            stall_s: number("watch.stall_s")?,
+            stall_s: STALL_S,
             poll_s: number("watch.poll_s")?,
             post_lines: POST_LINES,
             post_bytes_max: POST_BYTES_MAX,
@@ -177,10 +182,9 @@ fn plan(global: &Path, args: &[String]) -> Result<Plan, String> {
     let ask = parse(args)?;
     let mut knobs = Knobs::read(global)?;
     if let Some(word) = &ask.stall {
-        let (min, max) = shipped_bounds("watch.stall_s");
-        let (lo, hi) = (min.unwrap_or(0.0), max.unwrap_or(f64::MAX));
+        let (lo, hi) = (STALL_MIN_S, STALL_MAX_S);
         knobs.stall_s = word.parse::<f64>().ok().filter(|s| s.is_finite() && (lo..=hi).contains(s)).ok_or_else(|| {
-            format!("fleet watch: --stall takes seconds from {lo} to {hi} (watch.stall_s's bounds), not {word:?}; nothing ran")
+            format!("fleet watch: --stall takes seconds from {lo} to {hi}, not {word:?}; nothing ran")
         })?;
     }
     let seat = ask.to.clone().or_else(|| Some(knobs.default_seat.clone()).filter(|s| !s.is_empty())).ok_or_else(|| {
@@ -664,8 +668,7 @@ mod tests {
         assert_eq!((ask.to.as_deref(), ask.dry_run), (Some("s"), true));
         assert_eq!(parse(&w(&["--pane", "work", "--host", "tmux"])).unwrap().pane.as_deref(), Some("work"));
         assert_eq!(parse(&w(&["--stall", "30", "--", "x"])).unwrap().stall.as_deref(), Some("30"));
-        let (min, max) = shipped_bounds("watch.stall_s");
-        assert!(min.is_some() && max.is_some(), "--stall is held to the catalog's own bounds");
+        const { assert!(STALL_MIN_S <= STALL_S && STALL_S <= STALL_MAX_S); }
         for bad in [&["--to", "s"][..], &["--pane", "p", "--", "x"], &["--host", "tmux", "--", "x"], &["--to"], &["--to", "a", "--to", "b", "--", "x"], &["x"]] {
             assert!(parse(&w(bad)).is_err(), "{bad:?}");
         }

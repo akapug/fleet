@@ -56,7 +56,7 @@ depth never breaks the socket and the endpoint stays where this names it.
 
 A list answer can pass one frame (at 10x `fab task list --json` is 48.5 MB), so a list route answers in pages its
 client follows. The routes that do: `task.list`, `task.show`, `work.list` (their `stdout` streams)
-and `owner.run` (`fab dispatch list`, `fab owed`: their `lines` stream).
+and `owner.run` (`fab dispatch list`: its `lines` stream).
 
 - The request carries `"pages": true`: this client follows pages. Any route takes the member, as it takes `auth`; only a
   paged route's answer is cut. Without it a route answers whole, refused `response_too_large` past the frame, as before.
@@ -395,8 +395,7 @@ the action goes ahead (https://code.claude.com/docs/en/hooks). A miss
 must be a non-blocking error: fleetd down may never arrest every hooked
 call. The residual is per-harness — only Claude Code's
 no-answer exit semantics are verified against its docs; codex and the
-others are unread — so the hook renderer renders
-`fleetc hook` only for a home whose harness `hooks.fleetc_harnesses` names.
+others are unread.
 
 **The always-hold denials (explicit denials and nested-spawn
 refusal always hold).** Ahead of any miss fleetd publishes `<state root>/hook-holds.json`,
@@ -426,7 +425,7 @@ what is left of the budget (FLEET_HOOK_T0 carries the clock) and a failure speak
 through the wrapper's ladder. It is still counted. Nothing runs that tail on an
 answer, so a served call is one process. Exit 1 remains for a call with no tail,
 or a tail that cannot start. `--hello` bounds the connect and the handshake, so a
-hung fleetd costs that (fleetd.hook_client_hello_ms) and not the call's patience.
+hung fleetd costs that (2000 ms) and not the call's patience.
 A hello the front did not answer is ridden out, inside the caller's own
 `--timeout`, only while the front is starting: the resident publishes
 `serve-phase.json` beside the socket, saying `starting` from the top of its
@@ -450,7 +449,7 @@ Consequences, stated so neither side guesses:
   loudly. Until a gate policy registers, fleetd has no answer for any
   event and every well-formed `hook` request is `ok:false
   hook_unavailable`. The real policy
-  answers the events `fleetd.hook_events` lists, each a function
+  answers the events `seathooks.events` lists, each a function
   call in fleetd, and adds two reasons with the same meaning: `hook_failed` (the
   body crashed) and `hook_deadline` (past `fleetd.hook_policy_seconds`). A caller
   it cannot stand in for (another fleet home) is `hook_unavailable`, and so is a
@@ -472,8 +471,8 @@ Consequences, stated so neither side guesses:
   while `inject.identity_fence_blocks` is off, its shipped value, so a lost reply
   there can lose one turn's injection and never a denial. A chat row said at a
   tool boundary moves its cursor the same way: a reply lost on the way says the
-  row again, and a line still on its way (`chat.boundary_commit_hold_s`) keeps the
-  next call quiet. A caller that reads its answer and leaves spends all the same.
+  row again, and a line still on its way keeps the
+  next call quiet, for at most 5 seconds. A caller that reads its answer and leaves spends all the same.
 - **The caller is the kernel's peer.** The policy reads the environment and cwd
   of the process that dialled (SO_PEERCRED, /proc), so that process must be the
   hook process and must stay alive for the answer. Nothing in the request names
@@ -503,24 +502,14 @@ Consequences, stated so neither side guesses:
 
 #### Hook timeout: rendered by the adapter
 
-The client's `--timeout` is a literal 2000 ms for EVERY verb including
-`hook` — the client carries no per-event table and no settings reader.
-The per-event patience is POLICY: it lives in the setting
-`fleetd.hook_client_seconds` (EVENT=seconds words rows, the same shape
-as `fleetd.hook_policy_seconds`), which the hook adapter — the thing
-that invokes `fleetc hook` — reads when it renders the command line and
-passes the event's value as an explicit `--timeout`. An event the
-setting does not name stays on fleet-hook; an explicit `--timeout`
-always wins over the default. A front seat's switched command renders its `--timeout` from
-`fleetd.hook_policy_seconds` itself, capped by the wrapper's budget and
-the harness's timeout, and carries it as `FLEET_HOOK_PATIENCE_MS` in the
-client's environment; the policy, which reads the caller's environment
-through /proc, holds the body `fleetd.hook_answer_margin_ms` under it, so
-the client's patience and the body's deadline cannot drift apart. The values sit just UNDER the budgets the
-answering bodies are held to (`fleetd.hook_policy_seconds`: Stop 20 s,
-PreToolUse 8 s, inject-class 10 s), so the client either receives the
-body's answer or hands the call to its wrapper, with what is left of the
-same budget, while the harness's outer deadline still has room.
+The client carries no per-event table. The hook command that Fleet writes into
+an agent's settings names its own `--timeout`: the event's seconds in
+`fleetd.hook_policy_seconds`, held under the event's timeout in
+`seathooks.events` by the time the connect and the hello may take. The same
+number stands in the client's environment as `FLEET_HOOK_PATIENCE_MS`; the
+policy, which reads the caller's environment through /proc, ends the body one
+second before it, so the client is still there when the answer comes. The
+shipped seconds: Stop 20, PreToolUse 8, UserPromptSubmit 10.
 
 #### Caller identity (hook.policy)
 
@@ -563,7 +552,7 @@ appends ONE JSON line to `<state_root>/hooks-unanswered.jsonl`:
   1. `<state_root>/settings-overrides.json` — fleetd's own overrides
      envelope `{"version":N,"values":{key:value}}`, `values[key]`;
   2. `<state_root>/settings.json` — fleet's flat `{key:value}` override;
-  3. the named defaults — `hooks.unanswered.max_bytes` = 1048576,
+  3. the built-in 1 MiB file cap (1048576 bytes) and named default
      `hooks.unanswered.generations` = 2 (rotated backups; live + `.1` +
      `.2`).
   Any read/parse/type failure at a layer falls through to the next; total
@@ -623,9 +612,7 @@ union each handler's declared fields:
 → {"op":"cli.run","words":["seat","where","NAME"],"cwd":"...","session":"<id>","stdin":"..."?}
 ```
 
-`store.learning` is an authenticated read bridge, not a task or rule writer. The only request field is an exact canonical task id. `compose(..., task_source=source, learning_scope={"project_id": authenticated_project_id, "project": canonical_task_project_name, "cwd": explicit_source_cwd})` adapts the SAME strict canonical task owner used by task reads, not a supplied snapshot or another fold. The host explicitly binds one authenticated project id to one task project name: these are different namespaces, never inferred from request data, cwd or daemon environment. The adapter delegates to `canonical_reader`, which checks current authenticated authority before acquisition and again before return, and fences the task's project before detached public/comment hydration. It uses the canonical task comment reader's digest/length/task-bound archive and whole-text proofs; unreadable comments refuse, and source failure remains UNKNOWN. Without both source and scope, the default remains `canonical_task_reader_unavailable`; a scope without a source refuses composition. Qualification uses isolated synthetic tasks only. No operational host binding, real-state capture or route activation is claimed.
-
-A closed task needs a nonempty error `note`, a `closed_reason`, and a latest task comment beginning `fleet-learning/1 ` followed by JSON `{task,cause,change,rule,checks:[{text,expect}]}`. `rule` is an exact typed canonical store identity, and `checks` needs both a positive prompt and an allowed neighbor. Native scope, status, expiry and resolver ranking apply. A passing read returns BASIC, probe hashes and an evidence digest; a failed or missing link returns a named REFUSED, and source failure remains UNKNOWN. Limits are `learning.max_checks` and `learning.max_postmortem_bytes`. Every read rechecks current state; no assessment is persisted, no watcher is armed, and retrieval is not enforcement or live healing. There is no new CLI registration or route change.
+`store.learning` takes one field, `task`, and reads nothing yet: for `task/<id>` it answers `REFUSED` with the reason `canonical_task_reader_unavailable`, for anything else `REFUSED` with `canonical_task_id_required`.
 
 `cli.run` is a moved seat or session verb, its words as typed: it answers `{lines,notes,rc}`, and a flag fleetd hasn't taken answers
 `not_moved:true` so the old release serves that spelling. `exec` (`{argv,env,cwd,unset}`) tells the client what to become in its own pane.
@@ -838,7 +825,7 @@ read itself moves nothing except the record of which `[n]` named which row. Each
 receipt is `{room, receipt:{rows:[{i,id}],had,fits,never}, whole_ids?}`. Once it
 has printed the rows the client sends each one back as `chat.delivered`, which
 discharges the delivery cursor: one bounded window (`chat.scan_cap_bytes`) past the
-cursor, up to the first owed row not shown, up to `chat.delivery_passes` passes,
+cursor, up to the first owed row not shown, up to 64 passes,
 and a rename commit of the wake cursor then the delivery cursor. A client whose
 stdout is a FIFO another process in its session holds sends `cut`, which records
 the rows and delivers nothing. `--deliver` skips that check. A call with no session
@@ -935,13 +922,12 @@ prove, prints the refusal and joins nothing.
   the same ring. The client prints the line, then sends `chat.rung`, retrying across a restart. That moves exactly the offer's rows from new to
   announced, once. A repeat finds no offer and moves nothing, and a row that arrived after the offer stays new.
 - **A wake is an announcement, never a delivery.** A row a ring counted stays owed to the reader until a read delivers it or an ack clears it.
-- **The newest wait of a seat and kind stands.** An older one of the same kind still parked answers `superseded` and exits, so a client that
-  reconnected replaces the connection it lost. `follow` (sent by `--follow`) is the kind: a one-shot never takes over a follower, nor a
-  follower a one-shot, so a delegate's `--room` one-shot stands beside its seat's beacon (setting `chat.wait_takeover`: `kind`, or `seat`
-  for one wait per seat).
+- **A later one-shot never ends an earlier one.** A second wait of the same seat, session and command stands behind the first, unanswered, and
+  takes its place when that one ends. A wait that is taken down (`chat.wait_down`), or that belongs to a former session of the seat, answers
+  `superseded` and exits. A follower (`follow`, sent by `--follow`) does not stand in that line.
 - **`chat.wait_down` retires a seat's wait and arms nothing.** The parked one answers `superseded`. Its `seat` names whose: the caller's own
   when absent, another seat's only for a key holding `seats.manage` (`capability_not_held` else). `fleetc chat wait --follow` loops one-shot
-  waits, `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
+  waits, `--once` ends a follow after one ring, and `--replace` arms a wait although one stands; `--replace --seat S` (or `--down --seat S`)
   for an S other than the key's own seat (`session.whoami`) takes S's waits down by name and arms nothing, since a key never waits as another seat.
   For the key's own seat, `--replace` arms the newest wait and sends `client.replace: true`, which exempts it from the duplicate-beacon refusal
   (a second live arm on one command is refused, but the caller who asked to replace is not a duplicate).
@@ -1240,17 +1226,12 @@ policy. List remains page-bounded with indexed queue/result joins, without
 per-job history reads. Both clients' existing wait/status output shows queue
 age, changed reasons, the next-attempt bound and unknown placement ETA; no
 extra process or timer runs at rest.
-`job.log` pages `offset`/`limit` bytes, or answers `tail` bytes / `lines`
-lines counted from the log's end (stored or live on the node); `tail` and
-`lines` clamp to `log.tail_bytes` / `read.tail_lines`. A finished job's
-stored log is only its last `log.tail_bytes`; `job.log` with `node: true`
-reads the log file on the job's node instead, running or finished:
-`limit` bytes (default and cap `read.page_bytes`; 0 reads none) from
-`offset` (default 0), both nonnegative integers or INVALID, answering
-`text`, `offset`, `next`, `size` (the file's bytes), `eof` (`next` reached
-`size`) and `node`. A window past the end answers no bytes with the size.
-A job with no node yet answers no bytes and `size` null; a node that no
-longer holds the file refuses NOT_FOUND. The caller needs `job.read`, as
+`job.log` pages `offset`/`limit` bytes of the job's log (`offset` default 0,
+`limit` default and cap `read.page_bytes`), or answers its last `lines` lines. With
+`node: true` a job whose log is not stored here yet is read from the file on its
+node. The answer holds `log` (the text), `text` (the same bytes in base64),
+`offset`, `next`, `total` and `eof` (`next` reached `total`). A window past the end
+answers no bytes. The caller needs `job.read`, as
 for every `job.log`. `attempt` names the attempt whose log is read (without
 it, the newest one's); one with no log here refuses NOT_FOUND with those that
 have one. The answer names its `attempt`, and in `earlier_attempts` the ended
@@ -1264,7 +1245,7 @@ answer reports, it never writes placement's down-cache.
 
 ### Forge-key binding
 
-`admin.forge.key.create` is domain-admin-only, checked again inside the writer before any key/file effect. It accepts `project`, `repo`, `remote_url`, independently verified `known_hosts`, optional `mode` (`existing`, the default, or explicit `generated`) and optional `key_path`. Existing mode uses the supplied absolute path or the admin-owned service setting `policy["forge.key_path"]` in `fabd.json` (shipped empty). Empty, unreadable, encrypted, unsafe or malformed paths refuse without generation or permission repair. A supplied path must be a private regular single-link file outside fabd state, never a symlink. Generated mode rejects a supplied path and creates/reuses only its state-owned per-repository key. Success returns the public half and canonical remote, never private material. Both modes retain repository-scoped credentials, strict host verification and isolated SSH options; an active binding to another remote refuses until explicitly revoked. `admin.forge.key.revoke` stops using the binding, not deletes the key. Existing-key files are never copied, chmodded, rewritten or removed by binding, revocation or project cleanup. Other projects/repos do not inherit an active credential from the service's default path.
+`admin.forge.key.create` is domain-admin-only. It takes `project`, `repo` and optional `forge` (`github` when absent), refuses NOT_FOUND for a repository Fab does not know, and answers `forge_key`: a record with `key_id`, `project`, `forge`, `fingerprint`, `revoked` and `created_ms`. It makes no key file and takes no path to one. `admin.forge.key.revoke` takes `key_id` and marks that record revoked.
 
 ### Binding and the gateway
 

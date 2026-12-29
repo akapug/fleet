@@ -2,7 +2,7 @@
 //! runs as its seat, so this door cannot tell the two apart: rules/legacy_fence.ts refuses a helper's add or drop.
 
 use super::*;
-use crate::best::{block, budget, entries, DEFAULT_BYTES, FIELD, SETTING};
+use crate::best::{block, entries, DEFAULT_BYTES, FIELD};
 
 const USAGE: &str = "usage: fleet seat best [<seat>] [--json]
        fleet seat best add VALUE --date YYYY-MM-DD --source ID --reached TEXT --killed TEXT
@@ -29,9 +29,8 @@ pub(super) fn writes(rest: &[String]) -> bool {
 pub(super) fn seat_best(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let usage = || CliAnswer::refuse(2, USAGE.to_owned());
     if asks_help(rest) { return usage(); }
-    let own = helpers::seat_of(call.caller_text("name").unwrap_or("")).to_owned();
-    let raw = if duty.fact_settings.is_some() { None } else { read_settings_map(&duty.global_dir).ok() };
-    let cap = budget(Some(&helpers::setting(duty, &raw, SETTING, json!(DEFAULT_BYTES))));
+    let own = ownrecord::seat_of(call.caller_text("name").unwrap_or("")).to_owned();
+    let cap = DEFAULT_BYTES;
     match rest.first().map(String::as_str) {
         Some("add") => {
             let (mut words, mut parts) = (Vec::new(), Map::new());
@@ -54,14 +53,14 @@ pub(super) fn seat_best(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
             if !is_date(part("date")) || ["value", "reached", "killed"].iter().any(|k| part(k).is_empty()) { return usage(); }
             let mut refused = None;
             let mut size = 0;
-            let wrote = helpers::fenced_update(duty, "best", &own, |rec| {
+            let wrote = ownrecord::fenced_update(duty, "best", &own, |rec| {
                 let mut list = entries(rec);
                 // When it was written: a compaction before that could not carry it (fleetd-hooks powercompact/check.rs).
                 parts.insert("at".into(), json!(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)));
                 list.push(Value::Object(parts.clone()));
                 size = block(&list, usize::MAX).len();
                 if size > cap {
-                    refused = Some(format!("fleet seat best add: refused - the list would take {size} bytes, over {SETTING}={cap}; shorten it or drop one first (fleet seat best drop N); nothing was written"));
+                    refused = Some(format!("fleet seat best add: refused - the list would take {size} bytes, over {cap} bytes; shorten it or drop one first (fleet seat best drop N); nothing was written"));
                     return;
                 }
                 rec.insert(FIELD.into(), Value::Array(list));
@@ -76,7 +75,7 @@ pub(super) fn seat_best(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
             let [_, n] = rest else { return usage() };
             let Some(at) = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else { return usage() };
             let mut gone = None;
-            let wrote = helpers::fenced_update(duty, "best", &own, |rec| {
+            let wrote = ownrecord::fenced_update(duty, "best", &own, |rec| {
                 let mut list = entries(rec);
                 if at < list.len() {
                     gone = Some(list.remove(at));
@@ -103,7 +102,7 @@ pub(super) fn seat_best(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
             let text = block(&list, usize::MAX);
             if text.is_empty() { return CliAnswer::out(0, vec![format!("{seat} has written no measured best (fleet seat best --help)")]); }
             let mut lines: Vec<String> = text.lines().enumerate().map(|(i, l)| if i == 0 { l.to_owned() } else { format!("{i}{}", &l[1..]) }).collect();
-            lines.push(format!("{} of {cap} bytes ({SETTING})", text.len()));
+            lines.push(format!("{} of {cap} bytes", text.len()));
             CliAnswer::out(0, lines)
         }
     }

@@ -624,31 +624,10 @@ fn read_all_named_tokens(seats_dir: &Path, archive_dir: &Path) -> Result<BTreeSe
                 .map_err(|_| format!("UNKNOWN: record {} is not UTF-8", file.display()))?;
             let doc: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("UNKNOWN: record {} did not parse ({e})", file.display()))?;
-            walk_strings(&doc, &word, &mut tokens);
+            fleetd_seats::devincensus::walk_strings(&doc, &word, &mut tokens);
         }
     }
     Ok(tokens)
-}
-
-fn walk_strings(doc: &Value, word: &fleetd_infra::regex::Regex, tokens: &mut BTreeSet<String>) {
-    match doc {
-        Value::Object(map) => {
-            for v in map.values() {
-                walk_strings(v, word, tokens);
-            }
-        }
-        Value::Array(items) => {
-            for v in items {
-                walk_strings(v, word, tokens);
-            }
-        }
-        Value::String(s) => {
-            for m in word.find_iter(s) {
-                tokens.insert(m.as_str().to_owned());
-            }
-        }
-        _ => {}
-    }
 }
 
 fn dead_set_sha256(dead: &BTreeSet<String>) -> String {

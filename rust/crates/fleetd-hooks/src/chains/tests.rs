@@ -92,6 +92,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
             let state = match jid {
                 "job_dead00000000000000000001" => "CANCELLED",
                 "job_live00000000000000000002" | "job_c96bf44a7fd65cdaee110ea5" => "RUNNING",
+                "job_4fd54b91ddac187689f2d885" => "EXPIRED",
                 _ => "SUCCEEDED",
             };
             let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": true, "job": {"job_id": jid, "state": state}}), 1 << 20);
@@ -110,7 +111,6 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
     cfg.descriptors.clear();
     cfg.settings = BTreeMap::from([
         ("angles.wait_s".to_owned(), json!(60)),
-        ("angles.window_s".to_owned(), json!(3600)),
         ("angles.min_used".to_owned(), json!(2)),
         ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
         ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),
@@ -241,6 +241,59 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
     let ended: Value = serde_json::from_str(&ended).unwrap();
     assert!(ended.pointer("/state/current").is_some_and(Value::is_null), "{ended}");
 
+    seed_wait("sess-quote", "job_4fd54b91ddac187689f2d885", 50.0 * 60.0);
+    let quoted = run_bash(
+        "sess-quote",
+        "q2",
+        "fab task update task/26014 --criterion \"... fab job wait ...\"",
+    );
+    assert!(
+        quoted.judgment.notes.is_empty(),
+        "a quoted `fab job wait` must not make an ended job a wait: {:?}",
+        quoted.judgment.notes
+    );
+    seed_wait("sess-quote-named", "job_4fd54b91ddac187689f2d885", 50.0 * 60.0);
+    let named = run_bash("sess-quote-named", "q3", "fab job wait job_4fd54b91ddac187689f2d885");
+    assert!(
+        named
+            .judgment
+            .notes
+            .iter()
+            .any(|n| n.contains("[fleet angles]") && n.contains("job_4fd54b91ddac187689f2d885")),
+        "a `fab job wait` that names its job is a wait, so the note must be due: {:?}",
+        named.judgment.notes
+    );
+
+
+    seed_wait("sess-wait-ended", "job_4fd54b91ddac187689f2d885", 5.0);
+    let post = serde_json::to_vec(&json!({
+        "session_id": "sess-wait-ended",
+        "tool_name": "Bash",
+        "tool_use_id": "w1",
+        "tool_input": {"command": "fab job wait job_4fd54b91ddac187689f2d885"},
+        "tool_response": {"stdout": "job job_4fd54b91ddac187689f2d885 state=SUCCEEDED exit_code=0\n"}
+    }))
+    .unwrap();
+    let post_call = Call::decode(Event::PostToolUse, &post).unwrap();
+    let post_eval = host.evaluate_call(&post_call, "w1", SelectionMode::Full).unwrap();
+    host.apply_after(&post_eval.call_id, &post_eval.after, &|_| false).unwrap();
+    assert!(post_eval.judgment.notes.is_empty(), "an ended job is no wait: {:?}", post_eval.judgment.notes);
+    let ended_state: Value = serde_json::from_str(
+        &fs::read_to_string(state_root.join("session-state/angle-wait/sess-wait-ended.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ended_state.pointer("/state/jobs/job_4fd54b91ddac187689f2d885").is_none(),
+        "a `fab job wait` whose output says the job ended must drop it from angle-wait state: {ended_state}"
+    );
+    assert!(ended_state.pointer("/state/current").is_some_and(Value::is_null), "{ended_state}");
+    // prove 16031: a wait on a job held in a shell variable is still a wait on the current job.
+    for (n, cmd) in ["while ! fab job wait \"$J\"; do sleep 60; done"].iter().enumerate() {
+        let sess = format!("sess-var{n}");
+        seed_wait(&sess, "job_4fd54b91ddac187689f2d885", 50.0 * 60.0);
+        let eval = run_bash(&sess, "v1", cmd);
+        assert!(eval.judgment.notes.iter().any(|x| x.contains("[fleet angles]")), "{cmd}: counted as no wait: {:?}", eval.judgment.notes);
+    }
     for _ in 0..8 {
         if std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
             break;
@@ -264,7 +317,6 @@ fn angle_wait_requires_red_job_or_failed_cure_in_hour_14939() {
     cfg.descriptors.clear();
     cfg.settings = BTreeMap::from([
         ("angles.wait_s".to_owned(), json!(60)),
-        ("angles.window_s".to_owned(), json!(3600)),
         ("angles.min_used".to_owned(), json!(2)),
         ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
     ]);
@@ -354,7 +406,6 @@ fn angle_wait_post_rule_order_and_readonly_log_readers_43763a75() {
     cfg.descriptors.clear();
     cfg.settings = BTreeMap::from([
         ("angles.wait_s".to_owned(), json!(60)),
-        ("angles.window_s".to_owned(), json!(3600)),
         ("angles.min_used".to_owned(), json!(2)),
         ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
         ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),

@@ -11,7 +11,7 @@ func TestReviewDispatchSpellingsRouteToTheirOwnerVerb(t *testing.T) {
 		"fab dispatch": "fab dispatch", "fab dispatch send": "fab dispatch", "fab dispatch add": "fab dispatch",
 		"fab dispatch verdict": "fab dispatch", "fab dispatch list": "fab dispatch", "fab dispatch show": "fab dispatch",
 		"fab dispatch cancel": "fab dispatch", "fab dispatch melds": "fab dispatch", "fab dispatch weekly": "fab dispatch",
-		"fab review done": "fab review", "fab owed": "fab owed", "fab preread": "fab preread",
+		"fab review done": "fab review",
 	}
 	table := shippedTable(t)
 	for spelling, owner := range served {
@@ -26,7 +26,7 @@ func TestReviewDispatchSpellingsRouteToTheirOwnerVerb(t *testing.T) {
 			t.Errorf("%s has no handler in this client", owner)
 		}
 	}
-	for _, word := range []string{"dispatch", "review", "owed", "preread"} {
+	for _, word := range []string{"dispatch", "review"} {
 		if got := table.Aliases["fleet "+word]; !slices.Equal(got, []string{"fab", word}) {
 			t.Errorf("fleet %s aliases to %v, want [fab %s]", word, got, word)
 		}

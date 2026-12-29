@@ -8,7 +8,7 @@ main[data-page=chat] p{max-width:none}
 .list h1{margin:0 0 4px;font-size:var(--t-md)}.list .find input{max-width:none;width:100%}.list .tabs{margin:0 0 8px;border-bottom:1px solid var(--line2)}.list .tabs .pill{display:inline-flex;gap:3px;padding:6px 4px;font-size:var(--t-xs)}.list .tabs{gap:0;justify-content:space-between}.list .tabs small{font-size:inherit}.tabs b{color:var(--bad)}.list .tabs .markall{align-self:center;padding:4px 8px;font:inherit;font-size:var(--t-xs);color:var(--accent);background:var(--elev);border:1px solid var(--accent);border-radius:8px;cursor:pointer;white-space:nowrap}.list .find{margin:0 0 8px}.list .stats{padding:8px 9px 0}
 .items,#rows{flex:1;min-height:0;overflow-y:auto}
 .items a{display:block;padding:7px 9px;border-radius:8px}.items a:hover{background:var(--hover)}.items a.on{background:var(--soft)}
-.items details{margin:8px 0}.items summary{padding:4px 9px;font-size:var(--t-sm);color:var(--mut)}
+.items details{margin:8px 0}.items .start{font-size:var(--t-sm);color:var(--accent)}.items summary{padding:4px 9px;font-size:var(--t-sm);color:var(--mut)}
 .items .rn{color:var(--fg)}.rn{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;font-weight:600;overflow-wrap:anywhere}.rn small{margin-left:auto}
 .rl{display:block;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}
 .items .ans{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--fg)}
@@ -32,18 +32,19 @@ main[data-page=chat] p{max-width:none}
 /* An agent's lane is a conversation (chat.rs Talk): his words tinted as his rows are, the agent's plain on the page, and what
    stood between them folded to a line. */
 #rows .turn{font-size:var(--t-base);color:var(--fg);background:none;border-color:transparent}#rows .exchanges>.last{border-left-color:var(--ok)}#rows .now{border-left:4px dotted var(--warn)}
-.quote{width:fit-content;max-width:100%;margin:2px 0;padding-left:8px;border-left:2px solid var(--line2);font-size:var(--t-sm);color:var(--mut);cursor:pointer}.quote:hover{border-color:var(--accent)}
+.room .meta>button{margin:-14px 0;border:0;padding:0;background:none;font-size:var(--t-xs);color:var(--accent);cursor:pointer}.quote{width:fit-content;max-width:100%;margin:2px 0;padding-left:8px;border-left:2px solid var(--line2);font-size:var(--t-sm);color:var(--mut);cursor:pointer}.quote:hover{border-color:var(--accent)}
 .txt{max-width:88ch}.long:not(.open) .txt{max-height:18em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 70%,transparent);mask-image:linear-gradient(#000 70%,transparent)}
 .whole,.rx{font-size:var(--t-sm)}.whole{color:var(--accent)}.rx{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px;color:var(--mut)}.room .rx-pill{padding:1px 7px;font-size:var(--t-xs);border-radius:99px}.room .rx-pill.mine{border-color:var(--accent);background:var(--soft);color:var(--accent)}#rows article.flash{outline:2px solid var(--accent)}
 #rows details{margin:8px 0 0;padding:2px 14px;font-size:var(--t-sm);color:var(--mut)}#rows summary{font-weight:400}#rows details[open]{border-left:2px solid var(--line2)}.turns-note{margin:4px 0 0;font-size:var(--t-xs)}
 .new{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:var(--t-sm);color:var(--bad)}.new::before,.new::after{content:"";flex:1;border-top:1px solid}
-.reacts{display:inline-flex;flex-wrap:wrap;gap:2px;margin-left:6px}.room .react{padding:0 6px;font-size:var(--t-xs)}
-.room .jump{position:absolute;right:20px;bottom:5rem;border-color:var(--accent);border-radius:99px;color:var(--accent)}
+.reacts{display:inline-flex;flex-wrap:wrap;gap:2px;margin-left:6px}@media (pointer:coarse){.reacts{margin-bottom:10px}}.room .react{padding:0 6px;font-size:var(--t-xs)}
+/* On the foot of the rows and over whatever stands below them, however high the box has grown. */
+.room .jump{position:relative;z-index:1;flex:none;align-self:flex-end;height:2rem;margin:-2.5rem 20px .5rem;border-color:var(--accent);border-radius:99px;color:var(--accent)}
 form.post{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;border-top:1px solid var(--line)}
 form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-sizing:content;resize:none;padding:8px 12px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px}form.post textarea::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}form.post textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
 .room form.post button{min-height:2.6rem;color:var(--bg);background:var(--accent);border:0;font-weight:600}.room form.post [data-picture]{color:var(--mut);background:none;font-weight:400}
 .said:not(:empty),.replying,.readonly{margin:0;padding:8px 16px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}.said{margin:0}.said.bad{color:var(--bad)}.readonly{border-top:1px solid var(--line)}.replying button{margin-left:6px}
-form.post{position:relative}.quoted{position:absolute;bottom:100%;left:0;right:0;display:flex;align-items:center;gap:6px;margin:0;padding:4px 12px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere;background:var(--elev);border-top:1px solid var(--line);border-left:4px solid var(--accent)}.quoted span{flex:1;min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}.room form.post .quoted button{min-height:2.2rem;min-width:2.2rem;color:var(--mut);background:none}@media (hover:none){#rows .turn:not(.asked) .txt{cursor:pointer}}
+.room .jump:has(~form .quoted){margin:-6rem 20px 4rem}form.post{position:relative}.quoted{position:absolute;bottom:100%;left:0;right:0;display:flex;align-items:center;gap:6px;margin:0;padding:4px 12px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere;background:var(--elev);border-top:1px solid var(--line);border-left:4px solid var(--accent)}.quoted span{flex:1;min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}.room form.post .quoted button{min-height:2.2rem;min-width:2.2rem;color:var(--mut);background:none}@media (hover:none){#rows .turn:not(.asked) .txt{cursor:pointer}}
 .room:has(>.readonly) #rows:empty{flex:0 0 auto;padding:0;background:none}.room:has(>.readonly) #rows:empty~.readonly{border-top:0;padding-top:12px}
 .ac{margin:0 12px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--elev)}.ac div{padding:6px 10px;border-radius:6px;cursor:pointer}.ac div.on{background:var(--soft);color:var(--accent)}
 /* Wide windows: the space works, as a column beside the room; from 2200 px also larger type, and a second column while
@@ -67,5 +68,5 @@ form.post{position:relative}.quoted{position:absolute;bottom:100%;left:0;right:0
  main[data-page=chat]{padding:0}#rows{padding:8px}#rows article{padding:7px 10px}main[data-page=chat]>:is(.me,.sub){margin:8px 16px}.chat{display:flex;border:0;border-radius:0}.list,.room{flex:1}
  .raildrag,.list.has-room,.room.empty{display:none}.back{display:inline}
  /* Below 16 px a phone zooms the page when the box is tapped. */
- form.post textarea{font-size:16px}.ac div{padding:10px}.room .react,.room .rx-pill{min-width:32px;min-height:32px}.room h2 a{min-height:32px;align-content:center}
+ form.post textarea{font-size:16px}.ac div{padding:10px}form.post textarea{min-height:44px}
 }

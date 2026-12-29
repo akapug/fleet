@@ -455,45 +455,11 @@ static ZONE_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ZoneEntry>>> = std::
 #[cfg(unix)]
 fn zone_cache() -> &'static std::sync::Mutex<Vec<ZoneEntry>> {
     ZONE_CACHE.get_or_init(|| {
-        crate::heap::register(|| Some(vec![zone_cache_census()]));
         std::sync::Mutex::new(Vec::new())
     })
 }
 
-#[cfg(unix)]
-fn zone_cache_census() -> crate::heap::Reading {
-    use crate::heap::Reading;
-    let r = Reading::new(
-        "infra.time.zone_cache",
-        "time.rs:ZONE_CACHE",
-        "bounded stat-keyed cache of parsed TZif zones",
-    )
-    .bound(ZONE_CACHE_MAX);
-    let Some(held) = ZONE_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, entries| {
-        let bytes: usize = entries
-            .iter()
-            .map(|e| std::mem::size_of::<ZoneEntry>() + e.zone.heap_bytes())
-            .sum();
-        r.entries(entries.len()).bytes(bytes as u64)
-    })
-}
-
 impl Zone {
-    #[cfg(unix)]
-    fn heap_bytes(&self) -> usize {
-        self.transitions.capacity() * std::mem::size_of::<(i64, i64)>()
-            + self.abbrs.capacity() * std::mem::size_of::<String>()
-            + self.abbrs.iter().map(String::capacity).sum::<usize>()
-            + self.first_abbr.capacity()
-            + self
-                .rule
-                .as_ref()
-                .map_or(0, |r| r.names.0.capacity() + r.names.1.capacity())
-    }
-
     /// The zone `time.localtime` reads: `$TZ` named (under /usr/share/zoneinfo), else /etc/localtime, else UTC.
     pub fn local() -> Zone {
         if let Some(name) = std::env::var("TZ").ok().filter(|n| !n.is_empty()) {
@@ -1308,10 +1274,5 @@ mod tests {
         let rchar = crate::proc::thread_read_delta(mark).expect("linux thread rchar");
         assert_eq!(rchar, 0, "50 warm Zone::load + Zone::local calls must not re-read TZif files; read {rchar} B");
 
-        let reading = zone_cache_census();
-        assert!(
-            reading.entries >= 1 && reading.bytes.is_some_and(|b| b > 0),
-            "zone cache census must report held entries: {reading:?}"
-        );
     }
 }

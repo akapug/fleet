@@ -919,7 +919,7 @@ enum ProbeSpec {
         beside_live: bool,
         path: &'static str,
         field: &'static str,
-        every_setting: &'static str,
+        every_s: f64,
     },
     Unknown,
 }
@@ -931,13 +931,13 @@ fn catalogue_probe(name: &str) -> ProbeSpec {
             beside_live: true,
             path: fleetd_infra::release_flips::STATE,
             field: "/last/at",
-            every_setting: "releasefollow.every",
+            every_s: 60.0,
         },
         "node-follow" => ProbeSpec::File {
             beside_live: false,
             path: ".state/release-follow/nodes.json",
             field: "/epoch",
-            every_setting: "releasefollow.every",
+            every_s: 60.0,
         },
         "seat-wake" => ProbeSpec::Tick("seat-wake"),
         "seat-health" => ProbeSpec::Tick("seat-health"),
@@ -1118,9 +1118,9 @@ impl Loops {
                 beside_live,
                 path,
                 field,
-                every_setting,
+                every_s,
             } => {
-                let every = values.get(every_setting).and_then(parse_setting_secs);
+                let every = Some(every_s);
                 let link = crate::threads::settings_from(values.clone())("bones.threads.release_link");
                 let live = link.as_ref().and_then(Value::as_str).map(|raw| crate::threads::expand(raw, &self.global, self.fab.as_deref()));
                 let root = if beside_live { live.as_deref().and_then(Path::parent) } else { self.fab.as_deref() };
@@ -1190,20 +1190,6 @@ impl Loops {
     /// The loop ratings fold the tails keep, when mounted.
     pub fn fold(&self) -> Option<crate::tails::Fold> {
         self.fold.clone()
-    }
-}
-
-impl LoopState {
-    /// Entries and a byte floor for the census: each loop's episodes and judgements (their values by size alone) and hands.
-    pub fn census(&self) -> (usize, u64) {
-        use fleetd_infra::heap::{shallow_tree, shallow_vec, HeapSize};
-        let nested = |m: &BTreeMap<String, BTreeMap<String, LoopEpisode>>| m.iter().map(|(k, v)| k.heap_bytes() + shallow_tree(v)).sum::<usize>();
-        let judged: usize = self.judged.iter().map(|(k, v)| k.heap_bytes() + shallow_tree(v)).sum();
-        let hands: usize = self.hands.iter().map(|(k, v)| k.heap_bytes() + shallow_vec(v)).sum();
-        let entries = self.episodes.values().map(BTreeMap::len).sum::<usize>()
-            + self.judged.values().map(BTreeMap::len).sum::<usize>()
-            + self.hands.values().map(Vec::len).sum::<usize>();
-        (entries, (nested(&self.episodes) + judged + hands + self.last.heap_bytes()) as u64)
     }
 }
 

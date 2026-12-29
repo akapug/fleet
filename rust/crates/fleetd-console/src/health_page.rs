@@ -165,7 +165,9 @@ impl<'a> Ops<'a> {
         for r in self.records() {
             let st = state(r);
             if st.eq_ignore_ascii_case("working") { working += 1; } else if st.eq_ignore_ascii_case("listening") { listening += 1; }
+            if st == fleetd_seats::state::NOT_STARTED { continue; }
             if is_down_intent(&st) { put_down += 1; continue; }
+            if crate::pages_people_trace::is_left_out(&st) { continue; }
             owed += 1;
             if is_trouble(&st) { trouble.push(down(r)); }
         }
@@ -393,16 +395,20 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         sub: claims_why.map_or_else(|| format!("by {}", count(holders.len(), "agent", "agents")), |w| clip(w, 90)),
         tone: if claims_why.is_some() { "warn" } else { "" },
     }));
-    let bar = sopt(ops.get("orca"), "bar").map_or_else(|| "the newest release is not known".to_owned(), |b| format!("the newest is {b}"));
+    // With none behind, the first part that runs another release than the newest is what is to be looked at.
+    let newest = sopt(ops.get("orca"), "bar");
+    let older = newest.and_then(|b| arr_field(ops.get("orca"), "parts").iter().find_map(|p| sopt(p, "version").filter(|v| *v != b).map(|v| format!("{} runs {v}; the newest is {b}", part_name(p)))));
+    let one_older = older.is_some();
+    let bar = older.unwrap_or_else(|| newest.map_or_else(|| "the newest release is not known".to_owned(), |b| format!("the newest is {b}")));
     let bar = arr_field(ops.get("orca"), "parts").iter().find(|p| sv(p, "color") == "red").map_or_else(|| bar.clone(), |p| format!("{}: {}", part_name(p), sopt(p, "version").unwrap_or("release not read")));
     if ops.get("orca_used").as_bool() != Some(false) { tiles.push_str(&tile(&match ops.orca() {
-        Some((tone, word)) => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: word.to_lowercase(), sub: bar, tone: if tone == "ok" { "" } else { "warn" } },
+        Some((tone, word)) => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: if word == "CHECK" { if one_older { "one is older" } else { "not known" }.into() } else { word.to_lowercase() }, sub: bar, tone: if tone == "ok" { "" } else { "warn" } },
         None => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: if ops.facts.is_some() { "no reading".into() } else { "not read".into() }, sub: clip(if ops.facts.is_some() { NO_ORCA } else { ops.why }, 90), tone: if ops.facts.is_some() { "" } else { "warn" } },
     })); }
     tiles.push_str(&tile(&Tile {
         id: "notary", href: "/signing", lab: "Agents' signed records",
-        big: if !notary.altered.is_empty() { format!("{} ALTERED", notary.altered.len()) } else if notary.why.is_some() { "not read".into() } else if notary.sound.is_empty() && notary.unproved.is_empty() { "none kept".into() } else { format!("{} unchanged", notary.sound.len()) },
-        sub: match (&notary.why, notary.unproved.len()) { (Some(w), _) => clip(w, 90), (None, _) => names(&notary.sound) },
+        big: if !notary.altered.is_empty() { format!("{} ALTERED", notary.altered.len()) } else if notary.why.is_some() { "not read".into() } else if notary.sound.is_empty() && notary.unproved.is_empty() { "none kept".into() } else if notary.unproved.is_empty() { format!("{} unchanged", notary.sound.len()) } else { format!("{} of {} checked", notary.sound.len(), notary.sound.len() + notary.unproved.len()) },
+        sub: match (&notary.why, notary.unproved.len()) { (Some(w), _) => clip(w, 90), (None, 0) => names(&notary.sound), (None, n) if notary.sound.is_empty() => format!("{n} could not be checked"), (None, n) => format!("{} unchanged; {n} could not be checked", names(&notary.sound)) },
         tone: if !notary.altered.is_empty() || notary.why.is_some() || !notary.unproved.is_empty() { "warn" } else { "" },
     }));
     let notes = strings(&data.facts, "notes");
@@ -628,11 +634,11 @@ fn agents(ops: &Ops<'_>, query: &Map<String, Value>) -> String {
                 let why = Column::of("Why", all.iter().map(|g| Some(g.reason.as_str())));
                 let _ = write!(out, "<h2>Not confirmed running <small>{}, by reason</small></h2>{}<table><tr>{}</tr>", r.down.len(), why.line(), why.row(vec!["<th>Agents</th>", "<th>State</th>", "<th>Why</th>", "<th>Who</th>"], 2).concat());
                 for g in all {
-                    let named = |who: &[String]| esc(&who.iter().map(|w| if g.state.is_empty() || g.state == "unknown" { w.clone() } else { format!("{w} ({})", fleetd_seats::state::shown(&g.state)) }).collect::<Vec<_>>().join(", "));
+                    let named = |who: &[String]| esc(&who.iter().map(|w| if g.state.is_empty() || g.state == "unknown" { w.clone() } else { format!("{w} ({})", crate::pages_people_trace::state_shown(&g.state, &serde_json::json!({"reason": g.reason}))) }).collect::<Vec<_>>().join(", "));
                     let who = if g.who.len() <= NAMES_MAX { named(&g.who) } else { format!("<details><summary>{} names</summary>{}</details>", g.who.len(), named(&g.who)) };
                     let cells = vec![
                         format!("<td data-l=\"Agents\" class=\"num\">{}</td>", g.who.len()),
-                        format!("<td data-l=\"State\">{}</td>", pill(if is_proven_down(&g.state) { "bad" } else { "warn" }, if g.state.is_empty() { "no record" } else { fleetd_seats::state::shown(&g.state) })),
+                        format!("<td data-l=\"State\">{}</td>", pill(if is_proven_down(&g.state) { "bad" } else { "warn" }, if g.state.is_empty() { "no record" } else { crate::pages_people_trace::state_shown(&g.state, &serde_json::json!({"reason": g.reason})) })),
                         format!("<td data-l=\"Why\">{}</td>", esc(&clip(&g.reason, 300))),
                         format!("<td data-l=\"Who\">{who}</td>"),
                     ];
@@ -765,14 +771,15 @@ fn speed(data: &PageData) -> String {
     if !notes.is_empty() { let _ = write!(out, "<ul class=\"lines\">{}</ul>", items(&notes)); }
     let row = |k: &str, v: String| format!("<dt>{k}</dt><dd>{}</dd>", esc(&v));
     let frames = match uopt(g, "refused_frames") { Some(0) => String::new(), _ => row("Frames refused", num(g, "refused_frames")) };
-    let _ = write!(out, "<div class=\"two\"><div><h2>Fleet's service</h2><dl>{}{}{}{}{}{}</dl></div><div><h2>Console</h2><dl>{}{}{}{}</dl></div></div>",
+    let left = match arr_field(g, "left").len() { 0 => String::new(), n => row("Callers that left before their answer", n.to_string()) };
+    let _ = write!(out, "<div class=\"two\"><div><h2>Fleet's service</h2><dl>{}{}{}{}{}{frames}{left}</dl></div><div><h2>Console</h2><dl>{}{}{}{}</dl></div></div>",
         row("Up", uopt(g, "uptime_s").map_or_else(|| "not read".into(), |s| age_m_dh(s as f64))),
         row("Calls", num(g, "total_calls")), row("Refused", num(g, "refused_calls")),
         row("Unanswered", format!("{} (limit {})", num(g, "unanswered_calls"), num(bars, "unanswered_max"))),
-        row("Connections that said nothing", num(g, "silent_dials")), frames,
+        row("Connections that said nothing", num(g, "silent_dials")),
         row("Pages drawn", num(con, "draws")), row("Middle draw", ms(fopt(con, "median_build_ms"))),
         row("Listener refusals", num(con, "listener_refusals")), row("Listens on", format!("{}:{}", sopt(con, "bind").unwrap_or("not read"), num(con, "port"))));
-    for (title, key) in [("Unanswered calls", "unanswered"), ("Refused frames", "refused")] {
+    for (title, key) in [("Unanswered calls", "unanswered"), ("Callers that left before their answer", "left"), ("Refused frames", "refused")] {
         let lines: Vec<String> = arr_field(g, key).iter().rev().filter_map(|c| serde_json::from_value::<crate::health::UnansweredCall>(c.clone()).ok()).map(|c| esc(&crate::health::name_call(&c))).collect();
         if lines.is_empty() && !arr_field(g, key).is_empty() && signed::withheld(data) { let _ = write!(out, "<h2>{title}</h2><p class=\"sub\">{SIGN_IN}</p>"); }
         if !lines.is_empty() { let _ = write!(out, "<h2>{title}</h2><ul class=\"lines\">{}</ul>", items(&lines)); }

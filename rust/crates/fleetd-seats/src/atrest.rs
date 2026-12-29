@@ -211,9 +211,8 @@ fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door:
     loop {
         match session_turn(duty, session, crate::record::now_epoch(), record).0 {
             Some("IDLE" | "ERRORED") => return Ok(true),
-            None => return Ok(false),
-            Some(_) if (door.clock.now)() >= deadline => return Ok(false),
-            Some(_) => (door.clock.sleep)(LOOK_S),
+            _ if (door.clock.now)() >= deadline => return Ok(false),
+            _ => (door.clock.sleep)(LOOK_S),
         }
     }
 }

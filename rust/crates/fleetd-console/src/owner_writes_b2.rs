@@ -7,7 +7,7 @@
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
     fleet_home_root, load_pieces_off, load_pieces_table, now_epoch, read_json_opt, read_regular, read_settings_map,
-    read_skill, read_toggle, valid_word_token, validate_reboot_plan, STORE_SUBDIRS, TOGGLES,
+    read_skill, read_toggle, reboot_agents, valid_word_token, validate_reboot_plan, STORE_SUBDIRS, TOGGLES,
 };
 use crate::owner_writes::{
     append_jsonl, e400, e409, e503, lock_path_raw as lock_path, now_iso as now_ts, owner_admit, owner_task_verb, task_or_refusal,
@@ -313,33 +313,41 @@ fn post_piece(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     Ok(json!({"ok": true, "said": format!("Put {name} back (run {run})."), "run": run, "lines": [format!("restored {name} from run {run}")]}))
 }
 
-fn edit_project_registry(store: &DecisionStore, name: &str, f: impl FnOnce(&mut Map<String, Value>) -> WriteRes) -> WriteRes {
-    let link = store.global_dir().join("registry.json");
-    let reg_path = fleetd_infra::fs::shared_target(&link).map_err(|e| e503(format!("{}: {e}", link.display())))?;
-    let global = reg_path.parent().ok_or_else(|| e503("registry projection has no parent directory"))?;
-    let _guard = lock_path(&global.join(".state").join("registry.lock")).map_err(e503)?;
-    let mut reg = read_json_obj_or_empty(&reg_path, store.max_bytes(), "registry.json is not a JSON object")?;
-    let proj = reg.get_mut("projects").and_then(Value::as_object_mut).and_then(|p| p.get_mut(name)).and_then(Value::as_object_mut)
-        .ok_or_else(|| e400(format!("no such project: {name}")))?;
-    let out = f(proj)?;
-    write_json_atomic(&reg_path, &Value::Object(reg))?;
-    Ok(out)
+/// " It was red, set by you today 3:40pm.": the light a press took the place of; none when the scan's stood.
+fn light_was(store: &DecisionStore, was: Option<&fleetd_infra::pyjson::PyJson>) -> Option<String> {
+    use fleetd_infra::pyjson::PyJson;
+    let was = was?;
+    let colour = was.get("colour").and_then(PyJson::as_str)?;
+    let by = was.get("by").and_then(PyJson::as_str).map(|by| format!(", set by {by}")).unwrap_or_default();
+    let at = match was.get("ts") { Some(PyJson::Int(ts)) => format!(" {}", store.owner_time(ts)), _ => String::new() };
+    Some(format!(" It was {colour}{by}{at}."))
 }
 
 fn post_projects_state(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    use fleetd_store::registry_write::{set_state, Refusal, StateRequest};
     let (name, colour) = (trim_str(payload.get("name")), trim_str(payload.get("colour")));
     if !valid_name_word(name) || !matches!(colour, "green" | "yellow" | "orange" | "red" | "clear") {
         return Err(e400("name and a colour (green, yellow, orange, red, clear) are required"));
     }
     let reason = prose_arg(payload.get("reason"), 2000);
     if colour != "clear" && reason.is_none() { return Err(e400("a colour needs a reason: what decided it, and what would change it back")); }
-    edit_project_registry(store, name, |proj| {
-        if colour == "clear" { proj.insert("state".into(), Value::Null); proj.remove("colour"); } else {
-            proj.insert("colour".into(), json!(colour));
-            proj.insert("state".into(), json!({"colour": colour, "reason": reason.unwrap_or_default(), "by": store.owner_name(), "ts": now_ts()}));
+    let link = store.global_dir().join("registry.json");
+    // The publisher locks beside the file a linked registry.json points at.
+    let projection = fleetd_infra::fs::shared_target(&link).map_err(|e| e503(format!("{}: {e}", link.display())))?;
+    let authored = fleetd_seats::team::authored_path(store.global_dir());
+    let req = StateRequest { name, colour, reason: reason.as_deref().unwrap_or_default(), by: store.owner_name(), apply: true };
+    let said = match set_state(&projection, &authored, &req, std::time::Duration::from_secs(2)) {
+        // The last press wins, so the answer says what it replaced: an old tab's press is not silent.
+        Ok(change) => {
+            let is = if colour == "clear" { format!("{name} has no light of yours now.") } else { format!("Project {name} is {colour} now.") };
+            is + &light_was(store, change.was.as_ref()).unwrap_or_default()
         }
-        Ok(json!({"ok": true, "name": name, "colour": colour, "said": format!("Project {name} state set to {colour}.")}))
-    })
+        Err(Refusal::Unchanged(_)) if colour == "clear" => format!("{name} has no light of yours to clear."),
+        Err(Refusal::Unchanged(_)) => format!("{name} is already {colour} for that reason."),
+        Err(Refusal::ValueError(why)) if why.contains("is held by a registry writer") => return Err(e503(format!("lock busy: {why}"))),
+        Err(Refusal::ValueError(why)) => return Err(e400(why)),
+    };
+    Ok(json!({"ok": true, "name": name, "colour": colour, "said": said}))
 }
 
 fn parse_word_list(payload: &Map<String, Value>, field: &str) -> Result<Vec<String>, (u16, Value)> {
@@ -404,7 +412,17 @@ fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> Wr
             let chat = fleetd_chat::store::ChatStore::new(store.chat_dir(), store.state_root());
             let told = post_room(&chat, &team::room_of(global, name), &text, &format!("team/{name}@{v}"));
             let untold = told.err().map_or_else(String::new, |why| format!(" The agents were not told: {why}."));
-            Ok(json!({"ok": true, "name": name, "team_v": v, "team": {"v": v, "members": done.team.members}, "lines": team::diff(&base, &done.team.members), "said": format!("You {did}.{untold}")}))
+            let lead = done.team.members.iter().find(|m| m["role"] == "lead").and_then(|m| m["seat"].as_str())
+                .filter(|lead| base.iter().any(|m| m["seat"] == *lead && m["role"] != "lead" && m["stands_in"].is_i64()));
+            let left = lead.map_or_else(String::new, |lead| format!(" {lead} was a stand-in and cannot stand in for itself, so {} now.", done.team.stand_ins().first().map_or_else(|| "nobody stands in".to_owned(), |next| format!("{next} is first"))));
+            // The Team page lists every agent of the project, so one taken off whose own record still names it stays there.
+            let stays: String = base.iter().filter_map(|m| m["seat"].as_str())
+                .filter(|seat| !done.team.members.iter().any(|m| m["seat"] == *seat))
+                .filter(|seat| read_json_opt(&store.state_root().join("seats").join(format!("{seat}.json")), 1 << 20).ok().flatten()
+                    .is_some_and(|record| record.0.get("project").and_then(Value::as_str) == Some(name)))
+                .map(|seat| format!(" {seat} still works in {name}, so it stays listed."))
+                .collect();
+            Ok(json!({"ok": true, "name": name, "team_v": v, "team": {"v": v, "members": done.team.members}, "lines": team::diff(&base, &done.team.members), "said": format!("You {did}.{stays}{left}{untold}")}))
         }
         Err(WriteRefusal::Stale { now, said }) => Err((409, json!({"error": format!("team version conflict: {said}"), "code": "stale", "team_v": now}))),
         Err(WriteRefusal::Invalid(why)) => Err(e400(why)),
@@ -478,7 +496,7 @@ fn post_reboot_plan(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
     }
     if action != "save" { return Err(e400("action is \"save\" or \"clear\"")); }
     let preset = trim_str(payload.get("preset"));
-    let others = match preset { "as-is" => "resume", "standing" | "leads" | "down" => "down", _ => return Err(e400("the preset is one of as-is, down, leads, standing")) };
+    let others = match preset { "as-is" => "resume", "leads" | "down" => "down", _ => return Err(e400("the preset is one of as-is, down, leads")) };
     let seats_obj = payload.get("seats").and_then(Value::as_object).filter(|m| !m.is_empty()).ok_or_else(|| e400("each seat is resume, idle or down"))?;
     let (mut folded, mut clean_seats) = (HashSet::new(), Map::new());
     for (s, c) in seats_obj {
@@ -487,12 +505,12 @@ fn post_reboot_plan(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
         clean_seats.insert(s.clone(), json!(choice));
     }
     read_json_opt(&path, store.max_bytes()).map_err(|why| e503(format!("Not saved: the record did not read ({why})")))?;
-    let mut known_seats = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(store.state_root().join("seats")) {
-        known_seats.extend(entries.flatten().filter_map(|e| fleetd_infra::seat_name::record_of(e.file_name().to_str()?).map(str::to_owned)));
-    }
+    // The one list the card offers, so a plan can name no seat the card does not show (an archived or retired agent is
+    // neither shown nor nameable).
+    let known_seats: BTreeSet<String> = reboot_agents(store).into_iter()
+        .filter_map(|r| r.get("seat").and_then(Value::as_str).map(str::to_owned)).collect();
     if known_seats.is_empty() {
-        return Err(e503("Not saved: the seat census the card lists is not bound in this fleetd; the plan record reads, its seats do not"));
+        return Err(e503("Not saved: the card lists no agent, so there is no seat to put in a plan"));
     }
     let stray: Vec<&str> = clean_seats.keys().filter(|s| !known_seats.contains(s.as_str())).map(String::as_str).collect();
     if !stray.is_empty() { return Err(e400(format!("not a seat on the card: {}", stray.join(", ")))); }
@@ -509,6 +527,15 @@ fn load_seat_doc(store: &DecisionStore, path: &Path, seat: &str) -> Result<Map<S
         None => Err(e400(format!("no such seat: {seat}"))),
         Some(_) => Err(e503(format!("seat record {seat} is malformed"))),
     }
+}
+
+/// "archived" or "retired" when `seat` is one, read as the Agents page reads them (the standing archive record, the seat
+/// record's `retired`), under any spelling he writes. Nobody reads what is sent to it until it is brought back. A record that
+/// does not read proves neither. A `ChatStore`'s `global_dir` is the state root, its `fleet_global()` the global folder.
+pub(crate) fn set_aside_word(global: &Path, state_root: &Path, seat: &str) -> Option<&'static str> {
+    if matches!(fleetd_seats::record::archive_live(global, seat), Ok((Some(_), _))) { return Some("archived"); }
+    let record = read_json_opt(&fleetd_seats::record::record_path(state_root, &seat.to_lowercase()), 1 << 20).ok().flatten()?;
+    (record.0.get("retired") == Some(&Value::Bool(true))).then_some("retired")
 }
 
 pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(), (u16, Value)> {
@@ -550,7 +577,10 @@ fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: 
         Ok(json!({"ok": true, "seat": seat, "action": action, "said": said, "notes": notes}))
     };
     match ask_seat_verb(store, &["seat", action, seat], "Not done") {
-        Ok((0, words)) if action == "relaunch" && [": queued", ": already queued"].iter().any(|w| words.contains(w)) => took(queued_said(store, seat)),
+        Ok((0, words)) if action == "relaunch" && [": queued", ": already queued"].iter().any(|w| words.contains(w)) => {
+            store.note_started(seat); // the open page follows a queued restart too
+            took(queued_said(store, seat))
+        }
         Ok((0, words)) => {
             store.note_started(seat);
             // An expert whose time had ended: his press opened it again, to a new end.
@@ -646,12 +676,23 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     crate::seat_rest::import_legacy(store, now).map_err(e503)?;
     match action {
         "rest" | "hold" => {
+            if let Some(word) = set_aside_word(global, store.state_root(), seat) {
+                return Err(e409(format!("{seat} is {word}; there is nothing to rest."), "conflict"));
+            }
             let because = if action == "hold" { rest::HOLD_BECAUSE.to_owned() } else { prose_arg(payload.get("because"), 2000).ok_or_else(|| e400("because is the required reason for this rest"))? };
             let until = match payload.get("until") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(u)) if u.trim().is_empty() => None,
-                Some(Value::String(u)) => match parse_until(u, now) { (Some(t), _) => Some(t), (None, why) => return Err(e400(why.unwrap_or_else(|| "until is a duration or UTC instant".to_owned()))) },
+                Some(Value::String(u)) => match parse_until(u, now) { (Some(t), _) => Some(t), (None, _) => return Err(e400("Write how long, for example 30m, 2h or 1d.")) },
                 _ => return Err(e400("until is a duration or UTC instant")),
+            };
+            // The last press wins, so the answer says what it replaced.
+            let was = match fleetd_seats::wake::read::rest_record(global, seat) {
+                fleetd_seats::wake::Reader::Read(old) if !rest::over(&old, now) => {
+                    let until = old.until.map_or_else(|| "with no end".to_owned(), |t| format!("until {}", store.owner_time(&(t as i64).to_string())));
+                    format!(" It had a rest {until}; this one replaces it.")
+                }
+                _ => String::new(),
             };
             let rec = rest::mark(global, seat, &because, store.owner_name(), "owner", until, now).map_err(|why| (409, json!({"error": why})))?;
             drop(_guard);
@@ -664,7 +705,7 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
                     (rested(seat, &at), notes, at["outcome"].clone())
                 }
             };
-            Ok(json!({"ok": true, "seat": seat, "action": action, "until": until, "rest": rest::phrase_named(&rec, &rest::owner_names(global)), "at_rest": outcome, "said": said, "detail": detail, "notes": notes}))
+            Ok(json!({"ok": true, "seat": seat, "action": action, "until": until, "rest": rest::phrase_named(&rec, &rest::owner_names(global)), "at_rest": outcome, "said": said + &was, "detail": detail, "notes": notes}))
         }
         "end-rest" | "unhold" => {
             // THE PANE IS READ BEFORE A HOLD ENDS: a rest ended while the pane stands on its CLI's own question lets the next
@@ -831,11 +872,15 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
     let prior = fleetd_store::settings::swings::changes_of(&product.changes_path(), product.name, canon, project);
     let (value, unchanged) = set_setting(store, &product, key, &value, &opts)?;
     // The verb's own line speaks of its options; he pressed a button.
-    let said = unchanged.map(|_| format!("{key} already had this value{}. Nothing was changed.", project.map_or_else(String::new, |p| format!(" for {p}")))).unwrap_or_else(|| format!("Set {key}{}.{}", project.map_or_else(String::new, |p| format!(" for {p} only")), if kind == "words" { left_the_list(&before, &reads()) } else { String::new() }));
+    // A key with a title of its own is answered in it, with the value it has now.
+    let title = held.and_then(|e| e.get("title")).and_then(val::Value::as_str);
+    let said = unchanged.map(|_| format!("{} already had this value{}. Nothing was changed.", title.unwrap_or(key), project.map_or_else(String::new, |p| format!(" for {p}"))))
+        .or_else(|| Some(format!("{} is now {}.", title?, reads().as_str()?)))
+        .unwrap_or_else(|| format!("Set {key}{}.{}", project.map_or_else(String::new, |p| format!(" for {p} only")), if kind == "words" { left_the_list(&before, &reads()) } else { String::new() }));
     let gone = if ended && !ends() { " Its end time is gone: it stays until somebody changes it." } else { "" };
     let default = product.cat.entry(canon).and_then(|e| e.get("default")).map_or(Value::Null, val::to_serde);
     let same = |held: &Value| match (held.as_f64(), value.as_f64()) { (Some(a), Some(b)) => a == b, _ => *held == value };
-    let stood = fleetd_store::settings::swings::stood_before(&prior, &default, canon, same)
+    let stood = fleetd_store::settings::swings::stood_before(&prior, &default, canon, same).filter(|_| title.is_none())
         .map_or_else(String::new, |line| format!(" {}.", line.trim()));
     Ok(json!({"ok": true, "key": key, "value": value, "said": format!("{said}{gone}{stood}")}))
 }
@@ -858,6 +903,10 @@ fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteR
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().filter(|h| h.is_finite() && *h > 0.0).ok_or_else(|| e400("hours is a positive number"))?),
     };
+    let most = shipmode::FAST_HOURS_MAX;
+    if mode == "fast" && hours.is_some_and(|h| h > most) {
+        return Err(e400(format!("Not saved: fast can run for at most {most} hours, about a year. Give fewer hours.")));
+    }
     let product = settings_product(store)?;
     let (projection, authored) = registry_paths(store.state_root(), store.global_dir());
     let names = || shipmode::registered_names(&projection, &authored);
@@ -884,7 +933,7 @@ fn post_skill(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
         if fs::symlink_metadata(&new_path).is_ok() { return Err(e409(format!("{new_path} already exists; nothing was renamed"), "exists")); }
         fs::rename(cur_path, &new_path).map_err(|e| e503(format!("cannot rename skill: {e}")))?;
         let state = if disabled { "on" } else { "off" };
-        return Ok(json!({"ok": true, "said": format!("Turned {name} {state}."), "path": cur_path, "new_path": new_path, "state": state}));
+        return Ok(json!({"ok": true, "said": format!("Turned {name} {state}."), "path": cur_path, "new_path": new_path, "state": state, "at": format!("/configs?skill={}#form", crate::pages_b2::qenc(&new_path))}));
     }
     let trash = Path::new(str_f(&row, "home").unwrap_or("")).join(".trash");
     fs::create_dir_all(&trash).map_err(|e| e503(format!("cannot create .trash: {e}")))?;
@@ -893,7 +942,7 @@ fn post_skill(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     if fs::symlink_metadata(&dest).is_ok() { return Err(e409(format!("{} already exists; nothing was moved", dest.display()), "exists")); }
     fs::rename(cur_path, &dest).map_err(|e| e503(format!("cannot move skill to .trash: {e}")))?;
     let dest_str = dest.display().to_string();
-    Ok(json!({"ok": true, "said": format!("Moved {name} to {dest_str}; moving it back puts it back."), "path": cur_path, "trash": dest_str}))
+    Ok(json!({"ok": true, "said": format!("Moved {name} to {dest_str}; moving it back puts it back."), "path": cur_path, "trash": dest_str, "at": "/configs"}))
 }
 
 fn rewrite_frontmatter(text: &str, updates: &[(&str, String)]) -> Option<String> {
@@ -1076,5 +1125,11 @@ fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     set_setting(store, &product, spec.key, &value, &SetOpts { because: &because, expected_version: Some(version), ends_elsewhere: true, ..SetOpts::default() })?;
     let after = read_toggle(store, name).map_err(|(_, why)| e503(why))?;
     let enabled = after["toggles"][name]["enabled"].as_bool().unwrap_or(on);
-    Ok(json!({"ok": true, "said": format!("{name} is {}.", if enabled { "on" } else { "off" }), "toggles": after["toggles"]}))
+    // An automatic fix keeps his On while All automatic fixes is off, so "is off" alone would read as not saved.
+    let said = if on && !enabled && after["toggles"][name]["value"] == json!(true) {
+        "Saved. It stays off while All automatic fixes is off.".to_owned()
+    } else {
+        format!("{} is {}.", crate::pages_b1::switch_said(name), if enabled { "on" } else { "off" })
+    };
+    Ok(json!({"ok": true, "said": said, "toggles": after["toggles"]}))
 }

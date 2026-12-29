@@ -26,7 +26,6 @@ pub const STATE_NAME: &str = "proxy-fork-watch.json";
 pub const SENDER: &str = "proxy-fork-watch";
 
 const ENABLED_KEY: &str = "bones.proxyfork.enabled";
-const ALERTS_ROOM_KEY: &str = "chat.alerts_room";
 
 const DEFAULT_LOOK_S: f64 = 600.0;
 const DEFAULT_EVERY_S: f64 = 86_400.0;
@@ -36,7 +35,7 @@ const PROXYFORK_MAX_SKIP_S: f64 = 259_200.0;
 const PROXYFORK_CHECK_TIMEOUT_S: u64 = 2_400;
 /// Timeout in seconds for individual git fetches in proxy-fork watch.
 const PROXYFORK_GIT_TIMEOUT_S: u64 = 30;
-const DEFAULT_ALERTS_ROOM: &str = "#alerts";
+const DEFAULT_ALERTS_ROOM: &str = "alerts";
 
 const CHECKER_SUFFIX: &str = "-upstream-check";
 const BRANCH_SUFFIX: &str = "/upstream-tracking";
@@ -140,7 +139,7 @@ pub struct RunResult {
 pub type RunFn =
     Arc<dyn Fn(&[String], Duration, &Path) -> Result<RunResult, String> + Send + Sync>;
 
-/// Resolved proxy-fork configuration read from `bones.proxyfork.*` and `chat.alerts_room`.
+/// Resolved proxy-fork configuration read from `bones.proxyfork.*`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProxyForkConfig {
     pub enabled: bool,
@@ -160,13 +159,6 @@ pub struct ProxyForkConfig {
 impl ProxyForkConfig {
     pub fn from_setting(setting: &Setting) -> Self {
         let bool_of = |key: &str, def: bool| setting(key).as_bool().unwrap_or(def);
-        let text_of = |key: &str, def: &str| {
-            setting(key)
-                .as_str()
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_else(|| def.to_owned())
-        };
-        let alerts = text_of(ALERTS_ROOM_KEY, DEFAULT_ALERTS_ROOM);
         Self {
             enabled: bool_of(ENABLED_KEY, true) && fleetd_infra::parts::own_proxy(setting(fleetd_infra::parts::PROXY).as_str()),
             look_s: DEFAULT_LOOK_S,
@@ -179,11 +171,7 @@ impl ProxyForkConfig {
             unit: DEFAULT_UNIT.iter().map(|s| (*s).to_owned()).collect(),
             fab: DEFAULT_FAB.iter().map(|s| (*s).to_owned()).collect(),
             hub_fallback: true,
-            alerts_room: if alerts.is_empty() {
-                DEFAULT_ALERTS_ROOM.to_owned()
-            } else {
-                alerts
-            },
+            alerts_room: DEFAULT_ALERTS_ROOM.to_owned(),
         }
     }
 }

@@ -1197,34 +1197,60 @@ cache_rows(){
 declare -A HOLD=()
 while IFS='|' read -r HOLD_N HOLD_S; do case "$HOLD_S" in ''|*[!0-9]*) ;; *) HOLD[$HOLD_N]=$HOLD_S;; esac; done <<< "${30:-}"
 under_floor(){ [ "$FLOOR_MB" -gt 0 ] && df -Pk -- "$H" 2>/dev/null | awk -v f="$FLOOR_MB" 'NR==2 && $4 ~ /^[0-9]+$/ { u = ($4 < f * 1024) } END { exit !u }'; }
-# Read what a live job may use, into the caller's LIVE_SINCE: the start of the oldest live job here; under $1 fill, of the oldest
-# one no mirror names, beside CM_LIVE, the repos the others' worktrees name.
+# One pass over the worktrees: the newest alternates naming each mirror, and the mirrors a live attempt's worktree names
+# along with each repo's oldest live attempt start (CM_LIVE_SINCE).
+declare -A CM_ALT=() CM_LIVE=() CM_BOUND=() CM_LIVE_SINCE=()
+att_start(){ local F
+  for F in "$L/$1.pid" "$R/claims/$1" "$L/$1.mpid" "$L/$1.spec"; do
+    [ -e "$F" ] || continue
+    stat -c %Y -- "$F" 2>/dev/null && return 0
+  done
+  echo 0; }
+cm_scan(){ local CM_A CM_J CM_K CM_T CM_LINE CM_ST
+  CM_ALT=(); CM_LIVE=(); CM_BOUND=(); CM_LIVE_SINCE=()
+  for CM_A in "$R"/hot/jobs/*/wt/.git/objects/info/alternates; do
+    [ -f "$CM_A" ] || continue
+    CM_J=${CM_A#"$R/hot/jobs/"}; CM_J=${CM_J%%/*}
+    CM_T=$(stat -c %Y -- "$CM_A" 2>/dev/null) || CM_T=$NOW
+    while IFS= read -r CM_LINE; do
+      case "$CM_LINE" in */mirrors/*.git/objects) ;; *) continue;; esac
+      CM_K=${CM_LINE%.git/objects}; CM_K=${CM_K##*/}
+      [ "${CM_ALT[$CM_K]:-0}" -ge "$CM_T" ] || CM_ALT[$CM_K]=$CM_T
+      if att_live "$CM_J"; then
+        CM_LIVE[$CM_K]=1; CM_BOUND[$CM_J]=1
+        CM_ST=$(att_start "$CM_J")
+        case "$CM_ST" in ''|*[!0-9]*) CM_ST=0;; esac
+        if [ -z "${CM_LIVE_SINCE[$CM_K]:-}" ] || [ "$CM_ST" -lt "${CM_LIVE_SINCE[$CM_K]}" ]; then CM_LIVE_SINCE[$CM_K]=$CM_ST; fi
+      fi
+    done < <(_fab_read "$CM_A" "$R/hot/jobs/$CM_J")
+  done; }
+# Read what a live job may use, into the caller's LIVE_SINCE (the start of the oldest live job no mirror names), beside
+# CM_LIVE and CM_LIVE_SINCE for the repos the others' worktrees name.
 cache_live(){
   local A K S ST
   LIVE_SINCE=
-  [ "$1" != fill ] || cm_scan
+  cm_scan
   # An explicit workdir or no tip skips the Git checkout, not FAB_CACHE_HOME. For a running attempt
-  # we cannot bind to a mirror, keep the cap's use window even under pressure. Only att_live decides
-  # whether a claim without a payload pid is still starting (grace or monitor) or has expired.
+  # we cannot bind to a mirror, keep the node-wide use window. Only att_live decides whether a claim
+  # without a payload pid is still starting (grace or monitor) or has expired.
   for A in "$R"/claims/* "$L"/*.spec; do
     [ -e "$A" ] || continue
     K=${A##*/}; K=${K%.spec}
-    if [ "$1" = fill ]; then
-      [ -z "$K" ] && continue
-      [ -z "${CM_BOUND[$K]:-}" ] || continue
-    fi
+    [ -z "$K" ] && continue
+    [ -z "${CM_BOUND[$K]:-}" ] || continue
     att_live "$K" || continue
     S=$A; [ -e "$L/$K.pid" ] && S="$L/$K.pid"
     ST=$(stat -c %Y -- "$S" 2>/dev/null) || ST=0
     if [ -z "$LIVE_SINCE" ] || [ "$ST" -lt "$LIVE_SINCE" ]; then LIVE_SINCE=$ST; fi
   done
 }
-# Evict idle cache entries least recently used first: $1 cap until the cache is within its cap; $1 fill while the
-# hot store is under pressure (fill_now: its fill line, the placement floor or a waiting job). Under fill the
-# live-job keep is per repo: never an entry of a repo whose live job's worktree reads its mirror (cm_scan's
-# CM_LIVE; a spilled room is linked at its hot/jobs path), for a job binds only its own repo's cache; the cap's
-# node-wide keep (used since the oldest live job here started less an hour) would let one claim that never ends
-# hold every repo's cache.
+# Evict idle cache entries least recently used first: $1 cap until the cache is within its cap; $1 fill while the hot store
+# is under pressure (fill_now: its fill line, the placement floor or a waiting job). The live-job keep is per repo whenever
+# cm_scan binds a live attempt's worktree to its mirror (a spilled room is linked at its hot/jobs path), for a job binds
+# only its own repo's cache: under fill every entry of a repo with a live job stays (CM_LIVE); under cap only entries of
+# that repo used since its oldest live job started less an hour (CM_LIVE_SINCE) stay, so a long-running job of one repo
+# neither freezes other repos' caches nor holds its own repo's older stale entries. Unbound live jobs still keep via
+# node-wide LIVE_SINCE.
 cache_evict(){
   local MODE=$1 PFX="  " LU SZ KP E CP LK RC A LIVE_SINCE= FLOOR=
   if [ "$MODE" = floor ]; then FLOOR=1; MODE=fill; fi
@@ -1239,6 +1265,7 @@ cache_evict(){
     [ ! -L "$CP" ] && [ ! -L "${CP%/*}" ] || continue  # its folder moved to the overflow volume in this pass
     if [ "$KP" = 1 ]; then KN_KEEP=$((KN_KEEP + 1)); KB_KEEP=$((KB_KEEP + SZ)); continue; fi
     if [ "$MODE" = fill ] && [ -n "${CM_LIVE[${E%%/*}]:-}" ]; then KN_REPO=$((KN_REPO + 1)); KB_REPO=$((KB_REPO + SZ)); continue; fi
+    if [ "$MODE" = cap ] && [ -n "${CM_LIVE_SINCE[${E%%/*}]:-}" ] && [ "$LU" -ge $((CM_LIVE_SINCE[${E%%/*}] - 3600)) ]; then KN_REPO=$((KN_REPO + 1)); KB_REPO=$((KB_REPO + SZ)); continue; fi
     if [ -n "${HELD_USED[${CP#"$C"/}]:-}${HELD_USED[${E%/*}]:-}" ] || { [ -n "$LIVE_SINCE" ] && [ "$LU" -ge $((LIVE_SINCE - 3600)) ]; }; then KN_LIVE=$((KN_LIVE + 1)); KB_LIVE=$((KB_LIVE + SZ)); continue; fi
     A=${E#*/}; A=${HOLD[${A%%/*}]:-}
     if [ -n "$A" ] && [ -z "$FLOOR" ] && [ "$LU" -gt $((NOW - A)) ]; then KN_HELD=$((KN_HELD + 1)); KB_HELD=$((KB_HELD + SZ)); continue; fi
@@ -1438,7 +1465,20 @@ if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ]; then
         sort -s -t "$TAB" -k1,1nr | cut -f2-
     ) > "$ENT" || { echo "gc: 1 reap(s) FAILED: cache order"; exit 1; }
     cache_evict cap "$ENT"
-    echo "cache-cap: now $((CTOT >> 30))G $([ "$CTOT" -le "$CCAP" ] && echo within || echo 'STILL OVER') ${CACHE_CAP_GB}G"
+    if [ "$CTOT" -le "$CCAP" ]; then
+      echo "cache-cap: now $((CTOT >> 30))G within ${CACHE_CAP_GB}G"
+    else
+      CLIVE=$((KB_REPO + KB_LIVE))
+      CACT=$((CLIVE + KB_LOCK + KB_IDLE))
+      CWHO=
+      [ "$CLIVE" -le 0 ] || CWHO="live jobs hold $((CLIVE >> 30))G"
+      [ "$KB_LOCK" -le 0 ] || CWHO="${CWHO:+$CWHO, }locked $((KB_LOCK >> 30))G"
+      [ "$KB_IDLE" -le 0 ] || CWHO="${CWHO:+$CWHO, }used lately $((KB_IDLE >> 30))G"
+      [ "$KB_HELD" -le 0 ] || CWHO="${CWHO:+$CWHO, }gc_cache_hold holds $((KB_HELD >> 30))G"
+      [ "$KB_KEEP" -le 0 ] || CWHO="${CWHO:+$CWHO, }.fab-keep holds $((KB_KEEP >> 30))G"
+      [ "$CACT" -le 0 ] || [ $((CTOT - CACT)) -gt "$CCAP" ] || CWHO="$CWHO, without them within"
+      echo "cache-cap: now $((CTOT >> 30))G STILL OVER ${CACHE_CAP_GB}G${CWHO:+: $CWHO}"
+    fi
   fi
 fi
 BL="$R/hot/blobs"; BB=0; BN=0; BLOB_LEFT=()
@@ -1520,21 +1560,6 @@ CM_PCT="${16:-0}"; CM_COLD="${17:-}"; CM_SUB="${18:-}"; CM_NODE="${19:-}"; CM_KE
 for CM_V in CM_PCT CM_KEEP_PM CM_MAX_GB CM_MAX_N; do case "${!CM_V}" in ''|*[!0-9]*) printf -v "$CM_V" 0;; esac; done
 MD="$R/hot/mirrors"
 cm_pct(){ df -Pk -- "$1" 2>/dev/null | awk 'NR==2 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && ($3 + $4) > 0 { p = $3 * 100 / ($3 + $4); printf "%d\n", (p == int(p) ? p : int(p) + 1); f = 1 } END { if (!f) print -1 }'; }
-# One pass over the worktrees: the newest alternates naming each mirror, and the mirrors a live attempt's worktree names.
-declare -A CM_ALT=() CM_LIVE=() CM_BOUND=()
-cm_scan(){ local CM_A CM_J CM_K CM_T CM_LINE
-  CM_ALT=(); CM_LIVE=(); CM_BOUND=()
-  for CM_A in "$R"/hot/jobs/*/wt/.git/objects/info/alternates; do
-    [ -f "$CM_A" ] || continue
-    CM_J=${CM_A#"$R/hot/jobs/"}; CM_J=${CM_J%%/*}
-    CM_T=$(stat -c %Y -- "$CM_A" 2>/dev/null) || CM_T=$NOW
-    while IFS= read -r CM_LINE; do
-      case "$CM_LINE" in */mirrors/*.git/objects) ;; *) continue;; esac
-      CM_K=${CM_LINE%.git/objects}; CM_K=${CM_K##*/}
-      [ "${CM_ALT[$CM_K]:-0}" -ge "$CM_T" ] || CM_ALT[$CM_K]=$CM_T
-      if att_live "$CM_J"; then CM_LIVE[$CM_K]=1; CM_BOUND[$CM_J]=1; fi
-    done < <(_fab_read "$CM_A" "$R/hot/jobs/$CM_J")
-  done; }
 if [ -d "$MD" ] && [ ! -L "$MD" ]; then
   for CM_M in "$MD"/*.git; do
     [ -L "$CM_M" ] && [ ! -d "$CM_M" ] || continue

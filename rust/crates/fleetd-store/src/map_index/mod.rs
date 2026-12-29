@@ -45,6 +45,8 @@ use wordindex::WORD_CHARS;
 /// `fleetd-console`'s map page prints each source's header line through the crate root.
 pub use render::header;
 
+/// Default output line budget for one `fleet map <query>` call.
+pub const DEFAULT_BUDGET_LINES: usize = 30;
 pub(super) const MAP_CAP_STORE: usize = 5;
 pub(super) const MAP_CAP_TASKS: usize = 6;
 pub(super) const MAP_CAP_JOURNALS: usize = 5;
@@ -561,26 +563,6 @@ impl MapIndex {
             .map(|(v, _)| val::to_serde(&v))
     }
 
-    fn int_setting(&self, key: &str) -> usize {
-        let default = || fleetd_infra::settings_read::fleet_default_usize(key);
-        match self.setting(key) {
-            Some(JsonValue::Number(n)) => {
-                if n.is_f64() {
-                    n.as_f64()
-                        .filter(|f| f.is_finite() && *f >= 0.0)
-                        .map(|f| f as usize)
-                        .unwrap_or_else(default)
-                } else {
-                    n.as_i64()
-                        .filter(|i| *i >= 0)
-                        .map(|i| i as usize)
-                        .unwrap_or_else(default)
-                }
-            }
-            _ => default(),
-        }
-    }
-
     fn float_setting(&self, key: &str) -> f64 {
         let default = || fleetd_infra::settings_read::fleet_default_f64(key);
         match self.setting(key) {
@@ -779,18 +761,6 @@ impl MapIndex {
         }
         // Serving already; the copy is taken under the refresh lock, so no fold moves while it is written.
         self.keep_save();
-    }
-
-    /// What the index holds for the heap census, one reading a source. Task rows are the task fold's own and counted there.
-    pub(crate) fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        let text = String::capacity;
-        vec![
-            self.journals.words.weigh("store.map.journals", "map_index/folds.rs:FilesFold::words", text),
-            self.docs.words.weigh("store.map.docs", "map_index/folds.rs:FilesFold::words", text),
-            self.rooms.words.weigh("store.map.rooms", "map_index/folds.rs:RoomsFold::words", |_| 0),
-            self.tasks.words.weigh("store.map.tasks", "map_index/folds.rs:TasksFold::words", text),
-            self.commits.words.weigh("store.map.commits", "map_index/folds.rs:CommitsFold::words", folds::CommitKey::text_bytes),
-        ]
     }
 
     /// Stops the index: no warm or refresh thread starts after it, and a refresh not yet past its start returns at once.

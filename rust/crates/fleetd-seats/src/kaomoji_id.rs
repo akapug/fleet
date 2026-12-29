@@ -1,8 +1,7 @@
 //! `kaomoji_id`: the shared kaomoji id rule, one face, one id, and the name skeleton that catches look-alike names.
 //!
-//! `kaomoji_id/RULE.md` is the rule, an unedited copy of the kaomoji-id repo at the commit `kaomoji_id/PIN.json` names
-//! (the same rule the agent service vendors at `packages/shared-types/src/kaomoji-id`, so a face claimed in fleet and in
-//! the agent service's container has one id). This file follows it step for step; the tables it reads are the vendored
+//! `kaomoji_id/RULE.md` is the rule, an unedited copy of its source, pinned by sha256 in `kaomoji_id/PIN.json`
+//! (the agent service uses the same rule, so a face has one id in both). This file follows it step for step; the tables it reads are the vendored
 //! `kaomoji_id/tables`, compiled in and checked against their pins before use, and the face and name cases (`vectors.json`, `name-vectors.json`) run through
 //! the functions below in `tests/kaomoji_id_vendored.rs`, beside a check that every vendored file still has its pinned
 //! sha256.
@@ -17,7 +16,7 @@ use std::sync::OnceLock;
 
 use unicode_normalization::UnicodeNormalization;
 
-/// The provenance file: the kaomoji-id commit the vendored files were copied from, and each file's sha256 pin.
+/// The provenance file: each vendored file's sha256 pin.
 pub const PIN: &str = include_str!("kaomoji_id/PIN.json");
 
 /// The two tables the steps read, by their path in [`PIN`]. Each is checked against its pin before it is read, so a

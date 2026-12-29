@@ -841,40 +841,6 @@ pub fn cut_of(path: &Path, session: &str, since: Option<f64>, wall: f64, limit: 
     briefs_of_inner(path, session, since, None, BRIEF_BUDGET, Some((wall, limit)))
 }
 
-/// Heap census readings for `devinlive`'s bounded process-wide connection, end-scan, and start-notice caches.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![
-        fleetd_infra::heap::Reading::new("seats.devinlive.conns", "devinlive.rs:CONNS", "CONN_CAP")
-            .bound(CONN_CAP)
-            .read(&CONNS, |r, map| {
-                let bytes: usize = map
-                    .iter()
-                    .map(|(p, db)| p.as_os_str().len() + db.real.as_os_str().len() + 4096 + db.results.len() * 128 + db.briefs.len() * 512)
-                    .sum();
-                r.entries(map.len()).bytes(bytes as u64)
-            }),
-        fleetd_infra::heap::Reading::new("seats.devinlive.scans", "devinlive.rs:SCANS", "SCAN_CAP")
-            .bound(SCAN_CAP)
-            .read(&SCANS, |r, store| {
-                let bytes: usize = store
-                    .entries
-                    .iter()
-                    .map(|((p, s), sc)| p.as_os_str().len() + s.len() + sc.ended.len() * 48 + 64)
-                    .sum();
-                r.entries(store.entries.len()).bytes(bytes as u64)
-            }),
-        fleetd_infra::heap::Reading::new("seats.devinlive.starts", "devinlive.rs:STARTS", "SCAN_CAP")
-            .bound(SCAN_CAP)
-            .read(&STARTS, |r, map| {
-                let bytes: usize = map
-                    .iter()
-                    .map(|((p, s), st)| p.as_os_str().len() + s.len() + st.calls.len() * 96 + 64)
-                    .sum();
-                r.entries(map.len()).bytes(bytes as u64)
-            }),
-    ]
-}
-
 pub fn running(path: &Path, directory: Option<&str>, since: Option<f64>, state_dir: Option<&Path>) -> Running {
     let shown = path.to_string_lossy();
     let norm = PathBuf::from(abspath(&shown));

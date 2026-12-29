@@ -129,7 +129,9 @@ fn idle_days(c: &Climb, now: f64) -> Option<u64> {
 fn block(c: &Climb, signed_in: bool, now: f64) -> String {
     let side = if matches!(c.better, Better::More) { "or more" } else { "or less" };
     let old = old(c, now);
-    let goal = |v: f64| if v == 0.0 { "goal 0".to_owned() } else { format!("goal {} {side}", num(v)) };
+    // A number under 0 beside "goal 0" reads as overshot: there the goal says which side of it is good.
+    let under = c.now.as_ref().is_some_and(|n| n.value < 0.0);
+    let goal = |v: f64| if v == 0.0 && !under { "goal 0".to_owned() } else { format!("goal {} {side}", num(v)) };
     let big = c.now.as_ref().map_or_else(|| "<b>no number</b>".to_owned(), |n| format!(r#"<span class="big">{}</span> <small>{}</small><br><small>{}</small>"#, num(n.value), esc(&c.label), esc(&when(n.at, now))));
     let mut out = format!(r#"<article class="tile{}"><div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px"><b style="min-width:0">{}</b><span style="white-space:nowrap;text-align:right">{big}</span></div>"#, if old.is_some() { " warn" } else { "" }, esc(&c.name));
     let one = c.now.is_some() && c.curve.len() < 2;
@@ -139,7 +141,7 @@ fn block(c: &Climb, signed_in: bool, now: f64) -> String {
     }
     if one { beside.push("first number".into()); }
     if let Some(g) = c.goals.first() { beside.push(goal(g.value)); }
-    if let Some(days) = c.days { beside.push(format!("{days} days in a row ({} so far)", c.days_met.unwrap_or(0))); }
+    if let Some(days) = c.days { beside.push(format!("{days} days in a row ({} met)", c.days_met.unwrap_or(0))); }
     if c.state == State::Goal { beside.push("<b>goal reached</b>".into()); }
     let mut first = vec![beside.join(", ")];
     if let Some(old) = old { first.push(format!("<b>{old}</b>")); }
@@ -193,7 +195,7 @@ pub(crate) fn draw(data: &PageData, signed_in: bool) -> String {
     if data.state == "unknown" {
         body.push_str(r#"<p class="notice warn">The record of the climbs could not be read.</p>"#);
     } else if data.facts.get("document").and_then(Value::as_array).is_none_or(Vec::is_empty) {
-        body.push_str(r#"<p class="notice">No climb has written a number yet.</p>"#);
+        body.push_str(r#"<p class="notice">No climb has written a number yet. A climb is a number somebody wants better, with a goal for it; an agent starts one with the hillclimb program.</p>"#);
     }
     climbs.sort_by_key(|c| (c.state, old(c, now).is_none() && idle_days(c, now).is_none()));
     if !climbs.is_empty() {

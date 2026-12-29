@@ -662,8 +662,7 @@ fn model_read(record: &serde_json::Map<String, Value>, tail_bytes: u64) -> Optio
 /// The model a seat runs at this moment, the family that trained it ([`crate::record::model_family`]) and where the model was
 /// read, as the word a seat's agreement is stamped with: null for what does not read. The seat's program names no family.
 pub fn model_stamp(settings_root: &Path, record: Option<&serde_json::Map<String, Value>>) -> Value {
-    let settings = crate::duty::read_settings_map(settings_root).unwrap_or_default();
-    let tail = settings.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(262_144);
+    let tail = crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT;
     let read = record.and_then(|r| model_read(r, tail));
     let family = read.as_ref().and_then(|(m, _)| crate::record::model_family(m, &crate::record::name_families_table(settings_root)));
     serde_json::json!({"model": read.as_ref().map(|(m, _)| m), "family": family, "source": read.as_ref().map(|(_, s)| s)})

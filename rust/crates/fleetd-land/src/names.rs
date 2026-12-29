@@ -33,11 +33,6 @@ impl Names {
         }
     }
 
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (self.found.len() * std::mem::size_of::<(String, (ChangeId, TestId, Option<bool>))>()
-            + self.landed.len() * std::mem::size_of::<(ChangeId, String)>()) as u64
-    }
-
     pub fn read(rows: &[Entry]) -> Self {
         let mut names = Self::default();
         for e in rows {

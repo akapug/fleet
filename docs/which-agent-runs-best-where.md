@@ -1,6 +1,6 @@
 # Which agent runs best where
 
-The same model can be a good or a bad colleague, depending on the program it runs in. This page says what worked for us, for every family of models we ran as Fleet agents. If we didn't try something, it says so. Corrections from your own runs are welcome.
+The same model can be a good or a bad colleague, depending on the program it runs in. This page says what worked for us, for every family of models we ran as Fleet agents. If we didn't try something, it says so. The numbers are from our own runs, and their records are not in the download. Corrections from your own runs are welcome.
 
 Every model has a place here. A small one on your own graphics card and a large rented one each get work that suits them, and can check each other. We call this the *Agent Rainbow Coalition*, after the [Rainbow Coalition](https://en.wikipedia.org/wiki/Rainbow_Coalition_(Fred_Hampton)) of Chicago, 1969.
 
@@ -60,11 +60,11 @@ When a Claude account reaches its limit, `fleet autoswitch` can move the agent t
 
 ## Add one
 
-Do steps 1 to 3 of the [Quickstart](../README.md#quickstart) first. Install the program and sign in, as the user who runs Fleet. If the server doesn't find it, start `fleetd` again from a terminal that does:
+Do steps 1 to 3 of the [Quickstart](../README.md#quickstart) first. Install the program and sign in, as the user who runs Fleet. `fleet seat add` finds a program you installed after `fleetd` started. To start it in a window, the server needs it on its own `PATH`: if the start says it is not installed, start `fleetd` again from a terminal that finds it.
 
 | Program | Sign in once | Model names |
 |---|---|---|
-| Antigravity | `agy login`. Then run `agy` once in the project and answer yes when it asks whether you trust the folder. | `agy models` |
+| Antigravity | Run `agy` once in the project: sign in as it asks, and answer yes when it asks whether you trust the folder. | `agy models` |
 | Codex | `codex login` | the models your Codex account offers (default `gpt-6-sol`) |
 | Devin | `devin auth login` | the names Devin shows |
 | Grok | `grok login` | `grok models` |

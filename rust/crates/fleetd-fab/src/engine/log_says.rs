@@ -114,7 +114,10 @@ impl EndLog {
             let move_ok = matches!(o.exit_code, 126 | 127) && missing_tool_in_log(buf);
             // `timeout`'s own 124, with no word of whose timeout it was: the job's command ran past a bound it named.
             let cut = o.exit_code == 124 && !cut_named_in_log(buf);
-            (no_tool(o.exit_code, buf), move_ok, cut, disk_full_line(buf), full_disk_end(buf), no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf)), false, false)
+            (no_tool(o.exit_code, buf), move_ok, cut, disk_full_line(buf), full_disk_end(buf),
+                no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf))
+                    .or_else(|| first_compiler_error(buf)),
+                false, false)
         } else {
             // A part of a whole ask may hold a changed module that has no test of its own.
             match with_empty_filter(log_says(&wide, wide_cut), &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none()) {
@@ -226,6 +229,40 @@ fn no_kvm(tail: &[u8]) -> Option<String> {
     static LOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:/dev/kvm|kvm kernel module)\b.*(?:permission denied|not writable)|permission denied\b.*/dev/kvm").unwrap());
     LOST.is_match(&String::from_utf8_lossy(tail))
         .then(|| "its log says /dev/kvm could not be opened: a job has it only when it asks. To ask, add --require probe=kvm-qemu to the fab command".to_owned())
+}
+
+static RUSTC_ERR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^error(?:\[E\d+\])?: .+").unwrap());
+/// rustc's line naming where the error stands: `    --> crates/mesh-node/src/x.rs:1432:28`.
+static RUSTC_WHERE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*--> ([^\s]+)$").unwrap());
+
+/// The first thing that decided a failed run, read off `tail`, or None when its last LOG_END_BYTES hold no rustc error.
+/// The words of a log are data: one line, cut at MAX_CHARS.
+pub(super) fn first_compiler_error(tail: &[u8]) -> Option<String> {
+    static COLOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+    let lossy = String::from_utf8_lossy(tail);
+    let text = COLOUR.replace_all(&lossy, "");
+    let mut where_at: Option<String> = None;
+    let mut said: Option<String> = None;
+    for line in text.lines().map(str::trim_end) {
+        if let Some(capture) = RUSTC_WHERE.captures(line) {
+            // A span stands beside the error it belongs to, and beside no other.
+            if said.is_some() && where_at.is_none() {
+                where_at = Some(capture[1].to_owned());
+            }
+        } else if let Some(err) = RUSTC_ERR.captures(line) {
+            // The first error is the one that decided the run; the ones after it say the same thing again. Cargo's own
+            // `test failed, to rerun pass` closes a run whose tests ran, so it names no cause.
+            if said.is_none() && !line.starts_with("error: test failed, to rerun pass ") {
+                said = Some(err[0].to_owned());
+            }
+        }
+    }
+    let words = said?;
+    let line = match where_at {
+        Some(at) => format!("{words} ({at})"),
+        None => words,
+    };
+    Some(line.chars().take(MAX_CHARS).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -800,6 +837,12 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
     if cut {
         line.push_str(", the log's start was not read");
     }
+    let unrun: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.strip_prefix("land-skip: ")?.trim_end().split_once(' ')).collect();
+    if !unrun.is_empty() {
+        let mut named: Vec<String> = unrun.iter().take(3).map(|(test, needs)| format!("{test} ({needs})").chars().take(MAX_CHARS).collect()).collect();
+        if unrun.len() > named.len() { named.push(format!("{} more in the log", unrun.len() - named.len())); }
+        line.push_str(&format!(", {} did not run here: {}", unrun.len(), named.join("; ")));
+    }
     Some(TestSummary { ran: total_ran, failed: total_failed, line })
 }
 
@@ -1044,7 +1087,7 @@ pub(super) fn cargo_phases(tail: &[u8]) -> Vec<StepUse> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cargo_phases, log_says, test_summary, tests_red};
+    use super::{cargo_phases, first_compiler_error, log_says, test_summary, tests_red, MAX_CHARS};
 
     #[test]
     fn a_cargo_tests_log_says_how_long_it_compiled_and_how_long_it_tested() {
@@ -1085,6 +1128,19 @@ mod tests {
 
         let gate = b"error: could not compile `fixture` (lib)\nland-gate: part cargo-test exit 0\nland-gate: done\n";
         assert_eq!(log_says(gate, false), None);
+
+        let compile = first_compiler_error(
+            b"   Compiling mesh-node v0.1.0\n\x1b[1m\x1b[31merror[E0599]: no method named `read_view` found\x1b[0m\n    --> crates/mesh-node/src/simplex_host/native/runtime_tests/device_renewal.rs:1432:28\n     | ^^^^^^^^^^\nerror: could not compile `mesh-node` (lib test) due to 2 previous errors\n",
+        );
+        assert_eq!(compile.as_deref(), Some("error[E0599]: no method named `read_view` found (crates/mesh-node/src/simplex_host/native/runtime_tests/device_renewal.rs:1432:28)"), "{compile:?}");
+
+        // A green run's end carries its counts and no error at all: nothing to name here.
+        assert_eq!(first_compiler_error(b"running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored\n"), None);
+        // Cargo's own closing line says nothing of the cause, and a quoted error inside a passing test is not one.
+        assert_eq!(first_compiler_error(b"running 1 test\nerror: test failed, to rerun pass `--lib`\n"), None);
+        // The words of a log are data: one line, cut at MAX_CHARS.
+        let long = first_compiler_error(&format!("error[E0425]: {}\n", "x".repeat(400)).into_bytes()).expect("an error is always named");
+        assert_eq!((long.chars().count(), long.contains('\n')), (MAX_CHARS, false), "{long:?}");
     }
 
     #[test]
@@ -1199,6 +1255,10 @@ mod tests {
         let red = "     Running tests/suite.rs (/tmp/fab-sccache/target/debug/build/fleetd-chat/1111111122222222/out/suite-1111111122222222)\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n";
         let got = test_summary(red.as_bytes(), false).expect("red summary");
         assert_eq!((got.ran, got.failed, got.line.as_str()), (3, 1, "3 tests in fleetd-chat (1 failed)"));
+
+        let unrun = "     Running unittests src/lib.rs (/tmp/t/build/fleetd-seats/0123456789abcdef/out/fleetd_seats-0123456789abcdef)\n\nland-skip: duty::start::confined needs a kernel that gives user namespaces\ntest duty::start::confined ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
+        let got = test_summary(unrun.as_bytes(), false).expect("a run with a test not run here");
+        assert_eq!((got.ran, got.line.as_str()), (1, "1 test in fleetd-seats, 1 did not run here: duty::start::confined (needs a kernel that gives user namespaces)"));
 
         // Go verbose + empty package.
         let go_log = "--- PASS: TestOne (0.00s)\nok  \tpkg/a\t0.01s\nok  \tpkg/b\t0.01s [no tests to run]\n";

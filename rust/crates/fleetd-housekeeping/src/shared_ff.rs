@@ -26,7 +26,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const STALE_LOCK_KEY: &str = "shared_ff.stale_lock_s";
+/// Seconds an unheld `.git/index.lock` must age before shared-ff names it dead.
+pub const DEFAULT_STALE_LOCK_S: u64 = 300;
 pub const ASIDE_DIR: &str = "fleet-stale-locks";
 pub const RECORD_NAME: &str = "fleet-shared-ff.UNKNOWN.json";
 

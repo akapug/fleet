@@ -224,7 +224,6 @@ fn session_read(ctx: &LiveFactContext, needles: &[&str], deadline: Option<Instan
     None
 }
 
-
 fn holds(hit: Option<bool>, source: String) -> Value {
     json!({ "holds": hit, "source": source })
 }
@@ -266,19 +265,6 @@ static REMOTE_CONFIG_CACHE: OnceLock<Mutex<RemoteConfigCache>> = OnceLock::new()
 
 fn remote_config_cache() -> &'static Mutex<RemoteConfigCache> {
     REMOTE_CONFIG_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "hooks.state_claim.remote_config_cache",
-                "facts/state_claim.rs:REMOTE_CONFIG_CACHE",
-                "stat-keyed git config remote and branch.main.remote cache",
-            )
-            .bound(REMOTE_CONFIG_CACHE_CAP);
-            let Some(held) = REMOTE_CONFIG_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(RemoteConfigCache::default())
     })
 }
@@ -1195,27 +1181,6 @@ fn settled_host_dts_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
     settled.then_some(stamp)
 }
 
-pub(super) fn host_dts_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, Reading};
-    let Some(cache) = HOST_DTS_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "hooks.state_claim.host_dts",
-        "facts/state_claim.rs:HOST_DTS_CACHE",
-        "HOST_DTS_CACHE_CAP",
-    )
-    .bound(HOST_DTS_CACHE_CAP)
-    .read(cache, |r, held| {
-        let bytes: usize = held.shallow_bytes()
-            + held
-                .iter()
-                .map(|(p, _, s, _)| bytes_of(p) as usize + s.capacity() + 64)
-                .sum::<usize>();
-        r.entries(held.len()).bytes(bytes as u64)
-    })]
-}
-
 /// Stat-cached extraction of `rules/host.d.ts`'s `interface FactTable` section so repeated
 /// `state.read` probes skip re-reading ~60 KiB off disk when settled.
 fn read_host_dts_fact_table(path: &Path) -> Result<Arc<String>, ()> {
@@ -1299,23 +1264,6 @@ const NAMES_CACHE_MAX: usize = 16;
 
 /// Each release's names, held until one of its table files' stat moves.
 static NAMES_CACHE: OnceLock<Mutex<NamesCache>> = OnceLock::new();
-
-fn names_size(held: &NamesCache) -> (usize, usize) {
-    let sets = || held.values().flat_map(|(_, names)| [&names.verbs, &names.settings]).flatten().flatten();
-    (sets().count(), sets().map(|name| name.capacity() + std::mem::size_of::<String>()).sum())
-}
-
-/// The state-claim rung's held release names.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let reading = fleetd_infra::heap::Reading::new("hooks.state_claim.release_names", "facts/state_claim.rs:NAMES_CACHE", "NAMES_CACHE_MAX")
-        .bound(NAMES_CACHE_MAX);
-    let Some(cache) = NAMES_CACHE.get() else { return vec![reading.bytes(0)] };
-    vec![reading
-        .read(cache, |r, held| {
-            let (_, bytes) = names_size(held);
-            r.entries(held.len()).bytes(bytes as u64)
-        })]
-}
 
 /// The names in `tables` of one shipped JSON file: an object's keys, or a list's strings.
 fn table_names(path: &Path, tables: &[&str]) -> Option<BTreeSet<String>> {
@@ -1403,7 +1351,7 @@ mod tests {
     #[test]
     fn a_named_repository_is_read_first_and_an_unknown_sha_says_nothing() {
         let home = scratch("named-repo");
-        let named = home.join("clockdag-protocol");
+        let named = home.join("acme-protocol");
         fs::create_dir_all(&named).unwrap();
         let init = |at: &Path| {
             fs::create_dir_all(at).unwrap();
@@ -2074,12 +2022,6 @@ mod tests {
         assert_eq!(second["holds"], json!(true), "{second}");
         assert_eq!(g1 - g0, 1, "cold ancestor check must resolve main_tip without git and spawn only 1 merge-base");
         assert_eq!(g2 - g1, 0, "warm ancestor check must spawn 0 git processes");
-        assert!(
-            fleetd_infra::heap::registered()
-                .iter()
-                .any(|r| r.owner == "hooks.state_claim.remote_config_cache"),
-            "remote_config_cache must register with heap census"
-        );
         let _ = fs::remove_dir_all(&fixture);
     }
 

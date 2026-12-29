@@ -57,8 +57,7 @@ fn chars_prefix(s: &str, n: usize) -> String {
 const PHONE_KINDS_KEY: &str = "notify.phone_kinds";
 const PHONE_KINDS_DEFAULT: [&str; 7] =
     ["decision", "release", "login", "storm", "milestone", "seat-stall", "unnamed"];
-const VAULT_TIMEOUT_KEY: &str = "notify.vault_timeout_s";
-const VAULT_TIMEOUT_DEFAULT: f64 = 2.0;
+const VAULT_TIMEOUT_S: f64 = 2.0;
 const NTFY_BODY_MAX_BYTES: usize = 4095;
 const REVIEW_WINDOW_DEFAULT_H: f64 = 168.0;
 
@@ -70,8 +69,6 @@ impl Settings {
     fn read(global: &Path) -> Settings {
         let keys = [
             PHONE_KINDS_KEY,
-            VAULT_TIMEOUT_KEY,
-            "notify.opt_out_word",
             "alive.notifications",
             fleetd_infra::parts::PHONE,
         ];
@@ -97,12 +94,9 @@ impl Settings {
         }
     }
 
-    /// notifypush.py `vault_timeout`: a positive finite number, else the default.
+    /// Vault read timeout in seconds.
     fn vault_timeout(&self) -> f64 {
-        match self.values.get(VAULT_TIMEOUT_KEY) {
-            Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(VAULT_TIMEOUT_DEFAULT),
-            _ => VAULT_TIMEOUT_DEFAULT,
-        }
+        VAULT_TIMEOUT_S
     }
 
     /// The hours `fleet q pushes` looks back over.
@@ -124,12 +118,9 @@ impl Settings {
         self.values.get(fleetd_infra::parts::PHONE).and_then(Value::as_str)
     }
 
-    /// `notify.opt_out_word` (catalog default "off"); a non-text value matches no topic.
+    /// Opt-out topic word ("off") in FLEET_NTFY_TOPIC.
     fn opt_out_word(&self) -> Option<&str> {
-        match self.values.get("notify.opt_out_word") {
-            None => Some("off"),
-            Some(v) => v.as_str(),
-        }
+        Some("off")
     }
 }
 
@@ -454,7 +445,7 @@ impl Notifier<'_> {
              them back on) — this card waits in the web queue"
                 .to_string()
         } else if self.opted_out() {
-            "the owner has OPTED OUT of pages (the notify.opt_out_word in FLEET_NTFY_TOPIC) — this card waits in the web \
+            "the owner has OPTED OUT of pages (FLEET_NTFY_TOPIC=off) — this card waits in the web \
              queue because he asked for the quiet"
                 .to_string()
         } else if self.settings.phone() == Some("web") {
@@ -940,6 +931,7 @@ fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty1
     }
     let global = ctx.global.clone();
     let state_root = ctx.state_root.clone();
+    let age_timeout_s = ctx.age_timeout_s;
     let timeout = settings.vault_timeout();
     let Some(slot) = VaultSlot::acquire((global.clone(), state_root.clone())) else {
         // VAULT_READ_BUSY: a read is already running for this estate; fall back to the environment without queueing.
@@ -947,7 +939,7 @@ fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty1
     };
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("notify-vault-read".into()).spawn(move || {
-        let read = fleetd_infra::dutyio::fold("notify-vault-read", || match crate::secrets_cli::read_secret(&global, &state_root, REFERENCE) {
+        let read = fleetd_infra::dutyio::fold("notify-vault-read", || match crate::secrets_cli::read_secret_with_timeout(&global, &state_root, REFERENCE, age_timeout_s) {
             Ok(topic) => Read::Topic(topic),
             Err("secret_missing") => Read::Missing,
             Err(why) => Read::Refused(why),
@@ -963,7 +955,7 @@ fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty1
         Ok(Read::Missing) => (String::new(), String::new()),
         Ok(Read::Refused(why)) => (String::new(), format!("was not read ({why})")),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            (String::new(), format!("timed out after {timeout}s (the {VAULT_TIMEOUT_KEY} bound)"))
+            (String::new(), format!("timed out after {timeout}s (the vault timeout bound)"))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => (String::new(), "was not read (vault worker ended)".to_string()),
     }

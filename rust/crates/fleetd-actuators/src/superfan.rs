@@ -687,9 +687,9 @@ mod tests {
         fs::write(&id_file, "AGE-SECRET-KEY-1NEVERLEAK\n").unwrap();
         fs::set_permissions(&id_file, fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Oversized secret past `tool_secrets.max_bytes` -> `secret_vault_unsafe`.
+        // Oversized secret past the 16 KiB vault cap -> `secret_vault_unsafe`.
         let big_file = vault.join("oversized");
-        fs::write(&big_file, "1234567890123456").unwrap();
+        fs::write(&big_file, "x".repeat(16_385)).unwrap();
         fs::set_permissions(&big_file, fs::Permissions::from_mode(0o600)).unwrap();
 
         // Symlinked secret -> `secret_vault_unsafe`.
@@ -715,8 +715,7 @@ mod tests {
                 json!({
                     "superfan.router_key_ref": key_ref,
                     "tool_secrets.backend": "file",
-                    "tool_secrets.vault": vault.to_string_lossy(),
-                    "tool_secrets.max_bytes": 8
+                    "tool_secrets.vault": vault.to_string_lossy()
                 })
                 .to_string(),
             )

@@ -64,7 +64,7 @@ impl Gate {
         let (clone, commit) = if enters {
             // Never one of the project's remote: that may be anybody's.
             let (clone, _held) = self.clone_of()?;
-            let commit = self.pushed(&clone, name)?.ok_or_else(|| format!("this seat pushed no branch {name} here; push {name} first"))?;
+            let commit = self.pushed(&clone, name)?.ok_or_else(|| format!("this seat pushed no branch {name} here; push {name} first, or run fleet land enter in that lane's folder: it carries the branch itself"))?;
             (clone, commit)
         } else {
             self.fetched(name)?

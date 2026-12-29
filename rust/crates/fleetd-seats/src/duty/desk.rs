@@ -112,21 +112,6 @@ static GONE_CACHE: OnceLock<Mutex<Vec<DeskGoneEntry>>> = OnceLock::new();
 
 fn gone_cache() -> &'static Mutex<Vec<DeskGoneEntry>> {
     GONE_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let held = GONE_CACHE.get()?.lock().ok()?;
-            let bytes: u64 = held
-                .iter()
-                .map(|e| (e.global.as_os_str().len() + e.proc_root.as_os_str().len() + e.seat.len() + e.session.len() + e.worktree.len() + 96) as u64)
-                .sum();
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "seats.desk.gone",
-                "fleetd-seats/src/duty/desk.rs:GONE_CACHE",
-                "bounded cooldown cache for seats proven not running in desk_waits_at",
-            )
-            .bound(GONE_CACHE_CAP)
-            .entries(held.len())
-            .bytes(bytes)])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -266,12 +251,9 @@ fn settle(global_dir: &Path, release: &str, seat: &str, next: Option<f64>) {
 /// check. Left open: a helper between two commands on a clean home may find newer files at its next command. No
 /// rule on the helpers' transcripts, which would hold 9 of 14 waiting homes; a changed home is never moved.
 fn turn_over(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, pass: &mut crate::duty::BeaconFactsPass) -> bool {
-    let map = read_settings_cached(&duty.global_dir);
-    let settings = FileSettings { map: &map, state_root: &duty.state_root };
-    let number = |key: &str| crate::host::Settings::number(&settings, key);
     let session = census.rows.iter().find(|r| r.seat.as_deref() == Some(seat) && !r.child).and_then(|r| r.session.as_deref()).or_else(|| record.get("session").and_then(Value::as_str));
-    let bars = number(crate::gather::keys::TRANSCRIPT_TAIL_BYTES).map(|tail| crate::working::Bars { write_s: crate::working::WORKING_WRITE_DEFAULT_S, tail_bytes: tail as u64 });
-    if let (Some(session), Ok(bars)) = (session, bars) {
+    let bars = crate::working::Bars { write_s: crate::working::WORKING_WRITE_DEFAULT_S, tail_bytes: crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT };
+    if let Some(session) = session {
         if crate::gather::own_turn_over(&duty.global_dir, session, epoch(), record, bars) { return true; }
     }
     duty.beacon_facts_with(seat, census, &duty.proc_root, pass).is_ok_and(|f| f.turn.as_word().is_some_and(|w| crate::state::ENDED_TURNS.contains(&w)))

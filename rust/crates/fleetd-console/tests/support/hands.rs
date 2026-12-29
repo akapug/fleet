@@ -9,6 +9,18 @@ const ANSWER: &str = "(() => { const o = [...document.querySelectorAll('form.pre
 /// How long one step in the browser may take.
 pub const STEP: Duration = Duration::from_secs(30);
 
+/// Told past libtest's capture before the stop in [Page::launch_with] or the early return in [Page::has_browser_or_skip]:
+/// the landing engine takes this line (SKIPPED in scripts/land-tests-cargo) as "this box cannot tell it", never as a red
+/// or a pass. Uses `listed_name` when given (holds under `--test-threads=1` where libtest runs on `"main"`), else the thread name.
+pub(super) fn no_browser_here_named(listed_name: Option<&str>) {
+    let thread = std::thread::current();
+    if let Some(test) = listed_name.or_else(|| thread.name()) {
+        fleetd_infra::not_run_here!(test, "needs a headless browser");
+    }
+}
+
+pub(super) fn no_browser_here() { no_browser_here_named(None); }
+
 /// One headless browser and the page it shows, driven as a person does it: its own mouse, its own keys.
 pub struct Page {
     pub(super) cdp: CdpClient,
@@ -18,12 +30,21 @@ pub struct Page {
 }
 
 impl Page {
+    pub fn has_browser_or_skip(listed_name: &str) -> bool {
+        if find_browser_binary(None).is_some() {
+            return true;
+        }
+        no_browser_here_named(Some(listed_name));
+        false
+    }
+
     /// None on a host with no headless browser, named on stderr. In a fab job that is an error: a skip there reads as a pass.
     pub fn launch(test: &str) -> Option<Self> { Self::launch_with(test, &[]) }
 
     /// As `launch`, with more browser switches.
     pub(super) fn launch_with(test: &str, extra: &[&str]) -> Option<Self> {
         let Some((bin, _)) = find_browser_binary(None) else {
+            no_browser_here();
             assert!(std::env::var_os("FAB_JOB_ID").is_none(), "NOT RUN: {test}: this box has no headless browser; ask for one by its build: fab test --require browser=NAME (fab nodes --json lists them)");
             eprintln!("SKIPPED: {test} — no headless chromium binary on this host");
             return None;

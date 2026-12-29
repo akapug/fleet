@@ -91,8 +91,7 @@ pub struct Book {
     landed_of: HashMap<String, Vec<usize>>,
     /// How often the commit that a change was asked with has lost its pass.
     lost_passes: HashMap<ChangeId, u32>,
-    /// Every commit that was read before it landed, by whom and of which family, in the order of the log.
-    pub reads: Vec<(Oid, String, String, u64)>,
+    pub reads: Vec<(Oid, String, String, u64, bool)>,
     /// Every no said of a commit, with its row's number.
     pub nos: Vec<(u64, words::No)>,
     /// Every `--read-first` ask, in log order (sticks to the lane and to any tip containing the commit).
@@ -210,7 +209,7 @@ impl Book {
                         self.record_test_proof(&item.test, &b.place.commit, &Answer::Passed, core_ms);
                     }
                 }
-                Event::Read { tip, by, family } => self.reads.push((tip.clone(), by.clone(), family.clone(), e.seq)),
+                Event::Read { tip, by, family, why, .. } => self.reads.push((tip.clone(), by.clone(), family.clone(), e.seq, why.is_some())),
                 Event::Refused { change, why, .. } => {
                     self.lost_passes.remove(change);
                     if let Some(said) = if let Refusal::NotAllowed(said) = why { words::is_no(why).then_some(said) } else { None } {
@@ -263,8 +262,9 @@ impl Book {
         })
     }
 
-    /// Whether any `--no` of another family stands on one of `tips` (not taken back by a later read).
-    pub fn no_stands_on(&self, tips: &[&Oid], author: &str, author_family: &str) -> bool {
+    /// The `--no` of another family that stands on one of `tips`: the newest of them whose no counts, and that no later yes
+    /// of a seat took back ([crate::readers::takes_back]). None: no no stands there.
+    pub fn no_stands_on(&self, tips: &[&Oid], author: &str, author_family: &str) -> Option<(u64, words::No)> {
         let own = |at: &Oid, reader_family: &str| {
             self.asked_by(at, |asked| {
                 if crate::readers::is_unknown(asked) {
@@ -275,31 +275,27 @@ impl Book {
             })
         };
         let matches = |oid: &Oid| tips.contains(&oid);
-        for (no_seq, no) in self.nos.iter().rev() {
-            if !matches(&no.tip) {
-                continue;
-            }
-            if !crate::readers::counts(&no.by, &no.family, author, author_family) || own(&no.tip, &no.family) {
-                continue;
-            }
-            let later: Vec<crate::readers::Reader> = self
-                .reads
-                .iter()
-                .filter(|(read_tip, by, family, read_seq)| {
-                    *read_seq > *no_seq
-                        && family != crate::readers::PERSON
-                        && matches(read_tip)
-                        && crate::readers::counts(by, family, author, author_family)
-                        && !own(read_tip, family)
-                        && !own(&no.tip, family)
-                })
-                .map(|(_, by, family, _)| (by.clone(), family.clone()))
-                .collect();
-            if !crate::readers::takes_back(no, author, author_family, &later) {
-                return true;
-            }
-        }
-        false
+        self.nos
+            .iter()
+            .rev()
+            .filter(|(_, no)| matches(&no.tip) && crate::readers::counts(&no.by, &no.family, author, author_family) && !own(&no.tip, &no.family))
+            .find(|(no_seq, no)| {
+                let later: Vec<crate::readers::ReadSeat> = self
+                    .reads
+                    .iter()
+                    .filter(|(read_tip, by, family, read_seq, _)| {
+                        *read_seq > *no_seq
+                            && family != crate::readers::PERSON
+                            && matches(read_tip)
+                            && crate::readers::counts(by, family, author, author_family)
+                            && !own(read_tip, family)
+                            && !own(&no.tip, family)
+                    })
+                    .map(|(_, by, family, _, words)| (by.clone(), family.clone(), *words))
+                    .collect();
+                !crate::readers::takes_back(no, author, author_family, &later)
+            })
+            .map(|(seq, no)| (*seq, no.clone()))
     }
 
     /// When a manual take-out removes a change while a `--no` of another family stands on its tip (or landed commit),
@@ -324,7 +320,7 @@ impl Book {
                 tips.push(c);
             }
         }
-        if !self.no_stands_on(&tips, &author, &author_family) {
+        if self.no_stands_on(&tips, &author, &author_family).is_none() {
             return;
         }
         let branch = branch_of(change).to_owned();

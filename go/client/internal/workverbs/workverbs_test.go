@@ -75,6 +75,10 @@ var indexCures = [][2]string{
 		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]]",
 		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA]",
 	},
+	{
+		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA]",
+		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA] [--repo PATH]",
+	},
 	// And the gloss that goes with it: --at is not a flag a reader of the index can infer, so the row says what it
 	// cuts and where.
 	{
@@ -86,6 +90,10 @@ var indexCures = [][2]string{
 			"the repository's commit and push guards",
 		"\n  install-guard [--apply] [--profile leak|rail] [--registered] [--restore] [--downgrade-push-tests]\n" + indent +
 			"the repository's commit and push guards",
+	},
+	{
+		"release <lane> --stale",
+		"release <lane> --stale | release <branch> --superseded REASON --tip SHA --by SHA",
 	},
 }
 
@@ -129,6 +137,14 @@ var helpCures = [][2]string{
 	{
 		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]]",
 		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA]",
+	},
+	{
+		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA]",
+		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA] [--repo PATH]",
+	},
+	{
+		"release LANE --stale",
+		"release LANE --stale | release BRANCH --superseded REASON --tip SHA --by SHA",
 	},
 }
 

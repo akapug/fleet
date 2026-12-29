@@ -24,33 +24,7 @@ static TRACKED_CACHE: OnceLock<Mutex<Vec<TrackedEntry>>> = OnceLock::new();
 #[cfg(unix)]
 fn tracked_cache() -> &'static Mutex<Vec<TrackedEntry>> {
     TRACKED_CACHE.get_or_init(|| {
-        crate::heap::register(|| Some(vec![tracked_cache_census()]));
         Mutex::new(Vec::new())
-    })
-}
-
-#[cfg(unix)]
-fn tracked_cache_census() -> crate::heap::Reading {
-    use crate::heap::Reading;
-    let r = Reading::new(
-        "infra.trunk.tracked_config",
-        "trunk.rs:TRACKED_CACHE",
-        "bounded stat-keyed cache of branch.main.remote from .git/config",
-    )
-    .bound(TRACKED_CACHE_MAX);
-    let Some(held) = TRACKED_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, entries| {
-        let bytes: usize = entries
-            .iter()
-            .map(|e| {
-                std::mem::size_of::<TrackedEntry>()
-                    + e.path.as_os_str().len()
-                    + e.remote.as_ref().map_or(0, String::len)
-            })
-            .sum();
-        r.entries(entries.len()).bytes(bytes as u64)
     })
 }
 

@@ -1115,7 +1115,7 @@ pub fn idleseat_wake_text(
             .map(|(rid, owner, at)| format!("{rid} (held by {owner}, no progress for {})", pk_span(now - at)))
             .collect();
         text.push_str(&format!(
-            " {} claimed row(s) of your project show no progress from their holder (stale claims, task.stale_claim_h); take one you can finish with `fab task claim <id>` and say so on the row: {}.",
+            " {} claimed row(s) of your project show no progress from their holder (stale claims); take one you can finish with `fab task claim <id>` and say so on the row: {}.",
             stale.len(),
             items.join(", ")
         ));

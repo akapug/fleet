@@ -13,13 +13,13 @@ Fleet doesn't look for new releases by itself. `fleet --version` says which one 
 
 Your chat, tasks, settings, seats and projects stay. The installer of 0.1.3 and later prints the process numbers for steps 2 and 3. If a setting of yours no longer exists in the new version, `fleetd` says so when it starts and `fleet settings diff` names it.
 
-**If the update stops,** for example without a network or with a full disk, you keep the release you had, unless it stopped at the very end: `fleet --version` tells. Then run `fleet-upgrade` again. A download needs about 100 MB in `/tmp` (`TMPDIR=FOLDER fleet-upgrade` uses another folder) and an installed release about 260 MB in `~/.fleet`, plus the download while it unpacks.
+**If the update stops,** for example without a network or with a full disk, you keep the release you had, unless it stopped at the very end: `fleet --version` tells. Then run `fleet-upgrade` again. A download needs about 120 MB in `/tmp` (`TMPDIR=FOLDER fleet-upgrade` uses another folder) and an installed release about 310 MB in `~/.fleet`, plus the download while it unpacks. On a Mac both are a little smaller.
 
 **To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We try this on Linux before each release, back to the release before and forward again: chat, settings and agents stay. On a Mac, skip 0.1.3: its installer stops with a syntax error and changes nothing. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
 
 Old releases stay in `~/.fleet/_global/artifacts/fleet/runtime/releases`, so going back to one downloads only its small files. To free the space, delete a folder there that `live` does not point to and that nothing runs from.
 
-`fleet-upgrade` checks the signature with the keys in your installed release before running anything from the next one. That needs OpenSSH 8.1 or newer. A signature says who made a release, not that it is good. If your release names no key yet, `fleet-upgrade` warns that it cannot verify the publisher. The first install has no trusted key.
+Releases are not signed yet. `fleet-upgrade` compares the files with the checksums on the release's page before running anything from them, and says that nothing shows who made them. The first install checks its download against a checksum too, and can show no more. Once a release you installed names a key, `fleet-upgrade` takes the next one only when that key signed it. That needs OpenSSH 8.1 or newer. A signature says who made a release, not that it is good.
 
 ## Start at login
 

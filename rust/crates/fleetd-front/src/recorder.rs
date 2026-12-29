@@ -775,28 +775,6 @@ impl Recorder {
     fn counts(&self) -> BTreeMap<String, u64> {
         self.shared.counts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
-
-    /// Live `(queue_items, queue_bytes, counts_len, writer_sizes_len, allow_len, cap_bytes)` for the heap census.
-    pub(crate) fn census_counts(&self) -> (usize, usize, usize, usize, usize, u64) {
-        let (items, held) = {
-            let q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            (q.items.len(), q.held)
-        };
-        let counts = self
-            .shared
-            .counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        (
-            items,
-            held,
-            counts,
-            self.shared.hour_files.load(Ordering::Relaxed),
-            self.shared.allow_len.load(Ordering::Relaxed),
-            self.shared.cap_bytes.load(Ordering::Relaxed),
-        )
-    }
 }
 
 /// The writer thread's state: the open hour, the folder's sizes and the seq.
@@ -1188,7 +1166,6 @@ fn last_seq(path: &Path) -> Option<u64> {
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find_map(|doc| doc.get("seq").and_then(Value::as_u64))
 }
-
 
 #[cfg(test)]
 mod tests {

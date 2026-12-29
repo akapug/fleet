@@ -28,6 +28,8 @@ pub struct AttemptSample {
 
 const BOOK: &str = "disk_write_rates";
 pub(crate) const SAMPLE: &str = "write_sample";
+/// `AttemptRecord.extra` key: the last `AttemptSample` the watchdog read of this attempt (its own `bytes`, the node's scope counter).
+pub(crate) const ATTEMPT_IO_KEY: &str = "write_io";
 const DEVICE: &str = "hot_io";
 
 /// The I/O stall bar (full avg60, percent) of a kind that hardly writes: a chosen start, not a measured limit, above a slow
@@ -149,7 +151,7 @@ pub(crate) fn observe(
     }
     let old = att
         .extra
-        .get("write_io")
+        .get(ATTEMPT_IO_KEY)
         .and_then(|v| serde_json::from_value::<AttemptSample>(v.clone()).ok());
     let prior = old.filter(|p| {
         p.boot == cur.boot
@@ -163,7 +165,7 @@ pub(crate) fn observe(
     {
         return false;
     }
-    att.extra.insert("write_io".into(), json!(cur));
+    att.extra.insert(ATTEMPT_IO_KEY.into(), json!(cur));
     let Some(p) = prior else { return true };
     let dt = cur.time_ms - p.time_ms;
     if dt > FRESH_MS {

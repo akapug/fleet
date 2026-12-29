@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
+use fleetd_infra::gcmounts::{realpath_text as real, under};
 use crate::gc_keep::Records;
 use crate::gc_plan::{Act, Kept, Plan, Row};
 use crate::gc_trash::Ident;
@@ -48,30 +49,33 @@ const IDLE_UNOWNED_IDLE_DAYS: i64 = 14;
 const RAM_SCRATCH_IDLE_DAYS: i64 = 2;
 const SEAT_SCRATCH_IDLE_DAYS: i64 = 2;
 const JOB_SCRATCH_IDLE_DAYS: i64 = 2;
+const FLEET_ESTATE_IDLE_DAYS: i64 = 3;
 const MAX_MOVES_PER_RUN: i64 = 4;
 const TOOL_CACHES_MAX_MOVES: i64 = 256;
 const SLICES_BATCH: usize = 200;
 const FLEET_ESTATE_WORK_FILES: &[&str] = &[".patch", ".diff", ".md", ".bundle"];
+const DISK_NEVER: &[&str] = &["~/.fleet", "~/.fab", "~/.config", "~/.ssh", "~/.local/bin"];
+const TOOL_CACHE_TOOLS: &[&str] = &[
+    "go-build", "go/pkg/mod", "golangci-lint", "gopls", "uv", "pip", "npm", ".npm", "_cacache",
+    "yarn", "deno", "node-gyp", "electron", "ms-playwright", "cargo/registry", ".cargo/registry",
+    "cargo/git", ".cargo/git", "sccache", "ccache", ".gradle/caches", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache",
+];
 
 #[derive(Clone, Copy, Debug)]
 pub enum IdleDays {
     Fixed(i64),
-    Setting(&'static str),
 }
 
 impl IdleDays {
-    fn days(self, settings: &Settings) -> f64 {
-        match self {
-            IdleDays::Fixed(d) => d as f64,
-            IdleDays::Setting(k) => settings.number(k),
-        }
+    fn days(self, _settings: &Settings) -> f64 {
+        let IdleDays::Fixed(d) = self;
+        d as f64
     }
 
-    fn display(self, settings: &Settings) -> String {
-        match self {
-            IdleDays::Fixed(d) => d.to_string(),
-            IdleDays::Setting(k) => py_value(&settings.value(k)),
-        }
+    fn display(self, _settings: &Settings) -> String {
+        let IdleDays::Fixed(d) = self;
+        d.to_string()
     }
 }
 
@@ -99,7 +103,7 @@ pub const CLASSES: [Class; 6] = [
     Class { name: "job_scratch", unit: "match", act: "archive", ram: false, seat: false, records: Some("disk.class.job_scratch.records"),
             paths: "disk.class.job_scratch.paths", idle: IdleDays::Fixed(JOB_SCRATCH_IDLE_DAYS), estate: false },
     Class { name: "fleet_estate", unit: "match", act: "trash", ram: false, seat: false, records: None,
-            paths: "disk.class.fleet_estate.paths", idle: IdleDays::Setting("disk.class.fleet_estate.idle_days"), estate: true },
+            paths: "disk.class.fleet_estate.paths", idle: IdleDays::Fixed(FLEET_ESTATE_IDLE_DAYS), estate: true },
 ];
 
 #[derive(Default, Debug)]
@@ -162,16 +166,8 @@ fn expand(text: &str) -> String {
     crate::gc_retain::expand_user(text).to_string_lossy().replace("{uid}", &getuid().to_string())
 }
 
-fn under(path: &str, base: &str) -> bool {
-    path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
-}
-
 fn guarded(path: &str, fences: &[String]) -> bool {
     fences.iter().any(|f| under(path, f) || under(f, path))
-}
-
-fn real(p: &Path) -> String {
-    crate::prune::lenient_realpath(p).to_string_lossy().into_owned()
 }
 
 /// Python glob.glob for `*` and `?` within a component: a wildcard never matches a leading dot.
@@ -220,14 +216,13 @@ fn sorted_glob(raw: &str) -> Vec<PathBuf> {
 /// Every fence: `disk.never`, `disk.kept_paths` (each glob's matches, else the path itself) and `gc.protected_paths`.
 fn fences(settings: &Settings) -> Vec<String> {
     let mut out = Vec::new();
-    for key in ["disk.never", "disk.kept_paths"] {
-        for raw in settings.words(key) {
-            let got = glob(&expand(&raw));
-            if got.is_empty() {
-                out.push(expand(&raw));
-            } else {
-                out.extend(got.iter().map(|p| real(p)));
-            }
+    let kept = settings.words("disk.kept_paths");
+    for raw in DISK_NEVER.iter().copied().chain(kept.iter().map(String::as_str)) {
+        let got = glob(&expand(raw));
+        if got.is_empty() {
+            out.push(expand(raw));
+        } else {
+            out.extend(got.iter().map(|p| real(p)));
         }
     }
     out.extend(crate::gc_retain::fences(settings).iter().map(|p| p.to_string_lossy().into_owned()));
@@ -289,10 +284,7 @@ pub fn mount_table(path: &str) -> Result<Vec<(String, String)>, String> {
         .map_err(|e| format!("mount table unreadable ({})", exc(&e)))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| "mount table unreadable (UnicodeDecodeError)".to_string())?;
-    let mut rows: Vec<(String, String)> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>())
-        .filter(|r| r.len() >= 3).map(|r| (r[1].replace("\\040", " "), r[2].to_string())).collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.0.len()));
-    Ok(rows)
+    Ok(crate::vitals::mount_table(&text).into_iter().map(|(point, fs, _, _)| (point, fs)).collect())
 }
 
 fn fstype(path: &str, table: &[(String, String)]) -> Result<String, String> {
@@ -418,26 +410,12 @@ struct SeatPidEntry {
 struct SeatCensusCache {
     strings: Vec<String>,
     entries: BTreeMap<i32, SeatPidEntry>,
-    approx_bytes: usize,
 }
 
 static SEAT_CENSUS_CACHE: OnceLock<Mutex<Arc<SeatCensusCache>>> = OnceLock::new();
 
 fn seat_census_cache() -> &'static Mutex<Arc<SeatCensusCache>> {
     SEAT_CENSUS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "housekeeping.gc_disk.seat_census",
-                "gc_disk.rs:SEAT_CENSUS_CACHE",
-                "bounded interned (pid, starttime, exec_stamp, comm, exe) token cache for gc_disk::seat_census",
-            )
-            .bound(SEAT_CENSUS_CACHE_MAX_ENTRIES)
-            .bound_bytes(SEAT_CENSUS_CACHE_MAX_BYTES as u64);
-            let Some(lock) = SEAT_CENSUS_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(lock, |r, c| r.entries(c.entries.len()).bytes(c.approx_bytes as u64).estimate())])
-        });
         Mutex::new(Arc::new(SeatCensusCache::default()))
     })
 }
@@ -609,7 +587,6 @@ fn seat_census_with_cache(
     let updated = Arc::new(SeatCensusCache {
         strings: next_strings,
         entries: next_entries,
-        approx_bytes: next_bytes,
     });
     match cache_lock.lock() {
         Ok(mut g) => *g = updated,
@@ -620,18 +597,6 @@ fn seat_census_with_cache(
 
 fn is_held(path: &str, held: &BTreeSet<String>) -> bool {
     held.iter().any(|h| under(h, path))
-}
-
-fn py_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => i.to_string(),
-            (_, Some(f)) => fleetd_infra::pyjson::float_repr(f),
-            _ => n.to_string(),
-        },
-        other => other.to_string(),
-    }
 }
 
 /// The trash the disk step renames into (`disk.trash_path`) and its filesystem; None when none is declared.
@@ -685,7 +650,7 @@ fn run_caches(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Repo
             return;
         }
     };
-    let tools = settings.words("disk.class.tool_caches.tools");
+    let tools: Vec<String> = TOOL_CACHE_TOOLS.iter().map(|s| (*s).to_owned()).collect();
     let mut unknown_tool: std::collections::BTreeMap<PathBuf, usize> = std::collections::BTreeMap::new();
     let (mut census, me, mut seen, mut gone) = (EstateCensus::new(proc, false), getuid(), BTreeSet::new(), 0i64);
     for entry in entries {
@@ -1736,12 +1701,9 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
     }
     let idle = class.idle.days(settings);
     let bound = idle * DAY;
-    let max_moves = settings.int("disk.class.fleet_estate.max_moves").clamp(0, 1_000_000);
+    const FLEET_ESTATE_MAX_MOVES: i64 = 256;
+    let max_moves = FLEET_ESTATE_MAX_MOVES;
     rep.note(format!("disk class {name}: rename to the trash, idle {} d (max_moves {max_moves})", crate::py_g(idle)));
-    if max_moves == 0 {
-        rep.note(format!("class {name}: disk.class.fleet_estate.max_moves is 0; no estate entries moved this pass"));
-        return;
-    }
     let (trash, trash_dev) = match declared_trash(settings) {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -1812,7 +1774,7 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
                 continue;
             }
             if moved + would >= max_moves {
-                rep.note(format!("  move budget (disk.class.fleet_estate.max_moves) spent; {} waits", path.display()));
+                rep.note(format!("  move budget ({max_moves}) spent; {} waits", path.display()));
                 break;
             }
             let leaf = Path::new(&rp).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

@@ -1,4 +1,4 @@
-//! THE RULE, one pass every `bones.seat_memory.look_s`, for each registered seat whose family has a word in
+//! THE RULE, one pass every 300 s, for each registered seat whose family has a word in
 //! `seats.memory_ceiling_mb`: its own window's VmRSS + VmSwap (`memory`), the ONE conversation its process holds
 //! (`session`), its hook record IDLE or ERRORED for `bones.seat_memory.idle_s` (`idle`), and nothing its process still
 //! holds (`busy`: an open tool call or a live subagent, an unread answer being no proof of none). Over its ceiling and
@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 pub const RECORD: &str = "seat-memory.json";
 pub const TICK: &str = "timer:kernel:tick:seat-memory";
 pub const CEILING_KEY: &str = "seats.memory_ceiling_mb";
-pub const LOOK_KEY: &str = "bones.seat_memory.look_s";
+/// Seconds between seat-memory passes.
+const LOOK_S: f64 = 300.0;
 /// Consecutive relaunches leaving a seat over its memory ceiling before holding off further restarts.
 const UNCHANGED_MAX: i64 = 1;
 const BUSY_PAGE_S: f64 = 1800.0;
@@ -523,7 +524,7 @@ impl<R: Readers> Watch<R> {
                 return json!({"kb": kb, "why": "its replacement process age did not read"});
             };
             let p = pending.clone().unwrap_or_default();
-            if age <= FRESH_LOOKS * num(&self.seams.setting, LOOK_KEY, 300.0) {
+            if age <= FRESH_LOOKS * LOOK_S {
                 out.push(("seat.memory".into(), format!("{seat}@{}", p.get("pid").map_or_else(String::new, Value::to_string)),
                           json!({"seat": seat, "action": "recycled", "pid": p.get("pid"), "new_pid": pid, "before_kb": p.get("kb"),
                                  "after_kb": kb, "session": session, "asked_at": p.get("at"), "listener": self.readers.listener(seat)})));
@@ -805,7 +806,7 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>, state: Arc<Mutex<SeatMemS
         due_in: None,
         at_start: true,
         doc: "seats relaunched at idle for passing their family's memory ceiling".into(),
-        body: Box::new(Worker::new(Publishing { pass: watch, state }, "seat-memory", setting, LOOK_KEY, 300.0, Box::new(|_, _, _| {}))),
+        body: Box::new(Worker::new(Publishing { pass: watch, state }, "seat-memory", setting, "", LOOK_S, Box::new(|_, _, _| {}))),
     }
 }
 

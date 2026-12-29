@@ -799,15 +799,9 @@ fn render(
         .unwrap_or("")
         .to_owned();
 
-    let mut out = vec![
-        kv("host", YamlVal::Str(s.str("proxy.config_host")?)),
-        kv("port", YamlVal::Int(port)),
-    ];
-    if let Some(ref oa) = oauth {
-        let auth_dir = global_dir.join("seats").join(&oa.family).join("auth");
-        out.push(kv("auth-dir", YamlVal::Str(auth_dir.display().to_string())));
-    }
     /// Default CLIProxyAPI config constants (previously untouched proxy.* settings).
+    const CONFIG_HOST: &str = "127.0.0.1";
+    const CONFIG_CONTROL_PANEL_DISABLED: bool = true;
     const CONFIG_USAGE_STATISTICS: bool = true;
     const CONFIG_USAGE_RETENTION_S: i64 = 3600;
     const CONFIG_NONSTREAM_KEEPALIVE_S: i64 = 15;
@@ -815,7 +809,17 @@ fn render(
     const CONFIG_STREAM_KEEPALIVE_S: i64 = 15;
     const CONFIG_STREAM_BOOTSTRAP_RETRIES: i64 = 2;
     const MAX_RETRY_INTERVAL_S: i64 = 30;
+    const PER_MINUTE_MAX_ABSORBS: i64 = 4;
     const DEVIN_STREAM_IDLE_TIMEOUT_S: i64 = 240;
+
+    let mut out = vec![
+        kv("host", YamlVal::Str(CONFIG_HOST.to_owned())),
+        kv("port", YamlVal::Int(port)),
+    ];
+    if let Some(ref oa) = oauth {
+        let auth_dir = global_dir.join("seats").join(&oa.family).join("auth");
+        out.push(kv("auth-dir", YamlVal::Str(auth_dir.display().to_string())));
+    }
 
     out.extend([
         kv("api-keys", YamlVal::Seq(vec![YamlVal::Str(token.to_owned())])),
@@ -825,7 +829,7 @@ fn render(
         kv("remote-management", YamlVal::Map(vec![
             kv("allow-remote", YamlVal::Bool(s.bool("proxy.config_remote_allow")? && !is_openai)),
             kv("secret-key", YamlVal::Str(carried_secret)),
-            kv("disable-control-panel", YamlVal::Bool(s.bool("proxy.config_control_panel_disabled")?)),
+            kv("disable-control-panel", YamlVal::Bool(CONFIG_CONTROL_PANEL_DISABLED)),
         ])),
         kv("nonstream-keepalive-interval", YamlVal::Int(CONFIG_NONSTREAM_KEEPALIVE_S)),
         kv("transient-error-cooldown-seconds", YamlVal::Int(CONFIG_TRANSIENT_COOLDOWN_S)),
@@ -913,7 +917,7 @@ fn render(
             ("max-retry-interval", YamlVal::Int(MAX_RETRY_INTERVAL_S)),
             // Never true: a refused request would go straight back into the same full minute (338 429s in 8.5 minutes).
             ("disable-cooling", YamlVal::Bool(false)),
-            ("per-minute-rate-limit-max-absorbs", YamlVal::Int(s.int("proxy.per_minute_max_absorbs")?)),
+            ("per-minute-rate-limit-max-absorbs", YamlVal::Int(PER_MINUTE_MAX_ABSORBS)),
         ] {
             map_set(&mut out, key, val);
         }
@@ -925,11 +929,13 @@ fn render(
 /// The `routing` keys this renderer owns for a pooled family.
 ///
 /// Any other family has the affinity keys, `plan-weights` and `weighting` taken out of a carried `routing`, and its `strategy` too
-/// when it is the renderer's `quota-weighted`, so emptying the family list rolls all of it back at the next render.
+/// when it is the renderer's `quota-weighted`.
 /// Every other `routing` key (a hand-set strategy or ttl) is kept as it stands; a block left empty is dropped.
 fn pool_routing(out: &mut YamlMap, s: &Settings<'_>, named: &[String]) -> Result<(), String> {
     const AFFINITY: &str = "session-affinity";
     const REBIND: &str = "session-affinity-rebind-on";
+    const REBIND_ON: &str = "quota";
+    const AFFINITY_FAMILIES: &[&str] = &["codex"];
     const SUBAGENTS: &str = "session-affinity-subagents";
     const STRATEGY: &str = "strategy";
     const PLAN_WEIGHTS: &str = "plan-weights";
@@ -940,26 +946,21 @@ fn pool_routing(out: &mut YamlMap, s: &Settings<'_>, named: &[String]) -> Result
         Some(YamlVal::Map(entries)) => entries.clone(),
         Some(_) => return Err("routing: the existing block is not a mapping".to_owned()),
     };
-    let families = s.words("proxy.session_affinity_families")?;
     let drop_key = |block: &mut YamlMap, key: &str| block.retain(|(k, _)| k != key);
-    if named.iter().any(|family| families.contains(family)) {
+    if named.iter().any(|family| AFFINITY_FAMILIES.contains(&family.as_str())) {
         map_set(&mut block, AFFINITY, YamlVal::Bool(true));
-        map_set(&mut block, REBIND, YamlVal::Str(s.str("proxy.session_affinity_rebind_on")?));
+        map_set(&mut block, REBIND, YamlVal::Str(REBIND_ON.to_owned()));
         map_set(&mut block, SUBAGENTS, YamlVal::Bool(s.bool("proxy.session_affinity_subagents")?));
         let strategy = s.str("proxy.routing_strategy")?;
         map_set(&mut block, STRATEGY, YamlVal::Str(strategy.clone()));
         if strategy == QUOTA_WEIGHTED {
-            let mut weights = Vec::new();
-            for word in s.words("proxy.routing_plan_weights")? {
-                let parsed = word
-                    .split_once('=')
-                    .map(|(plan, weight)| (plan.trim().to_ascii_lowercase(), weight.trim().parse::<i64>()))
-                    .filter(|(plan, _)| !plan.is_empty());
-                match parsed {
-                    Some((plan, Ok(weight))) => weights.push(kv(&plan, YamlVal::Int(weight))),
-                    _ => return Err(format!("setting proxy.routing_plan_weights: {word:?} is not <plan>=<integer weight>")),
-                }
-            }
+            let weights = [
+                kv("pro", YamlVal::Int(12)),
+                kv("plus", YamlVal::Int(2)),
+                kv("team", YamlVal::Int(1)),
+                kv("default", YamlVal::Int(1)),
+            ]
+            .to_vec();
             map_set(&mut block, PLAN_WEIGHTS, YamlVal::Map(weights));
             map_set(&mut block, WEIGHTING, YamlVal::Str(s.str("proxy.routing_weighting")?));
         } else {

@@ -153,18 +153,6 @@ fn ledger_hold() -> &'static crate::statkey::StatCache<LedgerKeys> {
     LEDGER_HOLD.get_or_init(|| crate::statkey::StatCache::with_cap(LEDGER_HOLD_CAP))
 }
 
-/// Bounded machine-key ledger stat cache for the front's heap census.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::HeapSize;
-    let Some(held) = LEDGER_HOLD.get() else { return Vec::new() };
-    vec![held.census_reading(
-        "chat.machinekey.ledger",
-        "machinekey.rs:LEDGER_HOLD",
-        "LEDGER_HOLD_CAP",
-        |v| v.heap_bytes(),
-    )]
-}
-
 pub fn ledger(root: &Path) -> Result<Vec<Map<String, Value>>> {
     let path = root.join(LEDGER_FILE);
     let pre = crate::statkey::settled(&path);

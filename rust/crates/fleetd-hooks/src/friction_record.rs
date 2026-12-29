@@ -99,7 +99,7 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
     let mut why = None;
     if !args.reason.as_deref().unwrap_or("").starts_with(prefix) {
         let key = refusal_key(call, &args.guard);
-        why = key.as_deref().and_then(|k| why_text(k, number(call.settings, "friction.why_max_chars", 240.0) as i64));
+        why = key.as_deref().and_then(|k| why_text(k, WHY_MAX_CHARS));
         let rung = format!("{}:{}", args.guard, args.reason.as_deref().unwrap_or("-"));
         let (n, fp) = repeat_bump(call, session, seat.as_deref(), &rung, key.as_deref());
         if let Some(fp) = fp {
@@ -125,7 +125,8 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
         3
     };
     let mut lines = Vec::new();
-    if repeat.is_some_and(|n| n >= number(call.settings, "friction.repeat_stop", 3.0) as u64) {
+    const REPEAT_STOP: u64 = 3;
+    if repeat.is_some_and(|n| n >= REPEAT_STOP) {
         let whose = match counted_agent(call) {
             Some(agent) => format!("for agent {agent} this session"),
             None if counted_checkout(call).is_some() => "in this checkout".to_owned(),
@@ -178,8 +179,15 @@ fn checks_fact(raw: &str) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn number(map: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
-    map.get(key).and_then(Value::as_f64).unwrap_or(default)
+/// Cut on one refusal line's `why` written by the native recorder.
+const WHY_MAX_CHARS: i64 = 240;
+
+fn refusal_read_cap(max_chars: f64) -> usize {
+    if max_chars.is_finite() && max_chars > 0.0 {
+        (max_chars.min(1_048_576.0) as usize).saturating_mul(4usize).saturating_add(128usize)
+    } else {
+        128usize
+    }
 }
 
 /// The git dir `git rev-parse --git-path` names a per-worktree file under, and the common dir refs live in, for a
@@ -212,12 +220,7 @@ fn refusal_key(call: &Call<'_>, guard: &str) -> Option<String> {
     let meta = fs::symlink_metadata(&note).ok()?;
     let mut data = Vec::new();
     if meta.is_file() {
-        let max_chars = number(call.settings, "friction.why_max_chars", 240.0);
-        let cap = if max_chars.is_finite() && max_chars > 0.0 {
-            (max_chars.min(1_048_576.0) as usize).saturating_mul(4usize).saturating_add(128usize)
-        } else {
-            128usize
-        };
+        let cap = refusal_read_cap(WHY_MAX_CHARS as f64);
         data = read_no_follow(&note, 1 << 20, false).ok()?.0;
         data.truncate(cap);
     }
@@ -800,8 +803,8 @@ mod hardening_w3_tests {
         let git = dir.join(".git");
         fs::create_dir_all(&git).unwrap();
         fs::write(git.join("FAB_REFUSAL_WHY"), b"guard\tsome reason\n").unwrap();
-        let mut settings = BTreeMap::new();
-        settings.insert("friction.why_max_chars".into(), json!(1e30));
+        let settings = BTreeMap::new();
+        assert_eq!(refusal_read_cap(1e30), 1_048_576 * 4 + 128);
         let now = fs::metadata(git.join("FAB_REFUSAL_WHY"))
             .unwrap()
             .modified()
@@ -1015,7 +1018,7 @@ mod repeat_agent_tests {
         let settings = BTreeMap::new();
         let cwd = dir.join("lane-a").to_string_lossy().into_owned();
         fs::create_dir_all(Path::new(&cwd).join(".git")).unwrap();
-        // caller-a's own first two tries pass, its third stops under its own name (friction.repeat_stop 3), and
+        // caller-a's own first two tries pass, its third stops under its own name (repeat stop 3), and
         // its tries after that stay its own count — never the session's whole.
         for i in 1..=10 {
             let a = record_as(&dir, &chat, &settings, &cwd, "sess-c", "caller-a", None);

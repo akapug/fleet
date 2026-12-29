@@ -19,4 +19,15 @@ func TestJobKillIsCancelAndHoldsToTheEnd(t *testing.T) {
 	if code == 0 || !strings.Contains(stderr, "unknown verb") {
 		t.Errorf("job nosuchverb: code=%d err=%q", code, stderr)
 	}
+
+	setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op == "job.cancel" {
+			return map[string]any{"ok": true, "unchanged": "job job_14953 had already ended: SUCCEEDED, exit 0; nothing was cancelled"}
+		}
+		return (&canned{t: t, jobID: "job_14953", project: "proj_env"}).handle(op, fields)
+	})
+	code, out, stderr = captureLogCommand(t, "kill", "job_14953")
+	if code == 0 || strings.Contains(out, "SUCCEEDED") || !strings.Contains(stderr, "already ended") {
+		t.Errorf("kill of an ended job: code=%d out=%q err=%q", code, out, stderr)
+	}
 }

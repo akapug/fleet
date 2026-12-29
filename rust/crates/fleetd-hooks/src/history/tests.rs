@@ -197,12 +197,6 @@ fn start_history_ends_caches_settled_transcripts_and_invalidates_on_change() {
     let updated = search::ends(&path).expect("post-change ends read must succeed");
     assert!(updated.1.contains("deadbeef99"), "cache must invalidate on file change: {}", updated.1);
 
-    // Heap census must register the cache.
-    let reg = fleetd_infra::heap::registered();
-    assert!(
-        reg.iter().any(|r| r.owner == "hooks.start_history.ends"),
-        "start-history ends cache must be registered in fleetd_infra::heap"
-    );
 }
 
 /// Build a valid RFC 8878 zstd frame with `head`, `pad_blocks` x 64 KiB RLE newline blocks, and `tail`.

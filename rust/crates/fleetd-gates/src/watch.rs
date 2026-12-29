@@ -5,8 +5,8 @@
 //!                            mounts what reads it; a checkout that does not resolve is tried again, its why said.
 //!   source `trunk`           the trunk reflog (`<git common dir>/logs/refs/remotes/origin/main`): each move of main with its
 //!                            commits, for the readers of `Land`.
-//!   tick `trunk-fetch`       every `bones.keeper_lag.fetch_every_s`: brings the trunk ref up to date, so the reflog moves.
-//!   pass `landmeter`         every `land.meter.every_s`: what main's new commits close or name on the task rows, the rows of
+//!   tick `trunk-fetch`       every 600 s: brings the trunk ref up to date, so the reflog moves.
+//!   pass `landmeter`         every 120 s: what main's new commits close or name on the task rows, the rows of
 //!                            dead seats, and the bands of `fleet land meter` (land/lander/meter.rs).
 //!   `past`                   in `stand`: a push past a landing engine, told in its project's room (past.rs).
 
@@ -30,6 +30,10 @@ pub const FETCH: &str = "timer:kernel:tick:trunk-fetch";
 const METER: &str = "timer:pass:landmeter";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const DAY: f64 = 86_400.0;
+
+/// The land meter's pass interval in seconds: how often the kernel folds main's moves into the land view. The one place
+/// this number stands; duty.rs's landproj reader prints it, and this watch's landmeter pass runs on it.
+pub(crate) const METER_EVERY_S: i64 = 120;
 
 /// A keyed machine DM: (seat, text, key) (the front binds duty 9's, as `fleetd_bones::bnw::Tell`).
 pub type Tell = fleetd_bones::bnw::Tell;
@@ -80,7 +84,7 @@ pub struct Conf {
     pub fetch_every_s: f64,
     /// land.left_after_s: so long may a refused change lie before somebody but its author hears of it.
     pub left_after_s: f64,
-    /// `land.not_tested_landings`: non-undo landings past the last ended whole round before main reads NOT TESTED.
+    /// `land.not_tested_landings`: non-undo landings past the last ended whole round before main reads NOT TESTED, once the oldest is over 30 min old.
     pub not_tested_landings: usize,
     /// `land.not_tested_after_s`: seconds after the first untested landing before main reads NOT TESTED.
     pub not_tested_after_s: f64,
@@ -142,7 +146,6 @@ impl Conf {
         const FETCH_EVERY_S: f64 = 600.0;
         const NOT_TESTED_LANDINGS: usize = 20;
         const NOT_TESTED_AFTER_S: f64 = 7200.0;
-        const METER_EVERY_S: f64 = 120.0;
         const BARS_HALF_MIN: f64 = 3.0;
         const BARS_NINE_MIN: f64 = 8.0;
         const BARS_NO_RED_PCT: f64 = 90.0;
@@ -158,7 +161,7 @@ impl Conf {
             left_after_s: LAND_LEFT_AFTER_S,
             not_tested_landings: NOT_TESTED_LANDINGS,
             not_tested_after_s: NOT_TESTED_AFTER_S,
-            meter_every_s: METER_EVERY_S,
+            meter_every_s: METER_EVERY_S as f64,
             main_watch_enabled: flag("main_watch.enabled", true),
             main_watch_seat_paths: words("main_watch.seat_paths", &[]).iter()
                 .filter_map(|w| w.split_once('=')).filter(|(s, g)| !s.is_empty() && !g.is_empty())
@@ -415,10 +418,10 @@ fn mount_land(m: &Mounter, land: &Held, conf: &Conf, binds: &Binds, w: &Where) -
     let fetch = FetchTick { land: Arc::clone(land), conf: conf.clone(), binds: binds.clone() };
     if let Some(meter) = binds.meter.clone() {
         let tick = MeterTick { land: Arc::clone(land), conf: conf.clone(), meter };
-        let doc = "every land.meter.every_s: the task rows main's new commits close, the rows of dead seats, the land meter's bands".into();
+        let doc = "every 120 s: the task rows main's new commits close, the rows of dead seats, the land meter's bands".into();
         m.mount(METER, Mount { inputs: vec![Input::Job(SOURCE.into())], due_in: Some(Duration::ZERO), at_start: false, doc, body: Box::new(tick) })?;
     }
-    m.mount(FETCH, Mount { inputs: Vec::new(), due_in: Some(Duration::ZERO), at_start: false, doc: "fetch the trunk ref every bones.keeper_lag.fetch_every_s".into(), body: Box::new(fetch) })
+    m.mount(FETCH, Mount { inputs: Vec::new(), due_in: Some(Duration::ZERO), at_start: false, doc: "fetch the trunk ref every 600 s".into(), body: Box::new(fetch) })
 }
 
 /// Mount every duty 4 watch on `bones`: the watch over the landing systems, which reads no checkout, then what follows the

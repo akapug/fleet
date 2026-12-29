@@ -157,9 +157,9 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         .map(|rows| crate::openrows::p0_p1_block_within(&rows, seat, crate::openrows::DEFAULT_CARRY_MAX_BYTES))
         .unwrap_or_default();
     // What the seat measured as its best rides every fold (crate::best), as it rides every compaction.
-    let best = crate::best::carried(&duty.global_dir, &duty.state_root, seat, settings_map.get(crate::best::SETTING));
+    let best = crate::best::carried(&duty.global_dir, &duty.state_root, seat);
     // What the seat settled with the owner rides every fold (crate::settled), as it rides every compaction.
-    let settled = crate::settled::carried(&duty.global_dir, &duty.state_root, seat, settings_map.get(crate::settled::SETTING));
+    let settled = crate::settled::carried(&duty.global_dir, &duty.state_root, seat);
     // So does its keeper's REALM TURNINGS page, named in its record (crate::turnings): a fold starts from it.
     let user_home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let turnings = crate::turnings::carried_from(&record, settings_map.get(crate::fold::JOURNAL_DIRS_SETTING), &user_home);
@@ -169,13 +169,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         (None, false) => Some(rows_block),
         (seed, true) => seed,
     };
-    let bound = match crate::host::Settings::get(&settings, crate::fold::BOUND_SETTING) {
-        Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
-        Ok(v) => match v.as_i64() {
-            Some(n) => n,
-            None => return CliAnswer::refuse(1, format!("fleet seat fold: {} is not a whole number: {v}", crate::fold::BOUND_SETTING)),
-        },
-    };
+    let bound = crate::fold::BOUND_DEFAULT;
     let seat_role = record.get("role").and_then(Value::as_str);
     let seat_project = record.get("project").and_then(Value::as_str).or_else(|| record.get("room").and_then(Value::as_str));
     let setting_lookup = |key: &str| settings_map.get(key).cloned();
@@ -208,10 +202,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
             let named = |i: usize| flag.as_str() == crate::foldcarry::KEEP_FLAGS[i].flag;
             if named(0) { (n, t, c) } else if named(1) { (s, n, c) } else if named(2) { (s, t, n) } else { (s, t, c) }
         });
-    let beacon_patterns = match crate::host::Settings::words(&settings, crate::fold::BEACON_PATTERNS_SETTING) {
-        Ok(words) => words,
-        Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
-    };
+    let beacon_patterns: Vec<String> = crate::fold::BEACON_PATTERNS_DEFAULT.iter().map(|s| (*s).to_owned()).collect();
     let journal_dir = match crate::host::Settings::words(&settings, crate::fold::JOURNAL_DIRS_SETTING) {
         Ok(dirs) => dirs.into_iter().next().map_or_else(String::new, |d| {
             crate::home::expand_tilde(&d, std::path::Path::new(&std::env::var("HOME").unwrap_or_default())).to_string_lossy().into_owned()
@@ -805,9 +796,8 @@ impl crate::foldresume::Verbs for FoldVerbs<'_> {
     fn hook_turn(&self, session: &str, config_home: &str) -> Option<String> {
         let bound = |key: &str| crate::host::Settings::number(&self.settings, key).ok();
         let record = Map::from_iter([("config_home".to_owned(), json!(config_home))]);
-        let tail = bound("seats.transcript_tail_bytes")? as u64;
         let working = crate::working::WORKING_WRITE_DEFAULT_S;
-        let (word, _) = crate::gather::session_hook_turn(&self.duty.global_dir, session, self.now(), &record, bound("seats.idle_owing_s")?, bound("seats.hook_recent_s")?, bound("seats.turn_stall_s")?, tail, working);
+        let (word, _) = crate::gather::session_hook_turn(&self.duty.global_dir, session, self.now(), &record, bound("seats.hook_recent_s")?, bound("seats.turn_stall_s")?, working);
         word.map(str::to_owned)
     }
     fn host(&self, name: &str) -> Result<Box<dyn crate::host::PaneHost + '_>, crate::host::HostError> { (self.hosts)(name) }
@@ -949,11 +939,7 @@ pub(super) fn handoff_recover(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let timeout = crate::host::Settings::get(&settings, "sessions.cv_timeout_s")
-        .ok()
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or(crate::sessions::CV_DEFAULT_TIMEOUT, fleetd_infra::time::safe_duration_secs);
+    let timeout = crate::sessions::CV_DEFAULT_TIMEOUT;
     let chosen = match seam {
         Some(n) => n,
         None => {

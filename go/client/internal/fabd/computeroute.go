@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/fabsettings"
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
@@ -65,18 +66,18 @@ var (
 )
 
 const (
-	routeGlobalDir        = "_global"
-	routeClientFile       = "fabd-client.json"
-	routeOnboardedFile    = "fabd-onboarded.json"
-	routeKey              = "fabd.route"
-	clientRootKey         = "fabd.client_root"
-	boxRootKey            = "fabd.box_client_root"
-	namePrefixKey         = "fabd.reserved_project_prefix"
-	moduleRunnerKey       = "fabd.module_runner"
-	boundMaxKey           = "routewrap.job_root_bound_max"
-	computeUnknownExitKey = "fabd_route.unknown_exit"
-	engineMark            = `"$FAB_AUDIT_ENGINE"`
-	engineModuleRun       = engineMark + ` --serial "$1"`
+	routeGlobalDir         = "_global"
+	routeClientFile        = "fabd-client.json"
+	routeOnboardedFile     = "fabd-onboarded.json"
+	routeKey               = "fabd.route"
+	clientRootKey          = "fabd.client_root"
+	boxRootKey             = "fabd.box_client_root"
+	namePrefixKey          = "fabd.reserved_project_prefix"
+	moduleRunnerKey        = "fabd.module_runner"
+	boundMaxKey            = "routewrap.job_root_bound_max"
+	computeUnknownExitCode = 90
+	engineMark             = `"$FAB_AUDIT_ENGINE"`
+	engineModuleRun        = engineMark + ` --serial "$1"`
 	// The project a dispatch from a checkout of no registered project runs as.
 	unregisteredProject = "scratch"
 	// Roots a job read asks at once while it looks for the one that holds the job.
@@ -298,79 +299,7 @@ func (r *routeSettingsReader) file(path string) routeSettingsFile {
 	return got
 }
 
-func resolveWordsDelta(base, raw any) ([]any, bool) {
-	obj, ok := raw.(map[string]any)
-	if !ok || len(obj) == 0 {
-		return nil, false
-	}
-	for k := range obj {
-		if k != "add" && k != "drop" {
-			return nil, false
-		}
-	}
-	parseList := func(key string) ([]string, bool) {
-		v, exists := obj[key]
-		if !exists {
-			return nil, true
-		}
-		arr, ok := v.([]any)
-		if !ok {
-			return nil, false
-		}
-		out := make([]string, 0, len(arr))
-		for _, item := range arr {
-			s, ok := item.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				return nil, false
-			}
-			out = append(out, s)
-		}
-		return out, true
-	}
-	add, ok := parseList("add")
-	if !ok {
-		return nil, false
-	}
-	drop, ok := parseList("drop")
-	if !ok {
-		return nil, false
-	}
-	var baseWords []string
-	if base != nil {
-		arr, ok := base.([]any)
-		if !ok {
-			return nil, false
-		}
-		for _, item := range arr {
-			s, ok := item.(string)
-			if !ok {
-				return nil, false
-			}
-			baseWords = append(baseWords, s)
-		}
-	}
-	out := make([]any, 0, len(baseWords)+len(add))
-	seen := make(map[string]struct{}, len(baseWords)+len(add))
-	for _, w := range baseWords {
-		if slices.Contains(drop, w) {
-			continue
-		}
-		if _, dup := seen[w]; !dup {
-			seen[w] = struct{}{}
-			out = append(out, w)
-		}
-	}
-	for _, w := range add {
-		if slices.Contains(drop, w) {
-			continue
-		}
-		if _, dup := seen[w]; !dup {
-			seen[w] = struct{}{}
-			out = append(out, w)
-		}
-	}
-	return out, true
-}
+var resolveWordsDelta = fabsettings.ResolveWordsDelta
 
 func (r *routeSettingsReader) pick(key, path string, law *routeSettingLaw, base any) (any, bool, error) {
 	got := r.file(path)
@@ -449,61 +378,9 @@ func (r *routeSettingsReader) Setting(key, project string) (any, error) {
 	return law.Default, nil
 }
 
-// RouteUnknownExit reads fabd_route.unknown_exit (default 90, range 1..255) from <fleet home>/_global/settings.json.
-func RouteUnknownExit(tree string) (int, error) {
-	fallback, floor, ceiling := 90, 1, 255
-	hasCeiling := true
-	if tree != "" {
-		catPath := filepath.Join(tree, "fleetd", "defaults.json")
-		if _, statErr := os.Stat(catPath); statErr == nil {
-			entry, err := routeCatalogEntry(catPath, computeUnknownExitKey)
-			if err != nil {
-				return 0, err
-			}
-			var law struct {
-				Type    string       `json:"type"`
-				Default json.Number  `json:"default"`
-				Min     json.Number  `json:"min"`
-				Max     *json.Number `json:"max"`
-			}
-			if err := decodeJSONNumbers(entry, &law); err != nil || law.Type != "int" {
-				return 0, fmt.Errorf("its catalog entry is not an int setting")
-			}
-			parseInt := func(label string, num json.Number) (int, error) {
-				v, err := strconv.Atoi(num.String())
-				if err != nil {
-					return 0, fmt.Errorf("its catalog %s %q is not a whole number", label, num)
-				}
-				return v, nil
-			}
-			if fallback, err = parseInt("default", law.Default); err != nil {
-				return 0, err
-			}
-			if floor, err = parseInt("min", law.Min); err != nil {
-				return 0, err
-			}
-			hasCeiling = false
-			if law.Max != nil {
-				if ceiling, err = parseInt("max", *law.Max); err != nil {
-					return 0, err
-				}
-				hasCeiling = true
-			}
-		}
-	}
-	home, err := envhome.FleetHome()
-	if err != nil {
-		return fallback, nil
-	}
-	var flat map[string]json.RawMessage
-	if readJSONFile(filepath.Join(home, routeGlobalDir, "settings.json"), &flat) != nil {
-		return fallback, nil
-	}
-	value, err := strconv.Atoi(strings.TrimSpace(string(flat[computeUnknownExitKey])))
-	if err != nil || value < floor || (hasCeiling && value > ceiling) {
-		return fallback, nil
-	}
-	return value, nil
+// RouteUnknownExit returns the built-in UNKNOWN exit code (90).
+func RouteUnknownExit(_ string) (int, error) {
+	return computeUnknownExitCode, nil
 }
 
 func routeRegistryPath() (string, error) {
@@ -680,61 +557,14 @@ func (s *RouteState) Registered() ([]RegistryRecord, error) {
 	return out, nil
 }
 
-// ProjectOf resolves the registered project served by root (direct checkout, linked worktree, or
-// unambiguous remote identity, following up to 4 hops of local clones); "" when none matches.
+// ProjectOf is MatchProject over the registry; "" when none matches.
 func (s *RouteState) ProjectOf(root string) (string, error) {
 	records, err := s.Registered()
 	if err != nil {
 		return "", err
 	}
-	type checkout struct{ real, name string }
-	var checkouts []checkout
-	byReal := map[string]string{}
-	for _, rec := range records {
-		if rec.Path == "" {
-			continue
-		}
-		real := RealPath(rec.Path)
-		if _, dup := byReal[real]; !dup {
-			byReal[real] = rec.Name
-			checkouts = append(checkouts, checkout{real, rec.Name})
-		}
-	}
-	here := RealPath(root)
-	for hop := 0; hop < projectHops; hop++ {
-		if name, ok := byReal[here]; ok {
-			return name, nil
-		}
-		common := CommonGitDir(here)
-		if common != "" && filepath.Base(common) == ".git" {
-			if name, ok := byReal[filepath.Dir(common)]; ok {
-				return name, nil
-			}
-		}
-		url := ""
-		if common != "" {
-			url = OriginURL(common)
-		}
-		norm := NormalizeRemote(url)
-		if norm == "" {
-			return "", nil
-		}
-		var same []string
-		for _, c := range checkouts {
-			if info, err := os.Stat(c.real); err == nil && info.IsDir() && ProjectIdentity(c.real) == norm {
-				same = append(same, c.name)
-			}
-		}
-		if len(same) == 0 && filepath.IsAbs(norm) {
-			here = norm
-			continue
-		}
-		if len(same) > 0 && !slices.ContainsFunc(same, func(n string) bool { return n != same[0] }) {
-			return same[0], nil
-		}
-		return "", nil
-	}
-	return "", nil
+	name, _ := MatchProject(records, root)
+	return name, nil
 }
 
 // CommonGitDir returns the real path of the shared .git directory for root, resolving linked worktrees.
@@ -779,26 +609,6 @@ func routeReadHead(path string, n int) (string, error) {
 	return string(buf[:got]), nil
 }
 
-// OriginURL reads remote.origin.url from <common>/config.
-func OriginURL(common string) string {
-	raw, err := os.ReadFile(filepath.Join(common, "config"))
-	if err != nil {
-		return ""
-	}
-	wanted := false
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "[") {
-			wanted = line == `[remote "origin"]`
-			continue
-		}
-		if name, value, _ := strings.Cut(line, "="); wanted && strings.TrimSpace(name) == "url" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
 // NormalizeRemote normalizes git remote URLs (https/http/ssh/git, SCP user@host:path, local paths).
 func NormalizeRemote(url string) string {
 	u := strings.TrimSpace(url)
@@ -818,19 +628,6 @@ func NormalizeRemote(url string) string {
 	u = strings.TrimRight(u, "/")
 	u = strings.TrimSuffix(u, ".git")
 	return strings.ToLower(u)
-}
-
-// ProjectIdentity returns the normalized origin URL, else the common gitdir, else RealPath(root).
-func ProjectIdentity(root string) string {
-	real := RealPath(root)
-	common := CommonGitDir(real)
-	if common != "" {
-		if norm := NormalizeRemote(OriginURL(common)); norm != "" {
-			return norm
-		}
-		return common
-	}
-	return real
 }
 
 // RealPath resolves symlinks where path exists, returning the absolute path otherwise.
@@ -1724,12 +1521,8 @@ func (s *RouteState) clientDecision(line []string, root string, bound map[string
 		}
 	}
 	if runnerDialect {
-		unknown, err := RouteUnknownExit(s.Tree)
-		if err != nil {
-			return routeRefusal(2, "fab: %s does not read: %v; nothing was sent", computeUnknownExitKey, err)
-		}
 		env["FABD_DIALECT"] = "runner"
-		env["FABD_EXIT_UNKNOWN"] = strconv.Itoa(unknown)
+		env["FABD_EXIT_UNKNOWN"] = strconv.Itoa(computeUnknownExitCode)
 	}
 	return &RouteDecision{Line: line, Root: root, Bound: bound, Env: env}
 }
@@ -1738,12 +1531,20 @@ func (s *RouteState) resolveDispatch(line []string) *RouteDecision {
 	project := s.NamedOwnProject(line)
 	var err error
 	if project == "" {
-		if checkout := RepoOf(line); checkout != "" {
-			project, err = s.ProjectOf(checkout)
+		var why *NoProject
+		checkout := RepoOf(line)
+		if checkout != "" {
+			var records []RegistryRecord
+			if records, err = s.Registered(); err == nil {
+				project, why = MatchProject(records, checkout)
+			}
 		}
-	}
-	if err == nil && project == "" {
-		project = unregisteredProject
+		if err == nil && project == "" {
+			project = unregisteredProject
+			if why != nil && FlagValue(line, "project") == "" {
+				why.SayOnce(s.stderr(), s.FabHome, checkout)
+			}
+		}
 	}
 	var root, refused string
 	var bound map[string]string
@@ -1821,19 +1622,6 @@ func checkRouteStart(args []string, lookup func(string) string) *RouteDecision {
 		return &RouteDecision{ExitCode: 2, Refusal: msg}
 	}
 	return nil
-}
-
-func (s *RouteState) ResolveNative(args []string, lookup func(string) string) *RouteDecision {
-	if stop := checkRouteStart(args, lookup); stop != nil {
-		return stop
-	}
-	if job := JobNamed(args); job != "" && (slices.Contains(RouteJobReads, args[0]) || args[0] == "job") {
-		return s.resolveReadJob(job, args)
-	}
-	if slices.Contains(RouteJobReads, args[0]) || slices.Contains(RouteNodeReads, args[0]) {
-		return s.resolveNodeRead(args)
-	}
-	return s.resolveDispatch(args)
 }
 
 func (s *RouteState) resolveJobRead(args []string) *RouteDecision {

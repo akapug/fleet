@@ -11,7 +11,7 @@
 // {"version": N, "values": {key: value}} — then <state_root>/settings.json,
 // fleet's flat {key: value} override (the fleetd state root IS
 // <fleet home>/_global, where fleet/settings.py override_path lives).
-// Keys hooks.unanswered.max_bytes (named default 1 MiB) and
+// The live file cap is 1 MiB (DefaultMaxBytes) and rotated backup count is
 // hooks.unanswered.generations (named default 2 rotated backups — live + 2).
 // Any read/parse/type failure at a layer falls through to the next; total
 // failure answers the named defaults. `fleet hooks unanswered`
@@ -170,17 +170,18 @@ func appendMiss(sockPath string, rec record) error {
 	})
 }
 
-// bounds resolves the two counter settings for one miss. Each layer —
-// fleetd's overrides envelope, then fleet's flat override — answers a key
-// only when it reads, parses and type-checks; anything less falls through
-// to the named default.
+// maxBytesCap is the live counter byte bound (DefaultMaxBytes in production;
+// overridden in white-box unit tests to exercise rotation without writing 1 MiB).
+var maxBytesCap int64 = DefaultMaxBytes
+
+// bounds resolves the counter byte cap and generation setting for one miss.
+// Each layer — fleetd's overrides envelope, then fleet's flat override —
+// answers hooks.unanswered.generations only when it reads, parses and
+// type-checks; anything less falls through to the named default.
 func bounds(root string) (maxBytes int64, generations int) {
-	maxBytes, generations = DefaultMaxBytes, DefaultGenerations
+	maxBytes, generations = maxBytesCap, DefaultGenerations
 	over := readOverrides(root)
 	flat := readFlat(root)
-	if n, ok := pickInt(over, flat, "hooks.unanswered.max_bytes"); ok {
-		maxBytes = n
-	}
 	if n, ok := pickInt(over, flat, "hooks.unanswered.generations"); ok &&
 		n <= maxGenerations {
 		generations = int(n)

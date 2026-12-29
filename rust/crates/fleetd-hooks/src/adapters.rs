@@ -1948,30 +1948,10 @@ impl AgyCheckpointCache {
 static AGY_CHECKPOINT_CACHE: OnceLock<Mutex<AgyCheckpointCache>> = OnceLock::new();
 
 fn agy_checkpoint_cache() -> &'static Mutex<AgyCheckpointCache> {
-    AGY_CHECKPOINT_CACHE.get_or_init(Default::default)
-}
-
-/// Process-wide heap census reading for the bounded incremental AGY checkpoint cache.
-pub(crate) fn checkpoint_census() -> fleetd_infra::heap::Reading {
-    let reading = fleetd_infra::heap::Reading::new(
-        "hooks.adapters.agy_checkpoint",
-        "adapters.rs:AGY_CHECKPOINT_CACHE",
-        "bounded incremental AGY transcript checkpoint cache",
-    )
-    .bound(AGY_CHECKPOINT_CACHE_MAX)
-    .bound_bytes(AGY_CHECKPOINT_CACHE_MAX_BYTES as u64);
-    let Some(cache) = AGY_CHECKPOINT_CACHE.get() else {
-        return reading.entries(0).bytes(0);
-    };
-    match fleetd_infra::heap::peek(cache) {
-        Ok(mut held) => {
-            held.prune_idle(Instant::now());
-            reading
-                .entries(held.entries.len())
-                .bytes(held.total_bytes as u64)
-        }
-        Err(why) => reading.skipped(why),
-    }
+    AGY_CHECKPOINT_CACHE.get_or_init(|| {
+        fleetd_infra::heap::sweep_static(agy_checkpoint_cache, |held| held.prune_idle(Instant::now()));
+        Mutex::default()
+    })
 }
 
 fn cp_read_exact(fh: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -2394,61 +2374,11 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
 }
 
 impl AdapterRuntime {
-    /// The agy adapter's memory: held, served, pending and woken invocations.
-    pub fn census(&self) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::{bytes_of, shallow_vec};
-        fleetd_infra::heap::Reading::new("hooks.adapters.agy", "adapters.rs:AdapterRuntime::agy", "agy invocations").read(&self.agy, |r, m| {
-            let woken: Vec<&String> = m.woken.iter().map(|(s, _)| s).collect();
-            let bytes = bytes_of(&m.held) + bytes_of(&m.served) + bytes_of(&m.pending) + shallow_vec(&woken) as u64 + woken.iter().map(|s| s.capacity() as u64 + 64).sum::<u64>();
-            r.entries(m.held.len() + m.served.len() + m.pending.len() + m.woken.len()).bytes(bytes)
-        })
-    }
-}
-
-#[cfg(test)]
-fn tail_json_objects(path: &str, limit: usize) -> Option<Vec<Object>> {
-    let tail = crate::transcript_tail::read_tail_default(Path::new(path), limit as u64).ok()?;
-    let (raw, cut) = (tail.as_slice(), tail.truncated);
-    let slice = if cut {
-        match raw.iter().position(|&b| b == b'\n') {
-            Some(nl) => &raw[nl + 1..],
-            None => &[],
-        }
-    } else {
-        raw
-    };
-    let mut rows = Vec::new();
-    for line in slice.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) {
-            rows.push(obj);
-        }
-    }
-    Some(rows)
 }
 
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn tail_json_objects_refuses_symlinks_and_handles_max_limit() {
-        let root = std::env::temp_dir().join(format!("fleet-adapters-hardening-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let file = root.join("transcript.jsonl");
-        std::fs::write(&file, "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n").unwrap();
-        let link = root.join("link.jsonl");
-        symlink(&file, &link).unwrap();
-
-        assert!(tail_json_objects(&link.to_string_lossy(), 4096).is_none(), "must refuse symlink");
-        let rows = tail_json_objects(&file.to_string_lossy(), usize::MAX).expect("regular file reads");
-        assert_eq!(rows.len(), 1);
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn agy_hook_transcript_spelling_normalizes_route_invocation_and_request() {

@@ -10,18 +10,18 @@
 //!   it ([`Place::flaked`]), keyed `flake:<test>@<sha12>`; a commit on main naming the test closes it.
 //! - cures (`bones.threads.cures`): a commit on main saying `cures <board row key>`; once the live release carries it and
 //!   `bones.threads.cure_settle_s` has passed, a row still reading what it read before is `cure:<row key>@<sha12>`.
-//! - unfiled (`bones.threads.unfiled`): a lane under `bones.threads.lane_refs` whose commits in
-//!   `bones.threads.unfiled_window_s` name no row id (`task/N`, [`names_row`]), with no `branch.<lane>.fabTask` binding
+//! - unfiled (`bones.threads.unfiled`): a lane under `refs/remotes/origin/lane/` whose commits in
+//!   the 24 h unfiled window name no row id (`task/N`, [`names_row`]), with no `branch.<lane>.fabTask` binding
 //!   is `lane:<lane>` owned by its newest commit's `Fleet-Seat` trailer
 //!   (else UNOWNED); its owner gets the one mention ([`unfiled_dm`]), and it closes on the lane's next commit naming a
 //!   row, a binding, its land, or its commits leaving the window ([`unfiled_closes`]). Its row records every commit in
-//!   the window (`commits`); a lane the log never reached (past `bones.threads.unfiled_git_max`, [`refs_to_read`]) is
+//!   the window (`commits`); a lane the log never reached (past the 5000-ref cap, [`refs_to_read`]) is
 //!   never judged closed.
 //!
 //! A source that cannot be read is itself a thread, `unread:<source>`, closed by its next read. A NOTE NEVER CLOSES A
 //! THREAD: a thread closes only on a reading, recorded in `closed_by`. ONE ROW PER THREAD in one jsonl
 //! (`bones.threads.path`), rewritten whole each look, cursors beside it in `<path>.state.json`. ONE MENTION: an open owned
-//! thread older than `bones.threads.age_bar_s` is delivered to its owner once (key `loose-thread:<key>`), at most
+//! thread older than 2 h is delivered to its owner once (key `loose-thread:<key>`), at most
 //! `bones.threads.mentions_per_look` a look; UNOWNED threads are flagged in the listing, never paged.
 
 use fleetd_infra::json::truthy_opt;
@@ -64,22 +64,26 @@ const THREADS_CLOSED_KEEP_S: f64 = 604_800.0;
 const THREADS_HISTORY_HORIZON_S: f64 = 604_800.0;
 /// Maximum loose-thread mention DMs delivered per look.
 const THREADS_MENTIONS_PER_LOOK: usize = 5;
+/// Seconds back to look for commits on unfiled lanes before aging them out.
+const THREADS_UNFILED_WINDOW_S: f64 = 86_400.0;
+/// Age in seconds at which an open, owned loose thread gets its one mention DM.
+const THREADS_AGE_BAR_S: f64 = 7_200.0;
+/// Maximum lane refs and commits one unfiled git log reads before reporting truncation.
+const THREADS_UNFILED_GIT_MAX: usize = 5_000;
+/// Ref prefixes scanned by the unfiled-lanes source.
+const THREADS_LANE_REFS: &[&str] = &["refs/remotes/origin/lane/"];
 
 /// Shipped catalog defaults for the organ's remaining settings, read where flat settings name none.
-pub const DEFAULTS: [(&str, &str); 13] = [
+pub const DEFAULTS: [(&str, &str); 9] = [
     ("bones.threads.path", "\"{global}/.state/loose-threads.jsonl\""),
     ("bones.threads.board", "true"),
     ("bones.threads.flakes", "true"),
     ("bones.threads.cures", "true"),
     ("bones.threads.board_path", "\"\""),
     ("bones.threads.release_link", "\"{global}/artifacts/fleet/runtime/live\""),
-    ("bones.threads.age_bar_s", "7200"),
     ("bones.threads.owners", "[]"),
     (fleetd_infra::duties::SETTING, "[]"),
     ("bones.threads.unfiled", "true"),
-    ("bones.threads.unfiled_window_s", "86400"),
-    ("bones.threads.unfiled_git_max", "5000"),
-    ("bones.threads.lane_refs", "[\"refs/remotes/origin/lane/\"]"),
 ];
 
 /// The record: thread key -> its row.
@@ -379,15 +383,15 @@ pub fn lane_of_source(source: &str, prefixes: &[String]) -> Option<String> {
 }
 
 /// The most refs one `git log` reads by default: past it the shell refuses the call with E2BIG ("Argument list too
-/// long"), which the look would read as the whole source unread. The look's cap is bones.threads.unfiled_git_max
+/// long"), which the look would read as the whole source unread. The look's cap is [`THREADS_UNFILED_GIT_MAX`]
 /// ([`refs_to_read`], which never names more), and it says on the sources line when it is over, so the cap is a counted
-/// line, never a silent error. Max commits and max refs are one setting: a log reads at most one commit per ref it names.
+/// line, never a silent error. Max commits and max refs share one cap: a log reads at most one commit per ref it names.
 ///
 /// At least one ref is always read: a source that named none would see nothing and call every open lane landed.
 const AT_LEAST_ONE_REF: usize = 1;
 
 /// The refs one lane-log call names: each ref of `prefixes` (`git for-each-ref`'s names, any order), sorted, deduped
-/// and capped at `max` (bones.threads.unfiled_git_max). -> (the refs, how many were left out by the cap). The ones left
+/// and capped at `max` ([`THREADS_UNFILED_GIT_MAX`]). -> (the refs, how many were left out by the cap). The ones left
 /// out are not read this look, so their lanes are never judged closed on it (a lane the log never reached keeps its
 /// row); a source reading no lane ref at all would see nothing, so the cap always keeps at least one. The commit limit
 /// applies to the entire log, not to each ref.
@@ -516,7 +520,7 @@ pub fn unfiled_closes(rows: &Rows, seen: &BTreeSet<String>, why: &BTreeMap<Strin
         let (reason, how) = match why.get(lane).map(String::as_str) {
             Some("named") => ("named", "a commit on the lane names a row id (task/N)".to_string()),
             Some("bound") => ("bound", "a row is bound to the lane (branch.<lane>.fabTask)".to_string()),
-            Some("aged") => ("aged", "no commit on the lane inside bones.threads.unfiled_window_s".to_string()),
+            Some("aged") => ("aged", "no commit on the lane inside the 24h unfiled window".to_string()),
             _ => ("landed", "no commit on the lane off the trunk: it landed, or its ref is gone".to_string()),
         };
         closes.insert(key.clone(), obj(&[("kind", s(reason)), ("how", s(how))]));
@@ -685,7 +689,7 @@ pub fn closes_on(key: &str, source: &str) -> String {
         "board" => format!("board row {} reading a fresh measured value", key.strip_prefix("board:").unwrap_or(key)),
         "unread" => format!("the {} source reading again", key.strip_prefix("unread:").unwrap_or(key)),
         "unfiled" => format!(
-            "a commit on {} naming a row id (task/N), a row bound to it (branch.<lane>.fabTask), its land, or no commit on it inside bones.threads.unfiled_window_s",
+            "a commit on {} naming a row id (task/N), a row bound to it (branch.<lane>.fabTask), its land, or no commit on it inside the 24h unfiled window",
             key.strip_prefix("lane:").unwrap_or(key)
         ),
         other => format!("UNKNOWN: no closer reads source {other}"),
@@ -1006,11 +1010,13 @@ pub struct Looker {
     git: Option<GitFn>,
     deliver: Option<DeliverFn>,
     row_lanes: Option<LanesFn>,
+    /// Optional cap override for unfiled lane refs/commits (defaults to `THREADS_UNFILED_GIT_MAX`).
+    pub unfiled_git_max: Option<usize>,
 }
 
 impl Looker {
     pub fn new(setting: SettingFn, global: PathBuf) -> Self {
-        Self { setting, global, place: None, git: None, deliver: None, row_lanes: None }
+        Self { setting, global, place: None, git: None, deliver: None, row_lanes: None, unfiled_git_max: None }
     }
 
     /// The lanes the task rows record; None reads only the checkout's own bindings.
@@ -1044,27 +1050,10 @@ impl Looker {
         truthy_opt(self.get(key).as_ref())
     }
 
-    fn float(&self, key: &str) -> Result<f64, String> {
-        self.get(key).as_ref().and_then(number).ok_or_else(|| format!("{key} does not read as a number"))
-    }
-
-    fn int(&self, key: &str) -> Result<i64, String> {
-        self.float(key).map(|f| f.trunc() as i64)
-    }
-
     pub fn path(&self, key: &str) -> Result<PathBuf, String> {
         match self.get(key) {
             Some(Value::String(raw)) => Ok(expand(&raw, &self.global, None)),
             _ => Err(format!("{key} does not read as a path")),
-        }
-    }
-
-    /// A words setting, as the store reads one: a list of strings, each trimmed and non-empty; a bare string is one word.
-    fn words(&self, key: &str) -> Vec<String> {
-        match self.get(key) {
-            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_string).collect(),
-            Some(Value::String(one)) if !one.trim().is_empty() => vec![one.trim().to_string()],
-            _ => Vec::new(),
         }
     }
 
@@ -1338,7 +1327,7 @@ impl Looker {
     /// lane's note is its own stable words ([`unfiled_dm`]) under the same key, so a reopened row never re-words it.
     fn mention(&self, rows: &mut Rows, now: f64) -> Result<(), String> {
         let Some(deliver) = self.deliver.as_ref() else { return Ok(()) };
-        let bar = self.float("bones.threads.age_bar_s")?;
+        let bar = THREADS_AGE_BAR_S;
         let budget = THREADS_MENTIONS_PER_LOOK;
         let first = |r: &Map<String, Value>| r.get("first_seen").and_then(number).unwrap_or(now);
         let mut due: Vec<(f64, String)> = rows
@@ -1369,10 +1358,7 @@ impl Looker {
         let (Some(git), Some(place)) = (self.git.as_ref(), self.place.as_ref()) else {
             return Err("LookupError: no measured checkout is bound, so no lane is read".into());
         };
-        let prefixes = self.words("bones.threads.lane_refs");
-        if prefixes.is_empty() {
-            return Err("bones.threads.lane_refs names no ref prefix".into());
-        }
+        let prefixes: Vec<String> = THREADS_LANE_REFS.iter().map(|s| (*s).to_owned()).collect();
         for p in &prefixes {
             if p.starts_with('-') {
                 return Err(format!("RuntimeError: invalid lane ref prefix {p:?}"));
@@ -1389,19 +1375,16 @@ impl Looker {
             return Err(format!("RuntimeError: invalid trunk tip {tip:?}"));
         }
         // The refs, read by name rather than by --glob: a ref a lane has is an argument of the log, so the call's size
-        // has a bound (bones.threads.unfiled_git_max) instead of the shell's E2BIG. A ref list that cannot be read is
+        // has a bound (`THREADS_UNFILED_GIT_MAX`) instead of the shell's E2BIG. A ref list that cannot be read is
         // unread, never a quiet no lane.
         let refs = git(&place.repo, &["for-each-ref", "--format=%(refname)"])
             .map_err(|e| format!("RuntimeError: the lane refs did not read: {e}"))?;
         let all_lanes: BTreeSet<_> = refs.lines().filter_map(|r| lane_of_source(r.trim(), &prefixes)).collect();
         let ref_lines = refs.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
-        // bones.threads.unfiled_git_max is at least one ref ([`refs_to_read`] says why).
-        let max = self.int("bones.threads.unfiled_git_max")?.max(AT_LEAST_ONE_REF as i64) as usize;
+        // The ref cap is at least one ref ([`refs_to_read`] says why).
+        let max = self.unfiled_git_max.unwrap_or(THREADS_UNFILED_GIT_MAX).max(AT_LEAST_ONE_REF);
         let (refs, over) = refs_to_read(&prefixes, ref_lines, max);
-        // A negative window reads no commit inside it: the floor is zero, not another knob.
-        const NO_COMMIT_INSIDE_A_NEGATIVE_WINDOW: f64 = 0.0;
-        let window = self.float("bones.threads.unfiled_window_s")?.max(NO_COMMIT_INSIDE_A_NEGATIVE_WINDOW);
-        let since = format!("--since=@{}", (now - window).floor() as i64);
+        let since = format!("--since=@{}", (now - THREADS_UNFILED_WINDOW_S).floor() as i64);
         // One sentinel distinguishes a complete log of exactly max commits from a partial history.
         let n = format!("-n{}", max.saturating_add(1));
         // The trunk as `--not`: a positive ref after it is exclusive (`--not tip` drops the trunk's commits), and
@@ -1413,7 +1396,7 @@ impl Looker {
         let log = git(&place.repo, &args).map_err(|e| format!("RuntimeError: {e}"))?;
         let commits = log.matches('\x1e').count();
         if commits > max {
-            return Err(format!("lane history exceeds bones.threads.unfiled_git_max ({max}); incomplete log"));
+            return Err(format!("lane history exceeds unfiled git cap ({max}); incomplete log"));
         }
         let config = git(&place.repo, &["config", "--get-regexp", "^branch\\..*\\.(fabtask|fleettask)$"]).unwrap_or_default();
         let mut bound = bound_lanes(&config);
@@ -1422,7 +1405,7 @@ impl Looker {
                 bound.entry(lane).or_insert_with(|| "a task row records it".to_string());
             }
         }
-        let (seen, why) = unfiled_readings(&log, &prefixes, &bound, window, now);
+        let (seen, why) = unfiled_readings(&log, &prefixes, &bound, THREADS_UNFILED_WINDOW_S, now);
         // A lane whose ref this look did not read (past the cap, [`refs_to_read`]) keeps its row: never closed on a read
         // that never saw it. The lane's own reading closes it otherwise (named, bound, aged, or landed).
         let read_lanes: BTreeSet<String> = refs.iter().filter_map(|r| lane_of_source(r, &prefixes)).collect();

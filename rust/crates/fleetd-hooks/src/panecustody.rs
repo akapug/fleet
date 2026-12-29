@@ -36,9 +36,9 @@ pub(crate) fn owns(effect: &ValidatedEffect) -> bool {
 }
 
 /// Write an allowed call's typed rows. Each error answered is one row that could not be written.
-pub(crate) fn typed(global_dir: &Path, settings: &BTreeMap<String, Value>, effects: &[ValidatedEffect], now: f64) -> Vec<std::io::Error> {
+pub(crate) fn typed(global_dir: &Path, _settings: &BTreeMap<String, Value>, effects: &[ValidatedEffect], now: f64) -> Vec<std::io::Error> {
     let cap = Cap {
-        max_bytes: settings.get("panetyped.ledger_max_bytes").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(panetyped::DEFAULT_MAX_BYTES),
+        max_bytes: panetyped::DEFAULT_MAX_BYTES,
         min_lines: panetyped::MIN_LINES,
     };
     effects

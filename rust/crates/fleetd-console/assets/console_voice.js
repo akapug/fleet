@@ -15,14 +15,17 @@ let sttDead="";
 const engine=()=>cfg.stt==="none"?"none":mockForce?"mock":useStt&&!sttDead?"stt":useBrowser&&browserOK()?"browser":"none";
 // Words can be typed on these two; only "mock" (tests) has the demo chips.
 const typed=()=>engine()==="mock"||engine()==="none";
-const offWhy=()=>cfg.stt==="none"?"Speech input is off (console.voice_stt=none): type, or set it to parakeet, or to browser with console.voice_browser_speech=true.":useStt&&sttDead?sttDead===OFFLINE?"Transcription is offline: type your words, and check console.voice_stt_url.":sttDead+": type your words.":useBrowser?"This browser has no speech recognition: type, or set console.voice_stt=parakeet with console.voice_stt_url.":"Speech input is off: type, or set console.voice_browser_speech=true, or console.voice_stt=parakeet with console.voice_stt_url.";
+const offWhy=()=>cfg.stt==="none"?"Voice is turned off. Type instead.":useStt&&sttDead?sttDead===OFFLINE?"Voice is not reachable now. Type instead.":sttDead+": type your words.":useBrowser?"This browser cannot hear you. Type instead.":"Voice is not set up yet. Type instead.";
 const browserOK=()=>!!(window.SpeechRecognition||window.webkitSpeechRecognition)&&!!window.speechSynthesis;
 const SEND_RE=/(?:(?:^|\s)(?:send message|send it|post it)|(?:^|[.!?]\s+)(?:submit|send|post|go))\b[\s.!?…,;:'"’]*$/i;
 const SEND_STRIP=/(?:^|\s)(?:send message|send it|post it|submit|send|post|go)\b[\s.!?…,;:'"’]*$/i;
 const STOP=["stop","quiet","silence","pause","halt","stop talking"];
 const CANCEL=["nevermind","never mind","cancel","clear","scratch that","forget it","delete that"];
 const REPEAT=["repeat","read again","say again","what","pardon","again","one more time"];
-const st={state:"idle",transcript:"",draft:"",muted:false,level:0,open:false,awaiting:false,awaitKey:null,seen:new Set()};
+const st={state:"idle",transcript:"",draft:"",muted:false,level:0,open:false,awaiting:false,awaitKey:null,seen:new Set(),sounds:[]};
+// The recordings the console keeps of the pieces whose words stand in the draft, a list for each piece. They go with the words, and
+// words that were not said to the voice take their sound along. A piece without words, and one that failed, is in none.
+const takeSounds=()=>st.sounds.splice(0).flat();
 let ov=null,E={},rec=null,pipe=null,speakingNow=false,speakGen=0,speakTimer=0,errT=0,pttT=0,pttHold=false,pttActive=false,suppressClick=false,meterOn=false;
 const ICON={
 mic:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
@@ -54,13 +57,13 @@ function paint(){if(!ov)return;const has=!!(st.transcript||st.draft),off=engine(
  E.help.textContent=line.down?"No line. Your words are kept.":micGone?"The microphone was taken away. I listen again when it is back.":st.state==="speaking"?(hushed?"Speaking… tap to interrupt":"Speaking… start talking to interrupt"):st.state==="thinking"?"Thinking… the seat replies in its own time (15–90s is normal)":st.state==="processing"?"Sending…":has?"Tap the green button to send":off?offWhy():st.state==="listening"?opening()?OPENING:(engine()==="mock"?"Listening… type an utterance below, or hold the mic":"Listening… tap when done"):"Tap the mic to start"}
 function sayErr(m,ms=4000){E.err.textContent=m;E.err.hidden=false;clearTimeout(errT);errT=setTimeout(()=>E.err.hidden=true,ms)}
 const ttsQ=[];
-const sentences=t=>t.match(/[^.!?]+[.!?]+/g)||[t];
+const sentences=t=>t.match(/(?:[^.!?]|(?<=\d)\.(?=\d))+(?:[.!?]+|(?<=\S)$)/g)||[t];
 // The speech server makes a piece whole before it sends any of it, some 15 ms a sign: a long first sentence begins with its
 // part up to the comma, and the rest is made while that sounds.
 const pieces=t=>{const ss=sentences(t),m=ss[0].length>40&&/^(.{12,}?[,;:])\s+(.{8,})$/s.exec(ss[0].trim());if(m)ss.splice(0,1,m[1],m[2]);return ss};
 const silent=cfg.tts==="none"||(!useTts&&!mockForce&&!(useBrowser&&window.speechSynthesis));
 function showText(t){E.reply.hidden=false;E.reply.append(el("div","",t));setState(st.awaiting?"thinking":rec?"listening":"idle")}
-function enqueue(t,key,reply){if(t&&t.trim()){if(quiet.asked&&t!==STILL)heard();if(silent)return showText(t);ttsQ.push({t,key,reply:reply||""});pump()}}
+function enqueue(t,key,reply){if(t&&t.trim()){if(t!==STILL&&!cfg.no_answers?.includes(t.trim()))heard();if(silent)return showText(t);ttsQ.push({t,key,reply:reply||""});pump()}}
 function unshift(t){if(t&&t.trim()){if(silent){E.reply.textContent="";return showText(t)}ttsQ.unshift({t,key:"",reply:""});pump()}}
 // The last answer he heard, or cut short himself, per seat and on this device: opening the call does not speak it again.
 let speakKey="",speakReply="",speakText="";
@@ -71,8 +74,9 @@ const heardKey=()=>"fleet.voice.heard."+seatName();
 function wasHeard(k){try{const h=localStorage.getItem(heardKey())||"";return h===k||h.split(" ").includes(k)}catch{return false}} // or a list: the program of a phone call names all that stood there when it began
 const callPost=(body,how)=>fetch("/api/owner/voice/call",{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({seat:seatName(),...body}),...how});
 function voiceCall(body){if(!cfg.calls)return;try{callPost(body,{keepalive:true}).catch(()=>{})}catch{}}
-// How many answers of other agents are still on their way to this call; none known within 3 s counts as none.
-async function stillOut(){const no=new AbortController(),t=setTimeout(()=>no.abort(),3000);try{return(await(await callPost({event:"quiet"},{signal:no.signal})).json()).out||0}catch{return 0}finally{clearTimeout(t)}}
+// How many answers of other agents are still on their way to this call (out), how many turns of his the voice has not decided on
+// (turns), and how long ago he said something to her that wants no answer (said_ms); none known within 3 s counts as none.
+async function stillOut(){const no=new AbortController(),t=setTimeout(()=>no.abort(),3000);try{return await(await callPost({event:"quiet"},{signal:no.signal})).json()}catch{return{}}finally{clearTimeout(t)}}
 function markHeard(sent){if(speakKey){try{localStorage.setItem(heardKey(),speakKey)}catch{}if(sent!==false)voiceCall({event:"heard",row_id:speakKey})}speakKey="";speakReply=""}
 // Contract §4: never start a returning answer while he is in the middle of a sentence (rec.busy()) or while offline (line.down).
 function pump(){if(speakingNow||st.muted||line.down||!ttsQ.length||rec?.busy?.()||lastAsk&&ttsQ[0].reply===lastAsk&&rec?.owes?.())return;nextSpeak()}
@@ -115,10 +119,12 @@ function tryAhead(turn,blob,meta){
   if(!ended)a.hanging=hangs||open;
   if(text&&(cmd==="send"||!cmd&&autoSend&&(/[.!?]$/.test(text)||text.length>50))){a.asked=true;
    askFront(text).then(r=>{if(ahead!==a||!r.say||!useTts||st.muted)return;const s=pieces(r.say)[0].trim();if(s)a.sound=askTts(s)},()=>{})}
-  if(ended){const w=await word;a.hanging=hangs||w===false||open&&w!==true;a.asks=false}
+  // A yes that comes after the cut still sends at once, unless he has gone on since.
+  if(ended){const w=await word;a.hanging=hangs||w===false||open&&w!==true;a.asks=false;turn.yes=ahead===a&&!a.hanging}
   return t});
  a.heard.catch(()=>{})}
-function dropTry(){const a=ahead;if(!a)return;ahead=null;a.ac?.abort();a.sound?.ac.abort();if(a.asked)askFront("").catch(()=>{})}
+// Its transcription runs to its end: the console keeps that sound too, and only the answer names it.
+function dropTry(){const a=ahead;if(!a)return;ahead=null;a.dropped=true;a.sound?.ac.abort();if(a.asked)askFront("").catch(()=>{})}
 function askTts(s){const ac=new AbortController();
  const bytes=reach("/api/owner/voice/tts",ac,{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({text:s})},good("arrayBuffer"));
  bytes.catch(()=>{});return{s,ac,bytes}}
@@ -143,9 +149,9 @@ function speakOne(s,next,gen,after,unplayed){
 const LINE_ASK_MS=3000,LINE_WAIT_MS=20000,line={down:false,owes:false,back:null,go:null};
 // One request of the call, read to its end. A status that is no success rejects with its number; no whole answer in time is the line.
 const good=how=>r=>r.ok?r[how]():Promise.reject(r.status);
-async function reach(path,ac,init,read,wait=LINE_WAIT_MS){let late=false;const t=setTimeout(()=>{late=true;ac.abort()},wait);
+async function reach(path,ac,init,read,wait=LINE_WAIT_MS,api){let late=false;const t=setTimeout(()=>{late=true;ac.abort()},wait);
  try{return await read(await fetch(path,{...init,signal:ac.signal}))}
- catch(e){if(late||!(ac.signal.aborted||typeof e==="number"||e instanceof SyntaxError))lineLost();throw e}
+ catch(e){if(!api?.dropped&&(late||!(ac.signal.aborted||typeof e==="number"||e instanceof SyntaxError)))lineLost();throw e}
  finally{clearTimeout(t)}}
 function tone(...hz){try{const c=ttsCtxGet();deafTill=Math.max(deafTill,Date.now()+hz.length*160+lag()+150);const g=c.createGain();g.gain.value=.25;g.connect(c.destination);
  hz.forEach((f,i)=>{const o=c.createOscillator();o.frequency.value=f;o.connect(g);o.start(c.currentTime+i*.16);o.stop(c.currentTime+i*.16+.14)})}catch{}}
@@ -155,7 +161,7 @@ function lineAsk(){setTimeout(()=>{const ac=new AbortController(),t=setTimeout((
 async function lineBack(ok){
  // Words whose answer was lost on the way may stand in the room already: the room is read first, and they are not sent twice.
  try{if(ok&&typeof refresh==="function")await refresh()}catch{}
- for(const t of tried.splice(0))if(st.draft.startsWith(t.text)&&mineRows(t.text).some(k=>!t.had.has(k)))st.draft=st.draft.slice(t.text.length).trim();
+ for(const t of tried.splice(0))if(st.draft.startsWith(t.text)&&mineRows(t.text).some(k=>!t.had.has(k))){st.draft=st.draft.slice(t.text.length).trim();st.sounds=st.sounds.filter(s=>s!==t.sounds)}
  line.down=false;line.go();if(!st.open)return;
  tone(330,440);sayErr("The line is back.");
  if(line.owes&&autoSend){if(rec?.deferSend){rec.deferSend(sendDraft);rec.settle()}else sendDraft()}
@@ -211,11 +217,12 @@ async function playTts(buf,gen,sounding){
  const late=setTimeout(()=>{if(ttsSrc===src)ttsSrc=null;try{src.stop()}catch{}rej(0)},(audio.duration||0)*1000+3000);
  src.onended=()=>{clearTimeout(late);if(ttsSrc===src)ttsSrc=null;res()};
  try{src.start();soundNote();sounding()}catch(e){clearTimeout(late);if(ttsSrc===src)ttsSrc=null;rej(e)}}))}
-function drain(){micBack(300);E.reply.hidden=true;if(st.awaiting){setState("thinking");return}setState(rec?"listening":"idle")}
+// The sheet says first that he heard the answer, then the model reads it.
+function drain(){micBack(300);E.reply.hidden=true;if(st.awaiting){setState("thinking");return}setState(rec?"listening":"idle");if(rec)setTimeout(warm,300)}
 function showSpeak(s){E.reply.hidden=false;E.reply.textContent="";
  if(useBrowser||useTts)E.reply.append(el("span","","speaking: "),el("q","",s));
  else E.reply.append(el("span","","would speak: "),el("q","",s),el("small","","mock voice — set console.voice_browser_speech or console.voice_tts=kokoro for real speech"))}
-// ContextOS interruptTTS: cancel, clear the queue, back to listening. The GPU path's in-flight
+// interruptTTS: cancel, clear the queue, back to listening. The GPU path's in-flight
 // fetch is aborted and its source stopped; speakGen makes whatever resolves late a no-op.
 // Contract §4: cutting in ends THAT answer (and any later rows carrying the same data-reply),
 // while keeping unrelated queued look-up results and agent replies.
@@ -230,10 +237,12 @@ function startRecog(){if(rec||!ov||!st.open)return;const e=engine();rec=e==="stt
  // the UI idles cleanly and the next tap starts a fresh attempt (no restart loop, no wedge).
  rec.onerror=(m,fatal)=>{sayErr(m);if(fatal)killRecog()};rec.start();setState("listening")}
 function killRecog(){if(rec){try{rec.abort?.()}catch{}rec=null}if(st.state==="listening")setState("idle")}
-// ContextOS onspeechstart/onaudiostart: a voice starting while the seat "speaks" barges in;
+// onspeechstart/onaudiostart: a voice starting while the seat "speaks" barges in;
 // either way the owner is being heard, so the state goes listening.
 function onSpeechStart(){if(speakingNow)interrupt();else setState("listening")}
-function onResult(text,final){if(text.trim())heard();st.transcript=text;paint();if(final)onFinal(text)}
+// On the voice's own line words alone are no sign of him: he may be talking with somebody beside the phone. Her answer to them is.
+function onResult(text,final,named){if(final&&named)st.sounds.push(named);if(quiet.asked&&END.test(text)){st.transcript=final?"":text;paint();if(final)close();return}
+ if(text.trim()&&!cfg.asks_out)heard();st.transcript=text;paint();if(final)onFinal(text)}
 function mockRecog(){let live="";return{onresult:null,onspeechstart:null,onend:null,onerror:null,
  start(){},stop(){live=""},abort(){live=""},
  // The demo's voice: chips and the demo input call say(). A new utterance while the seat's
@@ -251,7 +260,7 @@ function browserRecog(){const SR=window.SpeechRecognition||window.webkitSpeechRe
  r.onresult=e=>{const res=e.results[e.resultIndex];if(res)api.onresult?.(res[0].transcript,res.isFinal)};
  r.onspeechstart=()=>api.onspeechstart?.();
  r.onaudiostart=()=>{if(speakingNow)interrupt()};
- // ContextOS onend: restart while the call still listens (api.live is the isListeningRef).
+ // onend: restart while the call still listens (api.live is the isListeningRef).
  r.onend=()=>{api.running=false;if(api.live)try{r.start();api.running=true}catch{}};
  r.onerror=e=>{
   // no-speech/aborted are transient: onend's live-restart recovers them silently.
@@ -280,9 +289,11 @@ const sttPhantom=(t,ms)=>{const s=(t||"").trim();if(!s)return false;
  if(ms>sttPhantomMs)return false;
  const words=s.toLowerCase().replace(/[^a-z0-9\s-]+/g," ").split(/[\s-]+/).filter(Boolean);
  return words.length>0&&words.every(w=>STT_FILLER.has(w))};
-// He begins to speak: the quick model reads its prompt now, before his words are known. Nothing waits for it.
-let warmAt=-5000;
-function warm(){const now=Date.now();if(cfg.warm!==true||now-warmAt<5000)return;warmAt=now;
+// Her answer ends, or he begins to speak: the quick model reads its prompt now, before his words are known. Nothing waits for it.
+// On a slow card the changed status takes longer to read than a short sentence to say, so it is read while he thinks; what was
+// read then holds for WARM_MS.
+const WARM_MS=30000;let warmAt=-WARM_MS;
+function warm(held=5000){const now=Date.now();if(cfg.warm!==true||now-warmAt<held)return;warmAt=now;
  fetch("/api/owner/voice/warm",{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:"{}"}).catch(()=>{})}
 // The speech net hears his voice through road noise, where loudness cannot tell them apart (console_voice_silero.js).
 // Its weights come when a call opens and nothing waits for them: until they are there, and whenever it does not run,
@@ -324,7 +335,7 @@ function sttRecog(){
  const rs={acc:0,fill:0,rate:0,pos:0,last:0}; // resampler state carried across chunks
  let totalIn=0,prevEndS=0,lastTurnEnd=0,turn=null,cand=null,hopBuf=new Int16Array(STT_HOP),hopLen=0,hopStart=0,floor=0.015,pttHeld=false,eotAbort=null,turnSeq=0;
  const abortEot=()=>{eotAbort?.abort();eotAbort=null};
- const barge=()=>{dropTry();if(!turn)warm();clearTimeout(autoT);autoT=0;eotDone=false;if(speakingNow||st.state==="speaking")interrupt();api.onspeechstart?.()};
+ const barge=()=>{dropTry();if(!turn)warm(WARM_MS);clearTimeout(autoT);autoT=0;eotDone=false;if(speakingNow||st.state==="speaking")interrupt();api.onspeechstart?.()};
  function ringWrite(pcm){const n=pcm.length;
   if(n>=ringN){const w=totalIn%ringN,tail=pcm.subarray(n-ringN);
    ring.set(tail.subarray(0,ringN-w),w);if(w)ring.set(tail.subarray(ringN-w),0);ringW=w;ringN2=ringN;return}
@@ -403,7 +414,7 @@ function sttRecog(){
  // The transcriber hears a sentence end only with quiet behind it, as much as a cut leaves there.
  const withTail=pcm=>{const all=new Int16Array(pcm.length+Math.max(0,(STT_TAIL_MS-AHEAD_MS)*16));all.set(pcm);return all};
  const turnMeta=(t,reason)=>({preroll_ms:Math.max(0,Math.round((t.firstS-t.headS)/16)),speech_ms:Math.round(t.speech/16),
-  silence_ms:reason==="ptt"||reason==="rotate"||reason==="hangup"?0:Math.round(t.silence/16),end_reason:reason});
+  silence_ms:reason==="ptt"||reason==="rotate"||reason==="hangup"?0:Math.round(t.silence/16),end_reason:reason,of:t,named:t.named??=[]});
  function eotProbe(t){
   abortEot();
   const ac=new AbortController();eotAbort=ac;
@@ -533,7 +544,7 @@ function sttSend(sound,api,gen,ms,meta,heard){
   if((e===408||(e===413||e>=500)&&tries++<2)&&kept())return new Promise(go=>setTimeout(go,1000)).then(post);throw e});
  const done=()=>{sttPending--;sttMaybeFlush();stateLine()};
  const work=()=>(kept()&&!stuck.some(ours)?post():Promise.reject(0)).then(t=>{
-  try{if(!t||sttPhantom(t,ms))return;if(api.hear)api.hear(t);else if(api.live&&gen===sttGen){api.markEot?.(meta?.end_reason==="eot"||meta?.end_reason==="whole");api.onresult?.(t,true)}}finally{done();api.settle()}},
+  try{if(!t||sttPhantom(t,ms))return;if(api.hear)api.hear(t,meta.named);else if(api.live&&gen===sttGen){api.markEot?.(meta?.end_reason==="eot"||meta?.end_reason==="whole"||meta?.of?.yes);api.onresult?.(t,true,meta.named)}}finally{done();api.settle()}},
   e=>{if(hard4xx(e)){done();api.settle();if(st.open&&gen===sttGen){sayErr(MISSED);enqueue(MISSED)}return}
    stuck.push(said);stuckT||=setTimeout(stuckAsk,STUCK_MS);done();if(e!==0)sttFail(api,gen,e>0&&e<500?"the console refused the recording ("+e+")":OFFLINE)});
  sttChain=sttChain.then(work,work)}
@@ -541,7 +552,7 @@ function sttSend(sound,api,gen,ms,meta,heard){
 // too, and turns said since then come after it. After the hang-up it is offered on for STUCK_KEEP_MS, and its words go unsent
 // into the message box of the seat they were said to: never into another call. Permanent 4xx refusals (400/403/413, not 408/429)
 // are dropped instead of looping in stuck; the ear stays or comes back open and he is told aloud so no sentence is lost silently.
-const stuck=[],STUCK_MS=5000,STUCK_KEEP_MS=180000,MISSED="That sentence did not get through, please say it again.",hard4xx=e=>typeof e==="number"&&e>0&&e<500&&e!==408&&e!==429;let stuckT=0,callNo=0;
+const stuck=[],STUCK_MS=5000,STUCK_KEEP_MS=180000,MISSED="That sentence did not get through, please say it again.",hard4xx=e=>typeof e==="number"&&e>0&&e<500&&e!==408&&e!==429;let stuckT=0,callNo=0,callId="";
 const ours=s=>st.open&&s.call===callNo&&s.seat===seatName();
 async function stuckAsk(){let took=false;const now=Date.now();
  for(const s of stuck.splice(0))if(ours(s)||now<(s.till??=now+STUCK_KEEP_MS))stuck.push(s);
@@ -553,15 +564,15 @@ async function stuckAsk(){let took=false;const now=Date.now();
   took=true;const words=sttPhantom(t,s.ms)?"":t;
   if(!ours(s)){if(words)toBox(words,s.seat);continue}
   if(sttDead){sttDead="";killRecog();startRecog();paintTyped();sayErr("Transcription is back.")}
-  if(words)onResult(words,true);rec?.settle?.()}}
+  if(words)onResult(words,true,s.meta.named);rec?.settle?.()}}
  finally{stuckT=stuck.length?setTimeout(stuckAsk,took?0:STUCK_MS):0}}
 async function sttPost(sound,meta,api){
  const ac=new AbortController();api.ac=ac;
  const m=meta||{},blob=await sound;
  return reach("/api/owner/voice/stt",ac,{method:"POST",headers:{"Content-Type":blob.type||"audio/wav","X-Fleet-Page":D.body.dataset.key||"",...win?.headers(),
   "X-Fleet-Voice-Preroll-Ms":String(m.preroll_ms??0),"X-Fleet-Voice-Speech-Ms":String(m.speech_ms??0),
-  "X-Fleet-Voice-Silence-Ms":String(m.silence_ms??0),"X-Fleet-Voice-End-Reason":m.end_reason||"turn"},body:blob},good("json"),LINE_WAIT_MS+blob.size/16)
-  .then(a=>typeof a?.transcript==="string"?a.transcript.trim():"")}
+  "X-Fleet-Voice-Silence-Ms":String(m.silence_ms??0),"X-Fleet-Voice-End-Reason":m.end_reason||"turn"},body:blob},good("json"),LINE_WAIT_MS+blob.size/16,api)
+  .then(a=>{const t=typeof a?.transcript==="string"?a.transcript.trim():"";if(t&&a.kept)m.named?.push(a.kept);return t})}
 // A dead proxy hands the call to the local engine once: say so, drop the STT recognizer, and
 // start whatever engine() now names — browser speech when console.voice_browser_speech
 // opted in, else the demo recognizer. Guarded on live+gen so an abort during close or an
@@ -584,8 +595,8 @@ function grammar(draft,text){const seg=text.toLowerCase().trim(),base=seg.replac
  if(SEND_RE.test(seg))return["send",all.replace(SEND_STRIP,"").replace(/[\s,;:]+$/,"").trim()];
  return STOP.includes(base)?["stop",""]:REPEAT.includes(base)?["repeat",""]:["",all]}
 function onFinal(text){const seg=text.toLowerCase().trim(),[cmd,words]=grammar(st.draft,text);st.transcript="";
- if(cmd){rec?.cancelSend?.();if(cmd==="stop")interrupt();const last=cmd==="repeat"&&lastReply();if(last)unshift(last);
-  st.draft="";paint();if(words)sendDM(words);return}
+ if(cmd){heard();rec?.cancelSend?.();if(cmd==="stop")interrupt();const last=cmd==="repeat"&&lastReply();if(last)unshift(last);
+  st.draft="";paint();if(words)sendDM(words);else takeSounds();return}
  st.draft=words;
  if(autoSend&&(/[.!?]$/.test(seg)||seg.length>50||st.draft.length>50)){
   // End-of-turn redemption on the VAD engine: the auto-send holds until speech stays
@@ -600,23 +611,23 @@ function onFinal(text){const seg=text.toLowerCase().trim(),[cmd,words]=grammar(s
  paint();pump()}
 // --- Send path: the room's own write, same headers console_chat.js uses (POST /api/owner/dm).
 // Words whose text comes later carry their seat (to): the page may show another one by then. stay: the call is still his.
-async function sendDM(text,to,stay){const seat=to||seatName();if(!seat)return;if(E.ear)E.ear.hidden=true;if(st.open&&!speakingNow)setState("processing");
+async function sendDM(text,to,stay,sounds=takeSounds(),call=callId){const seat=to||seatName();if(!seat)return;if(E.ear)E.ear.hidden=true;if(st.open&&!speakingNow)setState("processing");
  // A failed send must not eat the dictated draft: hand it back (ahead of anything
  // dictated while the POST was in flight) so the bubble offers it for retry.
  // After hanging up the bubble is gone, so they go into the message box.
- const fail=m=>{if(to&&!stay||!st.open||seat!==seatName())return toBox(text,seat);st.draft=st.draft?text+" "+st.draft:text;line.owes||=line.down;paint();sayErr(m);setState(speakingNow?"speaking":rec?"listening":"idle");pump()};
+ const fail=m=>{if(to&&!stay||!st.open||seat!==seatName())return toBox(text,seat);st.draft=st.draft?text+" "+st.draft:text;st.sounds.unshift(sounds);line.owes||=line.down;paint();sayErr(m);setState(speakingNow?"speaking":rec?"listening":"idle");pump()};
  if(line.down)return fail("No line. Your words are kept.");
  const had=new Set(mineRows(text));
- try{const[r,a]=await reach("/api/owner/dm",new AbortController(),{method:"POST",keepalive:true,headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({seat,text})},
+ try{const[r,a]=await reach("/api/owner/dm",new AbortController(),{method:"POST",keepalive:true,headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({seat,text,...!typed()&&{heard:true,sounds,call}})},
    async r=>[r,await r.json().catch(()=>({error:"the console answered "+r.status}))]);
   if(!r.ok||a.error){fail(a.error||("the console answered "+r.status));return}
   if(to&&seat!==seatName())return;
   saidMore(a.id,text);
   // awaiting clears when a speakable seat article newer than the one standing at send time lands (scan).
   st.awaitKey=(()=>{const a=seatArts().filter(a=>speakable(replyText(a)));return a.length?keyOf(a[a.length-1]):""})();st.awaiting=true;waitNote(seat);
-  if(st.open&&!speakingNow)setState("thinking")}catch{if(line.down)tried.push({text,had});fail(line.down?"No line. Your words are kept.":"no answer from the console")}}
+  if(st.open&&!speakingNow)setState("thinking")}catch{if(line.down)tried.push({text,had,sounds});fail(line.down?"No line. Your words are kept.":"no answer from the console")}}
 // The talk has changed: the model reads it anew, now or when he speaks on.
-function saidMore(id,text){warmAt=-5000;if(rec?.busy?.())warm();if(cfg.quick&&id){if(lastAsk)stale.add(lastAsk);lastAsk=PLAIN.test(text)?id:"";
+function saidMore(id,text){warmAt=-WARM_MS;if(rec?.busy?.())warm();if(cfg.quick&&id){if(lastAsk)stale.add(lastAsk);lastAsk=PLAIN.test(text)?id:"";
  const keep=ttsQ.filter(x=>!stale.has(x.reply));if(speakingNow&&stale.has(speakReply)){haltSpeak();speakKey=speakReply="";drain()}ttsQ.splice(0,ttsQ.length,...keep)}pump()}
 const WAIT_MS=8000;let waitT=0;const WAIT_SAID="Sent. I will read you the answer.";
 function unsay(t){const i=ttsQ.findIndex(q=>q.t===t);if(i>=0)ttsQ.splice(i,1)}
@@ -630,12 +641,12 @@ function pour(){const s=seatName(),b=$("form.post[data-write='dm'] textarea");if
 // recorded or transcribed when their text comes. rec is let go, so each goes once. Without auto-send they wait in
 // the message box. When the browser kills the page first, those later turns are lost. tap: he ended the turn
 // himself with the call open, so it is sent in either mode and the call goes on.
-function partingWords(tap){const r=rec,seat=seatName();
- const give=t=>{if(t)tap||autoSend?sendDM(t,seat,tap):toBox(t,seat)};
- const hear=(had,t)=>{const[cmd,words]=grammar(had,t);if(tap&&st.open&&cmd==="repeat")unshift(lastReply());if(cmd!=="send")return words;if(words)sendDM(words,seat,tap);return""};
- const now=st.transcript?hear(st.draft,st.transcript):st.draft;st.draft="";st.transcript="";give(now.trim());
- if(r?.leave){let said="";r.leave(t=>{said=hear(said,t)});r.tapped=tap;rec=null;
-  sttChain=sttChain.then(()=>{if(tap&&st.open&&!said&&st.state==="processing")setState(rec?"listening":st.awaiting?"thinking":"idle");give(said)})}}
+function partingWords(tap){const r=rec,seat=seatName(),call=callId;
+ const give=(t,named)=>{const sounds=named.splice(0).flat();if(t)tap||autoSend?sendDM(t,seat,tap,sounds,call):toBox(t,seat)};
+ const hear=(had,t,named)=>{const[cmd,words]=grammar(had,t);if(tap&&st.open&&cmd==="repeat")unshift(lastReply());if(cmd!=="send")return words;if(words)sendDM(words,seat,tap,named.splice(0).flat(),call);return""};
+ const now=st.transcript?hear(st.draft,st.transcript,st.sounds):st.draft;st.draft="";st.transcript="";give(now.trim(),st.sounds);
+ if(r?.leave){let said="";const late=[];r.leave((t,named)=>{late.push(named);said=hear(said,t,late)});r.tapped=tap;rec=null;
+  sttChain=sttChain.then(()=>{if(tap&&st.open&&!said&&st.state==="processing")setState(rec?"listening":st.awaiting?"thinking":"idle");give(said,late)})}}
 function laneRows(e=$("#rows")){return[...e?.children||[]].flatMap(a=>a.tagName==="ARTICLE"?a.classList.contains("turn")?[]:[a]:a.classList.contains("auto")?[]:laneRows(a))}
 function whoOf(a){return a.querySelector(".meta b")?.textContent.trim()||""}
 function replyText(a){const t=a.querySelector(".txt");if(!t)return"";const c=t.cloneNode(true);c.querySelectorAll(".foreign-badge,.rx,.whole").forEach(n=>n.remove());return c.textContent.trim()}
@@ -781,15 +792,17 @@ function pocketBuild(){const p=E.pocket=el("div","vpocket");p.hidden=true;E.hint
   if(f.held)return void setTimeout(pocketOut,50);
   pocketFull();if(speakingNow||st.state==="speaking"){interrupt();startRecog()}else if(!rec)startRecog()});
  return p}
-const QUIET_MS=(cfg.quiet_end_min??10)*60000,STILL_MS=20000,STILL="Still there? I hang up in a moment.",quiet={ms:0,waited:0,asked:false,t:0};
+const QUIET_MS=(cfg.quiet_end_min??3)*60000,STILL_MS=(cfg.quiet_hangup_s??30)*1000,ANSWER_MS=1800000,STILL="Still on the line. Say stop to end it.",quiet={ms:0,waited:0,asked:false,t:0};
+const END=/^\W*(?:(?:yes|okay|ok|no|please)\W+)*stop(?:\W+(?:it|now|talking|please|thanks|thank you))*\W*$/i;
 function heard(){quiet.ms=quiet.waited=0;if(!quiet.asked)return;quiet.asked=false;E.err.hidden=true;unsay(STILL)}
 function callStart(){st.had=st.gate=false;st.soundAt=-MIC_GATE_MS;heard();quietTick()}
 function quietTick(){clearTimeout(quiet.t);if(QUIET_MS&&st.open)quiet.t=setTimeout(()=>{
- if(!(D.hidden||speakingNow||!line.down&&(sttPending||!st.muted&&ttsQ.length||st.awaiting&&(quiet.waited+=1000)<3*QUIET_MS))){
-  quiet.ms+=1000;const over=quiet.ms-(quiet.asked?STILL_MS:QUIET_MS);
+ const toSay=()=>!st.muted&&ttsQ.some(q=>q.t!==STILL);
+ if(!(D.hidden||speakingNow||!line.down&&(sttPending||toSay()||!cfg.asks_out&&st.awaiting&&(quiet.waited+=1000)<ANSWER_MS))){
+  quiet.ms+=1000;const over=quiet.ms-(quiet.asked?STILL_MS:QUIET_MS),late=over>STT_TURN_MAX_MS+5000,go=()=>quiet.asked?close():askQuiet();
   // He may be in the middle of a turn: its words are waited for, no longer than one turn can last.
-  if(over>=0&&(!rec?.busy?.()||over>STT_TURN_MAX_MS+5000)){if(quiet.asked)return close();
-   if(!cfg.asks_out)askQuiet();else return void stillOut().then(n=>{if(!st.open)return;if(n)quiet.ms=0;else if(quiet.ms&&!speakingNow&&!ttsQ.length)askQuiet();quietTick()})}}
+  if(over>=0&&(!rec?.busy?.()||late)){if(!cfg.asks_out){if(quiet.asked)return close();askQuiet()}
+   else return void stillOut().then(({out,turns,said_ms:said})=>{if(!st.open)return;if(out)heard();else if(said!=null&&said<quiet.ms){heard();quiet.ms=said}else if(quiet.ms&&!speakingNow&&!toSay()&&(late||!turns))go();quietTick()})}}
  quietTick()},1000)}
 on("fleet:hole",e=>{if(!st.open)return;const cut=!!rec?.busy?.();if(cut){rec.stop();rec.cancelSend?.();st.transcript="";st.draft=st.draft.match(/^.*[.!?]/s)?.[0]||"";rec.start();
   if(autoSend&&st.draft)rec.deferSend?.(sendDraft,STT_MAX_REDEEM_MS+STT_REDEEM_MS);rec.settle?.();paint()}
@@ -846,9 +859,9 @@ function pttFinish(){const e=engine();
  const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){st.draft="";st.transcript="";paint();sendDM(t)}}
 // A tap while the seat speaks is a barge-in (empty draft); with a draft it sends, as before.
 function mainAction(){const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){rec?.cancelSend?.();st.draft="";st.transcript="";paint();sendDM(t);return}if(speakingNow||st.state==="speaking"){interrupt();startRecog();return}if(engine()==="none"){startRecog();E.sayb.click();return}if(st.state!=="listening")return startRecog();if(rec?.leave)partingWords(true);const late=!rec&&sttPending;killRecog();if(late)setState("processing")}
-function open(){if(!ov)build();sttDead="";callNo++;opusAsk();if(useTts&&!(ONE&&earMic))try{ttsCtxGet()}catch{}E.ear.hidden=!ONE;ov.hidden=false;st.open=true;if(!cfg.quick)D.body.dataset.call="1";screenOn();E.mute.hidden=silent;paintTyped();voiceCall({event:"open"});netLoad();startRecog();scan(true);if(!hushed)meterStart();if(!speakingNow)setState(st.awaiting?"thinking":"listening");callStart()}
+function open(){if(!ov)build();sttDead="";callNo++;callId=Date.now().toString(36)+Math.random().toString(36).slice(2,10);opusAsk();if(useTts&&!(ONE&&earMic))try{ttsCtxGet()}catch{}E.ear.hidden=!ONE;ov.hidden=false;st.open=true;if(!cfg.quick)D.body.dataset.call="1";screenOn();E.mute.hidden=silent;paintTyped();voiceCall({event:"open"});netLoad();startRecog();scan(true);if(!hushed)meterStart();if(!speakingNow)setState(st.awaiting?"thinking":"listening");callStart()}
 function micRelease(){partingWords();micGone=false;clearTimeout(micT);clearTimeout(hushT);hushed=false;clearTimeout(pttT);pttHold=false;pttActive=false;suppressClick=false;sttPtt=false;killRecog();pipeDestroy()}
-function close(){st.open=false;delete D.body.dataset.call;netNote();voiceCall({event:"close"});screenFree();pocketOut();haltSpeak();micRelease();if(ONE){ttsCtx?.close().catch(()=>{});ttsCtx=null}if(E.reply)E.reply.hidden=true;if(ov)ov.hidden=true;st.state="idle";paint()}
+function close(){st.open=false;delete D.body.dataset.call;netNote();voiceCall({event:"close",call:callId});screenFree();pocketOut();haltSpeak();micRelease();if(ONE){ttsCtx?.close().catch(()=>{});ttsCtx=null}if(E.reply)E.reply.hidden=true;if(ov)ov.hidden=true;st.state="idle";paint()}
 // --- Mount: the mic button in the composer, only where the page carries a writable DM lane.
 function mount(){pour();const f=$("form.post[data-write='dm'][data-seat]");const r=rm();if(!f||!r||!r.dataset.room?.startsWith("dm-")||!r.dataset.voice)return;if(f.querySelector(".vmic"))return;
  const b=el("button","vmic");b.type="button";b.title="Voice call";b.setAttribute("aria-label","Voice call");b.innerHTML=ICON.mic;b.onclick=()=>open();f.prepend(b)}

@@ -63,10 +63,10 @@ pub(crate) fn row_words(text: &str) -> Option<String> {
             text = rest.trim_start().to_owned();
         }
     }
-    for header in [fleetd_chat::names::PEER_HEADER, fleetd_chat::names::SERVICE_HEADER] {
+    for header in [fleetd_chat::names::PEER_HEADER, fleetd_chat::names::UNPROVEN_HEADER, fleetd_chat::names::SERVICE_HEADER] {
         text = text.replace(header, "");
     }
-    for (open, close) in [("[fleet chat read --id ", ']'), ("[fab chat read --id ", ']'), (fleetd_chat::names::OWNER_HEADER, ')'), (fleetd_chat::names::QUOTING_HEADER, ')')] {
+    for (open, close) in [("[fleet chat read --id ", ']'), ("[fab chat read --id ", ']'), (fleetd_chat::names::OWNER_HEADER, ')'), (fleetd_chat::names::QUOTING_HEADER, ')'), (fleetd_chat::names::CARD_HEADER, ')'), (fleetd_chat::names::PRESS_HEADER, ')')] {
         while let Some(at) = text.find(open) {
             let end = text[at..].find(close).map_or(text.len(), |n| at + n + 1);
             text.replace_range(at..end, "");
@@ -81,7 +81,7 @@ pub(crate) fn row_words(text: &str) -> Option<String> {
     };
     let words = text
         .split_whitespace()
-        .filter(|w| !(w.starts_with('@') || matches!(*w, "[ACT]" | "[FYI]" | "\u{2026}") || id(w)))
+        .filter(|w| !(w.starts_with('@') || matches!(*w, "[ACT]" | "[FYI]" | "\u{2026}" | "\u{23ce}") || id(w)))
         .collect::<Vec<_>>()
         .join(" ");
     let bare = words.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();

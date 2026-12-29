@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 pub const USAGE: &str = "usage: fleetd fab-share-check [--json] [--state PATH] [--post] [--room ROOM] [--owner SEAT]
   One spot check of every fab node and of fabd's queue (fab-share-check timer): a table and FLAGS on stdout.
   --state PATH keeps the last run's JSON (the output ends CHANGED or UNCHANGED); --post sends the queue flags and a
-  change in the watched node-health flags to fab_share.room (or --room) waking fab_share.owner (or --owner).
+  change in the watched node-health flags to --room, waking --owner.
   exit 0, or 2 when a post or the state write failed";
 
 /// Boot volume fill alarm threshold in percent (prior default `fab_share.boot_pct`).
@@ -697,7 +697,7 @@ fn inventory_rows(text: &str, out: &mut Vec<Value>) {
         if let (Some(h), Some(gb)) = (host, gb) {
             out.push(json!({"cap": h, "gb": gb}));
         }
-        // The login fabd reaches the node as (fabd_node.node_logins): its home holds fab's store and job logs there.
+        // The login fabd reaches the node as: its home holds fab's store and job logs there.
         let user = row.get("login").and_then(|l| l.get("user")).and_then(toml::Value::as_str);
         if let (Some(h), Some(u)) = (host, user.filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))) {
             out.push(json!({"login": h, "user": u}));
@@ -865,7 +865,7 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
         out.push(json!({"run": name(&r[0]), "node": r[1], "jobs": r[2], "cores": num(Some(&r[3])).unwrap_or(0.0) / 1000.0}));
     }
     // Each running job's declared wall, so the stall flag tells a long-running service from a hung build.
-    for r in rows(db, "SELECT job_id, wall_ms FROM jobs WHERE state IN ('DISPATCHED','RUNNING') AND wall_ms > 0", &[]).unwrap_or_default() {
+    for r in rows(db, "SELECT job_id, wall_ms FROM jobs WHERE state IN ('DISPATCHED','RUNNING') AND wall_ms > 0", &[])? {
         out.push(json!({"wall": r[0], "ms": r[1]}));
     }
     // The most cores each running job may be granted: what its containers, which run beside its cgroup, are judged by.
@@ -892,8 +892,10 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
     // A node's further bookings have their own table (an older fabd's database has none); a cards-only or yielded one holds 0.
     let at = now.trunc() as i64;
     let ended = at - BOOKING_GRACE_S;
-    let mut held = rows(db, "SELECT node_id, reason, book, until FROM node_holds WHERE until > ?", &[&ended]).unwrap_or_default();
-    held.extend(rows(db, "SELECT node_id, reason, book, until FROM node_more_bookings WHERE until > ? AND displaced = 0 ORDER BY node_id, seq", &[&ended]).unwrap_or_default());
+    let mut held = rows(db, "SELECT node_id, reason, book, until FROM node_holds WHERE until > ?", &[&ended])?;
+    if !rows(db, "SELECT 1 FROM sqlite_master WHERE name = 'node_more_bookings'", &[])?.is_empty() {
+        held.extend(rows(db, "SELECT node_id, reason, book, until FROM node_more_bookings WHERE until > ? AND displaced = 0 ORDER BY node_id, seq", &[&ended])?);
+    }
     for r in held {
         let b = parse_json(&r[2]).filter(Value::is_object).unwrap_or_else(|| json!({}));
         let cores = if truthy(b.get("cards_only")) || truthy(b.get("yielded")) { json!(0) }
@@ -1252,16 +1254,16 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
     // The store scan's own word: a du past its bound is a size UNKNOWN this run, never a node lost.
     for h in &row.hot {
         if h.gb == "TIMEOUT" {
-            flags.push(format!("{host}: du of {} timed out after {}s (fab_share.du_s): its size is UNKNOWN this run", h.path, c.i("DU_S")));
+            flags.push(format!("{host}: du of {} timed out after {}s: its size is UNKNOWN this run", h.path, c.i("DU_S")));
         }
         if h.target_gb == "TIMEOUT" {
             let bound = c.i("TARGET_DU_S");
-            flags.push(format!("{host}: du of {}/target timed out after {bound}s (fab_share.target_du_s): its size is UNKNOWN this run", h.path));
+            flags.push(format!("{host}: du of {}/target timed out after {bound}s: its size is UNKNOWN this run", h.path));
         }
     }
     match row.du_rc {
         Some(124) => flags.push(format!(
-            "{host}: the store scan did not finish within {}s (fab_share.du_ssh_timeout_s): stores it did not reach are UNKNOWN this run",
+            "{host}: the store scan did not finish within {}s: stores it did not reach are UNKNOWN this run",
             c.i("DU_SSH_TIMEOUT_S")
         )),
         Some(rc) if rc != 0 && row.hot.is_empty() => flags.push(format!("{host}: the store scan failed (ssh rc {rc}): stores UNKNOWN this run")),
@@ -2055,7 +2057,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     let sample = if due { world.load_sample(&c) } else { None };
     let mut flags = flags_of(&nodes, &server, &c, now);
     if hosts.is_empty() && rows_with(&server, "fabd_unknown").next().is_none() {
-        flags.insert(0, "fab nodes: UNKNOWN, fabd's inventory named none and fab_share.nodes is unset; no node read".into());
+        flags.insert(0, "fab nodes: UNKNOWN, fabd's inventory named none; no node read".into());
     }
     // The last whole day beside the one before it, read once a day.
     let from = (now.trunc() as i64 - DAY_START_S).div_euclid(86_400) * 86_400 + DAY_START_S - 86_400;
@@ -2084,7 +2086,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
         let mut delivered = false;
         if !lines.is_empty() {
             if room.is_empty() || owner.is_empty() {
-                stderr.push_str("fab-share-check: --post needs fab_share.room and fab_share.owner (or --room and --owner)\n");
+                stderr.push_str("fab-share-check: --post needs --room and --owner\n");
             } else {
                 let text = format!("{}\n{}", addressed(&owner, &dup_seats(&server, &lines)), lines.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"));
                 delivered = world.post(&room, &text, fleetd_infra::time::safe_duration_secs(c.f("POST_TIMEOUT_S").max(1.0)));
@@ -2376,6 +2378,13 @@ mod tests {
         db_rows(&db, d["now"].as_f64().unwrap(), d["hist"].as_i64().unwrap(), &mut out).unwrap();
         let held: Vec<(&Value, &Value)> = out.iter().filter(|r| r.get("hold").is_some()).map(|r| (&r["id"], &r["cores"])).collect();
         assert_eq!(held, [(&json!("b1"), &json!(0)), (&json!("b2"), &json!(4)), (&json!("b3"), &json!(0))]);
+        for broken in ["ALTER TABLE node_more_bookings RENAME COLUMN book TO b", "ALTER TABLE node_holds RENAME COLUMN book TO b", "ALTER TABLE jobs RENAME COLUMN wall_ms TO w"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(d["sql"].as_str().unwrap()).unwrap();
+            db.execute_batch("CREATE TABLE IF NOT EXISTS node_more_bookings (node_id TEXT, seq INTEGER, displaced INTEGER, until INTEGER, reason TEXT, book TEXT);").unwrap();
+            db.execute_batch(broken).unwrap();
+            assert!(db_rows(&db, d["now"].as_f64().unwrap(), 5, &mut Vec::new()).is_none(), "{broken}");
+        }
     }
 
     #[test]
@@ -2724,8 +2733,12 @@ mod tests {
         w.server = vec![];
         let out = pass(&post_args, &mut w);
         assert_eq!(w.posts.len(), 1);
-        assert!(w.posts[0].1.ends_with("- fab nodes: UNKNOWN, fabd's inventory named none and fab_share.nodes is unset; no node read"), "{:?}", w.posts);
+        assert!(w.posts[0].1.ends_with("- fab nodes: UNKNOWN, fabd's inventory named none; no node read"), "{:?}", w.posts);
         assert_eq!(out.code, 0);
+        let mut w = fake(true);
+        w.server = vec![];
+        let out = pass(&Args { post: true, ..Args::default() }, &mut w);
+        assert!(w.posts.is_empty() && out.stderr.contains("--post needs --room and --owner"), "{}", out.stderr);
     }
 
     /// The probes' own shell, run here as a node runs it (bash, coreutils, awk, /proc): every line it prints parses.

@@ -123,13 +123,6 @@ impl HooksDuty {
             st.inflight_full += 1;
             return Err(Refusal::with("hook_unavailable", "over the in-flight limit"));
         }
-        if prev >= self.config.hook_workers + self.config.hook_queue {
-            self.inflight.fetch_sub(1, Ordering::SeqCst);
-            let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-            st.unavailable += 1;
-            st.queue_full += 1;
-            return Err(Refusal::with("hook_unavailable", "the hook queue is full"));
-        }
         let _inflight_guard = InflightGuard(&self.inflight);
 
         if let Some(peer_pid) = call.request.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) {
@@ -279,15 +272,6 @@ impl HooksDuty {
             hook_call
         };
 
-        // A live Stop records what it read while the Stop reads ledger is on (crate::settle::stopreads).
-        let reads = (canonical_event == Event::Stop)
-            .then(|| crate::settle::stopreads::ReadsRec::begin(&self.host.config().settings))
-            .flatten();
-        let hook_call = match &reads {
-            Some(rec) => hook_call.with_stop_reads(Arc::clone(rec)),
-            None => hook_call,
-        };
-
         let chat_name = {
             let config = self.host.config();
             hook_call.peer_environ().and_then(|env| crate::facts::seat::chat_name(env, &config.global_dir, config.front_state_root()))
@@ -383,7 +367,7 @@ impl HooksDuty {
         let harness = adapter.map_or(crate::answer_limit::CLAUDE, |kind| kind.name());
         let mut staged = std::mem::take(&mut evaluated.staged_notes);
         staged.extend(helper_told);
-        if let Some(limit) = crate::answer_limit::limit(&self.host.live_settings(), harness) {
+        if let Some(limit) = crate::answer_limit::limit(self.host.config().answer_max_chars, harness) {
             // The carry a session's notes wait in lives under the chain's front state root, which `at_state_root`
             // names; the config's own fallback root stays unset until then.
             let bound = self
@@ -549,7 +533,7 @@ impl HooksDuty {
             rendered.denied,
             after,
             evaluated.friction,
-            Carried { reads, chat_name, chat_dir: Some(chat_dir), hint: evaluated.hint, held_notes },
+            Carried { chat_name, chat_dir: Some(chat_dir), hint: evaluated.hint, held_notes },
         );
 
         let mut out = Map::new();
@@ -608,7 +592,6 @@ impl HooksDuty {
                 at,
                 after,
                 friction,
-                reads: carried.reads,
                 chat_name: carried.chat_name,
                 chat_dir: carried.chat_dir,
                 canonical: crate::settle::runtime_session::canonical_of(call.caller),
@@ -783,7 +766,7 @@ impl HooksDuty {
         if let Some(seat) = seat {
             let env = self.record_env();
             let _mood = fleetd_infra::dutyio::Part::new("settle:mood");
-            crate::facts::mood::note_measured_mood(env.global_dir, env.settings, seat, settlement.event.as_str(), refused, &settlement.call_id, settlement.at);
+            crate::facts::mood::note_measured_mood(env.global_dir, seat, settlement.event.as_str(), refused, &settlement.call_id, settlement.at);
         }
     }
 
@@ -828,31 +811,7 @@ impl HooksDuty {
         let part = fleetd_infra::dutyio::Part::new("settle:record");
         let record = crate::settle::record::with_git_bin(
             self.host.config().git_bin.as_deref(),
-            || {
-                if settlement.event == Event::UserPromptSubmit {
-                    let ticket = crate::settle::rung_writes_prompt_observed(
-                        &env,
-                        &live_settings,
-                        settlement,
-                        Some(&self.fire_observer),
-                    );
-                    if let Some(ticket) = ticket {
-                        let live_handle = self.host.live_settings_handle();
-                        if self
-                            .after_pool
-                            .try_submit(AfterLane::Slow, move || {
-                                ticket.run(|| crate::fireobserve::observe_enabled(&live_handle.current()));
-                            })
-                            .is_err()
-                        {
-                            self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_busy += 1;
-                        }
-                    }
-                    Ok(())
-                } else {
-                    crate::settle::rung_writes(&env, settlement, Some(&key))
-                }
-            },
+            || crate::settle::rung_writes(&env, settlement, Some(&key)),
         );
         drop(part);
         let reset_conv = match settlement.event {
@@ -932,7 +891,6 @@ impl HooksDuty {
             at,
             after: Vec::new(),
             friction: Default::default(),
-            reads: None,
             chat_name: None,
             chat_dir: None,
             canonical: None,

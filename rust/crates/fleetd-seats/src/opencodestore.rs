@@ -20,8 +20,6 @@ const ROWS_BACK: i64 = 16;
 const OPENCODE_CONN_CAP: usize = 16;
 /// Maximum cached query results held per open store at one `PRAGMA data_version`.
 const OPENCODE_QUERY_CAP: usize = 256;
-/// Conservative per-connection SQLite handle memory estimate for `heap_census`.
-const OPENCODE_CONN_ESTIMATE_BYTES: usize = 4096;
 
 /// How a session's newest turn ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,20 +68,6 @@ impl CachedOpencodeDb {
         }
     }
 
-    fn heap_bytes(&self) -> usize {
-        let holds_b: usize = self.holds.keys().map(|k| k.capacity() + 32).sum();
-        let ended_b: usize = self
-            .ended
-            .iter()
-            .map(|(k, v)| {
-                let val_b = v.as_ref().map_or(0, |e| {
-                    e.error.as_ref().map_or(0, String::capacity) + e.prompt.as_ref().map_or(0, String::capacity)
-                });
-                k.capacity() + val_b + 64
-            })
-            .sum();
-        OPENCODE_CONN_ESTIMATE_BYTES + holds_b + ended_b
-    }
 }
 
 #[derive(Default)]
@@ -96,24 +80,6 @@ static OPENCODE_CONNS: OnceLock<Mutex<OpencodeConnPool>> = OnceLock::new();
 
 fn opencode_conns() -> &'static Mutex<OpencodeConnPool> {
     OPENCODE_CONNS.get_or_init(Default::default)
-}
-
-/// Heap census reading for the bounded OpenCode SQLite connection + query cache.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![fleetd_infra::heap::Reading::new(
-        "seats.opencodestore.conns",
-        "opencodestore.rs:OPENCODE_CONNS",
-        "OPENCODE_CONN_CAP",
-    )
-    .bound(OPENCODE_CONN_CAP)
-    .read(opencode_conns(), |r, pool| {
-        let bytes: usize = pool
-            .entries
-            .iter()
-            .map(|(p, db)| p.as_os_str().len() + db.heap_bytes())
-            .sum();
-        r.entries(pool.entries.len()).bytes(bytes as u64)
-    })]
 }
 
 fn stat_regular_ino(store: &Path) -> Result<(u64, u64), String> {

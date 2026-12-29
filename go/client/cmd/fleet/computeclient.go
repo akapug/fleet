@@ -2,17 +2,12 @@ package main
 
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/akapug/fleet/client/internal/envhome"
-	"github.com/akapug/fleet/client/internal/fabsettings"
 )
 
 var (
@@ -26,7 +21,8 @@ var (
 		"--again", "--steps", "--only"}
 )
 
-const computeUnknownExitKey = "fabd_route.unknown_exit"
+// computeUnknownExitCode is the exit a routed call's UNKNOWN result ends on.
+const computeUnknownExitCode = 90
 
 func computeDirect(release string, line []string, environ []string) (binary string, argv, env []string, refusal string, ok bool) {
 	if len(line) == 0 {
@@ -57,12 +53,8 @@ func computeDirect(release string, line []string, environ []string) (binary stri
 	if err != nil {
 		return "", nil, nil, fmt.Sprintf("fab: this release (%s) does not resolve: %v; nothing was sent", release, err), true
 	}
-	unknown, err := computeUnknownExit(tree)
-	if err != nil {
-		return "", nil, nil, fmt.Sprintf("fab: %s does not read: %v; nothing was sent", computeUnknownExitKey, err), true
-	}
 	bound["FABD_DIALECT"] = "runner"
-	bound["FABD_EXIT_UNKNOWN"] = strconv.Itoa(unknown)
+	bound["FABD_EXIT_UNKNOWN"] = strconv.Itoa(computeUnknownExitCode)
 	env = make([]string, 0, len(environ)+len(bound))
 	for _, kv := range environ {
 		if name, _, _ := strings.Cut(kv, "="); bound[name] == "" {
@@ -109,51 +101,4 @@ func computeCompiledPrior(tree string, line []string, lookup func(string) string
 		return "", "this release carries no executable bin/fabc-client"
 	}
 	return binary, ""
-}
-
-func computeUnknownExit(tree string) (int, error) {
-	entry, err := fabsettings.CatalogEntry(filepath.Join(tree, "fleetd", "defaults.json"), computeUnknownExitKey)
-	if err != nil {
-		return 0, err
-	}
-	var law struct {
-		Type    string       `json:"type"`
-		Default json.Number  `json:"default"`
-		Min     json.Number  `json:"min"`
-		Max     *json.Number `json:"max"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(entry))
-	decoder.UseNumber()
-	if err := decoder.Decode(&law); err != nil || law.Type != "int" {
-		return 0, fmt.Errorf("its catalog entry is not an int setting")
-	}
-	fallback, err := strconv.Atoi(law.Default.String())
-	if err != nil {
-		return 0, fmt.Errorf("its catalog default %q is not a whole number", law.Default)
-	}
-	global, err := envhome.GlobalDir()
-	if err != nil {
-		return fallback, nil
-	}
-	raw, err := os.ReadFile(filepath.Join(global, "settings.json"))
-	if err != nil {
-		return fallback, nil
-	}
-	var flat map[string]json.RawMessage
-	if json.Unmarshal(raw, &flat) != nil {
-		return fallback, nil
-	}
-	value, err := strconv.Atoi(strings.TrimSpace(string(flat[computeUnknownExitKey])))
-	if err != nil {
-		return fallback, nil // absent, or not a whole number: the catalog's law refuses it
-	}
-	if floor, err := strconv.Atoi(law.Min.String()); err != nil || value < floor {
-		return fallback, nil
-	}
-	if law.Max != nil {
-		if ceiling, err := strconv.Atoi(law.Max.String()); err != nil || value > ceiling {
-			return fallback, nil
-		}
-	}
-	return value, nil
 }

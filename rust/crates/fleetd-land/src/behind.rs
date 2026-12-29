@@ -15,6 +15,7 @@ use crate::clocks::Clocks;
 use crate::joined::Builds;
 use crate::kinds::{Answer, Because, Check, Digest, Fault, Landed, Oid, Place, Proof, TestId, Touched};
 use crate::log::{Ended, Entry, Event, LandedRef, Log};
+pub use crate::log::Tally;
 use crate::words;
 use crate::seams::{Ask, Carried, For, Listed, Red, Shop, Time};
 use crate::watch::Busy;
@@ -157,40 +158,35 @@ impl fmt::Display for Round {
     }
 }
 
+impl Round {
+    pub fn tally(&self) -> Option<Tally> {
+        if self.waiting_until.is_some() || self.silent.is_some() {
+            return None;
+        }
+        let head = self.head.as_ref()?.place.commit.clone();
+        let count = |a: fn(&Answer) -> bool| self.proofs.iter().filter(|p| a(&p.answer)).count() as u64;
+        Some(Tally {
+            head,
+            passed: count(|a| *a == Answer::Passed),
+            carried: self.carried as u64,
+            failed: count(|a| *a == Answer::Failed),
+            unanswered: count(|a| matches!(a, Answer::NotAnswered(_)) && !a.is_skipped()),
+            due: self.due as u64,
+            late: self.late.len() as u64,
+            red: self.reds.len() as u64,
+            skipped: self.skipped as u64,
+            unread: self.unread as u64,
+        })
+    }
+}
+
 /// After the number of tests of [Round::unread].
 const UNREAD: &str = "not read at this head";
 
 /// Before the number of landings the head of a round is behind.
 const UNBUILT: &str = "; landed after it and not built: ";
 
-/// What a round's beat says of its head, read back from its words ([`Round`]'s own): the commit it ran
-/// on and the counts it ended with. None for a beat that is no ended round's word — a step still at it
-/// ("still ..."), a round that could not be ("no round: ..."), one that got no answer ("NO ANSWER: ..."),
-/// or a round of no head ("head none: ...").
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Tally {
-    pub head: Oid,
-    pub passed: u64,
-    pub carried: u64,
-    pub failed: u64,
-    pub unanswered: u64,
-    pub due: u64,
-    pub late: u64,
-    pub red: u64,
-    pub skipped: u64,
-    pub unread: u64,
-}
-
-impl Tally {
-    /// Whether the round left nothing out: every test it asked answered, nothing due, late, skipped or
-    /// left unread, and no red. The word `fleet land heads --whole-green` reads of a head's last round.
-    pub fn whole(&self) -> bool {
-        self.due == 0 && self.late == 0 && self.unanswered == 0 && self.red == 0 && self.skipped == 0 && self.unread == 0
-    }
-}
-
-/// The counts of a beat's `did`, when it is an ended round's own word ([`Round`]'s display). Anything
-/// else a beat may say — still asking, no round, no answer — is not a tally.
+/// The counts of a beat's `did`, when it is an ended round's own word ([`Round`]'s display).
 pub fn tally(did: &str) -> Option<Tally> {
     let rest = did.strip_prefix("head ")?;
     let rest = rest.split_once(NO_ANSWER_FROM).map_or(rest, |(counts, _)| counts);
@@ -956,7 +952,7 @@ impl<S: Shop> Standing<S> {
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         // The same word again is written once in beat_ms, so that a quiet night does not fill the log.
         if said.1 != did || now_ms.saturating_sub(said.0) >= self.conf.beat_ms {
-            log.append(now_ms, Event::Beat { part: PART.into(), round: n, did: did.clone(), ended: went.as_ref().ok().and_then(|r| r.ended) })?;
+            log.append(now_ms, Event::Beat { part: PART.into(), round: n, did: did.clone(), ended: went.as_ref().ok().and_then(|r| r.ended), tally: went.as_ref().ok().and_then(|r| r.tally()) })?;
             *said = (now_ms, did);
         }
         drop(said);
@@ -1135,6 +1131,7 @@ impl<S: Shop> Standing<S> {
                             round: n,
                             did: format!("{INCOMPLETE}{} ({why}); falling back to list then ask", head.place.commit),
                             ended: None,
+                            tally: None,
                         },
                     )?;
                 }
@@ -1742,6 +1739,101 @@ mod tests {
     }
 
     #[test]
+    fn a_rounds_tally_is_its_words_as_numbers() {
+        let head = Landed {
+            change: ChangeId("c3".into()),
+            author: "ann".into(),
+            place: place(3),
+            touched: Touched::default(),
+            chosen: vec![],
+            asked_at_ms: 1,
+            waited: vec![],
+            undoes: None,
+            unread: false,
+            none_owed: None,
+            reader_ms: 0,
+            lines: None,
+        };
+        let proof = |answer: Answer| Proof {
+            check: Check::Test(test_id(0)),
+            place: place(3),
+            answer,
+            inputs: None,
+            runner: "b".into(),
+            job: "j".into(),
+            started_ms: 1,
+            ended_ms: 2,
+            core_ms: 5,
+            tests_ms: 0,
+        };
+        let red = |n: usize| Red {
+            old_words: None,
+            test: test_id(n),
+            last_green: None,
+            first_red: crate::clocks::Mark { head: n as u64, commit: oid(n), at_ms: n as u64 },
+            between: vec![],
+        };
+        // Every shape the words take: carried or not, a skipped answer, due, late, red, skipped, unread,
+        // unbuilt and names after NO ANSWER — and the three words that are no tally at all.
+        let rounds = [
+            Round { head: Some(head.clone()), proofs: vec![proof(Answer::Passed), proof(Answer::Passed)], carried: 2, ..Round::default() },
+            Round {
+                head: Some(head.clone()),
+                proofs: vec![
+                    proof(Answer::Passed),
+                    proof(Answer::Failed),
+                    proof(Answer::NotAnswered("the job said nothing".into())),
+                    proof(Answer::skipped("no such test here")),
+                ],
+                reds: vec![red(1), red(2)],
+                late: vec![Late { test: test_id(1), age_ms: 9 }],
+                due: 3,
+                skipped: 1,
+                unread: 4,
+                unbuilt: 2,
+                no_answer: vec![test_id(2), test_id(3)],
+                ended: Some(Ended { asked: 6, answered: 4 }),
+                ..Round::default()
+            },
+            Round { head: Some(head.clone()), waiting_until: Some(9), ..Round::default() },
+            Round { head: Some(head.clone()), silent: Some((4, "all asked, none answered".into())), ..Round::default() },
+            Round { head: None, ..Round::default() },
+        ];
+        for round in &rounds {
+            assert_eq!(round.tally(), tally(&round.to_string()), "{}", round);
+        }
+        // And the numbers are the round's own, not a parse's: a full round reads whole, a cut one does not.
+        let clean = &rounds[0];
+        assert!(clean.tally().unwrap().whole());
+        assert!(!rounds[1].tally().unwrap().whole());
+    }
+
+    #[test]
+    fn a_beats_words_from_before_the_tally_field_still_read() {
+        // Two real rows of the fleet-dev log, which predate the field.
+        for (line, head, asked, answered, passed, carried, failed, due, skipped, unread) in [
+            (
+                r#"{"seq":196084,"at_ms":1798513816533,"event":{"beat":{"part":"behind","round":7,"did":"head 50faaca02e9a4e67457a5ca9ca4d3720c4f8f9b3: 11703 passed, 7609 carried, 2 failed, 0 not answered in 3843 core s; 4 due, 0 late, 1 red twice, 0 failed once, 7585 not read at this head; landed after it and not built: 2","ended":{"asked":11707,"answered":11707}}}}"#,
+                "50faaca02e9a4e67457a5ca9ca4d3720c4f8f9b3",
+                11707, 11707, 11703, 7609, 2, 4, 0, 7585,
+            ),
+            (
+                r#"{"seq":196294,"at_ms":1798514224259,"event":{"beat":{"part":"behind","round":1,"did":"head 0595a9932b2df33403217f1e7a4687e393048dba: 14803 passed, 4508 carried, 1 failed, 0 not answered in 2316 core s; 3 due, 0 late, 1 red twice, 0 failed once, 1 skipped by themselves, 4484 not read at this head; landed after it and not built: 6","ended":{"asked":14808,"answered":14808}}}}"#,
+                "0595a9932b2df33403217f1e7a4687e393048dba",
+                14808, 14808, 14803, 4508, 1, 3, 1, 4484,
+            ),
+        ] {
+            let entry: Entry = serde_json::from_str(line).unwrap();
+            let Event::Beat { did, ended, tally: typed, .. } = &entry.event else { panic!("{entry:?}") };
+            assert_eq!(typed, &None, "a row from before the field carries no tally");
+            assert_eq!(ended.map(|e| (e.asked, e.answered)), Some((asked, answered)));
+            let t = tally(did).expect(did);
+            assert_eq!(t.head, Oid::try_from(head.to_owned()).unwrap());
+            assert_eq!((t.passed, t.carried, t.failed, t.unanswered, t.due, t.late, t.red, t.skipped, t.unread), (passed, carried, failed, 0, due, 0, 1, skipped, unread));
+        }
+    }
+
+    #[test]
     fn a_row_that_names_the_first_of_its_chosen_ranks_those_as_the_whole_list_did() {
         let all = crate::kinds::NAMED_CHOSEN + 5;
         let conf = Conf { cores: 1, round_ms: 1, longest_age_ms: 1_000_000, keep_ms: 1, guard_ms: 1, reruns: 1, wall_ms: 1, guess_core_ms: 1, danger_weight: 1, beat_ms: 1, apart_ms: 0, whole_ms: 0 };
@@ -1805,7 +1897,7 @@ mod tests {
         log.append(
             (n as u64) * 10 + 1,
             Event::Answered(Proof {
-                check: Check::Types(BTreeSet::new()),
+                check: Check::Types(Default::default()),
                 place: place.clone(),
                 answer: Answer::Passed,
                 inputs: None,

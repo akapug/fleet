@@ -56,30 +56,10 @@ const SPECS: &[Spec] = &[
             max: 3600.0,
         },
     },
-    Spec {
-        key: "clock.offload_slow_s",
-        kind: Kind::Number {
-            default: 2.0,
-            min: 0.0,
-            max: 3600.0,
-        },
-    },
-    Spec {
-        key: "bones.bnw.live_max_min",
-        kind: Kind::Count {
-            default: 60,
-            min: 1,
-            max: 10_080,
-        },
-    },
     Spec { key: "stack.hub.births_per_s_bar", kind: Kind::Number { default: 150.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_storm_per_s", kind: Kind::Number { default: 400.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_slice_s", kind: Kind::Number { default: 1.0, min: 0.0, max: 10.0 } },
-    Spec { key: "stack.hub.births_seat_bar_per_s", kind: Kind::Number { default: 100.0, min: 0.0, max: 1_000_000.0 } },
-    Spec { key: "stack.hub.births_seat_window_s", kind: Kind::Count { default: 60, min: 0, max: 86_400 } },
     Spec { key: "stack.hub.births_seat_stop", kind: Kind::Bool { default: true } },
-    Spec { key: "stack.hub.births_seat_stop_s", kind: Kind::Count { default: 180, min: 0, max: 86_400 } },
-    Spec { key: "stack.hub.births_seat_lead_s", kind: Kind::Count { default: 600, min: 0, max: 86_400 } },
     Spec {
         key: "stack.hub.births_seat_spare",
         kind: Kind::Words {
@@ -89,114 +69,47 @@ const SPECS: &[Spec] = &[
             ],
         },
     },
-    // Per-parent births bar inside one seat's cgroup: catches a single spawning loop (19-28/s) under the 100/s
-    // whole-seat bar without tripping on normal multi-helper seat work (~20/s total, <=6/s per parent).
-    Spec { key: "stack.hub.births_parent_bar_per_s", kind: Kind::Number { default: 12.0, min: 0.0, max: 1_000_000.0 } },
-    // Short-window arm beside the 60 s long window: catches a 12-08-class 20 s storm (372 git in 20 s = 18.6/s, 558
-    // python3 in 20 s = 27.9/s) that finishes under 60 s without tripping on brief 2-5 s bursts (<100).
-    Spec { key: "stack.hub.births_parent_short_bar_per_s", kind: Kind::Number { default: 15.0, min: 0.0, max: 1_000_000.0 } },
     Spec {
         key: "heal.enabled",
         kind: Kind::Bool { default: true },
     },
-    Spec {
-        key: "heal.window_days",
-        kind: Kind::Number {
-            default: 7.0,
-            min: 0.04,
-            max: 90.0,
-        },
-    },
-    Spec { key: "heal.drift_bar.window_days", kind: Kind::Number { default: 7.0, min: 0.04, max: 90.0 } },
     Spec { key: "heal.lead_seat", kind: Kind::Text { default: "" } },
-    Spec {
-        key: "bones.release.flip_actions",
-        kind: Kind::Words {
-            default: &["flip-intent", "deploy", "rollback"],
-        },
-    },
     Spec { key: "stack.look_s", kind: Kind::Count { default: 30, min: 5, max: 3600 } },
     Spec { key: "servicetier.slice_cpu_weight", kind: Kind::TextCount { default: 100, min: 1, max: 10_000 } },
-    Spec { key: "stack.hub.resident_units", kind: Kind::Words { default: &["fleet-fleetd-*.service"] } },
-    Spec { key: "stack.hub.children_cpu_window_s", kind: Kind::Count { default: 1800, min: 60, max: 86_400 } },
-    Spec { key: "stack.hub.children_cpu_bars", kind: Kind::Words { default: &["*=600"] } },
     Spec { key: "stack.hub.resident_read_mbps", kind: Kind::Number { default: 2.0, min: 0.0, max: 100_000.0 } },
-    Spec { key: "stack.hub.resident_growth_window_s", kind: Kind::Count { default: 3600, min: 300, max: 604_800 } },
-    Spec { key: "stack.hub.resident_growth_floor_s", kind: Kind::Count { default: 300, min: 30, max: 86_400 } },
-    Spec { key: "stack.hub.resident_growth_mb_h", kind: Kind::Number { default: 200.0, min: 0.0, max: 1_000_000.0 } },
-    Spec { key: "stack.hub.resident_growth_warmup_s", kind: Kind::Count { default: 1800, min: 0, max: 86_400 } },
-    Spec { key: "stack.hub.accept_sockets", kind: Kind::Words { default: &["fleetd.sock", "fleetd-seat.sock"] } },
-    Spec { key: "stack.hub.accept_trend_s", kind: Kind::Count { default: 30, min: 1, max: 3600 } },
     Spec { key: "front.attempt_age_max_s", kind: Kind::Number { default: 1800.0, min: 1.0, max: 86_400.0 } },
-    Spec { key: "bones.cost.family_calls", kind: Kind::Count { default: 5, min: 1, max: 1000 } },
     Spec { key: "bones.cost.share_pct", kind: Kind::Number { default: 5.0, min: 0.1, max: 100.0 } },
-    // A window wholly inside this grace after the front starts is the start's cost, read on its own and never broken.
-    Spec { key: "stack.hub.front_start_grace_s", kind: Kind::Count { default: 600, min: 0, max: 3600 } },
-    Spec { key: "stack.hub.load_per_core", kind: Kind::Number { default: 1.5, min: 0.1, max: 100.0 } },
     Spec { key: "stack.hub.psi_cpu_pct", kind: Kind::Number { default: 40.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.disk_free_min_pct", kind: Kind::Number { default: 8.0, min: 0.0, max: 100.0 } },
-    Spec { key: "stack.hub.inodes_free_min_pct", kind: Kind::Number { default: 10.0, min: 0.0, max: 100.0 } },
-    Spec { key: "stack.hub.hook_p99_ms", kind: Kind::Number { default: 1000.0, min: 1.0, max: 600_000.0 } },
     Spec { key: "stack.hub.disk_paths", kind: Kind::Words { default: &["/", "~"] } },
-    Spec { key: "stack.hub.hook_start_grace_s", kind: Kind::Number { default: 420.0, min: 0.0, max: 3600.0 } },
-    Spec { key: "stack.hub.hook_min_calls", kind: Kind::Count { default: 100, min: 100, max: 512 } },
     Spec { key: "hub.dead_trigger_ignore", kind: Kind::Words { default: &[] } },
-    Spec { key: "stack.hub.pass_stale_multiple", kind: Kind::Number { default: 2.0, min: 1.0, max: 100.0 } },
     Spec { key: "stack.hub.page_min_draws", kind: Kind::Count { default: 20, min: 1, max: 256 } },
     Spec { key: "stack.hub.discard_guard_enabled", kind: Kind::Bool { default: true } },
-    Spec { key: "stack.hook_recent_window_s", kind: Kind::Count { default: 900, min: 60, max: 7200 } },
-    Spec { key: "stack.hook_recent_min_calls", kind: Kind::Count { default: 100, min: 100, max: 100_000 } },
     // Desktop-stall receipt hub readings (`timer-wake p99`, `keystroke echo`; stack_pass/stall.rs).
     Spec { key: "bones.goal.stall_receipt_file", kind: Kind::Text { default: "{global}/staging/desktop-stall-1108-full.json" } },
-    Spec { key: "stack.land.p50_max_min", kind: Kind::Number { default: 5.0, min: 1.0, max: 10_080.0 } },
     Spec { key: "stack.land.oldest_wait_max_min", kind: Kind::Number { default: 120.0, min: 1.0, max: 10_080.0 } },
     Spec { key: "stack.routes.max_old", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
     Spec { key: "stack.fab.capacity_argv", kind: Kind::Words { default: &["fab", "capacity", "--json"] } },
-    Spec { key: "stack.andon.readings", kind: Kind::Count { default: 20, min: 1, max: 2880 } },
-    Spec { key: "stack.andon.lift_s", kind: Kind::Count { default: 60, min: 1, max: 300 } },
     Spec { key: "stack.andon.rooms", kind: Kind::Words { default: &["seats"] } },
     Spec { key: "stack.andon.exempt_seats", kind: Kind::Words { default: &[] } },
     Spec { key: "seats.integrator_seat", kind: Kind::Text { default: "" } },
     Spec { key: "box_weight.pane_slices", kind: Kind::Words { default: &["orca_ptys_*.slice=1"] } },
-    Spec { key: "box_weight.pane_memory_high_gb", kind: Kind::Count { default: 32, min: 0, max: 1024 } },
-    Spec { key: "box_weight.pane_watch", kind: Kind::Bool { default: true } },
-    Spec { key: "box_weight.pane_pass_s", kind: Kind::Count { default: 5, min: 1, max: 60 } },
     Spec { key: "box_weight.tool_scopes", kind: Kind::Words { default: &["fleet-call-*.scope", "fleet-escape-run-*.scope"] } },
     Spec { key: "box_weight.tool_memory_high_mb", kind: Kind::Count { default: 2048, min: 0, max: 1_048_576 } },
     Spec { key: "box_weight.tool_io_weight", kind: Kind::Count { default: 1, min: 0, max: 10_000 } },
-    Spec { key: "box_weight.tool_watch", kind: Kind::Bool { default: true } },
-    Spec { key: "box_weight.tool_stall_pct", kind: Kind::Count { default: 20, min: 0, max: 100 } },
-    Spec { key: "box_weight.tool_stall_s", kind: Kind::Count { default: 300, min: 0, max: 86_400 } },
-    Spec { key: "box_weight.tool_stall_stop_s", kind: Kind::Count { default: 900, min: 0, max: 86_400 } },
     Spec { key: "bones.afteronly.page_seat", kind: Kind::Text { default: "" } },
     Spec { key: "incidents.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "bones.pressure.enabled", kind: Kind::Bool { default: true } },
-    Spec { key: "bones.pressure.memory_sample_s", kind: Kind::Count { default: 10, min: 1, max: 600 } },
-    Spec { key: "bones.pressure.memory_top", kind: Kind::Count { default: 5, min: 0, max: 50 } },
-    Spec { key: "pressurewatch.cores_sample_s", kind: Kind::Number { default: 5.0, min: 1.0, max: 30.0 } },
     Spec { key: "sensors.enabled", kind: Kind::Bool { default: true } },
-    Spec { key: "sensors.stage_s", kind: Kind::Number { default: 3600.0, min: 0.0, max: 604_800.0 } },
     Spec { key: "sensors.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.lead_seat", kind: Kind::Text { default: "" } },
-    Spec { key: "stack.tokens.owner", kind: Kind::Text { default: "" } },
-    Spec { key: "stack.comms.unanswered_max_s", kind: Kind::Number { default: 5400.0, min: 0.0, max: 604_800.0 } },
-    Spec { key: "stack.comms.owner", kind: Kind::Text { default: "" } },
-    Spec { key: "stack.memory.owner", kind: Kind::Text { default: "" } },
-    Spec { key: "stack.esteem.owner", kind: Kind::Text { default: "" } },
     Spec { key: "stack.fab.probe_cwd", kind: Kind::Text { default: "" } },
     Spec { key: "sensors.log_file", kind: Kind::Text { default: "sensor-guidance.jsonl" } },
     Spec { key: "bones.desktop_wake.enabled", kind: Kind::Bool { default: true } },
-    Spec { key: "bones.desktop_wake.sample_s", kind: Kind::Number { default: 2.0, min: 0.1, max: 600.0 } },
-    Spec { key: "bones.desktop_wake.echo_samples", kind: Kind::Count { default: 100, min: 1, max: 5000 } },
-    Spec { key: "bones.desktop_wake.echo_gap_ms", kind: Kind::Number { default: 50.0, min: 1.0, max: 10_000.0 } },
-    Spec { key: "bones.desktop_wake.echo_timeout_s", kind: Kind::Number { default: 2.0, min: 0.1, max: 60.0 } },
-    Spec { key: "bones.desktop_wake.echo_ready_s", kind: Kind::Number { default: 60.0, min: 1.0, max: 600.0 } },
     Spec { key: "bones.desktop_wake.orca_runtime_file", kind: Kind::Text { default: "~/.config/orca/orca-runtime.json" } },
     Spec { key: "bones.desktop_wake.pane_folder", kind: Kind::Text { default: "" } },
     Spec { key: "bones.latch.outcome_window", kind: Kind::Count { default: 6, min: 0, max: 20 } },
     Spec { key: "bones.latch.page_seat", kind: Kind::Text { default: "" } },
-    Spec { key: "bones.latch.relaunch_again_s", kind: Kind::Count { default: 86_400, min: 3600, max: 2_592_000 } },
-    Spec { key: "hookless.row_stale_factor", kind: Kind::Count { default: 3, min: 1, max: 100 } },
     // Bounded LRU file-count and heap-byte caps for the `/trace` incremental transcript Shape cache
     // (`trace.rs:TRACE_SHAPE_CACHE`); setting either to 0 turns the cache off and clears it on the next read. Read at
     // start, as every key here.
@@ -256,19 +169,6 @@ pub fn fab_off(values: &Map<String, Value>) -> bool {
 
 fn file_values_cache() -> &'static std::sync::Mutex<Vec<CachedFileValues>> {
     FILE_VALUES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "bones.settings.file_values",
-                "fleetd-bones/src/settings.rs:FILE_VALUES_CACHE",
-                "stat-keyed settings.json cache for bones file_values",
-            )
-            .bound(FILE_VALUES_CACHE_CAP);
-            let Some(held) = FILE_VALUES_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         std::sync::Mutex::new(Vec::new())
     })
 }
@@ -404,28 +304,22 @@ impl Settings {
         let secs = |key: &str| num(key).map(crate::clock::safe_duration_secs);
         // Every heal.* key refuses the start here, though `fleet q heal` and the heal mount read them (heal::HealSettings);
         // so does every key read through `Settings::value` (the sensors, the file watch), which panics on an unchecked one.
-        for spec in SPECS.iter().filter(|s| s.key.starts_with("heal.") || s.key.starts_with("sensors.") || s.key == "stack.lead_seat" || s.key == "hookless.row_stale_factor") {
+        for spec in SPECS.iter().filter(|s| s.key.starts_with("heal.") || s.key.starts_with("sensors.") || s.key == "stack.lead_seat") {
             checked(spec, values.get(spec.key))?;
         }
         Ok(Settings {
             ring_events: RING_EVENTS,
             retain: Duration::from_secs(RETAIN_DAYS * 86_400),
             job_budget: secs("bones.job_budget_s")?,
-            offload_slow: secs("clock.offload_slow_s")?,
+            offload_slow: Duration::from_secs(2),
             start_pass_workers: {
                 const START_PASS_WORKERS: usize = 1;
                 START_PASS_WORKERS
             },
-            bnw_window: Duration::from_secs(count("bones.bnw.live_max_min")? * 60),
+            bnw_window: Duration::from_secs(60 * 60),
             heal_enabled: get("heal.enabled")?.as_bool().expect("checked as a bool"),
-            heal_window: secs("heal.window_days")?.mul_f64(86_400.0),
-            release_flip_actions: get("bones.release.flip_actions")?
-                .as_array()
-                .expect("checked as words")
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
+            heal_window: Duration::from_secs(7 * 86_400),
+            release_flip_actions: ["flip-intent", "deploy", "rollback"].into_iter().map(str::to_owned).collect(),
             trace_cache_max_files: count("trace.cache_max_files")? as usize,
             trace_cache_max_bytes: count("trace.cache_max_bytes")? as usize,
             values,
@@ -527,12 +421,9 @@ mod tests {
         assert_eq!(s.offload_slow, Duration::from_secs(2));
         assert_eq!(s.start_pass_workers, 1);
         let with = |v: Value| Settings::from_values(v.as_object().unwrap().clone());
-        assert_eq!(with(json!({"clock.offload_slow_s": 0})).unwrap().offload_slow, Duration::ZERO);
-        assert!(with(json!({"clock.offload_slow_s": -1})).is_err());
         assert!(s.heal_enabled && s.heal_window == Duration::from_secs(7 * 86_400));
         assert_eq!(s.release_flip_actions, ["flip-intent", "deploy", "rollback"]);
         assert!(with(json!({"heal.enabled": "yes"})).is_err());
-        assert!(with(json!({"bones.release.flip_actions": ["deploy", 3]})).is_err());
         // A key no door could set is no setting: the file's words for it are ignored, never refused.
         assert!(with(json!({"bones.q_wait_s": 0.5, "other.duty": 1})).is_ok());
     }

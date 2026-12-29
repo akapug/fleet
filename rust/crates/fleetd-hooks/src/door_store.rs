@@ -166,8 +166,6 @@ pub struct DoorStoreCache {
     scope_gen: HashMap<PathBuf, u64>,
     scope_backoff: HashMap<PathBuf, (u32, Instant)>,
     scope_fills: HashMap<PathBuf, u64>,
-    scope_hits: HashMap<PathBuf, u64>,
-    scope_misses: HashMap<PathBuf, u64>,
 
     // Gloss bundle per scope dir
     gloss_by_scope: HashMap<PathBuf, Arc<GlossSnapshot>>,
@@ -199,8 +197,6 @@ impl DoorStoreCache {
             scope_gen: HashMap::new(),
             scope_backoff: HashMap::new(),
             scope_fills: HashMap::new(),
-            scope_hits: HashMap::new(),
-            scope_misses: HashMap::new(),
             gloss_by_scope: HashMap::new(),
             gloss_in_flight: HashSet::new(),
             gloss_queue: VecDeque::new(),
@@ -212,10 +208,9 @@ impl DoorStoreCache {
         })
     }
 
-
     /// The scope dirs the cache keys something by (its widest per-dir map).
     fn keyed_dirs(&self) -> usize {
-        [self.by_scope.len(), self.gloss_by_scope.len(), self.scope_gen.len(), self.gloss_scope_gen.len(), self.scope_fills.len(), self.scope_hits.len(), self.scope_misses.len(), self.scope_backoff.len(), self.gloss_backoff.len()]
+        [self.by_scope.len(), self.gloss_by_scope.len(), self.scope_gen.len(), self.gloss_scope_gen.len(), self.scope_fills.len(), self.scope_backoff.len(), self.gloss_backoff.len()]
             .into_iter()
             .max()
             .unwrap_or(0)
@@ -235,8 +230,6 @@ impl DoorStoreCache {
         self.gloss_backoff.retain(|p, _| live(p));
         if self.keyed_dirs() > self.cfg.max_scope_dirs {
             self.scope_fills.clear();
-            self.scope_hits.clear();
-            self.scope_misses.clear();
         }
     }
 
@@ -697,17 +690,9 @@ impl DoorStoreWarmService {
             }
             if guard.watching(scope_dir) {
                 if let Some(hit) = guard.by_scope.get(scope_dir).cloned() {
-                    *guard
-                        .scope_hits
-                        .entry(scope_dir.to_path_buf())
-                        .or_insert(0) += 1;
                     return ScopeRead::Ok(hit);
                 }
             }
-            *guard
-                .scope_misses
-                .entry(scope_dir.to_path_buf())
-                .or_insert(0) += 1;
             guard.hold_bound();
             if !warm_sync {
                 if guard.enqueue_scope(scope_dir.to_path_buf(), false) {
@@ -773,20 +758,6 @@ impl DoorStoreWarmService {
         let (lock, _) = &*self.shared;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.fill_count(scope_dir)
-    }
-
-    /// Number of warm cache hits served by [`read_scope`] for `scope_dir`.
-    pub fn cache_hits(&self, scope_dir: &Path) -> u64 {
-        let (lock, _) = &*self.shared;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.scope_hits.get(scope_dir).copied().unwrap_or(0)
-    }
-
-    /// Number of cold cache misses encountered by [`read_scope`] for `scope_dir`.
-    pub fn cold_misses(&self, scope_dir: &Path) -> u64 {
-        let (lock, _) = &*self.shared;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.scope_misses.get(scope_dir).copied().unwrap_or(0)
     }
 
     /// Fill `scope_dir` now when it holds an index, so the first call that reads it finds it warm.
@@ -929,25 +900,9 @@ fn warmup_worker_loop(
     }
 }
 
-fleetd_infra::heap_size!(ScopeSnapshot; routes, edit_routes, buckets);
-fleetd_infra::heap_size!(GlossSnapshot; payload);
-fleetd_infra::heap_size!(ScopesSnapshot; payload);
 
 impl DoorStoreWarmService {
-    /// The warm door-store cache: the scopes table per state root and the route and gloss bundles per scope dir, one per
-    /// dir read and held to `DoorStoreConfig::max_scope_dirs` dirs ([`DoorStoreCache::hold_bound`]).
-    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::{bytes_of, Reading};
-        vec![Reading::new("hooks.door_store", "door_store.rs:DoorStoreCache", "DoorStoreConfig::max_scope_dirs").read(&self.shared.0, |r, c| {
-            let r = r.bound(c.cfg.max_scope_dirs);
-            let entries = c.keyed_dirs();
-            let bytes = bytes_of(&c.scopes_by_root) + bytes_of(&c.by_scope) + bytes_of(&c.gloss_by_scope)
-                + bytes_of(&c.scope_fills) + bytes_of(&c.scope_hits) + bytes_of(&c.scope_misses) + bytes_of(&c.scope_gen);
-            r.entries(entries).bytes(bytes)
-        })]
-    }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -979,7 +934,7 @@ mod tests {
     #[test]
     fn a_watch_placed_after_a_gap_rederives_the_cached_view() {
         let Ok(mut cache) = DoorStoreCache::new(DoorStoreConfig::default()) else {
-            // No inotify on this host: the watch-gap invariant cannot be exercised.
+            fleetd_infra::not_run_here!("needs inotify");
             return;
         };
         let scope = scratch("scope");

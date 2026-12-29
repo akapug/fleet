@@ -63,7 +63,6 @@ pub struct Sources {
     pub chat_dir: Option<std::path::PathBuf>,
     /// The process census's state dir, where the memo writer files each harness process's session.
     pub sessions_dir: Option<std::path::PathBuf>,
-    pub custody: Option<std::path::PathBuf>,
     /// The account switch's effects (pane host, seat register and lifecycle, panes, chat, proofs), bound by the front.
     pub autoswitch: Option<crate::autoswitch::Bound>,
     pub pull: Option<crate::planlead::Pull>,
@@ -352,11 +351,8 @@ fn hookless_running(
     (Some(count), Some(sources.to_owned()), why, Some(part.stale.len() as i64))
 }
 
-fn hookless_row_stale_factor(s: &Settings) -> i64 {
-    s.get("hookless.row_stale_factor")
-        .as_i64()
-        .filter(|n| *n >= 1)
-        .unwrap_or(fleetd_bones::seat_passes::hookless::ROW_STALE_FACTOR)
+fn hookless_row_stale_factor(_s: &Settings) -> i64 {
+    fleetd_bones::seat_passes::hookless::ROW_STALE_FACTOR
 }
 
 /// The configured assistant call (`assistant.command`) the hooks count a pa call against (fleetd-hooks
@@ -726,11 +722,8 @@ fn board(
         unread.push(format!("free-slots memos: {why}"));
     }
     let memos: Vec<&reading::Memo> = fresh.as_ref().map_or_else(|_| vec![], Clone::clone);
-    // The held rows, the only ones the board reads: their statuses are read from this call's settings, so a change to
-    // capacity.held_statuses moves the next board without a restart.
-    let statuses = s.words("capacity.held_statuses");
     if let Some(st) = stage { st("the task fold (Sources::tasks)"); }
-    let open = call.sources.tasks.as_ref().map_or_else(|| Err(NOT_BOUND.to_owned()), |read| read(&|pick| pick(&|r| open_status(r, &statuses))));
+    let open = call.sources.tasks.as_ref().map_or_else(|| Err(NOT_BOUND.to_owned()), |read| read(&|pick| pick(&open_status)));
     if let Err(why) = &open {
         unread.push(format!("task fold: {why}"));
     }
@@ -831,8 +824,7 @@ fn board(
         }
         visible.push((seat, word, live_why));
     }
-    let window_min = s.number("proxy429.window_min").filter(|n| *n >= 1.0 && n.fract() == 0.0)
-        .map_or(crate::proxy429::DEFAULT_WINDOW_MIN, |n| n as i64);
+    let window_min = crate::proxy429::DEFAULT_WINDOW_MIN;
     let proxy_status: BTreeMap<&str, Result<Option<String>, String>> = visible.iter().map(|(x, _, _)| (x.name.as_str(), no_proxy(x))).collect();
     let proxy_names: Vec<String> = proxy_status.iter().filter(|(_, r)| matches!(r, Ok(None))).map(|(n, _)| (*n).to_owned()).collect();
     let (reached_map, widths_map) = if proxy_names.is_empty() {
@@ -853,7 +845,7 @@ fn board(
         .filter(|x| x.gone.is_none() && !room.gone.contains(&x.name)).collect();
     // What each seat's work asks for: the helpers it ran over the last hour (the lane-capacity ledger the modes are paced
     // by) and the ready rows it holds. Either one unread leaves the need unread.
-    let ready_words = s.words("capacity.width_ready_statuses");
+    let ready_words = width_ready_statuses();
     // The share each seat was last given, and the one a step is measured from, held for one dwell.
     let given = crate::usagefold::published_shares(call.state_root, now);
     let dwell = crate::modes::MODE_MIN_DWELL_S;
@@ -876,15 +868,17 @@ fn board(
             let hour: Vec<f64> = points.iter().filter(|(at, _)| *at >= now - 3600.0).map(|(_, n)| *n).collect();
             (!hour.is_empty()).then(|| (hour.iter().sum::<f64>() / hour.len() as f64).ceil() as i64)
         });
-        // Counted only for a seat that will take a share: a memo and hours of samples, not parked.
-        let asks = ran.is_some() && !parked && memo.and_then(|m| m.running).is_some();
+        // Local cards need only current runners and startable rows; paid pools also need history.
+        let asks = !parked && memo.and_then(|m| m.running).is_some();
         let ready = open.as_ref().ok().filter(|_| asks).map(|rows| {
             let project = resolver.place(x, &memos);
             let fam = memo.and_then(|m| m.family.as_deref()).or_else(|| x.family.as_deref().ok());
             startable_rows_for(rows, &x.name, &project, fam, x.record.as_ref(), &mut resolver, &ready_words, s, now, &finished)
         });
-        let need = ran.zip(ready).map(|(ran, rows)| ran + rows);
-        let word = inputs.own_word(&x.name).is_some();
+        let need = ran.zip(ready).map(|(ran, (rows, ..))| ran + rows);
+        // Match width's `could`: exclude carried work, the seat's own rows and live helpers.
+        let waiting = ready.and_then(|(_, free, held)| Some(could_start(free, held, th.own?, memo?.running?)));
+        let word = inputs.own_word(&x.name).is_some() || inputs.login_budget(&x.name).is_some();
         let step = given.get(&x.name).filter(|_| need.is_some() && !word)
             .map(|(had, from)| step_anchor(*had, *from, dwell, now));
         if let Some(step) = step {
@@ -893,9 +887,9 @@ fn board(
         owned.push((x.name.clone(), memo.and_then(|m| m.family.clone()).or_else(|| x.family.clone().ok()),
                     memo.and_then(|m| m.project.clone()).or_else(|| x.project.clone()),
                     x.record.as_ref().and_then(|r| r["role"].as_str().map(str::to_owned)), limit, memo.and_then(|m| m.running), parked,
-                    need, word));
+                    need, word, waiting));
     }
-    let ceiling_seats: Vec<crate::ceilings::Seat<'_>> = owned.iter().map(|(name, family, project, role, limit, running, parked, need, word)| crate::ceilings::Seat {
+    let mut ceiling_seats: Vec<crate::ceilings::Seat<'_>> = owned.iter().map(|(name, family, project, role, limit, running, parked, need, word, _)| crate::ceilings::Seat {
         name: name.as_str(), family: family.as_deref(), project: project.as_deref(), role: role.as_deref(),
         cap: match limit { Limit::Lanes(n) => i64::try_from(*n).ok(), _ => None }, uncapped: matches!(limit, Limit::Uncapped), running: *running,
         parked: *parked, need: *need, word: *word, step_from: steps.get(name).map(|(from, _)| *from),
@@ -904,13 +898,15 @@ fn board(
     // A local seat's ceiling follows its engine's per-lane speed (crate::localmeter) where its meter file names it. The
     // meter file lives under HOME; the previous ceiling steps from `<state root>/.state` (crate::localmeter read_prev).
     let ceilings = crate::ceilings::seat_caps(&ceiling_seats, publication, &modes, &budgets, s);
+    // The local meter counts current runners itself. Do not carry the paid pool's past hour into its queue.
+    for (seat, (.., waiting)) in ceiling_seats.iter_mut().zip(&owned) {
+        seat.need = *waiting;
+    }
     let ceilings = crate::localmeter::apply(ceilings,
                                             &ceiling_seats, call.state_root,
                                             &std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default(), now, s);
     let publish_facts = want.is_none() && !all;
-    let model_tail = publish_facts
-        .then(|| s.number("seats.transcript_tail_bytes").filter(|n| *n > 0.0).map(|n| n as usize))
-        .flatten();
+    let model_tail = publish_facts.then_some(fleetd_seats::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT as usize);
     let mut seat_models: BTreeMap<String, String> = BTreeMap::new();
     let mut seat_taken: BTreeMap<String, i64> = BTreeMap::new();
     let mut living_seats: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1045,15 +1041,13 @@ fn board(
             },
         };
         let seat_project = resolver.place(seat, &memos);
-        let mut back = Back::default();
         let mut held_why = HeldCounts::default();
         let ready: ReadyRows = open.as_ref().ok().map(|rows| {
-            let mask = startable_mask(rows, name, &seat_project, family.as_deref(), seat.record.as_ref(), &mut resolver, &s.words("capacity.width_ready_statuses"), s, now, &finished);
+            let mask = startable_mask(rows, name, &seat_project, family.as_deref(), seat.record.as_ref(), &mut resolver, &width_ready_statuses(), s, now, &finished);
             let mut count = 0i64;
             for (row, (begin, held)) in rows.iter().zip(mask) {
                 if begin != Begin::No {
                     count += 1;
-                    back.add(begin);
                     startable_rows.push(row.clone());
                 } else if let Some(held) = held {
                     held_why.add(held);
@@ -1068,19 +1062,11 @@ fn board(
             }
             count
         });
-        let free = ready.map(|n| n - back.in_hand - back.look);
-        let answer = |fill: &fleetd_tasks::resident::lanefill::Read| {
-            let sample = fill(name, now);
-            (sample["headless_helpers"] == true, starter_ready(call.state_root, ready, &sample))
+        let answer = |fill: &fleetd_tasks::resident::lanefill::Read| starter_ready(call.state_root, ready, &fill(name, now));
+        let (ready, waits_said) = match call.sources.fill.as_ref().filter(|_| ready.is_some_and(|n| n > 0)) {
+            Some(fill) => crate::census::with_count_budget(crate::census::HOURLY_COUNT_BUDGET_S, || answer(fill)),
+            None => (ready, String::new()),
         };
-        let (starts_them, (counted, waits_said)) = match call.sources.fill.as_ref().filter(|_| ready.is_some_and(|n| n > 0)) {
-            Some(fill) => match s.number("runnext.count_budget_s").filter(|n| n.is_finite() && *n > 0.0) {
-                Some(budget) => crate::census::with_count_budget(budget, || answer(fill)),
-                None => answer(fill),
-            },
-            None => (false, (ready, String::new())),
-        };
-        let (ready, free, back) = if starts_them { (counted, counted, Back::default()) } else { (ready, free, back) };
         let starter_unread = ready.is_none() && call.sources.fill.is_some();
         let fresh_drain = fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, name, now, drain_h);
         // Why every place it has free is held, whatever its pool gives: a rest, no way to wake it, a fresh start, its waits.
@@ -1105,7 +1091,7 @@ fn board(
                         None => {
                             let role = seat.record.as_ref().and_then(|r| r["role"].as_str());
                             let th = if bursts(family.as_deref(), role, s) { &burst_th } else { &th };
-                            load_verdict_ready(running, available, held, th, uncapped, ceiling.cap, ready, (free, back),
+                            load_verdict_ready(running, available, held, th, uncapped, ceiling.cap, ready,
                                                load_posture(&trait_rows, name, role), starter_unread, held_why)
                         }
                     };
@@ -1143,7 +1129,7 @@ fn board(
         }
         // Not for a seat that does not run here: no place of it stands free, and nothing holds one.
         let away = rested.is_none() && word.as_deref().map(str::trim).is_some_and(|w| w == fleetd_seats::state::ELSEWHERE || HIDDEN.contains(&w.to_lowercase().as_str()));
-        if let Some(places) = free_places(&row, lanes.and_then(|n| i64::try_from(n).ok()), &ceiling, parked_x, free, th.own, hold).filter(|_| !away) {
+        if let Some(places) = free_places(&row, lanes.and_then(|n| i64::try_from(n).ok()), &ceiling, parked_x, ready, th.own, hold).filter(|_| !away) {
             row["free_places"] = places;
         }
         if let Some(drain) = &fresh_drain {
@@ -1226,7 +1212,7 @@ fn board(
             let fam = memo.and_then(|m| m.family.clone()).or_else(|| x.family.clone().ok());
             seat_lend_info.insert(x.name.clone(), (proj, fam));
         }
-        let borrowing = crate::lend::project_borrowing(call.state_root, &lend_rules, open.as_deref().ok(), &seat_lend_info, s);
+        let borrowing = crate::lend::project_borrowing(call.state_root, &lend_rules, open.as_deref().ok(), &seat_lend_info, call.sources.carried.as_ref(), s);
         for proj in borrowing.keys() {
             if want_key.as_deref().is_none_or(|p| p == proj) {
                 projects.entry(proj.clone()).or_default();
@@ -1375,9 +1361,7 @@ fn board(
                 room.insert("declared_seats".into(), json!(declared.by_pool.get(&p.name).map_or(&[][..], Vec::as_slice)));
                 Value::Object(room)
             }).collect();
-            if s.flag("capacity.unmetered_pool_rooms") {
-                r.extend(declared.unmetered.iter().map(|(family, names)| crate::ceilings::unmetered_room(family, names)));
-            }
+            r.extend(declared.unmetered.iter().map(|(family, names)| crate::ceilings::unmetered_room(family, names)));
             r.extend(extra_rooms);
             json!({"rooms": r, "unread": pools.len() - shown.len(), "why": null})
         }
@@ -1732,24 +1716,30 @@ struct ProjectResolver<'a> {
     cache: BTreeMap<String, Option<String>>,
     seat_aliases: Option<Arc<BTreeMap<String, String>>>,
     brief_cache: fleetd_tasks::brief::PassCache,
-    /// The rows a live lane claim serves, and by seat the rows its living helpers carry: each read once a pass.
-    claimed: Option<std::collections::BTreeSet<String>>,
-    lived: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Live lane claims and exact helper assignments across all seats, once per pass.
+    carried_rows: Option<std::collections::BTreeSet<String>>,
 }
 
 impl<'a> ProjectResolver<'a> {
     fn new(root: &'a std::path::Path) -> Self {
         Self { root, cache: BTreeMap::new(), seat_aliases: None, brief_cache: fleetd_tasks::brief::PassCache::default(),
-               claimed: None, lived: BTreeMap::new() }
+               carried_rows: None }
     }
 
-    /// Whether a live lane claim or a living helper of `seat` is on `row`.
-    fn carried(&mut self, row: &Map<String, Value>, seat: &str, now: f64) -> bool {
+    /// Whether a live lane claim or a living helper of any seat is on `row`.
+    fn carried(&mut self, row: &Map<String, Value>, now: f64) -> bool {
         let Some(id) = row.get("id").and_then(Value::as_str) else { return false };
         let id = fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| id.to_owned());
         let root = self.root;
-        self.claimed.get_or_insert_with(|| crate::width::lane_claims(root, now)).contains(&id)
-            || self.lived.entry(seat.to_owned()).or_insert_with(|| crate::width::lived_on(root, seat)).contains(&id)
+        self.carried_rows.get_or_insert_with(|| {
+            let mut rows = crate::width::lane_claims(root, now);
+            // The launcher puts the assigned row after `<seat> helper `, not the brief. Match the whole field:
+            // a mention of a second row is not an assignment. An unread host adds nothing to the claims book.
+            if let Ok(helpers) = fleetd_seats::duty::headless_helpers(root, &root.join("fleetd-front"), None) {
+                rows.extend(helpers.into_iter().filter_map(|h| fleetd_tasks::record::normalize_id(&h.row)));
+            }
+            rows
+        }).contains(&id)
     }
 
     fn seat_aliases(&mut self) -> Arc<BTreeMap<String, String>> {
@@ -1797,8 +1787,10 @@ fn klass(family: Option<&str>, lanes: Option<u64>, unread: bool, inputs: &Inputs
     }
 }
 
-pub(crate) fn open_status(row: &Map<String, Value>, statuses: &[String]) -> bool {
-    fleetd_tasks::record::status_word(row).is_some_and(|st| statuses.iter().any(|w| w == st))
+pub(crate) const HELD_STATUSES: &[&str] = &["open", "in_progress"];
+
+pub(crate) fn open_status(row: &Map<String, Value>) -> bool {
+    fleetd_tasks::record::status_word(row).is_some_and(|st| HELD_STATUSES.contains(&st))
 }
 
 pub struct Thresholds {
@@ -1811,16 +1803,16 @@ pub struct Thresholds {
 
 const SEAT_OWN_ROWS: i64 = 1;
 const OVERLOAD_MARGIN: i64 = 1;
+const IDLE_LANES_MIN: i64 = 1;
 const NEEDS_WORK_MIN: i64 = 1;
 
-pub fn thresholds(s: &Settings) -> Thresholds {
-    let int = |k: &str| s.number(k).filter(|n| n.fract() == 0.0).map(|n| n as i64);
+pub fn thresholds(_s: &Settings) -> Thresholds {
     Thresholds {
         own: Some(SEAT_OWN_ROWS),
         margin: Some(OVERLOAD_MARGIN),
-        idle: int("capacity.idle_lanes_min"),
+        idle: Some(IDLE_LANES_MIN),
         need: Some(NEEDS_WORK_MIN),
-        uncapped_width: int("subagent_cap.declared_uncapped_width"),
+        uncapped_width: Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH),
     }
 }
 
@@ -1943,13 +1935,13 @@ pub fn used_as_of(family: Option<&str>, f: &StrengthFacts) -> Strength {
 
 pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
                     effective: Option<i64>, posture: LoadPosture) -> (String, String, Option<i64>) {
-    load_verdict_ready(running, available, held, th, uncapped, effective, None, (None, Back::default()), posture, false, HeldCounts::default())
+    load_verdict_ready(running, available, held, th, uncapped, effective, None, posture, false, HeldCounts::default())
 }
 
-/// The held rows `seat` could start now, over the open rows the board already read: owned, in the seat's project, in a ready status (`capacity.width_ready_statuses`), with no open close proposal waiting on the lead and nothing `row_reason` names (another's claim, a dispatch, a lane, a blocker).
+/// The held rows `seat` could start now, over the open rows the board already read: owned, in the seat's project, in a ready status (`"open"`), with no open close proposal waiting on the lead and nothing `row_reason` names (another's claim, a dispatch, a lane, a blocker).
 #[cfg(test)]
 fn startable_rows(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String], finished: &fleetd_tasks::finished::Finished) -> i64 {
-    startable_rows_for(rows, seat, seat_project, None, None, resolver, ready_statuses, &Settings::empty(), 0.0, finished)
+    startable_rows_for(rows, seat, seat_project, None, None, resolver, ready_statuses, &Settings::empty(), 0.0, finished).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1964,8 +1956,17 @@ fn startable_rows_for(
     s: &Settings,
     now: f64,
     finished: &fleetd_tasks::finished::Finished,
-) -> i64 {
-    startable_mask(rows, seat, seat_project, seat_family, seat_record, resolver, ready_statuses, s, now, finished).into_iter().filter(|(b, _)| *b != Begin::No).count() as i64
+) -> (i64, i64, i64) {
+    let mask = startable_mask(rows, seat, seat_project, seat_family, seat_record, resolver, ready_statuses, s, now, finished);
+    let (mut ready, mut free, mut held) = (0, 0, 0);
+    for (row, (begin, _)) in rows.iter().zip(mask) {
+        ready += i64::from(begin != Begin::No);
+        free += i64::from(begin == Begin::Free);
+        if row["owner"].as_str() == Some(seat) && !row.as_object().is_some_and(|m| finished.row(m)) {
+            held += 1;
+        }
+    }
+    (ready, free, held)
 }
 
 pub(crate) struct StartablePass<'a> {
@@ -1994,15 +1995,15 @@ impl<'a> StartablePass<'a> {
     /// the hand line read (no row clone).
     pub(crate) fn may_begin(&mut self, row: &Map<String, Value>, seat: &str, seat_project: &str, seat_family: Option<&str>,
                             s: &Settings, now: f64) -> Begin {
-        if !owns_ready(row, seat, &s.words("capacity.width_ready_statuses")) || self.resolver.canonical(project_label(row)) != seat_project {
+        if !owns_ready(row, seat, &width_ready_statuses()) || self.resolver.canonical(project_label(row)) != seat_project {
             return Begin::No;
         }
         clear_to_begin(row, seat, seat_project, seat_family, &mut self.resolver, &self.finished, s, now).0
     }
 
-    /// Whether a live lane claim or a living helper of `seat` is on `row`.
-    pub(crate) fn carried(&mut self, row: &Map<String, Value>, seat: &str, now: f64) -> bool {
-        self.resolver.carried(row, seat, now)
+    /// Whether a live lane claim or a living helper of any seat is on `row`.
+    pub(crate) fn carried(&mut self, row: &Map<String, Value>, now: f64) -> bool {
+        self.resolver.carried(row, now)
     }
 
     pub(crate) fn is_finished_map(&self, row: &Map<String, Value>) -> bool {
@@ -2010,11 +2011,8 @@ impl<'a> StartablePass<'a> {
     }
 }
 
-/// Which of `rows` the starter (lane-fill) may begin for `seat`, in their order, over the held reading's project, memos
-/// and settings. A row in hand or waiting for its look is begun all the same: an agent's helpers work a row in parts, each
-/// ending with a comment and often a landed part; what the starter leaves it leaves by its own reasons. Err names what did
-/// not read.
-pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &str, rows: &[Value], finished: &fleetd_tasks::finished::Finished) -> Result<Vec<bool>, String> {
+/// Which of `rows` the starter (lane-fill) may begin for `seat`, in their order, over the held reading's project, memos and settings.
+pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &str, rows: &[Value], finished: &fleetd_tasks::finished::Finished, own_helpers: bool) -> Result<Vec<bool>, String> {
     let settings = held.inputs.settings.as_ref().map_err(|why| format!("settings unread: {why}"))?;
     let register = held.inputs.register.as_ref().map_err(|why| format!("the register did not read: {why}"))?;
     let own = register.get(seat).ok_or_else(|| format!("the register names no {seat}"))?;
@@ -2029,8 +2027,12 @@ pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &st
     let project = resolver.place(own, &memos);
     let memo_fam = memos.iter().find(|m| m.name.eq_ignore_ascii_case(seat)).and_then(|m| m.family.as_deref());
     let family = memo_fam.or_else(|| own.family.as_deref().ok());
-    let mask = startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &settings.words("capacity.width_ready_statuses"), settings, unix_now(), finished);
-    Ok(mask.into_iter().map(|(b, _)| b != Begin::No).collect())
+    let mask = startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &width_ready_statuses(), settings, unix_now(), finished);
+    Ok(mask.into_iter().map(|(b, _)| b == Begin::Free || (own_helpers && b != Begin::No)).collect())
+}
+
+fn width_ready_statuses() -> Vec<String> {
+    vec!["open".to_owned()]
 }
 
 fn owns_ready(row: &Map<String, Value>, seat: &str, ready_statuses: &[String]) -> bool {
@@ -2117,7 +2119,7 @@ fn clear_to_begin(row: &Map<String, Value>, seat: &str, seat_project: &str, seat
     });
     let begin = if !clear {
         Begin::No
-    } else if said_lately() || resolver.carried(row, seat, now) {
+    } else if said_lately() || resolver.carried(row, now) {
         Begin::InHand
     } else if fleetd_tasks::resident::liveseen::awaits_look(row, now) {
         Begin::Look
@@ -2171,17 +2173,19 @@ fn startable_mask(
         .collect()
 }
 
-/// The start count the board offers, and what its sentence adds: lane-fill's answer for a seat whose rows it starts
-/// ([`starter_offer`](fleetd_tasks::resident::lanefill::starter_offer)), with how many of them wait for the agent; else
-/// the board's own count, which also stands, and is said to, where the starter's did not read.
+/// The start count the board offers, and what its sentence adds: lane-fill's answer
+/// ([`starter_offer`](fleetd_tasks::resident::lanefill::starter_offer)), with how many of them wait for the agent. No
+/// number, and said so, where it did not read.
 fn starter_ready(global: &std::path::Path, ready: ReadyRows, sample: &Value) -> (ReadyRows, String) {
     match fleetd_tasks::resident::lanefill::starter_offer(global, sample) {
-        None => (ready, String::new()),
-        Some(Ok((starts, waits))) => {
+        Ok((starts, waits)) => {
             let said = if waits > 0 { format!("; {waits} wait for a close or a new step of the agent") } else { String::new() };
             (ready.map(|_| starts as i64), said)
         }
-        Some(Err(why)) => (None, format!("; could not count what may start ({why}); fleet starts them by itself")),
+        Err(why) => {
+            let by = if sample["headless_helpers"] == true { "; fleet starts them by itself" } else { "" };
+            (None, format!("; could not count what may start ({why}){by}"))
+        }
     }
 }
 
@@ -2269,47 +2273,26 @@ pub(crate) fn handoff_rows(running: Option<i64>, available: Option<i64>, held: O
     row_load(running, available, held, ready, th, uncapped).map_or(0, |load| load.handoff)
 }
 
-/// The ready rows that are matched to no free place: somebody is on them, or only the look at the live version is left.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Back {
-    pub(crate) in_hand: i64,
-    pub(crate) look: i64,
-}
-
-impl Back {
-    pub(crate) fn add(&mut self, begin: Begin) {
-        self.in_hand += i64::from(begin == Begin::InHand);
-        self.look += i64::from(begin == Begin::Look);
-    }
-}
-
 /// [`load_verdict`] capped by what the seat can start: a waiting row that is BLOCKED, another project's, or waiting on a close is no reason to start a helper.
 #[allow(clippy::too_many_arguments)] // the raw counts, the caps and the seat's load posture
 pub(crate) fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
-                          effective: Option<i64>, ready: ReadyRows, (free, back): (ReadyRows, Back), posture: LoadPosture,
+                          effective: Option<i64>, ready: ReadyRows, posture: LoadPosture,
                           starter_unread: bool, held_why: HeldCounts) -> (String, String, Option<i64>) {
     let RowLoad { running, available, held, own, idle, need, can_run, could, rest, handoff, inferred_width } =
         match row_load(running, available, held, ready, th, uncapped) {
             Ok(load) => load,
             Err(names) => return ("UNKNOWN".into(), format!("{names} unread"), None),
         };
-    let basis = inferred_width.map(|w| format!(" (uncapped, judged at subagent_cap.declared_uncapped_width {w})")).unwrap_or_default();
+    let basis = inferred_width.map(|w| format!(" (uncapped, judged at declared uncapped width {w})")).unwrap_or_default();
     let (room, waiting) = (can_run - held, held - own - running);
     let more = (posture.offers && room >= need).then_some(room);
     let s = |n: i64| if n == 1 { "" } else { "s" };
     // What may be started: never more than the free lanes, the waiting rows, or the ready rows (when counted). The
     // waiting count stays raw in its words; only the start offer is capped, and the cap says why.
-    let startable = free.map(|r| r.max(0).min(available).min(waiting.max(0)));
-    let mut backed = String::new();
-    if back.in_hand > 0 {
-        backed.push_str(&format!(", {} in hand", back.in_hand));
-    }
-    if back.look > 0 {
-        backed.push_str(&format!(", {} wait{} for a look", back.look, if back.look == 1 { "s" } else { "" }));
-    }
+    let startable = ready.map(|r| r.max(0).min(available).min(waiting.max(0)));
     // Both numbers, where the startable rows were counted: what could start, and what only waits.
-    let counted = could.map(|_| could_start(free.unwrap_or_default(), held, own, running))
-        .map(|c| format!("holds {held} tasks: {running} at work, {c} could start now with {available} place{} free{backed}",
+    let counted = could
+        .map(|c| format!("holds {held} tasks: {running} at work, {c} could start now with {available} place{} free",
                          s(available)));
     let others = match rest {
         0 => String::new(),
@@ -2319,17 +2302,19 @@ pub(crate) fn load_verdict_ready(running: Option<i64>, available: Option<i64>, h
     if available > 0 && waiting >= idle {
         let tail = if handoff > 0 && posture.hand_off {
             match could {
-                Some(_) => format!("; {} could start now; hand off {handoff}", could_start(free.unwrap_or_default(), held, own, running)),
+                Some(could) => format!("; {could} could start now; hand off {handoff}"),
                 None => format!("; hand off {handoff}{uncounted}"),
             }
         } else if more.is_some() { format!("; room for {room} more rows") } else { String::new() };
         let rows = if waiting != 1 { "rows wait" } else { "row waits" };
         match startable {
-            Some(0) if !backed.is_empty() => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free; nothing to start by hand: {}{basis}{tail}", s(available), held_why.said()), None),
-            Some(0) => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free; nothing to start by hand: {}; fleet starts them by itself, nothing is blocked{basis}{tail}",
+            Some(0) => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free; nothing to start by hand: {}; nothing is blocked{basis}{tail}",
                                                   s(available), held_why.said()), None),
-            Some(n) => return ("IDLE LANES".into(), format!("{waiting} held {rows} with {available} subagent{} free{backed}; start {}{}{tail}{basis}", s(available),
-                                                           n, if n < available.min(waiting.max(0)) { format!(" (capped by {n} startable rows)") } else { String::new() }), more),
+            Some(n) => {
+                let raw = if tail.contains("could start now") { String::new() } else { format!("{waiting} held {rows} with ") };
+                let capped = if n < available.min(waiting.max(0)) { format!(" (capped by {n} startable rows)") } else { String::new() };
+                return ("IDLE LANES".into(), format!("{raw}{available} subagent{} free; start {n}{capped}{tail}{basis}", s(available)), more);
+            }
             None if starter_unread => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free; could not count what may start; fleet starts them by itself{tail}{basis}",
                                                           s(available)), None),
             None => return ("IDLE LANES".into(), format!("{waiting} held {rows} with {available} subagent{} free; start {}{tail}{basis}", s(available),
@@ -2554,7 +2539,8 @@ fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<String> {
     }
     let mut keys: Vec<&String> = projects.keys().collect();
     keys.sort_by_key(|k| (k.as_str() == UNPLACED, k.as_str()));
-    let title_chars = s.number("burst.title_chars").unwrap_or_default() as usize;
+    const BURST_TITLE_CHARS: usize = 64;
+    let title_chars = BURST_TITLE_CHARS;
     for key in keys {
         let group = &projects[key.as_str()];
         let (seats, totals) = (group["seats"].as_array().map(Vec::as_slice).unwrap_or_default(), &group["totals"]);
@@ -2775,18 +2761,17 @@ mod wave3_hardening_tests {
     #[test]
     fn a_task_that_waits_is_no_overload() {
         let th = Thresholds { own: Some(1), margin: Some(1), idle: Some(1), need: Some(1), uncapped_width: None };
-        let said = |ready| load_verdict_ready(Some(24), Some(0), Some(41), &th, false, None, ready, (ready, Back::default()), LoadPosture::open(), false, HeldCounts::default());
+        let said = |ready| load_verdict_ready(Some(24), Some(0), Some(41), &th, false, None, ready, LoadPosture::open(), false, HeldCounts::default());
         let (word, why, _) = said(Some(9));
         assert_eq!((word.as_str(), why.as_str()), ("OVERLOADED", "holds 41 tasks: 24 at work, 9 could start now with 0 places free; \
                     hand off 8 (the other 8 wait for a date, an event or another task)"));
-        // IDLE LANES + handoff + backed: "could start now" caps at waiting (could_start) and does not repeat backed.
-        let (word, why, _) = load_verdict_ready(
-            Some(3), Some(1), Some(10), &th, false, None, Some(8),
-            (Some(7), Back { in_hand: 1, look: 0 }), LoadPosture::open(), false, HeldCounts::default(),
-        );
+        // IDLE LANES + handoff: "could start now" caps at waiting (could_start).
+        let (word, why, _) = said(Some(8));
+        assert_eq!(word, "OVERLOADED", "{why}");
+        let (word, why, _) = load_verdict_ready(Some(3), Some(1), Some(10), &th, false, None, Some(8), LoadPosture::open(), false, HeldCounts::default());
         assert_eq!(word, "IDLE LANES");
-        assert!(why.contains("6 could start now; hand off 4"), "capped to waiting (6), not raw free (7): {why}");
-        assert_eq!(why.matches(", 1 in hand").count(), 1, "backed clause appears once: {why}");
+        assert!(why.contains("6 could start now; hand off 4"), "capped to waiting (6), not raw ready (8): {why}");
+        assert!(why.starts_with("1 subagent free; start 1"), "one number of tasks, the one that can start: {why}");
         let (word, why, _) = said(Some(1));
         assert_eq!(word, "OK", "one startable task is within the margin: {why}");
         assert!(why.contains("nothing to hand off"), "{why}");
@@ -2817,20 +2802,20 @@ mod wave3_hardening_tests {
         // 0 running, 1 free lane, 4 held (2 waiting once the seat's own 2 are counted), none of them startable.
         let held_th = Thresholds { own: Some(2), ..th };
         // No reason is counted here, so the counted-zero line names none of the three classes and says so.
-        let (word, why, more) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(0), (Some(0), Back::default()), LoadPosture::open(), false, HeldCounts::default());
+        let (word, why, more) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(0), LoadPosture::open(), false, HeldCounts::default());
         assert_eq!(word, "OK", "no startable row is no idle lane: {why}");
         assert!(!why.contains("start 1"), "{why}");
         assert!(why.contains("2 held") && why.contains("nothing to start by hand") && why.contains("nothing is blocked"), "the raw count stays said and the line is no block: {why}");
         assert!(why.contains("the other held tasks hold them") && !why.contains("for a free place"), "{why}");
         assert_eq!(more, None);
         // One free lane, two startable rows: start exactly one, and say the cap.
-        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(2), (Some(2), Back::default()), LoadPosture::open(), false, HeldCounts::default());
+        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(2), LoadPosture::open(), false, HeldCounts::default());
         assert_eq!(word, "IDLE LANES");
         // One free lane is the binding limit here, not the ready rows: start one, no ready cap said.
         assert!(why.contains("start 1") && !why.contains("start 2"), "{why}");
         assert!(!why.contains("capped by"), "the lanes, not the rows, cap it: {why}");
         // Two free lanes, two startable rows: no cap is said (the tail after the count may be empty).
-        let (_, why, _) = load_verdict_ready(Some(0), Some(2), Some(4), &held_th, false, None, Some(2), (Some(2), Back::default()), LoadPosture::open(), false, HeldCounts::default());
+        let (_, why, _) = load_verdict_ready(Some(0), Some(2), Some(4), &held_th, false, None, Some(2), LoadPosture::open(), false, HeldCounts::default());
         assert!(why.contains("start 2") && !why.contains("capped by"), "{why}");
         // Lane-fill holds one of its two rows as the last helper left it: that one is no start, and is said.
         let root = std::env::temp_dir().join(format!("g5-board-starter-{}", std::process::id()));
@@ -2839,6 +2824,8 @@ mod wave3_hardening_tests {
         let sample = serde_json::json!({"seat": "seat-q", "headless_helpers": true, "under": true, "queued": true, "queued_n": 2,
             "rows": ["task/1", "task/2"], "revs": {"task/1": "r1", "task/2": "r2"}, "cap": 3, "running": 0});
         assert_eq!(starter_ready(&root, Some(2), &sample), (Some(1), "; 1 wait for a close or a new step of the agent".to_owned()));
+        let own = serde_json::json!({"seat": "seat-c", "headless_helpers": false, "queued_n": 1, "startable": ["task/3"]});
+        assert_eq!(starter_ready(&root, Some(2), &own), (Some(1), String::new()));
         std::fs::remove_dir_all(&root).unwrap();
         // An uncounted reading (None) is not zero: the words are as before.
         let (word, why, _) = load_verdict(Some(0), Some(1), Some(4), &th, false, None, LoadPosture::open());
@@ -3148,7 +3135,7 @@ mod wave3_hardening_tests {
         assert!(said.contains("fleet starts them by itself"), "{said}");
         assert!(!said.contains("start nothing"), "a counting failure must not read as a block: {said}");
         // The verdict on an unread count: no "start <number>" anywhere in the line.
-        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &th, false, None, ready, (ready, Back::default()), LoadPosture::open(), true, HeldCounts::default());
+        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &th, false, None, ready, LoadPosture::open(), true, HeldCounts::default());
         assert_eq!(word, "OK", "an unread count is no idle lane: {why}");
         assert!(!why.contains("start 1") && !why.contains("start 2") && !why.contains("start 4"), "no start number: {why}");
         assert!(why.contains("could not count what may start"), "{why}");
@@ -3159,7 +3146,7 @@ mod wave3_hardening_tests {
                          r#"{"tried":{"task/1":{"rev":"r1","at":1.0},"task/2":{"rev":"r2","at":1.0}}}"#).unwrap();
         let (ready, _said) = starter_ready(&root, Some(2), &zero_sample);
         assert_eq!(ready, Some(0), "a counted zero stays zero: {ready:?}");
-        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &th, false, None, ready, (ready, Back::default()), LoadPosture::open(), false, HeldCounts::default());
+        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &th, false, None, ready, LoadPosture::open(), false, HeldCounts::default());
         assert_eq!(word, "OK", "{why}");
         assert!(why.contains("nothing to start by hand"), "{why}");
         assert!(why.contains("nothing is blocked"), "the zero line says nothing is blocked: {why}");
@@ -3411,7 +3398,7 @@ mod budget_fresh_tests {
         assert_eq!((why.on_main, why.date, why.no_brief), (3, 1, 2), "every held row must be counted by why it does not start: {rows:?}");
         let th = Thresholds { own: Some(0), margin: Some(0), idle: Some(1), need: Some(1), uncapped_width: None };
         // 14 places free, 6 held, none of them startable: the sentence names 3, 1 and 2 and says no free place is free.
-        let (word, said, _) = load_verdict_ready(Some(0), Some(14), Some(6), &th, false, None, Some(0), (Some(0), Back::default()),
+        let (word, said, _) = load_verdict_ready(Some(0), Some(14), Some(6), &th, false, None, Some(0),
                                                  LoadPosture::open(), false, why);
         assert_eq!(word, "OK", "a counted zero is no idle lane: {said}");
         assert!(said.contains("3 landed and wait for the live version or a close"), "{said}");

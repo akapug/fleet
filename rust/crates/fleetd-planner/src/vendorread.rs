@@ -1,4 +1,4 @@
-//! THE WALLS: a seat EVERY key of whose proxy reads a window at `usagestated.wall_pct` with its reset ahead is stated
+//! THE WALLS: a seat EVERY key of whose proxy reads a window at 100% with its reset ahead is stated
 //! walled (source programmatic, by vendorread) until its first key frees; a wall the meter stated lifts when the meter
 //! reads one of the seat's keys below the wall. `vendorread.state_walls` off is the rollback.
 
@@ -408,6 +408,36 @@ pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, _s: &Settings) -
     json!({"v": RECORD_V, "at": now, "providers": providers, "why": null})
 }
 
+/// Each account's pace: the pass's readings of its binding window over the last day, kept in the record beside it and
+/// paced as the AGY meter's are (`agymeter::meter_pace`), over the shortest window they cover. Another binding window
+/// starts over: its level says nothing about this one.
+fn with_pace(mut rec: Value, prev: Option<&Value>, s: &Settings, now: f64) -> Value {
+    for (provider, slot) in rec["providers"].as_object_mut().into_iter().flatten() {
+        let before = prev.map(|p| &p["providers"][provider.as_str()]["history"]);
+        let mut history = Map::new();
+        for (label, account) in slot["accounts"].as_object_mut().into_iter().flatten() {
+            let held = before.map(|h| &h[label.as_str()]).filter(|h| h.is_object());
+            let Some(left) = num(&account["left_pct"]) else {
+                if let Some(h) = held { history.insert(label.clone(), h.clone()); }
+                continue;
+            };
+            let window = account["window_min"].clone();
+            let mut samples: Vec<Value> = held.filter(|h| h["window_min"] == window).and_then(|h| h["samples"].as_array())
+                .into_iter().flatten().filter(|p| p[0].as_f64().is_some_and(|t| t >= now - crate::agymeter::PACE_DAY_S && t < now))
+                .cloned().collect();
+            samples.push(json!([now, left / 100.0]));
+            let samples = Value::Array(samples);
+            let paces = crate::agymeter::meter_pace(&samples, now, s, provider, Some(label), None);
+            if let Some(p) = paces.as_array().into_iter().flatten().find(|p| p["pct_per_h"].is_number()) {
+                (account["burn_pct_h"], account["burn_window"]) = (p["pct_per_h"].clone(), p["window"].clone());
+            }
+            history.insert(label.clone(), json!({"window_min": window, "samples": samples}));
+        }
+        slot["history"] = Value::Object(history);
+    }
+    rec
+}
+
 pub fn write_record(root: &Path, s: &Settings, rec: &Value) -> Result<(), String> {
     let path = record_path(root, s);
     if let Some(dir) = path.parent() {
@@ -465,7 +495,7 @@ fn go_seat_readings(rec: &Value, creds: &[Cred], now: f64, wall_pct: f64) -> Vec
 
 pub fn state_walls(root: &Path, s: &Settings, rec: &Value, creds: &[Cred], now: f64) -> Vec<String> {
     if !s.flag("vendorread.state_walls") { return Vec::new(); }
-    let wall_pct = s.number("usagestated.wall_pct").unwrap_or(100.0);
+    let wall_pct = 100.0;
     let readings = go_seat_readings(rec, creds, now, wall_pct);
     if readings.is_empty() { return Vec::new(); }
     let (ttl, file) = (stated::ttl_s(s), stated::path(root));
@@ -528,15 +558,23 @@ pub fn proxy_dirs(root: &Path, s: &Settings) -> Vec<ProxyDir> {
     by_dir.into_values().collect()
 }
 
+/// OFF THE CLOCK. Duty 5's clock runs every timer's body on one thread, and a probe is up to `vendorread.timeout_s` per
+/// Oldest a vendor usage record may be and still read as a fresh reading (seconds).
+pub const MAX_AGE_S: f64 = 2400.0;
+/// Seconds a vendor probe worker may stay in flight before a look reports it stalled.
+const INFLIGHT_CAP_S: f64 = 600.0;
+
 pub struct Pass {
     root: PathBuf,
     /// Shared with the worker, which holds the lock for one probe; the clock thread never takes it (`run` starts a worker
     /// only when none is in flight). `tick` takes it, for a caller that wants the pass run where it stands.
     opener: Arc<Mutex<Box<dyn Opener>>>,
-    /// Optional opener for the slow-clock OpenCode Go model-limits reader (`golimits.poll_s`). Bound to `Curl` in
+    /// Optional opener for the slow-clock OpenCode Go model-limits reader (`golimits::DEFAULT_POLL_S`). Bound to `Curl` in
     /// `Pass::new` and left `None` in `Pass::with_opener` so credential-only probe tests see only credential requests.
     golimits_opener: Option<Arc<Mutex<Box<dyn Opener>>>>,
     worker: Option<Worker>,
+    /// Test override for the in-flight probe cap in seconds (`None` uses [`INFLIGHT_CAP_S`]).
+    pub inflight_cap_s: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// What one pass answers: the record it wrote and what the walls stated, None while `vendorread.enabled` is off.
@@ -554,17 +592,13 @@ pub const PASS_DOC: &str = "the vendor meter's pass: each credential's vendor me
 /// Whether an account of the Go plan is configured among `creds`.
 pub(crate) fn go_account(creds: &[Cred]) -> bool { creds.iter().any(|c| c.provider == GO) }
 
-/// A non-negative number setting, else its shipped default.
-fn seconds(s: &Settings, key: &str) -> f64 {
-    s.number(key).filter(|v| v.is_finite() && *v >= 0.0).or_else(|| Settings::empty().number(key)).unwrap_or_default()
-}
-
 /// One pass at `now` over `opener`: the worker's whole job.
 fn tick_with(root: &Path, opener: &dyn Opener, golimits_opener: Option<&dyn Opener>, now: f64) -> Ticked {
     let s = Settings::load(root)?;
     if s.meter_off("vendorread.enabled").is_some() { return Ok(None); }
     let creds = credentials(root, &s);
-    let rec = read_once(&creds, now, opener, &s);
+    let prev = load(root, &s).ok().flatten();
+    let rec = with_pace(read_once(&creds, now, opener, &s), prev.as_ref(), &s, now);
     write_record(root, &s, &rec)?;
     let walls = state_walls(root, &s, &rec, &creds, now);
     // The Go plan's model list is asked for only where an account of that plan is configured: the same credentials the
@@ -584,7 +618,7 @@ impl Pass {
     }
     /// The pass over `opener` (a test's recorded answers for credential probes).
     pub fn with_opener(root: &Path, opener: Box<dyn Opener>) -> Pass {
-        Pass { root: root.to_path_buf(), opener: Arc::new(Mutex::new(opener)), golimits_opener: None, worker: None }
+        Pass { root: root.to_path_buf(), opener: Arc::new(Mutex::new(opener)), golimits_opener: None, worker: None, inflight_cap_s: None }
     }
 
     pub fn first_in(_root: &Path) -> Duration {
@@ -622,11 +656,12 @@ impl Body for Pass {
         let look = fleetd_infra::time::safe_duration_secs(20.0).min(poll);
         if let Some(w) = self.worker.as_ref().filter(|w| !w.thread.is_finished()) {
             ctx.wake_in(look);
-            let (age, cap) = (w.started.elapsed().as_secs_f64(), seconds(&s, "vendorread.inflight_cap_s"));
+            let cap = self.inflight_cap_s.as_ref().map_or(INFLIGHT_CAP_S, |a| a.load(std::sync::atomic::Ordering::Relaxed) as f64);
+            let age = w.started.elapsed().as_secs_f64();
             if age > cap {
                 return Outcome::Failed(format!(
                     "the vendor probe started at {:.0} is still running after {age:.0} s, past \
-                     vendorread.inflight_cap_s {cap} s; no second probe starts while it runs", w.since));
+                     the {cap} s inflight cap; no second probe starts while it runs", w.since));
             }
             return Outcome::Unchanged;
         }

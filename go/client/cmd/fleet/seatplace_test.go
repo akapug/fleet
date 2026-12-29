@@ -12,7 +12,7 @@ import (
 const (
 	paneCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/orca_ptys_d.slice/orca_pty_d_9.scope\n"
 	otherPane     = "0::/user.slice/user-1000.slice/user@1000.service/orca_ptys_d.slice/orca_pty_d_31.scope\n"
-	movedCall     = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-gemini_demobd_2.slice/fleet-call-77-1.scope\n"
+	movedCall     = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-gemini_demodd_2.slice/fleet-call-77-1.scope\n"
 	loginSession  = "0::/user.slice/user-1000.slice/session-3.scope\n"
 	unitCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-tools.slice/fleet-gc.service\n"
 	strayCall     = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleet-call-77-1.scope\n"
@@ -39,7 +39,7 @@ func keyOf(global, seat string) string { return filepath.Join(global, ownkey.Key
 // A place is the pane's scope, or a moved call's seat slice; a login session, a unit, the manager and a stray call are none.
 func TestSeatPlaceIsThePaneScopeOrTheSeatSlice(t *testing.T) {
 	cases := map[string]string{
-		paneCgroup: "orca_pty_d_9.scope", movedCall: "agents-gemini_demobd_2.slice",
+		paneCgroup: "orca_pty_d_9.scope", movedCall: "agents-gemini_demodd_2.slice",
 		loginSession: "", unitCgroup: "", strayCall: "", managerItself: "", "": "",
 		"0::/user.slice/user-1000.slice/user@1000.service/x/run-p1-i2.scope\n": "run-p1-i2.scope",
 	}

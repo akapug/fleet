@@ -6,6 +6,7 @@ pub(crate) mod close;
 pub(crate) mod selfclose;
 
 use crate::argv::{self, task_usage, Opt, COMMENT_FORM, TASK_FLAGS};
+use crate::custodyserve::Today;
 use crate::clock::{ago, iso, now, parse_duration, parse_when};
 use crate::legacy::{self, Home};
 use crate::record::{closed, f, s, Expect, Record, Row};
@@ -140,26 +141,22 @@ fn has_check(rec: &Row) -> bool {
     rec.get("check").is_some_and(|c| !c.is_null() && c != &json!({}))
 }
 
-/// The one close call, filled from whatever was typed, under any flag.
-fn close_call(args: &[String]) -> String {
-    let (mut id, mut sha, mut seen) = (None, None, None);
-    let mut words = args.iter().flat_map(|a| match a.split_once('=') {
-        Some((flag, value)) if flag.starts_with("--") => vec![flag, value],
-        _ => vec![a.as_str()],
-    });
-    while let Some(word) = words.next() {
-        match word {
-            "--ref" | "--sha" => sha = words.next(),
-            "--note" | "--comment" | "--because" => seen = words.next().filter(|v| v.starts_with("SEEN")).or(seen),
-            "--open-children-stay" => {}
-            flag if flag.starts_with("--") => { words.next(); }
-            text if text.starts_with("SEEN") => seen = Some(text),
-            text if id.is_none() => id = Some(text),
-            text => sha = sha.or(Some(text)),
-        }
+/// [`argv::close_call`] with the commit this row records, if it records one.
+fn close_call(t: &Tasks, args: &[String]) -> String {
+    let row = args.first().and_then(|id| t.with_record(|r| {
+        r.refresh()?;
+        r.full(id)
+    }).ok().flatten());
+    let mut own = row.as_ref().and_then(crate::finished::trunk_commit).map(|(_, sha)| sha);
+    let unfit = own.and_then(|sha| selfclose::unfit(t.root(), row.as_ref()?, None, &[sha]));
+    if unfit.is_some() {
+        own = None;
     }
-    format!("fab task close {} {} {}", id.unwrap_or("task/N"), sha.map_or_else(|| "FULL-SHA".to_owned(), shlex_quote),
-        shlex_quote(seen.unwrap_or("SEEN: I ran \"...\", it said \"...\"")))
+    let call = argv::close_call(args, own);
+    match unfit {
+        Some(why) => format!("{call} ({}: {why})", selfclose::NO_COMMIT),
+        None => call,
+    }
 }
 
 fn amend_note(verb: &str, got: &argv::Parsed) -> String {
@@ -256,8 +253,16 @@ pub(crate) fn task_call(
             return Ok(say.fail(2, &format!("fab task {verb}: {flag} waits on the native proof seam; no attestation was recorded")));
         }
     }
-    if verb == "close" && args.iter().any(|a| ["--ref", "--sha", "--note", "--comment"].contains(&a.split('=').next().unwrap_or(a))) {
-        return Ok(say.fail(2, &format!("fab task close: it takes no --ref, --sha, --note or --comment; the whole call is: {}", close_call(args))));
+    let taken;
+    let mut args = args;
+    if verb == "close" {
+        match argv::close_words(args) {
+            Some(words) => {
+                taken = words;
+                args = &taken;
+            }
+            None => return Ok(say.fail(2, &format!("fab task close: --ref and --sha take a commit here, --note and --comment the closing words; the whole call is: {}", close_call(t, args)))),
+        }
     }
     // These verbs' own parsers read their options, including --flag=VALUE, without the generic guard.
     let mut words = vec![verb.to_owned()];
@@ -291,7 +296,9 @@ pub(crate) fn task_call(
     .map_err(TaskError::Unavailable)?;
     if let (Some(to), Some(by)) = (say.gave.take(), caller.name) {
         if let Some(note) = crate::handoff::start_note(t, &to, by, t.seat_state(&to).as_deref()) {
+            let filed = if say.out.last().is_some_and(|l| l.starts_with("filed: ")) { say.out.pop() } else { None };
             say.out(&format!("  {note}"));
+            say.out.extend(filed);
         }
     }
     Ok(say)
@@ -302,14 +309,14 @@ pub(crate) fn standdown_usage() -> &'static str {
     crate::argv_usage::section("standdown")
 }
 
-pub(crate) const CLOSE_USAGE: &str = "usage: fab task close ID [--open-children-stay] [--repo PATH] [--because TEXT] [--cause WORD] [--learned TEXT] [--ended DATE] REASON...\nEnds a task row. The id, then the reason words that prove it: a commit on the trunk touching a path the row names, or one of the fixed ends a close can carry with no commit.\nA probe row closes on its verdict, never on product credit: --learned (what it learned) and --ended (the end date it promised).\nThe door prints the row's done criteria itself and keeps them with the close; you type what you saw: fab task close task/N SHA 'SEEN: I ran \"...\", it said \"...\"'. A criterion not met keeps the row open: fab task comment ID 'NOT SEEN because: <event>'.\n--because reads the words after it as the close's reason beside the positional text; a late close goes through and says so, and --cause may name why it went over; --repo names the checkout the commit is proved against; --open-children-stay keeps the row's open children open.";
+pub(crate) const CLOSE_USAGE: &str = "usage: fab task close ID [--open-children-stay] [--repo PATH] [--because TEXT] [--cause WORD] [--learned TEXT] [--ended DATE] REASON...\nA --cause WORD is one of: waited-for-a-person, waited-for-a-machine, land-line, a-red, never-started, wrong-guess.\nEnds a task row. The id, then the reason words that prove it: a commit on the trunk touching a path the row names, or one of the fixed ends a close can carry with no commit.\nA probe row closes on its verdict, never on product credit: --learned (what it learned) and --ended (the end date it promised); a met-by chat:ROW or measured chat:ROW end fills both itself.\nThe door prints the row's done criteria itself and keeps them with the close; you type what you saw: fab task close task/N SHA 'SEEN: I ran \"...\", it said \"...\"'. A criterion not met keeps the row open: fab task comment ID 'NOT SEEN because: <event>'.\n--because reads the words after it as the close's reason beside the positional text; a late close goes through and says so, and --cause may name why it went over; --repo names the checkout the commit is proved against; --open-children-stay keeps the row's open children open.";
 
 pub(crate) fn leg_flags(verb: &str) -> &'static [&'static str] {
     match verb {
         "show" => &["json", "project", "ledger", "comments", "limit", "repo"],
-        "list" => &["json", "all", "owner", "mine", "project", "all_projects", "evidence"],
+        "list" => &["json", "all", "owner", "mine", "project", "all_projects", "evidence", "comments", "limit"],
         "add" => &["next", "due", "recheck", "priority", "title", "criteria", "owner", "project", "refs", "affects", "go_live_down", "intent", "waits_for", "after", "do", "where", "takes", "if_not", "tried", "look", "look_must"],
-        "priorities" => &["json", "all", "owner", "mine", "project", "all_projects"],
+        "priorities" => &["json", "all", "owner", "mine", "project", "all_projects", "limit"],
         "history" => &["json"],
         "health" => &["json", "project", "all_projects"],
         "burn" => &["json", "since", "project"],
@@ -685,10 +692,13 @@ fn list(
     } else {
         flag(fields, "owner")
     };
-    let project = project.filter(|_| !switch(fields, "all_projects"));
+    // A row keeps the project's word of its day: it is asked for, and named to whoever reads the JSON, by the name of today.
+    let today = Today::of(record.root());
+    let of = |r| tagged_project(r).map(|p| today.name(p));
+    let project = project.filter(|_| !switch(fields, "all_projects")).map(|p| today.name(p));
     let all = switch(fields, "all");
     let mut rows: Vec<&Row> = record.items(all).into_iter()
-        .filter(|r| owner.is_none_or(|o| s(r, "owner") == o) && project.is_none_or(|p| tagged_project(r) == Some(p)))
+        .filter(|r| owner.is_none_or(|o| s(r, "owner") == o) && project.is_none_or(|p| of(r) == Some(p)))
         .collect();
     // The fold's rows that speak for their id (`legacy::routed`, the one rule every reader of both records asks), narrowed by
     // the same owner and project. The owner filter applies only after that, so a handoff's old owner cannot rediscover the
@@ -702,7 +712,7 @@ fn list(
     rows.retain(|r| legacy::pick(Some(*r), fold.get(s(r, "id"))) == Home::Native);
     let routed: Vec<(&str, &Row)> = if all { legacy::routed(fold, record).collect() } else { legacy::routed_open(fold, record).collect() };
     let listed = routed.into_iter().map(|(_, row)| row)
-        .filter(|row| owner.is_none_or(|o| s(row, "owner") == o) && project.is_none_or(|p| tagged_project(row) == Some(p)));
+        .filter(|row| owner.is_none_or(|o| s(row, "owner") == o) && project.is_none_or(|p| of(row) == Some(p)));
     let mut rows: Vec<(&Row, bool)> = rows.into_iter().map(|row| (row, true)).chain(listed.map(|row| (row, false))).collect();
     if verb == "priorities" {
         rows.sort_by(|(a, _), (b, _)| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
@@ -710,15 +720,22 @@ fn list(
     if !all {
         let shown: std::collections::BTreeSet<&str> = rows.iter().map(|(r, _)| s(r, "id")).collect();
         let native_hidden = record.items_where(closed).into_iter()
-            .filter(|r| owner.is_none_or(|o| s(r, "owner") == o) && project.is_none_or(|p| tagged_project(r) == Some(p)))
+            .filter(|r| owner.is_none_or(|o| s(r, "owner") == o) && project.is_none_or(|p| of(r) == Some(p)))
             .filter(|r| legacy::pick(Some(r), fold.get(s(r, "id"))) == Home::Native && !shown.contains(s(r, "id")))
             .count();
         let routed_hidden = legacy::routed(fold, record)
-            .filter(|(id, row)| !shown.contains(id) && owner.is_none_or(|o| s(row, "owner") == o) && project.is_none_or(|p| tagged_project(row) == Some(p)))
+            .filter(|(id, row)| !shown.contains(id) && owner.is_none_or(|o| s(row, "owner") == o) && project.is_none_or(|p| of(row) == Some(p)))
             .count();
         let left = native_hidden + routed_hidden;
         if left > 0 {
             say.err(&format!("{left} finished rows left out; --all shows them"));
+        }
+    }
+    if let Some(word) = flag(fields, "limit") {
+        let Ok(limit) = word.trim().parse::<usize>() else { return say.fail(2, &format!("fab task {verb}: --limit takes a whole number, not {word}")) };
+        if rows.len() > limit {
+            say.err(&format!("{} more row(s) not printed (--limit {limit})", rows.len() - limit));
+            rows.truncate(limit);
         }
     }
     let now = now();
@@ -775,6 +792,22 @@ fn list(
                 } else {
                     shown.push(r.clone());
                 }
+            }
+        }
+        shown.iter_mut().for_each(|row| today.row(row));
+        if verb == "list" && !switch(fields, "comments") {
+            let mut left = 0;
+            for (row, &(r, native)) in shown.iter_mut().zip(&rows) {
+                let ended = if native { closed(r) } else { !legacy::open(r) };
+                let held = row.get("comments").and_then(Value::as_array).map_or(0, Vec::len);
+                if ended && held > 0 {
+                    row.remove("comments");
+                    row.insert("comments_left_out".into(), Value::from(held));
+                    left += 1;
+                }
+            }
+            if left > 0 {
+                say.err(&format!("the comments of {left} finished rows left out (comments_left_out counts them); --comments puts them in, `fab task show ID --comments` reads one row's"));
             }
         }
         emit_json(&mut say, fleetd_infra::json::encode(&shown));
@@ -1000,11 +1033,12 @@ fn show_lines_cut(record: &Record, rec: &Row, comment_view: Option<CommentView>)
     {
         out.push("  look      landed, look owed: not in the live version yet".into());
     }
+    let waiting = crate::resident::offer::is_waiting(rec, now).is_some();
     out.extend([
         format!("  next      {}", nonempty(rec, "next", "not named")),
-        format!("  due       {}", if state == STALE || crate::resident::offer::is_waiting(rec, now).is_some() { "none".to_owned() } else { f(rec, "due").map_or("none".into(), |d| format!("{} ({})", iso(d), ago(now - d))) }),
+        format!("  due       {}", if state == STALE { "none".to_owned() } else if waiting { "none while it waits; its backstop is the clock below".to_owned() } else { f(rec, "due").map_or("none".into(), |d| format!("{} ({})", iso(d), ago(now - d))) }),
         format!("  recheck   {}", f(rec, "recheck_s").filter(|r| *r != 0.0).map_or("none".into(), |r| format!("every {}", ago(-r).replace(" from now", "")))),
-        format!("  clock     {}", if state == STALE { format!("stopped ({state})") } else { deadline(rec).map_or(format!("stopped ({state})"), |(at, what)| format!("{what} at {}", iso(at))) }),
+        format!("  clock     {}", if state == STALE { format!("stopped ({state})") } else if waiting { deadline(rec).map_or(format!("stopped ({state})"), |(at, _)| format!("wakes somebody at {} if nothing else did", iso(at))) } else { deadline(rec).map_or(format!("stopped ({state})"), |(at, what)| format!("{what} at {}", iso(at))) }),
     ]);
     if let Some(ids) = crate::brief::stored_same_shape(rec) {
         out.push(format!("  shape     same shape: {ids}"));
@@ -1284,7 +1318,7 @@ fn add(
     if !words.is_empty() {
         let routed = union.and_then(|u| u.as_ref().ok()).map(std::sync::Arc::as_ref);
         let row_of = |id: &str| after::row_in(record, routed, id);
-        match after::asked(None, &words, &row_of, &|sha| after::full_sha(cwd, sha)) {
+        match after::asked(None, &words, &row_of, &|sha| after::full_sha(cwd, sha), root, cwd) {
             Ok((items, repo)) => {
                 rec.insert("after".into(), Value::from(items));
                 if let Some(repo) = repo { rec.insert("after_repo".into(), Value::from(repo)); }
@@ -1322,11 +1356,6 @@ fn add(
         Ok(row) => {
             say.out(&format!("{} add [{}]", s(&row, "id"), s(&row, "state")));
             if !told.is_empty() { say.out(&told); }
-            if fields.get("intent").is_none()
-                && fleetd_infra::intent::read(&record.settings.work_default) == Some("probe")
-            {
-                say.out("  filed as a probe: a change for it will not land; --intent scale if it mends something");
-            }
             if let Some(said) = &near { say.out(&format!("  {said}")); }
             let about = s(&row, "about");
             say.out(&format!("  about {}", if about.is_empty() { "UNKNOWN" } else { about }));
@@ -1404,7 +1433,9 @@ fn add(
                 }
             }
             let _ = &row; // row is already a Map<String, Value>
-            say.out(&format!("filed: {}", s(&row, "id")));
+            let unstarted = crate::handoff::unstarted_note(root, &authority.state_root, &row, owner);
+            let unstarted = unstarted.map(|note| format!("; {note}")).unwrap_or_default();
+            say.out(&format!("filed: {}{unstarted}", s(&row, "id")));
             say
         }
     }
@@ -1614,7 +1645,7 @@ pub(crate) fn clock_of(record: &Record, fields: &Map<String, Value>, now: f64) -
     if let Some(word) = flag(fields, "recheck") {
         let n = parse_duration(word).ok_or_else(|| format!("--recheck wants NNs/NNm/NNh/NNd, got {}", repr(word)))?;
         if n < record.settings.recheck_min_s {
-            return Err(format!("--recheck {word} is under follow.recheck_min_s ({}s)", record.settings.recheck_min_s));
+            return Err(format!("--recheck {word} is under the {}s minimum", record.settings.recheck_min_s));
         }
         recheck = Value::from(n);
     }
@@ -1710,11 +1741,14 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         (verb == "update").then(|| crate::update::refused_choice(dest, value)).flatten()
     }) {
         Ok(got) => got,
-        Err(e) if verb == "comment" && e == "the following arguments are required: text" => {
+        Err(e) if verb == "comment" && (e == "the following arguments are required: text" || e.starts_with("unrecognized arguments:")) => {
             return Ok(say.fail(2, &format!("fab task comment: {e}: {COMMENT_FORM}, or pipe them in with --stdin")));
         }
+        Err(e) if verb == "observed" && (e.contains("--evidence") || e.starts_with("unrecognized arguments:")) => {
+            return Ok(say.fail(2, &format!("fab task observed: {e}: what you saw goes in one quoted word after --evidence: fab task observed task/N --evidence \"WHAT YOU SAW\"")));
+        }
         Err(e) if verb == "close" && e == "the following arguments are required: text" => {
-            return Ok(say.fail(2, &format!("fab task close: {e}: text is the SEEN sentence, without a flag: {}", close_call(args))));
+            return Ok(say.fail(2, &format!("fab task close: {e}: text is the SEEN sentence, without a flag: {}", close_call(t, args))));
         }
         Err(e) if verb == "update" && e.starts_with("unrecognized arguments") && args.iter().any(|a| a == "--abandon") => {
             let id = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| "task/N".to_owned());
@@ -1723,24 +1757,15 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                 &format!("fab task update: --abandon is not an update ask; to end the row as no longer needed run `fleet step {id} --abandon WHY`"),
             ));
         }
+        Err(e) if verb == "update" && e.starts_with("unrecognized arguments") && args.iter().any(|a| a == "--owner" || a.starts_with("--owner=")) => {
+            let id = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| "task/N".to_owned());
+            return Ok(say.fail(2, &format!("fab task update: --owner is not an update ask; to hand the row over run `fab task handoff {id} SEAT`")));
+        }
         Err(e) if verb == "close" && e.starts_with("unrecognized arguments") => {
-            let mut words = vec!["close".to_owned()];
-            words.extend_from_slice(args);
-            return Ok(say.fail(
-                2,
-                &format!("fab task close: {e}{}", argv::close_call_that_works(&words)),
-            ));
+            return Ok(say.fail(2, &format!("fab task close: {e}; the whole call that works, filled from what you typed: {}", close_call(t, args))));
         }
         Err(e) if verb == "close" && e.contains("arguments are required") && e.contains("text") => {
-            let mut words = vec!["close".to_owned()];
-            words.extend_from_slice(args);
-            return Ok(say.fail(
-                2,
-                &format!(
-                    "fab task close: {e}; text is the SEEN sentence, without a flag{}",
-                    argv::close_call_that_works(&words)
-                ),
-            ));
+            return Ok(say.fail(2, &format!("fab task close: {e}; text is the SEEN sentence, without a flag; the whole call that works, filled from what you typed: {}", close_call(t, args))));
         }
         Err(e) => return Ok(say.fail(2, &format!("fab task {verb}: {e}"))),
     };
@@ -1786,7 +1811,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         let judged = t.with_record(|r| {
             r.refresh()?;
             let row_of = |rid: &str| after::row_in(r, Some(&union), rid);
-            Ok(after::asked(Some(&id), &words, &row_of, &|sha| after::full_sha(cwd, sha)))
+            Ok(after::asked(Some(&id), &words, &row_of, &|sha| after::full_sha(cwd, sha), t.root(), cwd))
         })?;
         match judged {
             Ok((items, repo)) => {
@@ -1836,6 +1861,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
             let row_project = native.as_ref().and_then(|r| Some(tagged_project(r)?.to_owned())).or_else(|| {
                 rows.as_ref().and_then(|u| u.get(&id)).and_then(|r| tagged_project(r).map(str::to_owned))
             });
+            let row_project = row_project.map(|have| Today::of(t.root()).name(&have).to_owned());
             if let Some(have) = row_project.filter(|have| !have.is_empty() && !have.eq_ignore_ascii_case(&asked)) {
                 return Ok(say.fail(2, &format!("fab task {verb}: {id} is a row of {have}, not {asked}")));
             }
@@ -1862,7 +1888,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                 // Words that do not judge as `--after` items stay the comment they are.
                 if let Ok((items, repo)) = t.with_record(|r| {
                     let row_of = |rid: &str| after::row_in(r, union.as_deref(), rid);
-                    Ok(after::asked(Some(&id), &words, &row_of, &|sha| after::full_sha(cwd, sha)))
+                    Ok(after::asked(Some(&id), &words, &row_of, &|sha| after::full_sha(cwd, sha), t.root(), cwd))
                 })? {
                     got.opts.insert("after".into(), Value::from(items));
                     if let Some(repo) = repo { got.opts.insert("after_repo".into(), Value::from(repo)); }
@@ -1935,24 +1961,48 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         if !crate::update::may_correct(t.root(), &st, row, by) && !mood_ok && !filer_ok {
             return Ok(say.fail(2, &format!("fab task update: only the row's owner, its project's lead or the integrator may correct {id}'s {what}")));
         }
+        if let Some(refused) = crate::commitproof::untracked_ref(t.root(), &st, row, &crate::update::ref_asked(&got)) {
+            return Ok(say.fail(2, &format!("fab task update: {refused}")));
+        }
         if what == "criteria" && home == Home::Legacy {
             return Ok(say.fail(2, &format!("fab task update: {id} lives in a routed ledger; --criterion and --replace-criterion write a native row only")));
         }
     }
     let closing = verb == "close" || (verb == "observed" && switch(&got.opts, "close"));
     let open = if home == Home::Legacy { legacy::open(row) } else { !closed(row) };
-    if closing && open && row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) == Some("probe") && verdict_of(&got.opts).is_none() {
-        let why = if verb == "close" {
-            close::owed_close(row, &got.opts, &note).unwrap_or_else(|| {
-                "a probe row closes on its verdict: cite what it learned (--learned) and the \
-                 end date it promised (--ended), never product credit"
-                    .to_owned()
-            })
-        } else {
-            "a probe row closes on its verdict: cite what it learned (--learned) and the \
-             end date it promised (--ended), never product credit"
-                .to_owned()
-        };
+    let probe = row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) == Some("probe");
+    let repo_flag = flag(&got.opts, "repo").map(std::path::PathBuf::from);
+    let checkouts = |row: &crate::ledger::Row| {
+        let project = crate::custodyserve::project_key(t.root(), tagged_project(row));
+        let mut repos: Vec<std::path::PathBuf> = repo_flag.iter().cloned().collect();
+        if let Some(project) = project.as_deref() {
+            repos.extend(crate::commitproof::project_checkouts(t.root(), project, &st.union_fab_home));
+        }
+        repos
+    };
+    let typed = if verb == "comment" { amend_note(verb, &got) } else { note.clone() };
+    let close_is_change = (verb == "comment" || closing)
+        && typed.contains("fab task close task/")
+        && selfclose::close_is_the_change(t.root(), &crate::git::Git { timeout: st.git_timeout }, &checkouts(row), row, &typed);
+    let marked;
+    let row = if close_is_change {
+        let mut copy = row.clone();
+        copy.insert(crate::resident::liveseen::CLOSE_IS_THE_CHANGE.into(), Value::Bool(true));
+        marked = copy;
+        &marked
+    } else {
+        row
+    };
+    // A probe ended by a chat row or a measurement has said what it learned, and its end date is its own due.
+    if closing && open && probe && close::zero_cites_chat(&note) {
+        got.opts.entry("learned").or_insert_with(|| Value::String(note.clone()));
+        if let Some(due) = row.get("due").and_then(Value::as_f64) {
+            got.opts.entry("ended").or_insert_with(|| Value::String(crate::clock::iso(due).chars().take(10).collect()));
+        }
+    }
+    if closing && open && probe && verdict_of(&got.opts).is_none() {
+        let owed = if verb == "close" { close::owed_close(row, &got.opts, &note) } else { None };
+        let why = owed.unwrap_or_else(|| close::PROBE_VERDICT_OWED.to_owned());
         return Ok(say.fail(2, &format!("fab task close: {why}")));
     }
     if closing && open {
@@ -1972,7 +2022,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         let zero_commit = saved && close::zero_reason(&note);
         Some(close::Decision { row, proposal: None, way_out: String::new(), lead_word: None, zero_commit, confirms: false, project: None, self_close: None, expert_confirm: None, look: None })
     } else {
-        match close::decide(t, close::CloseDoor { st: &st, cwd }, row, caller, by, &note, &got.opts) {
+        match close::decide(t, close::CloseDoor { st: &st, cwd, legacy: home == Home::Legacy }, row, caller, by, &note, &got.opts) {
             Ok(d) => Some(d),
             Err(why) => {
                 let mut why = why;
@@ -1987,7 +2037,8 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                         why = format!("{why} Also: {c_why}.");
                     }
                     let sha = text::cited(&close::own_words(row, &note));
-                    let ready = close::ready_for_note(row, &note, sha.first().map(String::as_str), None);
+                    let faulted = text::seen_tail(&note).and_then(|t| crate::resident::liveseen::seen_lack(row, t)).is_some_and(|l| why.contains(l));
+                    let ready = close::ready_for_note(row, if faulted { "" } else { note.as_str() }, sha.first().map(String::as_str), None);
                     let typed = got.text.iter().map(|w| shlex_quote(w)).collect::<Vec<_>>().join(" ");
                     if ready != format!("Ready: fab task close {id} {typed}") {
                         why = format!("{why} {ready}");
@@ -2074,6 +2125,9 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     let answered = verb == "update" && crate::update::labels_asked(&got) && t.row(&id)?.is_some_and(|row| crate::owner::answered(t, &row).unwrap_or(false));
     let look_check = (verb == "comment" && crate::close_proposal::can_apply_look_comment(row))
         .then(|| close::look_check_for(t, row, by));
+    let file_look = (verb == "comment" && amend_note(verb, &got).contains("git ")).then(|| {
+        selfclose::file_look(t.root(), &crate::git::Git { timeout: st.git_timeout }, &checkouts(row), row, &amend_note(verb, &got))
+    });
     let done = match (home, rows.as_deref()) {
         (Home::Legacy, Some(rows)) => legacy_write(t, &st, rows, verb, &id, by, &got, fold, proof, recheck, roster, &mut auth_refusal, decision.as_ref(), observed_rank, helper, &mut state_change, &mut not_done),
         _ => crate::custody::Store::open(t.root(), &st).task_write(&id, by, verb, || {
@@ -2096,7 +2150,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                         tell_owner = tell;
                         Ok(done)
                     }
-                    _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref(), observed_rank, closed_rank, door, helper, look_check.as_ref(), &mut state_change),
+                    _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref(), observed_rank, closed_rank, door, helper, look_check.as_ref(), file_look, close_is_change, &mut state_change),
                 }?;
                 let wrote = matches!(done, Done::Wrote(_) | Done::NotDone(_));
                 Ok((done, wrote))
@@ -2146,8 +2200,14 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                 message.push_str("\n  ");
                 message.push_str(&crate::handoff::post_with(t, &owner, &dm_text));
             }
+            if verb == "comment" && note.lines().any(|l| l.trim_start().starts_with("UNBLOCKED:")) {
+                let refused = t.row(&id).ok().flatten().and_then(|row| crate::actuator::word_block(&row, t.root()).ok().flatten()).and_then(|b| b.refused_unblock_by);
+                if refused.as_deref() == Some(by) {
+                    message.push_str("\n  stored, but it lifts nothing: this row stays BLOCKED. Only the row's owner, its lead, its project's lead, the integrator, or the owner may lift it.");
+                }
+            }
             if verb == "comment" {
-                for line in crate::comment_ask::notify_targets(t, roster, &id, by, &note) {
+                for line in crate::comment_ask::notify_comment(t, roster, row, &id, by, &note, machine) {
                     message.push_str("\n  ");
                     message.push_str(&line);
                 }
@@ -2162,6 +2222,10 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                     by,
                     &note,
                 );
+            }
+            for line in closing.then(|| close::open_cases(row)).into_iter().flatten() {
+                message.push_str("\n  ");
+                message.push_str(&line);
             }
             say.out(&message);
         }
@@ -2216,11 +2280,9 @@ fn legacy_write(
                 return Err(format!("{id} is {}; its ref is stopped", s(prev, "status")));
             }
         }
-        // task/6062: a stand-down, a renewal or its end is the row owner's, its project lead's or the integrator's, the one
-        // right the native write asks (crate::update::standdown), asked of the row as the ledger holds it now; and a hold the
-        // owner himself set is his alone to end (crate::update::may_touch_hold).
         if verb == "standdown" {
-            crate::update::may_touch_hold(t.root(), st, prev, by, crate::update::end_asked(got).is_some())?;
+            let maker = t.with_record(|r| Ok(r.maker(&held).map(str::to_owned))).ok().flatten();
+            crate::update::may_touch_hold_with(t.root(), st, prev, by, crate::update::end_asked(got).is_some(), maker.as_deref())?;
         }
         if let Some(d) = decision {
             d.check(prev, !rows.aliases.is_empty())?;
@@ -2528,6 +2590,8 @@ fn amend(
     fold: Option<Result<(), String>>, proof: Option<Value>, decision: Option<&close::Decision<'_>>,
     observed_rank: &'static str, closed_rank: &'static str, door: Door, helper: Option<&str>,
     look_check: Option<&crate::close_proposal::LookCheck>,
+    file_look: Option<Option<Vec<String>>>,
+    close_is_change: bool,
     state_change: &mut Option<(Row, String, String)>,
 ) -> Result<Done, String> {
     let note = amend_note(verb, got);
@@ -2589,6 +2653,18 @@ fn amend(
             }
             comments.push(entry);
             row.insert("comments".into(), Value::Array(comments));
+            if close_is_change {
+                row.insert(crate::resident::liveseen::CLOSE_IS_THE_CHANGE.into(), Value::Bool(true));
+            }
+            match file_look {
+                Some(Some(names)) => {
+                    row.insert(crate::resident::liveseen::FILE_LOOK.into(), Value::from(names));
+                }
+                Some(None) => {
+                    row.remove(crate::resident::liveseen::FILE_LOOK);
+                }
+                None => {}
+            }
             // What a `BLOCKED: waits for ...` waits for, judged before the lock.
             let waits = crate::update::after_asked(got);
             if !waits.is_empty() {
@@ -2604,6 +2680,9 @@ fn amend(
                     }
                     crate::close_proposal::LookOutcome::Looked => {
                         message = format!("commented on {id} (look recorded by {by}; ended, look owed cleared)");
+                    }
+                    crate::close_proposal::LookOutcome::Waits { event } => {
+                        message = format!("commented on {id} (no wrong end counted; the look waits for: {event})");
                     }
                     crate::close_proposal::LookOutcome::EventCame => {
                         message = format!("commented on {id} (event recorded by {by}; ready for look)");
@@ -2628,7 +2707,12 @@ fn amend(
                 if s(&row, "state") == "done" && (verb == "close" || same_observation) {
                     return Ok(Done::Unchanged(said(&format!("fab task {verb}"), &format!("unchanged {id}"))));
                 }
-                return Err(format!("task is already {}; nothing was recorded", s(&row, "state")));
+                let way = if crate::close_proposal::can_apply_look_comment(&row) {
+                    format!(". Your look is a comment: fab task comment {id} 'SEEN: I ran <what you typed>, it said \"<what came back>\"'")
+                } else {
+                    String::new()
+                };
+                return Err(format!("task is already {}; nothing was recorded{way}", s(&row, "state")));
             }
             let land = obj(&row, "landed").cloned().unwrap_or_default();
             if verb == "observed" && !closing {
@@ -2907,6 +2991,56 @@ pub(crate) fn hold_why(row: &Row, reason: &str, fold: Option<&Result<(), String>
     None
 }
 
+fn fold_target_of(row: &Row) -> Option<String> {
+    let shut = row.get("closed")?;
+    if let Some(target) = shut.get("expert_confirm").and_then(|c| c.get("duplicate_of")).and_then(Value::as_str) {
+        if full_task_id(target) {
+            return Some(target.to_owned());
+        }
+    }
+    let why = s(shut.as_object()?, "why");
+    let rest = why.strip_prefix("duplicate-of ")?.trim_start();
+    let id: String = rest.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')).collect();
+    full_task_id(&id).then_some(id)
+}
+
+fn ended_as_duplicate(target: &str, distinct_from: Option<&str>, native: &Option<Row>, legacy: &Option<Row>, t: &Tasks, st: &Settings) -> Option<String> {
+    let read_row = |id: &str| -> Option<Row> {
+        let row = t.with_record(|r| { r.refresh()?; r.full(id) }).ok().flatten();
+        let routed = if row.as_ref().is_some_and(|n| !closed(n)) {
+            None
+        } else {
+            t.union_rows(st).ok().and_then(|rows| rows.get(id).cloned())
+        };
+        match legacy::pick(row.as_ref(), routed.as_ref()) {
+            Home::Absent => None,
+            Home::Native => row,
+            Home::Legacy => routed,
+        }
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut cur_row = match legacy::pick(native.as_ref(), legacy.as_ref()) {
+        Home::Absent => return None,
+        Home::Native => native.clone(),
+        Home::Legacy => legacy.clone(),
+    };
+    for _ in 0..64 {
+        let next = cur_row.as_ref().and_then(fold_target_of)?;
+        if seen.contains(&next) || Some(next.as_str()) == distinct_from {
+            let row = distinct_from.unwrap_or(target);
+            return Some(format!(
+                "{target} ended as a duplicate of {next}, which is the row this close names; two rows cannot end as \
+                 duplicates of each other, or both end with the work undone. Close {row} on its own change, or fold it \
+                 into a row that ended with a commit or a measurement."
+            ));
+        }
+        seen.push(next.clone());
+        cur_row = read_row(&next);
+        cur_row.as_ref()?;
+    }
+    None
+}
+
 fn fold_verdict(t: &Tasks, st: &Settings, target: &str, distinct_from: Option<&str>) -> Result<(), String> {
     let unknown = |why: String| format!("the fold names {target}, whose record is UNKNOWN: {why}");
     let native = t.with_record(|r| {
@@ -2919,6 +3053,9 @@ fn fold_verdict(t: &Tasks, st: &Settings, target: &str, distinct_from: Option<&s
         let rows = t.union_rows(st).map_err(|why| unknown(format!("the canonical task fold is UNKNOWN: {why}")))?;
         rows.get(target).cloned()
     };
+    if let Some(why) = ended_as_duplicate(target, distinct_from, &native, &legacy, t, st) {
+        return Err(why);
+    }
     match legacy::pick(native.as_ref(), legacy.as_ref()) {
         Home::Absent => Err(format!("the fold names {target}, which is in neither the native record nor the routed task union; a fold must name a row that exists")),
         Home::Legacy if legacy.as_ref().is_some_and(|r| distinct_from == Some(s(r, "id"))) => {
@@ -3288,15 +3425,6 @@ mod filed_row_tests {
     }
 
     #[test]
-    fn add_without_intent_says_it_is_a_probe() {
-        let (_root, tasks) = estate("probe-note", false);
-        let say = call(&tasks, "add", "seat-a", &["row", "--act", "do it", "--due", "2h"]);
-        assert!(say.stdout().contains("filed as a probe: a change for it will not land; --intent scale if it mends something"), "{:?}", say.stdout());
-        let say = call(&tasks, "add", "seat-a", &["row", "--act", "do it", "--due", "2h", "--intent", "scale"]);
-        assert!(!say.stdout().contains("filed as a probe"), "{:?}", say.stdout());
-    }
-
-    #[test]
     fn over_bound_advice_names_the_comment_door() {
         let fields = json!({"title": "x".repeat(crate::settings::FIELD_MAX + 1)}).as_object().unwrap().clone();
         let why = guard_text_over_bound(&fields).unwrap_err();
@@ -3331,6 +3459,8 @@ mod filed_row_tests {
         let say = call(&tasks, "update", "seat-a", &["task/1", "--abandon", "not needed"]);
         assert_ne!(say.code, 0);
         assert!(say.stderr().contains("fleet step task/1 --abandon"), "{}", say.stderr());
+        let say = call(&tasks, "update", "seat-a", &["task/1", "--owner", "seat-b"]);
+        assert!(say.code != 0 && say.stderr().contains("fab task handoff task/1 SEAT"), "{}", say.stderr());
     }
 
     #[test]
@@ -3351,20 +3481,24 @@ mod filed_row_tests {
     fn a_close_with_a_wrong_flag_names_the_whole_call() {
         let (root, tasks) = estate("close-flags", true);
         open_row(&root, "task/1", "seat-a", json!({}));
-        let whole = "fab task close task/1 abcdef1234567 'SEEN: ";
-        for flag in ["--ref", "--sha", "--note", "--comment"] {
-            let value = if matches!(flag, "--ref" | "--sha") { "abcdef1234567" } else { "SEEN: it" };
-            let mut args = vec!["task/1", flag, value];
-            if value.starts_with("SEEN") { args.push("abcdef1234567"); }
-            let say = call(&tasks, "close", "seat-a", &args);
-            assert!(say.code == 2 && say.stderr().contains(whole), "{flag}: {}", say.stderr());
-        }
         let say = call(&tasks, "close", "seat-a", &["task/1"]);
         assert!(say.stderr().contains("text is the SEEN sentence, without a flag: fab task close task/1 FULL-SHA"), "{}", say.stderr());
         let stderr = call(&tasks, "close", "seat-a", &["task/1", "--becuase", "done"]).stderr();
         assert!(stderr.contains("fab task close task/1 "), "a misspelt flag names the whole call: {stderr}");
-        let stderr = call(&tasks, "close", "seat-a", &["task/1", "--ref", "abcdef1234567", "--because", "done"]).stderr();
-        assert!(stderr.contains("it takes no --ref") && stderr.contains("SEEN: I ran"), "names the flag and the SEEN form: {stderr}");
+        let plain = call(&tasks, "close", "seat-a", &["task/1", "abcdef1234567", "SEEN: it"]);
+        for typed in [["task/1", "--sha", "abcdef1234567", "--note", "SEEN: it"], ["task/1", "--comment=SEEN: it", "--ref=abcdef1234567", "--because", ""]] {
+            let say = call(&tasks, "close", "seat-a", &typed);
+            assert_eq!(say.stderr().trim_end(), plain.stderr().trim_end(), "{typed:?}");
+            assert_eq!(say.code, plain.code, "{typed:?}");
+        }
+        let typed = ["task/2", "--ref", "src/working.rs", "--note", "it works"];
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        open_row(&root, "task/2", "seat-a", json!({}));
+        let stderr = call(&tasks, "close", "seat-a", &typed).stderr();
+        assert!(stderr.trim_end().ends_with("fab task close task/2 FULL-SHA 'SEEN: I ran \"...\", it said \"...\"'"), "{stderr}");
+        open_row(&root, "task/3", "seat-a", json!({"observed": {"rank": "measured", "commit": {"sha": sha, "repo": "r"}}}));
+        let stderr = call(&tasks, "close", "seat-a", &["task/3", "--ref", "src/working.rs"]).stderr();
+        assert!(stderr.contains(&format!("fab task close task/3 {sha} 'SEEN: ")), "the row's own commit: {stderr}");
     }
 
     #[test]

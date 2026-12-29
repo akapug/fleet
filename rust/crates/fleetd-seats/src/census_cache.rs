@@ -93,14 +93,6 @@ impl CensusCache {
         self.entries.clear();
     }
 
-    pub(crate) fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
-        let bytes: u64 = self
-            .entries
-            .values()
-            .map(|e| (e.census.rows.len() as u64) * 256 + (e.census.by_seat.len() as u64) * 64 + 128)
-            .sum();
-        reading.entries(self.entries.len()).bytes(bytes).estimate()
-    }
 }
 
 /// Look up or populate `cache` without holding its mutex across `walk_fn`, returning `(census, age)`
@@ -161,10 +153,3 @@ pub fn invalidate_shared_proc_census(root: &Path) {
     }
 }
 
-/// Non-blocking heap census reading of the process-global `/proc` census cache.
-pub(crate) fn shared_proc_reading(reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
-    let Some(cache) = SHARED_PROC_CENSUS.get() else {
-        return reading.entries(0).bytes(0);
-    };
-    reading.read(cache, |r, c| c.fill_reading(r))
-}

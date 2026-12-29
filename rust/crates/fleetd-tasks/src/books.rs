@@ -455,19 +455,23 @@ fn acts_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
     }
 }
 
-/// The open `[ACT]` asks of `seat` posted within `lead.hand_ask_window_s` before `at`, newest first, as `{id, from}`: the
-/// work somebody just asked for, where the acts book's 72 h list also holds what nobody will close. An ask the seat replied
-/// under is in work or answered, so it is left out until its author posts under it again; the acts book keeps it open.
+/// The open `[ACT]` asks of `seat` posted within `lead.hand_ask_window_s` before `at`, newest first, as `{id, from}`: the work somebody just asked for, where the acts book's 72 h list also holds what nobody will close.
 pub fn fresh_acts(t: &Tasks, seat: &str, at: f64) -> Result<Vec<Value>, String> {
+    const HAND_ASK_WINDOW_S: f64 = 7200.0;
     let vals = crate::resident::values(t.root());
-    let window_s = vals.get("lead.hand_ask_window_s").and_then(Value::as_f64).unwrap_or(7200.0);
-    if window_s <= 0.0 {
-        return Ok(Vec::new());
-    }
-    let proj = acts_since(t, &vals, at, acts_horizon_s(&vals), window_s)?;
-    let me = seat.to_lowercase();
-    let open = proj.open_for(seat, at, window_s).into_iter().rev().filter(|r| !r.answered.contains(&me));
+    let listed = pending_lists(t, seat)?;
+    let proj = acts_since(t, &vals, at, acts_horizon_s(&vals), HAND_ASK_WINDOW_S)?;
+    let open = proj.open_for(seat, at, HAND_ASK_WINDOW_S).into_iter().rev().filter(|r| listed.contains(&r.id));
     Ok(open.map(|r| serde_json::json!({"id": r.id, "from": r.from})).collect())
+}
+
+/// The ask ids `fleet chat pending` still owes `seat` an answer to: the INBOUND half of the verb's own read
+/// (`Pending::comms_owed_rows`), the one rule of "open". An `Err` is the read's fault and never an empty list.
+fn pending_lists(t: &Tasks, seat: &str) -> Result<BTreeSet<String>, String> {
+    let store = t.chat_store();
+    let chat = fleetd_chat::settings::Settings::new(t.root());
+    let (_, rows, _) = fleetd_chat::pending::Pending { store: &store, settings: &chat }.comms_owed_rows(seat)?;
+    Ok(rows.into_iter().map(|r| r.id).collect())
 }
 
 /// Hours of chat history scanned when folding open `[ACT]` asks.
@@ -481,14 +485,6 @@ pub(crate) const ASKS_SCAN_TAIL_BYTES: u64 = 262_144;
 
 fn acts_horizon_s(_vals: &Map<String, Value>) -> f64 {
     ACTS_HORIZON_HOURS * 3600.0
-}
-
-/// The commit and row ids a text names: words of 8 to 40 hex digits with a digit among them.
-fn hex_words(text: &str) -> Vec<String> {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| (8..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit()) && w.bytes().any(|b| b.is_ascii_digit()))
-        .map(str::to_ascii_lowercase)
-        .collect()
 }
 
 /// Maximum distinct chat room tails held in `ACTS_ROOMS_CACHE`.
@@ -517,9 +513,6 @@ enum ActEvent {
         row_at: Option<f64>,
         rid: String,
         from: String,
-        reply_to: Option<String>,
-        shown: Vec<String>,
-        hex: Vec<String>,
         ask: Option<Box<ExtractedAsk>>,
     },
 }
@@ -538,25 +531,7 @@ impl ActEvent {
     }
 }
 
-fleetd_infra::heap_size!(ExtractedAsk; to, head);
 
-impl fleetd_infra::heap::HeapSize for ActEvent {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Close { rid, ask, by, ev, .. } => {
-                rid.heap_bytes() + ask.heap_bytes() + by.heap_bytes() + ev.heap_bytes()
-            }
-            Self::Row { rid, from, reply_to, shown, hex, ask, .. } => {
-                rid.heap_bytes()
-                    + from.heap_bytes()
-                    + reply_to.heap_bytes()
-                    + shown.heap_bytes()
-                    + hex.heap_bytes()
-                    + ask.as_ref().map_or(0, |a| std::mem::size_of::<ExtractedAsk>() + a.heap_bytes())
-            }
-        }
-    }
-}
 
 struct CachedActRoom {
     path: PathBuf,
@@ -569,17 +544,14 @@ struct CachedActRoom {
     events: Arc<Vec<ActEvent>>,
 }
 
-fleetd_infra::heap_size!(CachedActRoom; path, law_key, head_probe, tail_probe, events);
 
 /// Digest of every setting consulted by `needs_act::Law::needs_act` during `extract_act_event`,
 /// so unrelated `settings.json` writes never bust `ACTS_ROOMS_CACHE` while any law change invalidates immediately.
 fn acts_law_key(law: &fleetd_chat::needs_act::Law<'_>) -> String {
     let encoded = serde_json::json!([
         &law.owners,
-        law.settings.flag("wake.broadcast_lead_only"),
+        true,
         law.settings.flag("chat.lean"),
-        law.settings.words("needs_act.urgent_words"),
-        law.settings.words("needs_act.urgent_over_fyi_words"),
     ])
     .to_string();
     fleetd_infra::crypto::sha256_hex(encoded.as_bytes())
@@ -589,22 +561,8 @@ static ACTS_ROOMS_CACHE: OnceLock<Mutex<Vec<CachedActRoom>>> = OnceLock::new();
 
 fn acts_rooms_cache() -> &'static Mutex<Vec<CachedActRoom>> {
     ACTS_ROOMS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![acts_rooms_census()]));
         Mutex::new(Vec::new())
     })
-}
-
-fn acts_rooms_census() -> fleetd_infra::heap::Reading {
-    let r = fleetd_infra::heap::Reading::new(
-        "tasks.books.acts_rooms",
-        "books.rs:ACTS_ROOMS_CACHE",
-        "ACTS_ROOMS_MAX",
-    )
-    .bound(ACTS_ROOMS_MAX);
-    let Some(held) = ACTS_ROOMS_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(held, |r, c| r.of(c.len(), c))
 }
 
 fn read_probe_pair(file: &File, end_off: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
@@ -673,19 +631,6 @@ fn extract_act_event(line_at: u64, raw: &[u8], law: &fleetd_chat::needs_act::Law
     {
         return None;
     }
-    let reply_to = row.get("reply_to").and_then(Value::as_str).map(str::to_owned);
-    let shown: Vec<String> = if reply_to.is_none() {
-        row.get("ksig")
-            .and_then(|k| k.get("shown_answers"))
-            .or_else(|| row.get("shown_answers"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect()
-    } else {
-        Vec::new()
-    };
     let ask = if !fleetd_chat::needs_act::sender_is_machine(&row)
         && fleetd_chat::address::declared_act(text)
         && !cites_task_id(text)
@@ -704,18 +649,12 @@ fn extract_act_event(line_at: u64, raw: &[u8], law: &fleetd_chat::needs_act::Law
     } else {
         None
     };
-    if reply_to.is_none() && shown.is_empty() && ask.is_none() {
-        return None;
-    }
-    let hex = if !shown.is_empty() || ask.is_some() { hex_words(text) } else { Vec::new() };
+    ask.as_ref()?;
     Some(ActEvent::Row {
         line_at,
         row_at,
         rid: rid.to_owned(),
         from: frm.to_owned(),
-        reply_to,
-        shown,
-        hex,
         ask,
     })
 }
@@ -871,12 +810,9 @@ fn read_room_events_cached(
 }
 
 /// The chat rooms' last `back_s` seconds folded into asks and their closes; Err names the room that did not read.
-fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, back_s: f64) -> Result<ActsProjection, String> {
+fn acts_since(t: &Tasks, _vals: &Map<String, Value>, at: f64, horizon_s: f64, back_s: f64) -> Result<ActsProjection, String> {
     let listed = ACTS_LISTED;
-    let evidence = vals
-        .get("chat.ack_done_needs_evidence")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let evidence = true;
     let since = crate::clock::parse_stamp(ACTS_SINCE).unwrap_or(0.0);
     let tail_bytes = ASKS_SCAN_TAIL_BYTES;
 
@@ -910,8 +846,6 @@ fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, bac
     batch.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut proj = ActsProjection::default();
-    // The commits and row ids each ask's text names.
-    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (row_at, room, ev) in batch {
         match ev {
             ActEvent::Close { rid, ask, by, ev, .. } => {
@@ -921,25 +855,14 @@ fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, bac
                     horizon_s,
                 );
             }
-            ActEvent::Row { rid, from, reply_to, shown, hex, ask, .. } => {
+            ActEvent::Row { rid, from, ask, .. } => {
                 if !listed || !evidence {
                     continue;
-                }
-                if let Some(under) = reply_to.as_deref() {
-                    proj.apply_reply(&rid, under, &from);
-                } else {
-                    for ask_id in &shown {
-                        let same = |a: &str| hex.iter().any(|b| a.starts_with(b.as_str()) || b.starts_with(a));
-                        if same(ask_id) || names.get(ask_id).is_some_and(|own| own.iter().any(|a| same(a))) {
-                            proj.apply_reply(&rid, ask_id, &from);
-                        }
-                    }
                 }
                 if row_at < since {
                     continue;
                 }
                 if let Some(ask) = ask {
-                    names.insert(rid.clone(), hex);
                     proj.apply_posted(
                         ActRecord {
                             id: rid,
@@ -950,7 +873,6 @@ fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, bac
                             head: ask.head,
                             at: row_at,
                             closed: BTreeMap::new(),
-                            answered: Default::default(),
                         },
                         horizon_s,
                     );
@@ -1242,6 +1164,8 @@ mod acts_cache_tests {
         let tasks = Tasks::open(&dir);
         let chat_dir = tasks.chat_dir();
         fs::create_dir_all(&chat_dir).unwrap();
+        // The roster `fleet chat pending` reads its seats from: no seat named here, no row is owed to anyone.
+        fs::write(chat_dir.join(".roster.json"), json!({"seat-a": {}, "bob": {}, "carol": {}}).to_string()).unwrap();
         let room = chat_dir.join("room-a.jsonl");
         let ts = "2026-12-25T10:00:00Z";
         let at = UtcTimestamp::parse_rfc3339("2026-12-25T10:01:00Z").unwrap().as_unix_f64();
@@ -1301,5 +1225,69 @@ mod task_14838_tests {
             assert_eq!(act_recipients(&row, &law), vec!["seat-orca".to_string()], "only [ACT] seat owes act: {text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod one_owed_reading_tests {
+    use super::*;
+    use fleetd_chat::{ackop::Acker, owedasks, pending::Pending};
+    use serde_json::json;
+
+    #[test]
+    fn pending_the_wake_and_the_hand_reminder_say_one_debt() {
+        let dir = std::env::temp_dir().join(format!("fleet-one-owed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tasks = Tasks::open(&dir);
+        let store = tasks.chat_store();
+        store.ensure_dirs().unwrap();
+        let settings = fleetd_chat::settings::Settings::new(&dir);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64().floor();
+        let roster: Map<String, Value> = ["seat-a", "bob", "cy", "dee", "eve", "fay", "gil"].iter().map(|s| (s.to_string(), json!({"last_seen": now}))).collect();
+        fs::write(store.chat_dir.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+        let limits = owedasks::Settings { after_s: 0, seen_after_s: 0, horizon_s: 86_400, scan_every_s: 0, lock_wait_s: 1.0 };
+        let names = vec!["seat-a".to_string()];
+        owedasks::work(&store, "seat-a", &names, &[], true, now - 7200.0, &limits).unwrap();
+        let ts = |ago: f64| fleetd_chat::store::format_unix_ts((now - ago) as u64);
+        let ask = |id: &str, from: &str| json!({"id": id, "from": from, "ts": ts(3600.0), "text": "@seat-a [ACT] read it", "addressees": [{"raw": "seat-a", "canonical": "seat-a", "membership": "JOINED"}]});
+        let say = |id: &str, from: &str, extra: Value| {
+            let mut row = json!({"id": id, "from": from, "ts": ts(1800.0), "text": "read"});
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            row
+        };
+        // ask id, then what stands in its room after it, then what (pending, wake, reminder) say of it.
+        let rows = [
+            ("a0000001", "bob", vec![], (true, true, true)),
+            ("a0000002", "bob", vec![say("b0000002", "seat-a", json!({"reply_to": "a0000002"}))], (false, false, false)),
+            ("a0000003", "cy", vec![], (false, false, false)), // acked by another process, below
+            ("a0000004", "dee", vec![], (false, false, false)), // answered in another room, below
+            // A service's ask wakes; it is not work somebody asked for, so no reminder offers it.
+            ("a0000005", "auto-land", vec![], (true, true, false)),
+            ("a0000006", "eve", vec![say("b0000006", "seat-a", json!({"reply_to": "a0000006"})), say("c0000006", "eve", json!({"reply_to": "a0000006"}))], (false, false, false)),
+            ("a0000007", "fay", vec![say("b0000007", "seat-a", json!({"text": "@fay looking", "shown_answers": []}))], (true, true, true)),
+        ];
+        for (id, from, after, _) in &rows {
+            let body: String = std::iter::once(ask(id, from)).chain(after.clone()).map(|r| format!("{r}\n")).collect();
+            fs::write(store.room_path(&format!("r-{id}")), body).unwrap();
+        }
+        fs::write(store.room_path("elsewhere"), format!("{}\n", say("b0000004", "seat-a", json!({"reply_to": "a0000004"})))).unwrap();
+        let acked = Acker { store: &store, settings: &settings }.render(&["a0000003".into(), "blocked".into()], "seat-a", Some("no"), None);
+        assert_eq!(acked.2, 0, "{acked:?}");
+        owedasks::work(&store, "seat-a", &names, &[], true, now, &limits).unwrap();
+        // The front holds the rooms it serves; the wake's and the asker's judge read the held rows.
+        for (id, ..) in &rows {
+            fleetd_chat::rows::read_checked(&store, &format!("r-{id}"));
+        }
+
+        let pending: Vec<String> = Pending { store: &store, settings: &settings }.comms_owed_rows("seat-a").unwrap().1.into_iter().map(|r| r.id).collect();
+        let wake: Vec<String> = owedasks::due(&store, "seat-a", || names.clone(), now, &limits).unwrap().0.into_iter().filter_map(|(id, _)| id).collect();
+        let hand: Vec<String> = fresh_acts(&tasks, "seat-a", now).unwrap().iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
+        let says = |id: &str| (pending.iter().any(|i| i == id), wake.iter().any(|i| i == id), hand.iter().any(|i| i == id));
+        let got: Vec<_> = rows.iter().map(|(id, ..)| (*id, says(id))).collect();
+        let want: Vec<_> = rows.iter().map(|(id, _, _, want)| (*id, *want)).collect();
+        assert_eq!(got, want, "(pending, wake, reminder)");
+        let asker = Pending { store: &store, settings: &settings }.owed_asks("fay", now);
+        assert!(asker.iter().any(|i| i.id == "a0000007"), "the asker's OUTBOUND closed an ask the asked seat still owes");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

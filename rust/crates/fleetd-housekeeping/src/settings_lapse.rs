@@ -2,8 +2,8 @@
 //! fab's host overrides (fleetd-store `Product::lapse_expired`: the key takes back the value the dose replaced, its
 //! record goes, one `lapse` row in each product's settings-changes ledger). A read through the store already
 //! answers so; the step makes the raw file agree for the readers that parse it directly. A pass without apply
-//! reports what it would lapse. The same step reads what ends within 24h and changes on ending, and the pass tells
-//! each setter once. Off is `gcloop.steps` without it.
+//! reports what it would lapse. The same step reads which project values end within 24h and change on ending, and
+//! the pass tells each setter once. Off is `gcloop.steps` without it.
 
 use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::products::Product;
@@ -22,12 +22,12 @@ pub struct Got {
     pub errors: usize,
 }
 
-/// What the next lapses will change (fleetd-store `SettingsDuty::ending`), a row each: its identity, its setter and
-/// the line that tells them.
+/// What the next lapses will change in the projects' own settings (fleetd-store `SettingsDuty::ending`), a row each: its
+/// identity, its setter and the line that tells them. The planner tells a host value's setter (fleetd-planner capexpiry.rs).
 pub fn ending(fleet_global: &Path, fab_global: &Path, now: f64) -> Result<Vec<Value>, String> {
     let fab_home = fab_global.parent().filter(|_| !fab_global.as_os_str().is_empty());
     let (_, rows) = SettingsDuty::with_homes(fleet_global, fab_home).ending(now)?;
-    Ok(rows.iter().map(|r| {
+    Ok(rows.iter().filter(|r| r.project.is_some()).map(|r| {
         let project = r.project.as_deref().map(|p| format!(" (project {p})")).unwrap_or_default();
         let why: String = r.why.chars().take(90).collect();
         json!({"id": r.id(), "who": r.who, "line": format!("{} {}{project} = {} falls back to {} at {} (set because: {why})",

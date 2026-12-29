@@ -56,10 +56,8 @@ pub const ACCOUNT: &str = "proxy-dead";
 pub const WINDOW: &str = "5h";
 /// `seats.proxy_dead_wall` — the rollback switch (ships on).
 pub const ENABLED_KEY: &str = "seats.proxy_dead_wall";
-/// `seats.proxy_dead_window_s` — the judged window, clipped to the api fold's own visibility.
-pub const WINDOW_KEY: &str = "seats.proxy_dead_window_s";
-/// `seats.proxy_dead_min_requests` — the request floor a judgment needs.
-pub const MIN_KEY: &str = "seats.proxy_dead_min_requests";
+const PROXY_DEAD_WINDOW_S: f64 = 900.0;
+const PROXY_DEAD_MIN_REQUESTS: f64 = 20.0;
 pub const CANCEL: &str = "499";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,7 +317,7 @@ pub fn state(
         return WallEffect { action: None, why: snap.why.clone() };
     }
     let mine = snap.mine(seat);
-    let wall_pct = settings.number("usagestated.wall_pct").unwrap_or(100.0);
+    let wall_pct = 100.0;
     let standing =
         mine.is_some_and(|m| m.used_pct >= wall_pct && m.resets_at.is_some_and(|r| r > now));
     if v == Some(Verdict::Wall) {
@@ -405,14 +403,10 @@ fn judge_fold(
     if fold_why.is_some() {
         return None;
     }
-    let raw_window = settings
-        .number(WINDOW_KEY)
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .unwrap_or(900.0);
     let window = if fold.window_s.is_finite() && fold.window_s > 0.0 {
-        raw_window.min(fold.window_s)
+        PROXY_DEAD_WINDOW_S.min(fold.window_s)
     } else {
-        raw_window
+        PROXY_DEAD_WINDOW_S
     };
     let rows = fold.seats.get(seat).map(Vec::as_slice).unwrap_or(&[]);
     let mut t = tally(rows, now - window);
@@ -422,7 +416,7 @@ fn judge_fold(
         Some(r) => (r, "its Retry-After"),
         None => (((now / 60.0).floor() + 1.0) * 60.0, "its per-minute limit's next minute; it sent no Retry-After"),
     });
-    let v = verdict(&t, settings.number(MIN_KEY).unwrap_or(20.0), 2.0);
+    let v = verdict(&t, PROXY_DEAD_MIN_REQUESTS, 2.0);
     Some((t, v, window))
 }
 
@@ -564,16 +558,10 @@ pub fn page_text(seat: &str, words: &str) -> String {
 
 impl WallPass {
     pub fn new(root: &Path) -> WallPass {
-        let save_every_s = Settings::load(root)
-            .ok()
-            .and_then(|s| {
-                s.number("bones.seathealth.checkpoint_every_s")
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-            })
-            .unwrap_or(300.0);
+        const SAVE_EVERY_S: f64 = 300.0;
         WallPass {
             root: root.to_path_buf(),
-            fold: Arc::new(Mutex::new(ApiFold::new(root, API_WINDOW_S, save_every_s))),
+            fold: Arc::new(Mutex::new(ApiFold::new(root, API_WINDOW_S, SAVE_EVERY_S))),
             page: None,
             stated: None,
             emitted: BTreeMap::new(),
@@ -803,12 +791,10 @@ mod wave3_hardening_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut doc = serde_json::Map::new();
         doc.insert(ENABLED_KEY.into(), json!(true));
-        doc.insert(WINDOW_KEY.into(), json!(-600.0));
-        doc.insert(MIN_KEY.into(), json!(5));
         let s = Settings::from_doc(doc);
         let now = 1_800_000_000.0;
         let mut fold = ApiState::new(1800.0);
-        let rows: Vec<ApiRow> = (0..10)
+        let rows: Vec<ApiRow> = (0..20)
             .map(|i| ApiRow {
                 at: now - 10.0 - i as f64,
                 failed: true,
@@ -825,7 +811,7 @@ mod wave3_hardening_tests {
         assert_eq!(
             got.verdict,
             Some(Verdict::Wall),
-            "negative proxy_dead_window_s must not drop all rows and fail open"
+            "20 upstream 429 rows in the 900s window must state Wall"
         );
     }
 }

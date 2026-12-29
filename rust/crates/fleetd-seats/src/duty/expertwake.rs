@@ -476,7 +476,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         let words: Vec<&str> = row.get("recall").and_then(|r| r.get("words")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         let words = if words.is_empty() { "W1,W2".to_owned() } else { format!("{},MORE", words.join(",")) };
         let repo = said("repo").map(|r| format!(" --repo {r}")).unwrap_or_default();
-        format!("its memory holds {tokens} tokens, under the floor of {} (experts.seed_floor_tokens). Fill it first: `fleet expert build {topic} --words {words}{repo}` (add --files F1,F2 for code it must know), or open it as it is with `--thin \"WHY\"`", k.seed_floor_tokens)
+        format!("its memory holds {tokens} tokens, under the floor of {}. Fill it first: `fleet expert build {topic} --words {words}{repo}` (add --files F1,F2 for code it must know), or open it as it is with `--thin \"WHY\"`", k.seed_floor_tokens)
     });
     if let (Some(why), None, true) = (&thin_memory, &thin, apply && !dry) { return refuse(why); }
     // A conversation begun from a pack gets a folder of its own, never the one its builder or opener stands in.
@@ -993,10 +993,10 @@ mod tests {
             std::fs::write(hooks.join("counters.json"), counters.to_string()).unwrap();
         }
         std::fs::write(duty.global_dir.join("settings.json"), json!({
-            "seats.relaunch_now_exit_s": 1.0,
-            "seats.relaunch_now_look_s": 0.05,
             "seats.relaunch_now_settle_s": 0.0
         }).to_string()).unwrap();
+        duty.timings.relaunch_now_exit_s = Some(1.0);
+        duty.timings.relaunch_now_look_s = Some(0.05);
         let live_census = Arc::new(std::sync::Mutex::new(c));
         let read_c = Arc::clone(&live_census);
         duty.proc_root = proc_root;
@@ -1118,14 +1118,14 @@ mod tests {
 
     #[test]
     fn a_mark_missing_expert_stopped_with_work_left_is_told_once() {
-        let (root, duty, told) = past_end("mark-missing", Some(false), true, 30_000.0, true);
+        let (root, mut duty, told) = past_end("mark-missing", Some(false), true, 30_000.0, true);
         // An opener to tell: the integrator seat is tester, and no rest or archive stands for it.
         std::fs::write(duty.global_dir.join("settings.json"), json!({
-            "seats.relaunch_now_exit_s": 1.0,
-            "seats.relaunch_now_look_s": 0.05,
             "seats.relaunch_now_settle_s": 0.0,
             "seats.integrator_seat": "tester"
         }).to_string()).unwrap();
+        duty.timings.relaunch_now_exit_s = Some(1.0);
+        duty.timings.relaunch_now_look_s = Some(0.05);
         // Work left: a helper cut by the stop, read by duty::cuts::left_under.
         let door = json!({
             "seat": "expert-land", "session": SID, "by": "tester", "phase": "cut",
@@ -1147,14 +1147,14 @@ mod tests {
     #[test]
     fn a_quiet_expert_past_its_end_holding_an_open_lane_is_told_once() {
         // turn over, no helpers: left.quiet() is true, so the sweep sets no cut and passes no --force.
-        let (root, duty, told) = past_end("quiet-lane", Some(false), false, 30_000.0, true);
+        let (root, mut duty, told) = past_end("quiet-lane", Some(false), false, 30_000.0, true);
         // An opener to tell: the integrator seat is tester, and no rest or archive stands for it.
         std::fs::write(duty.global_dir.join("settings.json"), json!({
-            "seats.relaunch_now_exit_s": 1.0,
-            "seats.relaunch_now_look_s": 0.05,
             "seats.relaunch_now_settle_s": 0.0,
             "seats.integrator_seat": "tester"
         }).to_string()).unwrap();
+        duty.timings.relaunch_now_exit_s = Some(1.0);
+        duty.timings.relaunch_now_look_s = Some(0.05);
         // An open lane held by the seat: duty::cuts::lanes reads it, so left_under is not empty.
         let book = duty.global_dir.join("chat/.claims.json");
         std::fs::create_dir_all(book.parent().unwrap()).unwrap();
@@ -1544,7 +1544,6 @@ mod tests {
             json!({
                 "fleet.culture": "plain",
                 "seat.start_model": "claude-default-9",
-                "seats.start_confirm_s": 0,
                 "seats.blocking_prompt_watch_s": 0,
                 "ram.work_tmp": "",
                 "clock.zone": "America/Los_Angeles",
@@ -1562,6 +1561,7 @@ mod tests {
         let built = host.clone();
         duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn crate::host::PaneHost>)));
         duty = duty.with_program_path(Some(bin_dir.into_os_string()));
+        duty.timings.start_confirm_s = Some(0.0);
         (root, duty, host)
     }
 
@@ -1819,22 +1819,22 @@ mod tests {
         let (root, duty, _host) = launchable_expert_estate("start-log-asker");
         let log_path = duty.state_root.join("seats/expert-land.relaunch.log");
         let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demoxc-expert", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demobd-expert", |call| open(&duty, call, &words));
         assert_eq!(opened["rc"], json!(0), "open must succeed: {opened}");
         let log_after_open = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_open.contains("fleet seat start by fleet-demoxc-expert:"),
+            log_after_open.contains("fleet seat start by fleet-demobd-expert:"),
             "start log must name the asker of fleet seat start: {log_after_open:?}"
         );
 
         let resume_words: Vec<String> = ["seat", "resume", "expert-land", "--no-first-turn"].iter().map(|w| (*w).to_owned()).collect();
-        let resumed = super::super::as_kernel("fleet-demojc", |call| {
+        let resumed = super::super::as_kernel("fleet-demokc", |call| {
             super::start::seat_start_verb(&duty, call, &resume_words, &resume_words[2..], StartMode::Resume)
         });
         assert_eq!(resumed["rc"], json!(0), "resume must succeed: {resumed}");
         let log_after_resume = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_resume.contains("fleet seat resume by fleet-demojc:"),
+            log_after_resume.contains("fleet seat resume by fleet-demokc:"),
             "start log must name the asker of fleet seat resume: {log_after_resume:?}"
         );
 
@@ -1877,7 +1877,6 @@ mod tests {
             json!({
                 "fleet.culture": "plain",
                 "seat.start_model": "claude-default-9",
-                "seats.start_confirm_s": 0,
                 "seats.blocking_prompt_watch_s": 0,
                 "ram.work_tmp": "",
                 "clock.zone": "America/Los_Angeles",
@@ -1960,7 +1959,6 @@ mod tests {
             json!({
                 "fleet.culture": "plain",
                 "seat.start_model": "claude-default-9",
-                "seats.start_confirm_s": 0,
                 "seats.blocking_prompt_watch_s": 0,
                 "ram.work_tmp": "",
                 "clock.zone": "America/Los_Angeles",
@@ -2030,12 +2028,12 @@ mod tests {
 
         let until = record::now_epoch() + 3600.0;
         crate::wake::rest::mark(&duty.global_dir, "fleet-demoxb-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
-        let held = super::super::as_kernel("fleet-demojc", |call| open(&duty, call, &words));
+        let held = super::super::as_kernel("fleet-demokc", |call| open(&duty, call, &words));
         assert!(held["rc"] == json!(0) && held.to_string().contains("row waits") && held.to_string().contains(&record::epoch_ts(until).unwrap()), "{held}");
         assert!(host.starts.lock().unwrap().is_empty() && posted.lock().unwrap().len() == 1 && posted.lock().unwrap()[0].contains("SECRET_GOAL_TOKEN_9911"));
 
         std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-demoxb-codex")).unwrap();
-        let started = super::super::as_kernel("fleet-demojc", |call| open(&duty, call, &words));
+        let started = super::super::as_kernel("fleet-demokc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(started["rc"] == json!(0) && starts.len() == 1 && !starts[0].line.contains("SECRET_GOAL_TOKEN_9911"), "{started}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);
@@ -2055,7 +2053,7 @@ mod tests {
         std::fs::write(duty.global_dir.join(experts::FILE), json!({(agy_sid): {"domain": "agy-land", "topic": "agy-land", "harness": "antigravity", "seat": "fleet-agy", "repo": repo, "config_home": toy_home}}).to_string()).unwrap();
         duty.bind_expert_chat(Arc::new(|target, _, _, _| Ok(experts::ExpertPosted { row_id: "123456789abc".into(), room: format!("dm-{target}") })), Arc::new(|_| Ok(None)));
         let words: Vec<String> = ["agy-land", "--goal", "AGY_GOAL_SECRET check build", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demojc", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demokc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(opened["rc"] == json!(0) && starts.len() == 1 && starts[0].line.contains("--conversation") && starts[0].line.contains(agy_sid) && !starts[0].line.contains("AGY_GOAL_SECRET"), "{opened}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);

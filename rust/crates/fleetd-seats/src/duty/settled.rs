@@ -3,7 +3,7 @@
 //! apart: rules/legacy_fence.ts refuses a helper's add, set or drop.
 
 use super::*;
-use crate::settled::{block, budget, entries, DEFAULT_BYTES, FIELD, SETTING};
+use crate::settled::{block, entries, DEFAULT_BYTES, FIELD};
 
 const USAGE: &str = "usage: fleet seat settled [<seat>] [--json]
        fleet seat settled add TEXT [--date YYYY-MM-DD]
@@ -70,9 +70,9 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
     if asks_help(rest) {
         return usage();
     }
-    let own = helpers::seat_of(call.caller_text("name").unwrap_or("")).to_owned();
+    let own = ownrecord::seat_of(call.caller_text("name").unwrap_or("")).to_owned();
     let raw = if duty.fact_settings.is_some() { None } else { read_settings_map(&duty.global_dir).ok() };
-    let cap = budget(Some(&helpers::setting(duty, &raw, SETTING, json!(DEFAULT_BYTES))));
+    let cap = DEFAULT_BYTES;
     match rest.first().map(String::as_str) {
         Some("add") => {
             let Some((text, date)) = parse_text_and_date(&rest[1..]) else {
@@ -81,7 +81,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
             let mut refused = None;
             let mut size = 0;
             let mut session = None;
-            let wrote = helpers::fenced_update(duty, "settled", &own, |rec| {
+            let wrote = ownrecord::fenced_update(duty, "settled", &own, |rec| {
                 let mut list = entries(rec);
                 let mut entry = Map::new();
                 entry.insert("text".into(), json!(text));
@@ -91,7 +91,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
                 size = block(&list, usize::MAX).len();
                 if size > cap {
                     refused = Some(format!(
-                        "fleet seat settled add: refused - the list would take {size} bytes, over {SETTING}={cap}; shorten it or drop one first (fleet seat settled drop N); nothing was written"
+                        "fleet seat settled add: refused - the list would take {size} bytes, over {cap} bytes; shorten it or drop one first (fleet seat settled drop N); nothing was written"
                     ));
                     return;
                 }
@@ -121,7 +121,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
             let mut missing = false;
             let mut size = 0;
             let mut session = None;
-            let wrote = helpers::fenced_update(duty, "settled", &own, |rec| {
+            let wrote = ownrecord::fenced_update(duty, "settled", &own, |rec| {
                 let mut list = entries(rec);
                 if at >= list.len() {
                     missing = true;
@@ -135,7 +135,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
                 size = block(&list, usize::MAX).len();
                 if size > cap {
                     refused = Some(format!(
-                        "fleet seat settled set: refused - the list would take {size} bytes, over {SETTING}={cap}; shorten it or drop one first (fleet seat settled drop N); nothing was written"
+                        "fleet seat settled set: refused - the list would take {size} bytes, over {cap} bytes; shorten it or drop one first (fleet seat settled drop N); nothing was written"
                     ));
                     return;
                 }
@@ -161,7 +161,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
             };
             let mut gone = None;
             let mut session = None;
-            let wrote = helpers::fenced_update(duty, "settled", &own, |rec| {
+            let wrote = ownrecord::fenced_update(duty, "settled", &own, |rec| {
                 let mut list = entries(rec);
                 if at < list.len() {
                     gone = Some(list.remove(at));
@@ -198,7 +198,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
                 return CliAnswer::out(0, vec![format!("{seat} has written no settled items (fleet seat settled --help)")]);
             }
             let mut lines: Vec<String> = text.lines().enumerate().map(|(i, l)| if i == 0 { l.to_owned() } else { format!("{i}{}", &l[1..]) }).collect();
-            lines.push(format!("{} of {cap} bytes ({SETTING})", text.len()));
+            lines.push(format!("{} of {cap} bytes", text.len()));
             CliAnswer::out(0, lines)
         }
     }

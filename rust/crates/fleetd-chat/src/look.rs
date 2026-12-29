@@ -41,6 +41,35 @@ pub struct Look {
     pub aside: BTreeSet<String>,
 }
 
+/// A watch that bundles (`fleet chat wait --bundle SECONDS`): the seconds its plain rows are held for one wake, and the epoch
+/// second they are given out at whatever their age, because the watch is about to end.
+#[derive(Debug, Clone, Copy)]
+pub struct Bundle {
+    pub every: f64,
+    pub flush: Option<f64>,
+}
+
+/// Whether a row says itself that it waits for nothing: it opens as an FYI or ends with `[NO REPLY]`, and asks for nothing
+/// in its lead tags.
+fn wants_nothing(text: &str, lead: &str) -> bool {
+    (crate::address::declared_fyi(text) || text.trim_end().ends_with("[NO REPLY]"))
+        && !["ACT", "ASK", "ANSWER"].iter().any(|t| crate::address::has_tag(lead, t))
+        && !crate::pending::read_first_tag(lead)
+}
+
+/// Whether a bundling watch still brings `row` at once: the owner's, one in the seat's own DM lane that does not say it
+/// [`wants_nothing`], an ask of it, or a row tagged `[P0]`. Read from its sender, its room and its form, never from its prose.
+pub(crate) fn never_bundled(settings: &crate::settings::Settings, seat: &str, room: &str, row: &Row, names: &[String]) -> bool {
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let lead = crate::address::lead_tokens(text);
+    crate::needs_act::owner_message(row, settings)
+        || crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings))
+        || (room == crate::store::dm_room(seat) && !wants_nothing(text, &lead))
+        || crate::address::has_tag(&lead, "P0")
+        || (!crate::wait::is_service_sender(settings, row) && (crate::pending::waits_for_answer(row, names)
+            || crate::pending::read_first_tag(&lead) && crate::pending::names_seat(row, text, names)))
+}
+
 /// The reset of a standing `walldoor` wall for `seat`, else `None`.
 /// Anything unread or already passed holds nothing.
 pub fn wall_reset_at(store: &ChatStore, seat: &str, _session: Option<&str>, now: f64) -> Option<f64> {
@@ -90,11 +119,11 @@ pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64) -> Option<String> {
     Some(format!("fleet chat wait for {seat}: {seat} is {held}, so its waiter does not re-arm and nothing was armed. Finish the step in hand, checkpoint, and end your turn; the rest's end (`fleet seat rest {seat} --end`) brings the seat back."))
 }
 
-/// The one rest test both of a resting seat's doors ask: `Some(the rest's phrase)` when `seat` rests past a wait's hold, `chat.wait_hold_ms` as read here and nowhere else for this test (an open-ended rest, an `until` beyond the hold, or a record that will not read), else None.
+/// The one rest test both of a resting seat's doors ask: `Some(the rest's phrase)` when `seat` rests past a wait's hold (25 s, as read here and nowhere else for this test: an open-ended rest, an `until` beyond the hold, or a record that will not read), else None.
 pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64) -> Option<String> {
     use fleetd_seats::wake::{rest, Reader};
     let settings = store.settings();
-    let hold_s = settings.int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
+    let hold_s = 25.0;
     match rest_record(store, &settings, seat) {
         Reader::Absent => None,
         // A seat that rests for pace answers asks: its watch stays armed, and [`look`] rings it for those alone.
@@ -113,12 +142,104 @@ pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64) -> Option<Strin
 const RESTART_RECHECK_S: f64 = 15.0;
 
 pub fn restarting(store: &ChatStore, seat: &str) -> bool {
+    if moving(store, seat).is_some() {
+        return true;
+    }
     let primary = store.global_dir.join("seats");
     if fleetd_seats::helperdoor::pauses(&primary, seat) {
         return true;
     }
     let fallback = store.settings_root().join("fleetd-front").join("seats");
     fallback != primary && fleetd_seats::helperdoor::pauses(&fallback, seat)
+}
+
+/// The folder `seat`'s queued restart moves it into (`fleet seat relaunch SEAT --cwd DIR`, DIR not the one its record names), else None.
+pub fn moving(store: &ChatStore, seat: &str) -> Option<String> {
+    use fleetd_seats::relaunchqueue as rq;
+    let doc = rq::read(&store.global_dir.join("seats"), seat)
+        .or_else(|| rq::read(&store.settings_root().join("fleetd-front").join("seats"), seat))?;
+    if doc.contains_key(rq::TAKEN_BACK) {
+        return None;
+    }
+    let args = doc.get("args").and_then(Value::as_array)?;
+    let to = args.windows(2).find(|pair| pair[0].as_str() == Some("--cwd"))?[1].as_str().filter(|to| !to.is_empty())?;
+    let record = crate::restroute::record_of(store, seat);
+    let from = record.get("worktree").and_then(Value::as_str);
+    (from.map(std::path::Path::new) != Some(std::path::Path::new(to))).then(|| to.to_owned())
+}
+
+/// Whether `row` asks its reader to stop or take something back: such a row is never held for a move. HOLD or STOP as a
+/// word, "take back" or "call off" in any case; the owner's own row also when it opens with "stop" or "hold".
+fn asks_stop(settings: &crate::settings::Settings, row: &Row) -> bool {
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let words = || text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
+    let low = text.to_lowercase();
+    words().any(|w| matches!(w, "HOLD" | "STOP"))
+        || ["take back", "take it back", "take that back", "call off", "call it off"].iter().any(|said| low.contains(said))
+        || (crate::needs_act::owner_message(row, settings)
+            && low.split_whitespace().find(|w| !w.starts_with('@') && !w.starts_with('[')).is_some_and(|w| {
+                matches!(w.trim_end_matches(|c: char| !c.is_alphanumeric()), "stop" | "hold")
+            }))
+}
+
+/// Whether `row` still arrives while `seat`'s restart keeps rows ([`restarting`]): the owner's rows and direct orders, but
+/// in a move into another folder only one that asks to stop or take back, and fleet's own word to end a long turn.
+pub fn passes_restart(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, row: &Row, now: f64) -> bool {
+    if moving(store, seat).is_some() {
+        return asks_stop(settings, row) || restart_tell(row);
+    }
+    crate::needs_act::owner_message(row, settings) || direct_order(store, settings, seat, row, now)
+}
+
+pub(crate) struct ForAfterMove<'a> {
+    store: &'a ChatStore,
+    settings: &'a crate::settings::Settings,
+    seat: &'a str,
+    to: String,
+    names: Vec<String>,
+    /// The rows it was shown before: no news, so read as ever.
+    had: BTreeSet<String>,
+    now: f64,
+}
+
+impl<'a> ForAfterMove<'a> {
+    pub(crate) fn of(store: &'a ChatStore, settings: &'a crate::settings::Settings, seat: &'a str) -> Option<Self> {
+        let to = moving(store, seat)?;
+        let mut had = crate::delivery::whole_ids(store, seat).unwrap_or_default();
+        had.extend(crate::delivery::handed_ids(store, seat));
+        let mut names: Vec<String> = crate::roster::aliases_for(store, seat).into_iter().collect();
+        names.push(seat.to_owned());
+        Some(Self { store, settings, seat, to, names, had, now: crate::readop::now_epoch_f64() })
+    }
+
+    pub(crate) fn keeps(&self, row: &Row) -> bool {
+        let word = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+        !self.had.contains(word("id"))
+            && !self.names.iter().any(|name| crate::names::recipient_matches(word("from"), name))
+            && crate::needs_act::addresses(self.settings, row, &self.names)
+            && !passes_restart(self.store, self.settings, self.seat, row, self.now)
+    }
+
+    /// [`Self::keeps`] of the row `id` names. One that does not read is kept: it comes after the move, and nothing is lost.
+    pub(crate) fn keeps_id(&self, id: &str) -> bool {
+        crate::locate::row_by_id_for_seat(self.store, id, self.seat).is_none_or(|(_, row)| self.keeps(&row))
+    }
+
+    /// What stands in the place of `n` kept rows; None for none.
+    pub(crate) fn said(&self, n: usize) -> Option<String> {
+        let (rows, come) = if n == 1 { ("one message waits".to_owned(), "it comes") } else { (format!("{n} messages wait"), "they come") };
+        (n > 0).then(|| format!("fleet chat: {rows} for your move to {}; {come} to you there. Do nothing for it here: end your turn, and the move is made.", crate::render::launder(&self.to)))
+    }
+
+    /// Why a kept row takes no ack yet: closed here it would never come to the new folder.
+    pub(crate) fn said_of_ack(&self) -> String {
+        format!("waits for your move to {}; it comes to you there, so ack it there", crate::render::launder(&self.to))
+    }
+
+    /// The first line of a kept row the seat asked for by its id or number.
+    pub(crate) fn said_first(&self) -> String {
+        format!("fleet chat: this is for after your move to {}: do it there, not here. It comes to you there.", crate::render::launder(&self.to))
+    }
 }
 
 /// Whether `row` is fleet's own notice telling a long-running turn to end for its queued restart (`tell_long_turn`).
@@ -174,6 +295,23 @@ pub fn look(
     whole_scan: bool,
     now: f64,
 ) -> Result<Look> {
+    look_bundled(store, seat, session, names, found, catch_up, whole_scan, now, None)
+}
+
+/// [`look`] for a watch that may bundle: its [`Bundle`], and the keys of `found` that never wait for it ([`never_bundled`]).
+/// A scan that left rows unread holds nothing back: an ask may stand among them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn look_bundled(
+    store: &ChatStore,
+    seat: &str,
+    session: Option<&str>,
+    names: &[String],
+    found: &[Found],
+    catch_up: bool,
+    whole_scan: bool,
+    now: f64,
+    bundle: Option<(Bundle, &BTreeSet<String>)>,
+) -> Result<Look> {
     let settings = store.settings();
     let (_lock, mut st) = open_doorbell(store, seat)?;
     let mut stale = false;
@@ -189,6 +327,11 @@ pub fn look(
             }
             let order = direct_order(store, &settings, seat, &f.row, now);
             let pace_ask = pace_rest && crate::pending::Pending { store, settings: &settings }.asks_seat(&f.row, names);
+            if asks_stop(&settings, &f.row) || restart_tell(&f.row) {
+                if let Some(entry) = st.unrung.last_mut() {
+                    entry.insert("stop_pass".into(), Value::Bool(true));
+                }
+            }
             if order || pace_ask {
                 if let Some(entry) = st.unrung.last_mut() {
                     // Stamped once at record, so a look under a rest or queued restart needs no row.
@@ -218,7 +361,7 @@ pub fn look(
     let since = st.since;
     let (mut aside, mut rest_until) = rest_aside(store, seat, &mut st, now);
     if restarting(store, seat) {
-        let held_for_restart = doorbell::restart_aside(&mut st, !pace_rest);
+        let held_for_restart = doorbell::restart_aside(&mut st, !pace_rest, moving(store, seat).is_some());
         if !held_for_restart.is_empty() {
             let recheck_at = now + RESTART_RECHECK_S;
             rest_until = Some(rest_until.map_or(recheck_at, |r| r.min(recheck_at)));
@@ -236,13 +379,17 @@ pub fn look(
         stale = true;
     }
     let busy = turn_running(store, session, now);
-    let why = doorbell::due(&settings, &st, now, catch_up, busy);
+    let decide = |st: &doorbell::DoorbellState| match bundle {
+        Some((b, at_once)) => doorbell::bundle_due(&settings, st, now, busy, at_once, if whole_scan { b.every } else { 0.0 }, b.flush),
+        None => (doorbell::due(&settings, st, now, catch_up, busy), doorbell::next_check(&settings, st, now, busy)),
+    };
+    let why = decide(&st).0;
     let offer = why.map(|w| doorbell::offer(store, &settings, &mut st, seat, w, session).0);
     if let Some(rid) = offer.as_deref() {
         doorbell::narrow_offer(&mut st, rid, &carried);
     }
     stale |= offer.is_some();
-    let mut recheck = doorbell::next_check(&settings, &st, now, busy);
+    let mut recheck = decide(&st).1;
     if let Some(until) = rest_until {
         recheck = Some(recheck.map_or(until, |r| r.min(until)));
     }

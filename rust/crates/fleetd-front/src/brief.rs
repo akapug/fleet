@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_BYTES: u64 = 12_000;
 const BRIEF_READ_MAX: u64 = 1024 * 1024;
-pub const PUBLIC_SLICE_KEY: &str = "brief_budget.public_slice_max_bytes";
+pub const PUBLIC_SLICE_MAX_BYTES: u64 = 8_500;
 const FILES: [&str; 3] = ["AGENTS.md", "culture/plain/rules.md", "culture/plain/agents.json"];
 
 pub fn public_slice_max_bytes() -> Result<u64, String> {
-    Catalog::shipped_fleet_arc().default_of(PUBLIC_SLICE_KEY).map(to_serde).and_then(|v| v.as_u64()).ok_or_else(|| format!("shipped catalog missing {PUBLIC_SLICE_KEY}"))
+    Ok(PUBLIC_SLICE_MAX_BYTES)
 }
 
 pub fn default_brief() -> Result<String, String> {
@@ -20,8 +20,11 @@ pub fn default_brief() -> Result<String, String> {
         .iter().fold(s.to_owned(), |acc, (k, v)| acc.replace(&format!("{{{k}}}"), v));
     let list = |k: &str| -> Result<Vec<String>, String> { get(k)?.as_array().ok_or_else(|| format!("{k} is not a list"))?.iter().map(|v| v.as_str().map(sub).ok_or_else(|| format!("{k} holds non-text"))).collect() };
     let mut lines = list("seats.brief_steps")?;
-    let mut mid = vec![get("seats.brief_pm_line")?.as_str().ok_or("seats.brief_pm_line")?.to_owned(), sub(get("seats.brief_team_line")?.as_str().ok_or("seats.brief_team_line")?)];
-    mid.extend(list("seats.brief_pm_lines")?);
+    let mid = vec![
+        get("seats.brief_pm_line")?.as_str().ok_or("seats.brief_pm_line")?.to_owned(),
+        "Delegate only when the task benefits; capacity never creates work.".to_owned(),
+        "Report what changed, the checks that ran, and any remaining uncertainty.".to_owned(),
+    ];
     let at = lines.len().min(1);
     lines.splice(at..at, mid);
     Ok(lines.join("\n"))
@@ -94,7 +97,7 @@ pub fn cli(args: &[String]) -> i32 {
     match (brief, bar) {
         (Ok(b), Ok(bar)) => match check(&root, &b, "") {
             Ok(bytes) => {
-                let doc = serde_json::json!({"bytes": bytes, "budget_tokens": bytes.div_ceil(4), "limit_bytes": MAX_BYTES, "bar_key": PUBLIC_SLICE_KEY, "bar_bytes": bar});
+                let doc = serde_json::json!({"bytes": bytes, "budget_tokens": bytes.div_ceil(4), "limit_bytes": MAX_BYTES, "bar_bytes": bar});
                 println!("{}", String::from_utf8_lossy(&fleetd_infra::json::encode(&doc).unwrap_or_default()));
                 0
             }

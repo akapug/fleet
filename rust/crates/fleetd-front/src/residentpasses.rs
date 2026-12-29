@@ -314,6 +314,8 @@ impl fleetd_seats::seatevents::Seams for SeatEventsSeams {
     }
 }
 
+const SEATEVENTS_PASS_EVERY_S: f64 = 300.0;
+const SEATEVENTS_ROOM: &str = "seats";
 pub struct SeatEventsPass {
     roots: Roots,
     setting: Setting,
@@ -321,15 +323,14 @@ pub struct SeatEventsPass {
 
 impl Body for SeatEventsPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = self.setting.num_or_shipped("seatevents.pass_every_s").max(1.0);
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(SEATEVENTS_PASS_EVERY_S));
         let teammates = self.setting.value("alive.teammates").as_bool();
         if self.setting.value("seatevents.enabled").as_bool() != Some(true) || teammates != Some(true) {
             return Outcome::Unchanged;
         }
         let cfg = fleetd_seats::seatevents::Config {
-            room: self.setting.text_or_shipped("seatevents.room"),
-            deaf_turn_s: fleetd_infra::settings_read::off_if_unread(self.setting.num("seatevents.deaf_turn_s")),
+            room: SEATEVENTS_ROOM.to_owned(),
+            deaf_turn_s: 1800.0,
             teammates,
         };
         let seams = match SeatEventsSeams::snapshot(&self.roots, &self.setting) {
@@ -358,7 +359,7 @@ fn seat_events_outcome(got: Result<fleetd_seats::seatevents::Report, String>) ->
 
 /// The DEAF wake's seams over this front's roots: the `fleet seat type` door (duty 2's one typer), the seat's lead
 /// (duty 2's paging order, each name through its stand-in, never the seat itself), and a keyed machine row into
-/// `seatevents.room` under the beacons label.
+/// `#seats` under the beacons label.
 struct DeafWakeSeams<'a> {
     roots: &'a Roots,
     setting: &'a Setting,
@@ -385,8 +386,7 @@ impl fleetd_chat::deafwake::Seams for DeafWakeSeams<'_> {
         self.roots.seats.lead_candidates(&record, &|key| self.setting.found(key)).into_iter().find(|l| !l.eq_ignore_ascii_case(seat))
     }
     fn post(&self, text: &str, key: &str) -> Result<bool, String> {
-        let room = self.setting.text_or_shipped("seatevents.room");
-        machine_post(self.roots, fleetd_chat::deafwake::SENDER, &room, text, key)
+        machine_post(self.roots, fleetd_chat::deafwake::SENDER, SEATEVENTS_ROOM, text, key)
     }
     /// Its record in duty 2's register, by the one reading of a role word (fleetd-seats keycheck.rs).
     fn recorded_role(&self, seat: &str) -> Option<String> {
@@ -622,13 +622,12 @@ fn watcher_setting(setting: &Setting) -> fleetd_housekeeping::proxyaddr::Setting
 pub struct ProxyAddrPass {
     watcher: Option<fleetd_housekeeping::proxyaddr::Watcher>,
     refused: Option<String>,
-    setting: Setting,
     seen: (u64, Value, Value),
 }
 
 impl ProxyAddrPass {
-    fn new(watcher: Option<fleetd_housekeeping::proxyaddr::Watcher>, refused: Option<String>, setting: Setting) -> Self {
-        Self { watcher, refused, setting, seen: (0, Value::Array(Vec::new()), Value::Array(Vec::new())) }
+    fn new(watcher: Option<fleetd_housekeeping::proxyaddr::Watcher>, refused: Option<String>) -> Self {
+        Self { watcher, refused, seen: (0, Value::Array(Vec::new()), Value::Array(Vec::new())) }
     }
 }
 
@@ -637,7 +636,7 @@ impl Body for ProxyAddrPass {
         let Some(watcher) = self.watcher.as_ref() else {
             return self.refused.clone().map_or(Outcome::Unchanged, Outcome::Failed);
         };
-        let every = self.setting.num_or_shipped("proxyaddr.sweep_s").max(0.5);
+        let every = 300.0_f64;
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
         let status = watcher.status();
         if !watcher.watching() {
@@ -676,7 +675,7 @@ fn proxy_lead(roots: &Roots, seat: &str) -> String {
 
 fn proxyaddr_watcher(roots: &Roots, setting: &Setting) -> Result<fleetd_housekeeping::proxyaddr::Watcher, String> {
     use fleetd_housekeeping::{proxyaddr, proxyanswers};
-    let room = setting.text_or_shipped("chat.alerts_room");
+    let room = "alerts".to_owned();
     let mut parts = proxyaddr::Parts::new(watcher_setting(setting), &roots.global);
     let seats = roots.seats.clone();
     parts.revive = Some(Box::new(move |spent| seats.revive_proxies(spent)));
@@ -717,7 +716,7 @@ fn proxyaddr_watcher(roots: &Roots, setting: &Setting) -> Result<fleetd_housekee
 
 /// native-only: whether the ledger file is there, no row
 fn mount_proxyaddr(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting) -> Result<(), String> {
-    let every = setting.num_or_shipped("proxyaddr.sweep_s").max(0.5);
+    let every = 300.0_f64;
     let live = fleetd_tasks::settings::Settings::load(&roots.global).is_ok_and(|st| roots.global.join(&st.ledger_file).is_file());
     let enabled = live && setting.value("proxyaddr.enabled").as_bool() == Some(true)
         && fleetd_infra::parts::own_proxy(setting.value(fleetd_infra::parts::PROXY).as_str());
@@ -737,7 +736,7 @@ fn mount_proxyaddr(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting
             due_in,
             at_start,
             doc: "the address watcher's clock row: a seat proxy whose upstream socket sat on an address that left is restarted".into(),
-            body: Box::new(ProxyAddrPass::new(watcher, refused, setting.clone())),
+            body: Box::new(ProxyAddrPass::new(watcher, refused)),
         })
         .map_err(|e| format!("duty 2 proxyaddr: {e}"))
 }
@@ -797,8 +796,7 @@ struct TierGuardPass {
 
 impl Body for TierGuardPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = self.setting.num_or_shipped("tierguard.sweep_s").max(0.5);
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(fleetd_housekeeping::tierguard::SWEEP_S));
         if !fleetd_infra::settings_read::off_if_unread(self.setting.value("tierguard.enabled").as_bool()) {
             return Outcome::Unchanged;
         }
@@ -811,8 +809,8 @@ impl Body for TierGuardPass {
 
 /// Mount Duty 13's tier guard (`timer:pass:tierguard`) on `bones`, on duty 5's clock.
 pub fn mount_tierguard_pass(bones: &fleetd_bones::Bones, hk: Arc<fleetd_housekeeping::HousekeepingDuty>, fold: Arc<fleetd_store::SettingsDuty>, setting: Setting) -> Result<(), String> {
-    let due_in = Some(fleetd_infra::time::safe_duration_secs(setting.num_or_shipped("tierguard.sweep_s").max(0.5)));
-    let doc = "the tier guard's clock row: unnamed systemd-run units of tierguard.from_slice moved into tierguard.to_slice".into();
+    let due_in = Some(fleetd_infra::time::safe_duration_secs(fleetd_housekeeping::tierguard::SWEEP_S));
+    let doc = "the tier guard's clock row: unnamed systemd-run units of app.slice moved into agents-tools.slice".into();
     bones
         .mount(
             "timer:pass:tierguard",
@@ -835,7 +833,8 @@ impl Body for IncidentsPass {
             fleetd_bones::clock::now_utc().as_unix_f64()
         });
         let settings = fleetd_housekeeping::settings::Settings::load(&self.global);
-        let floor_s = self.setting.num_or_shipped("incidents.scheduler_floor_s").max(1.0);
+        const SCHEDULER_FLOOR_S: f64 = 1.0;
+        let floor_s = SCHEDULER_FLOOR_S;
         let every_s = self.setting.num_or_shipped("incidents.every_s").max(floor_s);
         if !settings.bool("incidents.enabled") {
             if let Ok(mut g) = self.snapshot.lock() {
@@ -932,16 +931,14 @@ pub(crate) fn mount_incidents_pass(
                 Some(&ev.incident),
             )
         };
-        let post_lead = |fallback_room: &str| {
+        let post_lead = |_fallback_room: &str| {
             let lead = fleetd_seats::realms::keeper_of(&alert_global, None, &[fleetd_housekeeping::incidents::code_of(&ev.incident)])
                 .or_else(|| alert_setting.text("incidents.lead_seat")).unwrap_or_default();
             let (room, text) = if !lead.trim().is_empty() {
                 let seat = lead.trim();
                 (fleetd_chat::store::dm_room(seat), fleetd_chat::store::address_dm_text(seat, &ev.text))
             } else {
-                let alerts = alert_setting.text("chat.alerts_room").unwrap_or_else(|| fallback_room.into());
-                let r = if alerts.trim().is_empty() { fallback_room.to_string() } else { alerts };
-                (r, ev.text.clone())
+                ("alerts".to_owned(), ev.text.clone())
             };
             let lead_key = format!("{key}/lead");
             machine_post(&alert_roots, "incident-watch", &room, &text, &lead_key).unwrap_or(false)
@@ -1157,7 +1154,8 @@ pub(crate) fn mount_incidents_pass(
     let bones_for_flip = Arc::clone(bones);
     let flip_setting = setting.clone();
     let flip_hold: fleetd_housekeeping::incidents::FlipHoldFn = Arc::new(move |key: &str, opened: f64, now: f64| {
-        let window_s = flip_setting.num_or_shipped("incidents.flip_window_s").max(0.0);
+        const FLIP_WINDOW_S: f64 = 600.0;
+        let window_s = FLIP_WINDOW_S;
         if window_s <= 0.0 {
             return false;
         }
@@ -1514,8 +1512,6 @@ impl fleetd_seats::goalrearm::Seams for GoalRearmSeams<'_> {
     fn idle(&self, seat: &str, session: &str, now: f64) -> (Option<String>, Option<f64>) {
         let global = self.roots.global.as_path();
         let recent = self.setting.num_or_shipped("seats.hook_recent_s");
-        let owing = self.setting.num_or_shipped("seats.idle_owing_s");
-        let tail = self.setting.num_or_shipped("seats.transcript_tail_bytes").max(1024.0) as u64;
         let record = if self.records.is_empty() {
             self.roots.seats.records().ok().and_then(|mut m| m.remove(seat)).unwrap_or_default()
         } else {
@@ -1526,7 +1522,7 @@ impl fleetd_seats::goalrearm::Seams for GoalRearmSeams<'_> {
                 .unwrap_or_default()
         };
         let working = fleetd_seats::working::WORKING_WRITE_DEFAULT_S;
-        let (state, _) = fleetd_seats::gather::session_hook_turn(global, session, now, &record, owing, recent, self.setting.num_or_shipped("seats.turn_stall_s"), tail, working);
+        let (state, _) = fleetd_seats::gather::session_hook_turn(global, session, now, &record, recent, self.setting.num_or_shipped("seats.turn_stall_s"), working);
         let ended = fleetd_seats::gather::hook_edges(global, session, now)
             .and_then(|(_, _, ended)| ended)
             .or_else(|| read_json(&fleetd_seats::gather::counters_path(global, session)).and_then(|doc| doc.get("turn-ended-at").and_then(Value::as_f64)));
@@ -1592,17 +1588,17 @@ const GOAL_REARM_TAIL_BYTES: usize = 65_536;
 
 impl Body for GoalRearmPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(GOAL_REARM_EVERY_S));
-        if self.setting.value("seats.goal_rearm_enabled").as_bool() != Some(true) {
-            return Outcome::Unchanged;
-        }
+        ctx.wake_on(fleetd_infra::time::safe_duration_secs(GOAL_REARM_EVERY_S));
         let cfg = fleetd_seats::goalrearm::Config {
             max_age_h: GOAL_REARM_MAX_AGE_H,
             idle_s: GOAL_REARM_IDLE_S,
             tail_bytes: GOAL_REARM_TAIL_BYTES,
         };
         let now = fleetd_bones::clock::now_utc().as_unix_f64();
-        let map = self.roots.seats.records().unwrap_or_default();
+        let map = match self.roots.seats.records() {
+            Ok(map) => map,
+            Err(why) => return Outcome::Failed(why),
+        };
         let has_candidates = map.values().any(|rec| {
             rec.get("error").is_none()
                 && rec.get("config_home").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
@@ -1661,11 +1657,10 @@ pub fn mount(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting, task
             }),
         })
         .map_err(|e| format!("duty 2 goal-rearm: {e}"))?;
-    let every = setting.num_or_shipped("seatevents.pass_every_s").max(1.0);
     bones
         .mount("timer:pass:seat-events", Mount {
             inputs: Vec::new(),
-            due_in: Some(fleetd_infra::time::safe_duration_secs(every)),
+            due_in: Some(fleetd_infra::time::safe_duration_secs(SEATEVENTS_PASS_EVERY_S)),
             at_start: false,
             doc: "one #seats row per seat incident, to the seat's project lead".into(),
             body: Box::new(SeatEventsPass { roots: roots.clone(), setting: setting.clone() }),
@@ -1914,7 +1909,7 @@ mod tests {
 
     // danger: reached-people: a resting fleet lead's stand-in must not outrank the seats keeper, nor duplicate it.
     #[test]
-    fn seat_events_puts_keeper_before_rested_fleet_lead_stand_in_and_dedups() {
+    fn seat_events_puts_keeper_before_rested_fleet_demojc_stand_in_and_dedups() {
         use fleetd_seats::seatevents::Seams as _;
         let global = scratch("seat-events-keeper-stand-in");
         let state_root = global.join("fleetd-front");
@@ -1932,11 +1927,11 @@ mod tests {
             serde_json::json!({"standin-lead": {}, "seat-keeper": {}, "other-lead": {}}).to_string(),
         )
         .unwrap();
-        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-lead");
+        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demojc");
         std::fs::create_dir_all(rest.parent().unwrap()).unwrap();
         std::fs::write(
             &rest,
-            serde_json::json!({"v": 1, "seat": "fleet-lead", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
+            serde_json::json!({"v": 1, "seat": "fleet-demojc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
         )
         .unwrap();
         let home = global.to_string_lossy().into_owned();
@@ -1949,7 +1944,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead", "alive.notifications": false}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc", "alive.notifications": false}).to_string(),
         )
         .unwrap();
         let roots = Roots {
@@ -1962,11 +1957,11 @@ mod tests {
         let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
         let seams = SeatEventsSeams { roots: roots.clone(), setting, reads: Vec::new(), progress: Value::Null };
 
-        // Fleet seat: keeper must precede fleet-lead's live stand-in.
+        // Fleet seat: keeper must precede fleet-demojc's live stand-in.
         let fleet_rec = serde_json::json!({"project": "noteam"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-fleet", &fleet_rec), vec!["seat-keeper", "standin-lead"]);
 
-        // Other project's seat: its own lead stays first, then seats keeper, then fleet-lead's stand-in.
+        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demojc's stand-in.
         let other_rec = serde_json::json!({"project": "other", "room": "other"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-other", &other_rec), vec!["other-lead", "seat-keeper", "standin-lead"]);
 
@@ -2197,6 +2192,8 @@ mod tests {
             std::fs::write(global.join(format!("seats/{seat}.json")), serde_json::json!({"seat": seat, "harness": "vendor-cli", "family": "claude"}).to_string()).unwrap();
         }
         write_settings(&global, "guest", &serde_json::json!({"seats.guest_sessions": ["far=2"], "seats.guest_wake_argv": ["/bin/echo", "up"]}));
+        std::fs::create_dir_all(global.join("remote-seat/gates")).unwrap();
+        std::fs::write(global.join("remote-seat/gates/far.json"), "{}").unwrap();
         let roots = Roots {
             global: global.clone(),
             state_root: global.clone(),
@@ -2212,6 +2209,36 @@ mod tests {
         assert!(matches!(pass.type_line("near", "read"), TypeAs::Refused(_)));
         let post = PostPaneSeams::new(roots.clone(), setting.clone());
         assert_eq!((post.no_agent("far"), post.type_line("far", "read")), (None, started));
+        std::fs::create_dir_all(&roots.chat_dir).unwrap();
+        std::fs::write(roots.chat_dir.join(".roster.json"), r#"{"far": {}}"#).unwrap();
+        let tell = crate::lane_fill_tell(&global, &roots.chat_dir, &global);
+        let store = fleetd_chat::store::ChatStore::new(&roots.chat_dir, &global);
+        let paged = || std::fs::read_to_string(store.room_key_path(&fleetd_chat::store::dm_room("far"))).unwrap().contains("discharged:obligation:");
+        tell("far", "@far [fleet] ready on n: task/1.", "k1").unwrap();
+        assert!(!paged(), "a login guest is paged nothing");
+        // A missing gate is ordinary, but an unreadable one must leave the ready line available for retry.
+        let gate = global.join("remote-seat/gates/far.json");
+        std::fs::remove_file(&gate).unwrap();
+        tell("far", "@far [fleet] ready on n: task/3.", "k3").unwrap();
+        assert!(!paged());
+        std::fs::create_dir(&gate).unwrap();
+        tell("far", "ordinary notice", "k4").unwrap();
+        let room = store.room_key_path(&fleetd_chat::store::dm_room("far"));
+        let before = std::fs::read(&room).unwrap();
+        let retry = || {
+            let result = tell("far", "@far [fleet] ready on n: task/2.", "k2");
+            assert!(matches!(&result, Err(why) if why.contains("guest gate")), "broken gate consumed ready line: {result:?}");
+            assert_eq!(std::fs::read(&room).unwrap(), before);
+        };
+        retry();
+        std::fs::remove_dir(&gate).unwrap();
+        for bad in ["{", "null", r#"{"run":false}"#, r#"{"run":{"pi":null}}"#] {
+            std::fs::write(&gate, bad).unwrap();
+            retry();
+        }
+        std::fs::write(global.join("remote-seat/gates/far.json"), r#"{"run": {"node": "n", "pi": {}}}"#).unwrap();
+        tell("far", "@far [fleet] ready on n: task/2.", "k2").unwrap();
+        assert!(paged());
         let _ = std::fs::remove_dir_all(&global);
     }
 
@@ -2265,7 +2292,6 @@ mod tests {
         store.ensure_dirs().unwrap();
         write_settings(&global, "off", &serde_json::json!({
             "chat.log_flush_interval_s": 0,
-            "chat.log_flush_first_s": 3600,
         }));
         let room = store.room_path("ops");
         std::fs::write(
@@ -2276,7 +2302,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let chat = Arc::new(fleetd_chat::ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global));
+        let mut chat = fleetd_chat::ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global);
+        chat.store.room_window_min_drop_bytes = 0;
+        let chat = Arc::new(chat);
         let bones = fleetd_bones::Bones::start(&global).unwrap();
         mount_chat_flush(&bones, &global, chat).unwrap();
         let id = "timer:pass:chat-flush";
@@ -2299,10 +2327,7 @@ mod tests {
         store.ensure_dirs().unwrap();
         write_settings(&global, "flush", &serde_json::json!({
             "chat.log_flush_interval_s": 3600,
-            "chat.log_flush_first_s": 3600,
-            "chat.room_window_s": 0,
-            "chat.room_size_cap_bytes": 4096,
-            "chat.room_window_min_drop_bytes": 0,
+            "chat.room_size_cap_bytes": 100_000,
         }));
         let room = store.room_path("ops");
         let old_row = serde_json::json!({
@@ -2320,7 +2345,9 @@ mod tests {
             "text": "keep me",
         });
         std::fs::write(&room, format!("{old_row}\n{fresh_row}\n")).unwrap();
-        let chat = Arc::new(fleetd_chat::ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global));
+        let mut chat = fleetd_chat::ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global);
+        chat.store.room_window_min_drop_bytes = 0;
+        let chat = Arc::new(chat);
         let bones = fleetd_bones::Bones::start(&global).unwrap();
         mount_chat_flush(&bones, &global, chat).unwrap();
         let id = "timer:pass:chat-flush";
@@ -2332,10 +2359,7 @@ mod tests {
 
         write_settings(&global, "window", &serde_json::json!({
             "chat.log_flush_interval_s": 3600,
-            "chat.log_flush_first_s": 3600,
-            "chat.room_window_s": 60,
             "chat.room_size_cap_bytes": 4096,
-            "chat.room_window_min_drop_bytes": 0,
         }));
         bones.ask(id).unwrap();
         let second = wait_job(&bones, id, 2);
@@ -2374,7 +2398,7 @@ mod tests {
             let root = global.join(tag);
             std::fs::create_dir_all(&root).unwrap();
             let mut parts = fleetd_housekeeping::proxyaddr::Parts::new(
-                fleetd_housekeeping::proxyaddr::defaults(&[("proxyaddr.sweep_s", serde_json::json!(300.0))]),
+                fleetd_housekeeping::proxyaddr::defaults(&[]),
                 &root,
             );
             parts.proc_root = proc_root.clone();
@@ -2392,7 +2416,6 @@ mod tests {
 
         let id = "timer:pass:proxyaddr";
         let (quiet_root, quiet_watcher, _quiet_tx) = start_watcher("quiet");
-        let quiet_setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&quiet_root)));
         let quiet_bones = fleetd_bones::Bones::start(&quiet_root).unwrap();
         quiet_bones
             .mount(id, Mount {
@@ -2400,7 +2423,7 @@ mod tests {
                 due_in: None,
                 at_start: false,
                 doc: "test proxyaddr quiet".into(),
-                body: Box::new(ProxyAddrPass::new(Some(quiet_watcher), None, quiet_setting)),
+                body: Box::new(ProxyAddrPass::new(Some(quiet_watcher), None)),
             })
             .unwrap();
         quiet_bones.ask(id).unwrap();
@@ -2416,7 +2439,6 @@ mod tests {
             "seats": ["seat-a"],
             "rows": [{"seat": "seat-a", "action": "restarted", "rc": 0}],
         }));
-        let acted_setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&acted_root)));
         let acted_bones = fleetd_bones::Bones::start(&acted_root).unwrap();
         acted_bones
             .mount(id, Mount {
@@ -2424,7 +2446,7 @@ mod tests {
                 due_in: None,
                 at_start: false,
                 doc: "test proxyaddr acted".into(),
-                body: Box::new(ProxyAddrPass::new(Some(acted_watcher), None, acted_setting)),
+                body: Box::new(ProxyAddrPass::new(Some(acted_watcher), None)),
             })
             .unwrap();
         acted_bones.ask(id).unwrap();
@@ -2506,11 +2528,6 @@ mod tests {
         let proc_root = global.join("proc");
         std::fs::create_dir_all(&chat_dir).unwrap();
         std::fs::create_dir_all(&proc_root).unwrap();
-        std::fs::write(
-            global.join("settings.json"),
-            serde_json::json!({"seats.goal_rearm_enabled": true}).to_string(),
-        )
-        .unwrap();
 
         let census_calls = Arc::new(AtomicUsize::new(0));
         let panes_calls = Arc::new(AtomicUsize::new(0));

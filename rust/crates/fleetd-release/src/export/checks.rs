@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const MARK_SUBSTRINGS: [&str; 7] = [
     "gpt-", "chatgpt", "codex", "copilot", "gemini", "openai", "anthropic",
 ];
-const MODEL_WORDS: [&str; 20] = [
+const MODEL_WORDS: [&str; 21] = [
     "claude", "opus", "sonnet", "haiku", "fable", "kimi", "moonshot", "deepseek",
-    "grok", "xai", "qwen", "qwenlocal", "cursor", "openrouter", "glm", "gpt",
+    "grok", "xai", "qwen", "qwenlocal", "cursor", "devin", "openrouter", "glm", "gpt",
     "gptoss", "llama", "mistral", "bonsai",
 ];
 const MODEL_ALIASES: [&str; 16] = [

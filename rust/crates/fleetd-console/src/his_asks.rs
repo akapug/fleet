@@ -8,10 +8,11 @@ use std::fmt::Write as _;
 /// The file, under the fleet global folder.
 pub(crate) const FILE: &str = ".state/his-asks.jsonl";
 
-/// The seven states as the file writes them, each with the word shown; late ones first.
-const STATES: [(&str, &str); 7] = [
+/// The states, each with the word shown; late ones first. The file writes all but `stale`, which [`rows`] gives a word
+/// that waited for him with no task and that nothing has looked at since.
+const STATES: [(&str, &str); 8] = [
     ("nobody", "nobody has it"), ("waits", "waits for you"), ("work", "in work"),
-    ("built", "built and unseen"), ("answered", "answered, no task"), ("works", "works"), ("dropped", "dropped"),
+    ("built", "built and unseen"), ("stale", "not looked at"), ("answered", "answered, no task"), ("works", "works"), ("dropped", "dropped"),
 ];
 
 /// Whether every owner-word record backing `row` stands withdrawn. A row with no `records` stands (it names no record to
@@ -47,6 +48,7 @@ pub(crate) fn rows(
     is_withdrawn: impl Fn(&str) -> bool,
 ) -> Vec<Value> {
     let open: HashMap<&str, &Value> = tasks.iter().filter_map(|t| Some((t.get("id")?.as_str()?, t))).collect();
+    let now = now_epoch() as i64;
     latest.values().filter(|row| !withdrawn_row(row, &is_withdrawn) && !token_gist(row.get("gist").and_then(Value::as_str).unwrap_or("")))
         .map(|row| {
         let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
@@ -55,8 +57,11 @@ pub(crate) fn rows(
             Some(_) => "work",
             None => STATES.iter().map(|(key, _)| *key).find(|key| *key == text("state")).unwrap_or("nobody"),
         };
+        let looked = row.get("ts").map(|ts| ts.as_str().map_or_else(|| ts.to_string(), str::to_owned)).unwrap_or_default();
+        let old = !open.contains_key(text("task")) && stamp_epoch(&looked).is_some_and(|ts| ts < (now - LOOKED_S) as f64);
+        let state = if state == "waits" && old { "stale" } else { state };
         let card = text("card");
-        json!({"id": text("id"), "at": text("at"), "gist": text("gist"), "state": state, "task": text("task"), "note": text("missing"), "card": card})
+        json!({"id": text("id"), "at": text("at"), "gist": text("gist"), "state": state, "task": text("task"), "note": text("missing"), "card": card, "looked": looked})
     }).collect()
 }
 
@@ -68,9 +73,12 @@ pub(crate) fn state_word(key: &str) -> &'static str {
 }
 
 /// How many rows stand in each of [`STATES`], in that order.
-fn counts(rows: &[Value]) -> [usize; 7] {
+fn counts(rows: &[Value]) -> [usize; 8] {
     STATES.map(|(key, _)| rows.iter().filter(|r| state(r) == key).count())
 }
+
+/// How long a word that waits for him with no task stands unlooked-at.
+const LOOKED_S: i64 = 2 * 86_400;
 
 const LATE_S: i64 = 3600;
 
@@ -84,14 +92,15 @@ fn late(rows: &[Value], now: i64) -> usize {
     rows.iter().filter(|r| late_row(r, now)).count()
 }
 
-/// Home's numbers: the asks that are late, the ones nobody has, those that wait for him, and all that are not finished.
+/// Home's numbers: the asks that are late, the ones nobody has, those that wait for him, and all that are not finished. One
+/// answered in the conversation is no open one.
 pub(crate) fn tile(rows: &[Value]) -> Value {
-    let [nobody, waits, work, built, answered, ..] = counts(rows);
+    let [nobody, waits, work, built, stale, ..] = counts(rows);
     let now = now_epoch() as i64;
-    json!({"state": "ok", "record": true, "late": late(rows, now), "nobody": nobody, "waits": waits, "open": nobody + waits + work + built + answered})
+    json!({"state": "ok", "record": true, "late": late(rows, now), "nobody": nobody, "waits": waits, "open": nobody + waits + work + built + stale})
 }
 
-/// The seven counts in one line. With `only` each is a press that shows those rows alone, and the one that is on shows all.
+/// The counts in one line. With `only` each is a press that shows those rows alone, and the one that is on shows all.
 fn count_line(rows: &[Value], only: Option<Option<&str>>) -> String {
     let mut line = String::new();
     for ((key, word), n) in STATES.iter().zip(counts(rows)) {
@@ -112,7 +121,8 @@ fn table(out: &mut String, rows: &[&Value], zone: &Zone, now: i64) {
     out.push_str("<div class=\"scroll\"><table class=\"cols\"><tr><th>What you asked</th><th class=\"nowrap\">State</th><th class=\"nowrap\">Since</th><th class=\"nowrap\">Task</th></tr>");
     for row in rows {
         let text = |key: &str| row[key].as_str().unwrap_or("");
-        let word = STATES.iter().find(|(key, _)| *key == state(row)).map_or("", |(_, word)| word);
+        let mut word = state_word(state(row)).to_owned();
+        if state(row) == "stale" { let _ = write!(word, " since {}", owner_when(text("looked"), zone, now)); }
         let missing = match text("note") { "" => String::new(), m => format!("<p class=\"sub\">missing: {}</p>", free_text(m)) };
         // Only a task's own id becomes a link.
         let task = text("task");
@@ -125,6 +135,9 @@ fn table(out: &mut String, rows: &[&Value], zone: &Zone, now: i64) {
     }
     out.push_str("</table></div>");
 }
+
+/// So many rows of a fold are drawn; its last line leads to them all.
+const FOLD_ROWS: usize = 100;
 
 /// The view's body, for rows that read. A reader without a session gets the counts alone.
 pub(crate) fn draw(out: &mut String, rows: &[Value], facts: &Map<String, Value>, only: Option<&str>, zone: &Zone, now: i64) {
@@ -147,17 +160,24 @@ pub(crate) fn draw(out: &mut String, rows: &[Value], facts: &Map<String, Value>,
     if facts.get("tasks_unread") == Some(&Value::Bool(true)) {
         out.push_str("<p class=\"sub\">The tasks were not read: each state is as it was last written.</p>");
     }
-    // Nobody's first, then his own move, then what is being done by age, oldest first, then what was answered but has no
-    // task (it may still be open work, so it is not folded away); what is over comes last.
-    let group = |row: &Value| match state(row) { "nobody" => 0, "waits" => 1, "work" | "built" => 2, "answered" => 3, "works" => 4, _ => 5 };
+    // Nobody's first, then his own move, then what is being done by age, oldest first. What was answered in the conversation and
+    // what is over stand folded behind them, the newest first.
+    let group = |row: &Value| match state(row) { "nobody" => 0, "waits" => 1, "work" | "built" | "stale" => 2, "answered" => 3, "works" => 4, _ => 5 };
     let mut shown: Vec<&Value> = rows.iter().filter(|r| only.is_none_or(|only| if only == "late" { late_row(r, now) } else { state(r) == only })).collect();
-    shown.sort_by_cached_key(|r| (group(r), stamp_epoch(r["at"].as_str().unwrap_or("")).map_or(0, |at| at as i64), r["id"].as_str().unwrap_or("").to_owned()));
+    shown.sort_by_cached_key(|r| {
+        let at = stamp_epoch(r["at"].as_str().unwrap_or("")).map_or(0, |at| at as i64);
+        (group(r), if group(r) < 3 { at } else { -at }, r["id"].as_str().unwrap_or("").to_owned())
+    });
     if only.is_some() { return table(out, &shown, zone, now); }
-    let over = shown.split_off(shown.partition_point(|r| group(r) < 4));
+    let over = shown.split_off(shown.partition_point(|r| group(r) < 3));
     table(out, &shown, zone, now);
-    for (key, title) in [("works", "Works"), ("dropped", "Dropped")] {
+    for (key, title) in [("answered", "Answered in the conversation"), ("works", "Works"), ("dropped", "Dropped")] {
         let rows: Vec<&Value> = over.iter().copied().filter(|r| state(r) == key).collect();
-        if !rows.is_empty() { fold_any(out, title, rows.len(), false, |o| table(o, &rows, zone, now)); }
+        if rows.is_empty() { continue; }
+        fold_any(out, title, rows.len(), false, |o| {
+            table(o, &rows[..rows.len().min(FOLD_ROWS)], zone, now);
+            if rows.len() > FOLD_ROWS { let _ = write!(o, "<p><a href=\"/on-you?tab=asked&amp;only={key}\">All {}</a></p>", rows.len()); }
+        });
     }
 }
 
@@ -171,6 +191,9 @@ mod tests {
         let now = now_epoch() as i64;
         let row = |state: &str, at: i64| json!({"id": format!("{state}-{at}"), "at": at.to_string(), "state": state});
         let rows = vec![row("nobody", now - 7200), row("nobody", now - 60), row("waits", now - 7200)];
+        let old: BTreeMap<String, Value> = [("a".to_owned(), json!({"id": "a", "gist": "a fan to unplug", "state": "waits", "task": "", "ts": (now - LOOKED_S - 60).to_string()}))].into();
+        let old = super::rows(&old, &[], |_| false, |_| false);
+        assert_eq!((state(&old[0]), tile(&old)["waits"].as_u64(), late(&old, now)), ("stale", Some(0), 0));
         assert_eq!(late(&rows, now), 1, "nobody holds it and he asked it over an hour ago");
         assert_eq!(tile(&rows)["late"], json!(1), "Home's tile must hear what the page shows");
         assert_eq!(tile(&rows)["nobody"], json!(2));
@@ -179,12 +202,17 @@ mod tests {
         draw(&mut out, &rows, &Map::new(), Some("late"), &Zone::utc(), now);
         assert!(out.contains(">1 late</a>: nobody has had it for more than an hour") && out.contains("data-asks-late=\"1\""), "{out}");
         assert_eq!(out.matches(">no task</td>").count(), 1, "{out}");
-        // An ask answered in its own session is not late and not nobody's, and it stays on the open part of the page.
-        let rows = vec![row("answered", now - 7200), row("works", now - 7200)];
+        // An ask answered in its own session is not late, not nobody's and not open: it is folded, the newest first. One that
+        // nobody answered is never folded.
+        let mut rows: Vec<Value> = (0..101).map(|i| row("answered", now - 7200 - i)).collect();
+        rows.push(row("nobody", now - 60));
         assert_eq!((late(&rows, now), tile(&rows)["open"].as_u64()), (0, Some(1)));
         let mut out = String::new();
         draw(&mut out, &rows, &Map::new(), None, &Zone::utc(), now);
-        assert!(out.contains("1 answered, no task<") && out.find(">answered, no task</td>").is_some_and(|at| at < out.find("<details").unwrap_or(out.len())), "{out}");
+        let (open, folded) = out.split_once("<details").expect("one fold");
+        assert!(open.contains("101 answered, no task<") && open.contains(">nobody has it</td>") && !open.contains(">answered, no task</td>"), "{out}");
+        assert!(folded.contains("Answered in the conversation <small>101</small>") && folded.contains("only=answered\">All 101</a>"), "{out}");
+        assert_eq!(folded.matches(">answered, no task</td>").count(), FOLD_ROWS);
     }
 
     #[test]

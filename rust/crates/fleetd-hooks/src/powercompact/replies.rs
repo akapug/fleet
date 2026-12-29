@@ -11,8 +11,8 @@ use serde_json::{json, Map, Value};
 
 use super::owners::{OwnerReader, OwnerWord};
 
-/// The newest owner words whose line carries the mark; 0 marks none.
-pub(super) const MARKS_SETTING: &str = "compaction.powercompact_reply_marks";
+/// How many newest owner words carry their reply mark.
+pub(super) const REPLY_MARKS_DEFAULT: usize = 64;
 /// Minimum characters in a turn-ending text for it to count as a reply to owner words.
 pub(super) const REPLY_CHARS_DEFAULT: usize = 400;
 
@@ -273,7 +273,7 @@ fn said(rec: &Map<String, Value>, message: Option<&Map<String, Value>>) -> Optio
     if text.trim().is_empty() {
         return None;
     }
-    if !is_reply(&text) {
+    if !fleetd_infra::statusline::is_reply(&text) {
         return Some(Step::Headline);
     }
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -284,13 +284,6 @@ fn said(rec: &Map<String, Value>, message: Option<&Map<String, Value>>) -> Optio
         // A record without a stop reason is not known to end its turn.
         last: matches!(message.get("stop_reason").and_then(Value::as_str), Some("end_turn" | "stop_sequence" | "max_tokens")),
     })
-}
-
-/// Text that says something: not empty, `.`, a bare count or a passive ending headline.
-fn is_reply(text: &str) -> bool {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Some(first) = lines.next() else { return false };
-    lines.next().is_some() || !(first == "." || first.bytes().all(|b| b.is_ascii_digit()) || fleetd_infra::statusline::is(first))
 }
 
 #[cfg(test)]

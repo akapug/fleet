@@ -183,7 +183,7 @@ pub fn cli(args: &[String]) -> i32 {
 }
 
 /// A seat, room or project name as the gate takes it: it goes into argv, a file name and a line sshd reads.
-fn plain(word: &str) -> bool {
+pub(crate) fn plain(word: &str) -> bool {
     (1..=64).contains(&word.len()) && !word.starts_with('-') && word.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
@@ -242,6 +242,50 @@ pub fn is_guest(global: &Path, seat: &str) -> bool {
     !matches!(fs::symlink_metadata(gate_file(global, seat)), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
+/// Whether a turn of guest `seat` runs now, as this box can tell: the lock its starter holds for one (`SEAT.turns`
+/// beside the gate file), else its own fresh word of a state other than waiting or asleep.
+pub fn turn_runs(global: &Path, seat: &str, now: f64) -> bool {
+    let name = seat.to_ascii_lowercase();
+    fleetd_infra::fs::chain::flock_held(&gate_file(global, &name).with_extension("turns"))
+        // fail-open-allow: a told word that does not read says no turn; the starter then judges by its own lock
+        || matches!(crate::told::read(global, &name, now), Ok(Some(t)) if t.fresh && t.word("state").is_some_and(|s| s != "waiting" && s != "asleep"))
+}
+
+/// Whether `seat`'s turns run on a key of ours: its gate file's `run.pi`, from which its starter sends our key with each
+/// turn. A guest without it runs under the login of the person whose computer it is.
+pub fn on_our_key(global: &Path, seat: &str) -> bool {
+    // The wake check requires positive evidence before starting a guest on our key.
+    matches!(read_on_our_key(global, seat), Ok(true))
+}
+
+/// A ready line may be sent plain only on a definite no. A broken gate must leave delivery pending.
+pub fn read_on_our_key(global: &Path, seat: &str) -> Result<bool, String> {
+    let bytes = match read_regular(&gate_file(global, &seat.to_ascii_lowercase())) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read guest gate: {e}")),
+    };
+    let gate: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
+        .map_err(|_| "guest gate is not a JSON object".to_owned())?;
+    let Some(run) = gate.get("run") else { return Ok(false) };
+    let run = run.as_object().ok_or("guest gate run is not an object")?;
+    match run.get("pi") {
+        None => Ok(false),
+        Some(Value::Object(_)) => Ok(true),
+        Some(_) => Err("guest gate run.pi is not an object".to_owned()),
+    }
+}
+
+/// The computer `seat` runs on: its gate file's `run.node`. None when the gate stands, is unreadable or names none.
+pub fn node(global: &Path, seat: &str) -> Option<String> {
+    let doc = serde_json::from_slice::<Value>(&read_regular(&gate_file(global, seat)).ok()?).ok()?;
+    doc.get("run")?
+        .get("node")?
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .map(str::to_owned)
+}
+
 fn gates_dir(global: &Path) -> PathBuf {
     let home = if global.file_name().is_some_and(|n| n == "_global") { global.parent() } else { None };
     home.unwrap_or(global).join("remote-seat/gates")
@@ -253,6 +297,10 @@ fn key_file(global: &Path, seat: &str) -> PathBuf {
 }
 
 /// This release's own `fleet` and `fab`.
+fn called_now(global: &Path, word: &str) -> String {
+    crate::team::registered(global).map_or_else(|_| word.to_owned(), |all| crate::team::led_on(&all, word))
+}
+
 fn entry_points() -> Result<PathBuf, String> {
     let exe = PathBuf::from(fleetd_infra::proc::own_program()?);
     let dir = exe.ancestors().nth(2).map(|release| release.join("entry-points")).filter(|d| d.join("fleet").exists());
@@ -282,6 +330,8 @@ struct Gate {
     own: bool,
     /// Its tests have the network of the build machine; else none at all.
     tests_reach_out: bool,
+    #[cfg(test)]
+    pub(super) pull_cap_mb: Option<u64>,
 }
 
 /// One call's answer.
@@ -364,6 +414,7 @@ impl Gate {
         let (project, room) = (word("project"), word("room"));
         named(&project, "project")?;
         named(&room, "room")?;
+        let project = called_now(global, &project);
         let bin = entry_points()?;
         let home = word("home");
         let fleet_home = gates_dir(global).ancestors().nth(2).unwrap_or(global).to_path_buf();
@@ -383,7 +434,9 @@ impl Gate {
         let lead = conf["lead"].as_str().filter(|l| plain(l)).map(str::to_owned);
         Ok(Gate { seat: seat.into(), project, room, cwd: word("cwd"), chat: word("chat").into(), base, bin, env, global: global.into(),
             rights: member::rights(global, seat), behind: member::behind(global, seat), lead,
-            land_by: conf["land"].as_str().unwrap_or("ask").to_owned(), program_waits: conf["waits"] == json!("program"), own: conf["own"] == json!(true), tests_reach_out: conf["tests_network"] == json!("any") })
+            land_by: conf["land"].as_str().unwrap_or("ask").to_owned(), program_waits: conf["waits"] == json!("program"), own: conf["own"] == json!(true), tests_reach_out: conf["tests_network"] == json!("any"),
+            #[cfg(test)]
+            pull_cap_mb: None })
     }
 
     fn serve(&self, raw: &str, stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -475,6 +528,25 @@ impl Gate {
         if code != 0 && said.starts_with(&["chat", "ack"]) {
             // Fleet's words may name another seat or room, or verbs this key has not.
             return Ok(Reply { err: NO_ACK.into(), ..Reply::said(code, String::new()) });
+        }
+        // A failed call whose program's words may name another seat, room or verb: the gate's own words stand.
+        // The task book speaks only of the rows this project has, so its words stand for task show, task list, task close, task comment.
+        if code != 0 {
+            match said.as_slice() {
+                ["task", "show", ..] | ["task", "list"] | ["task", "close", ..] | ["task", "comment", ..] => {
+                    // The task book's own words stand; they speak only of the rows this project has.
+                }
+                ["task", "claim", task] => {
+                    return Ok(Reply { err: format!("guest: {task} was not claimed: somebody holds it or it is closed; task show {task} says which\n").to_string(), ..Reply::said(code, String::new()) });
+                }
+                ["chat", "post", ..] | ["chat", "read", ..] | ["inbox"] | ["lesson"] => {
+                    return Ok(Reply { err: "guest: Fleet did not take this call; try it once more, then say so to the project's lead\n".to_string(), ..Reply::said(code, String::new()) });
+                }
+                _ => {
+                    // Other programs may name another seat; the gate's own words stand.
+                    return Ok(Reply { err: "guest: the call failed; ask for help\n".to_string(), ..Reply::said(code, String::new()) });
+                }
+            }
         }
         let out = if said == ["inbox"] { calls_of_the_door(&out) } else { out };
         Ok(Reply { err: own(err), ..Reply::said(code, own(out)) })
@@ -660,6 +732,7 @@ impl Gate {
             ["store", verb @ ("miss" | "add" | "resolve"), ..] => Err(format!(
                 "the store is the keeper's to write, not a member's call ({verb}): to hand in what you learned use `lesson` (stdin, at most {LESSON_MAX} characters) and the keeper of members reads it; to read what the fleet's notes hold on some words use `hints` (stdin)"
             )),
+            ["land", "where", ..] => Err("no such call here: `land where` answers over the landing logs of every project, and a member sees its own project only. The proof that your change went in is `fleet land enter`'s answer, which lands the branch or says why not".into()),
             _ => Err(self.near_miss(call)),
         }
     }
@@ -683,7 +756,7 @@ impl Gate {
             return Err(if why.is_empty() { format!("{} is not a task of {}", task, self.project) } else { clip(why) });
         }
         let filed = [&row["about"], &row["project"]].into_iter().filter_map(Value::as_str).find(|p| !p.is_empty());
-        if row["id"] != json!(task) || filed != Some(self.project.as_str()) {
+        if row["id"] != json!(task) || filed.map(|word| called_now(&self.global, word)).as_ref() != Some(&self.project) {
             return Err(format!("{task} is not a task of {}", self.project));
         }
         Ok(row)

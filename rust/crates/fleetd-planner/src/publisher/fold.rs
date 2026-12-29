@@ -422,7 +422,7 @@ pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, 
             "why": if super::truthy(&r["size_why"]) { r["size_why"].clone() } else { json!("size UNKNOWN") }})).collect::<Vec<_>>(),
         "upper": draw.iter().filter(|r| r["bound"] == "upper").map(|r| r["label"].clone()).collect::<Vec<_>>(),
         "out": rows.iter().filter(|r| r["state"] != "unread" && !drawable(r) && r["unsized"] != true).map(|r| json!({"label": r["label"],
-            "why": ([&r["excluded"], &r["why"]].into_iter().find(|w| super::truthy(w)).cloned().unwrap_or(json!("cannot take a seat")))})).collect::<Vec<_>>(),
+            "why": ([&r["excluded"], &r["why"]].into_iter().find(|w| super::truthy(w)).cloned().unwrap_or(json!(super::kernel::NO_REASON)))})).collect::<Vec<_>>(),
         "unread": unread,
         "lifted": summed.iter().filter(|r| r["lifted"] == true && r["takeable"] != false).map(|r| r["label"].clone()).collect::<Vec<_>>()});
     let read: Vec<&&Value> = summed.iter().filter(|r| r["read_at"].is_number()).collect();

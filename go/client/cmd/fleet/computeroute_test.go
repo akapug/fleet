@@ -32,7 +32,7 @@ func TestAColdUnboundFabCallBindsWithNoPython(t *testing.T) {
 		bindHopFile:                "#!/bin/sh\necho \"python-hop $*\"\nexit 97\n",
 		"bin/fabc-client":          "#!/bin/sh\necho \"client root=$FABD_CLIENT_ROOT project=$FABD_PROJECT dialect=$FABD_DIALECT $*\"\n",
 		"bin/fabc":                 "#!/bin/sh\necho \"python-client $*\"\nexit 98\n",
-		"fleetd/defaults.json":     `{"keys": {"fabd_route.unknown_exit": {"type": "int", "default": 90, "min": 1, "max": 255}}}`,
+		"fleetd/defaults.json":     `{"keys": {}}`,
 		"fleetd/fab-defaults.json": string(catalog),
 	} {
 		path := filepath.Join(release, rel)
@@ -133,6 +133,102 @@ func TestAColdUnboundFabCallBindsWithNoPython(t *testing.T) {
 	}
 }
 
+// A checkout's project is found whatever its remote is called. Good Times' landing rounds ran as "scratch": the
+// lander's store calls the address "origin", their registered checkout calls it "github".
+func TestAProjectIsFoundWhateverItsRemoteIsCalled(t *testing.T) {
+	client := buildClient(t)
+	table := testTable("new")
+	table["routes"] = map[string]string{"fleet projects": routeNew, "fab test": routeNew}
+	estate, entry := plantPair(t, client, table)
+	release := filepath.Join(estate, "releases", testNew)
+	home := t.TempDir()
+	scratch := plantResolver(t, release, home)
+	if err := os.WriteFile(filepath.Join(release, "bin", "fabc-client"), []byte("#!/bin/sh\necho \"client root=$FABD_CLIENT_ROOT\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	checkout := func(remotes ...string) string {
+		dir := filepath.Join(t.TempDir(), "co")
+		git := func(args ...string) {
+			cmd := exec.Command(gitBin, args...)
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+		git("init", "-q", dir)
+		for i := 0; i < len(remotes); i += 2 {
+			git("-C", dir, "remote", "add", remotes[i], remotes[i+1])
+		}
+		return dir
+	}
+	const gt, other = "ssh://github.com/o/good.git", "ssh://github.com/o/other.git"
+	// The registered folder's name has capitals: a clone of it must still find it by its path.
+	good := checkout("github", gt)
+	// A submodule's section holds a url too and is no remote.
+	withSubmodule := checkout("github", gt)
+	held, err := os.OpenFile(filepath.Join(withSubmodule, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := held.WriteString("[submodule \"lib\"]\n\turl = " + other + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	held.Close()
+	registry, _ := json.Marshal(map[string]any{"projects": map[string]any{
+		"good":  map[string]any{"path": good, "kind": "git"},
+		"other": map[string]any{"path": checkout("origin", other), "kind": "git"}}})
+	own := filepath.Join(home, "good", "fabd-client")
+	for path, body := range map[string]string{
+		filepath.Join(own, routeClientFile):                          "{}",
+		filepath.Join(home, "other", "fabd-client", routeClientFile): "{}",
+		filepath.Join(home, "_global", "registry.json"):              string(registry),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(dir string) (string, string) {
+		cmd := exec.Command(filepath.Join(filepath.Dir(entry), "fab"), "test", "--repo", dir, "--", "true")
+		cmd.Dir, cmd.Env = home, []string{"FLEET_HOME=" + home, "PATH=" + filepath.Dir(gitBin), "HOME=" + home}
+		var out, errb strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		cmd.Run()
+		return strings.TrimSpace(out.String()), errb.String()
+	}
+	for name, dir := range map[string]string{
+		"a store that calls the address origin": checkout("origin", "https://github.com/o/good"),
+		"a clone that calls it github":          checkout("github", gt),
+		"a submodule of another project":        withSubmodule,
+		"a clone of the local folder":           checkout("origin", good),
+		"a clone by a file address":             checkout("origin", "file://"+good),
+		"an unknown origin beside it":           checkout("origin", "ssh://github.com/me/fork.git", "up", gt),
+	} {
+		if out, stderr := run(dir); out != "client root="+own {
+			t.Errorf("%s: %q, want the project's root %s (stderr %q)", name, out, own, stderr)
+		}
+	}
+	for name, c := range map[string]struct{ dir, says string }{
+		"no match":     {checkout("mine", "https://bob:s3cret@example.invalid/me/x.git?token=t0ken"), "mine=example.invalid/me/x"},
+		"two projects": {checkout("a", gt, "b", other), "good, other"},
+	} {
+		out, stderr := run(c.dir)
+		if out != "client root="+scratch || !strings.Contains(stderr, c.says) || !strings.Contains(stderr, "fleet projects") ||
+			strings.Contains(stderr, "s3cret") || strings.Contains(stderr, "t0ken") || strings.Contains(stderr, "bob") {
+			t.Errorf("%s: %q, stderr %q; want scratch and one line naming %q, no credential", name, out, stderr, c.says)
+		}
+		if _, again := run(c.dir); strings.Contains(again, "scratch") {
+			t.Errorf("%s: the line came twice in a day: %q", name, again)
+		}
+	}
+}
+
 // plantResolver gives a fixture release what the front's resolver reads (the fab settings catalog, the unknown exit's) and
 // gives home a client root for the unregistered project, so an unbound call from no registered checkout binds there.
 func plantResolver(t *testing.T, release, home string) string {
@@ -144,7 +240,7 @@ func plantResolver(t *testing.T, release, home string) string {
 	root := filepath.Join(home, "scratch", "fabd-client")
 	for path, body := range map[string]string{
 		filepath.Join(release, "fleetd", "fab-defaults.json"): string(catalog),
-		filepath.Join(release, "fleetd", "defaults.json"):     `{"keys": {"fabd_route.unknown_exit": {"type": "int", "default": 90, "min": 1, "max": 255}}}`,
+		filepath.Join(release, "fleetd", "defaults.json"):     `{"keys": {}}`,
 		filepath.Join(root, routeClientFile):                  "{}",
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

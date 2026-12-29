@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use fleetd_infra::fs::configwrite::expand_path;
 use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
+pub use fleetd_infra::time::epoch_ts;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -23,9 +24,9 @@ pub const SCHEMA: i64 = 1;
 pub const PRODUCER: &str = "fleet";
 pub const ON_KEY: &str = "vitals.collect";
 pub const PATH_KEY: &str = "vitals.path";
-pub const STALE_KEY: &str = "vitals.stale_after_s";
 pub const DEVICES_KEY: &str = "vitals.devices";
-pub const PROBE_TIMEOUT_KEY: &str = "vitals.probe_timeout_s";
+/// Timeout in seconds for one remote box vitals probe.
+pub const PROBE_TIMEOUT_S: i64 = 30;
 pub const SSH_KEY: &str = "vitals.ssh_argv";
 pub const FAB_CLI_KEY: &str = "forge.fab_cli";
 /// Default pack-claim file path checked by vitals probes.
@@ -74,23 +75,16 @@ impl VitalsSettings {
         Self {
             collect: s.bool(ON_KEY),
             path: s.text(PATH_KEY),
-            stale_after_s: s.int(STALE_KEY),
+            stale_after_s: fleetd_infra::VITALS_STALE_AFTER_S as i64,
             devices: s.text(DEVICES_KEY),
             claim_file: VITALS_CLAIM_FILE.to_owned(),
-            probe_timeout_s: s.int(PROBE_TIMEOUT_KEY),
+            probe_timeout_s: PROBE_TIMEOUT_S,
             excluded_fs_types: VITALS_EXCLUDED_FS_TYPES.iter().map(|w| (*w).to_owned()).collect(),
             ssh_argv: s.words(SSH_KEY),
             self_aliases: VITALS_SELF_ALIASES.iter().map(|w| (*w).to_owned()).collect(),
             fab_cli: s.text(FAB_CLI_KEY),
         }
     }
-}
-
-/// Format Unix epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` via `fleetd_infra::time::UtcTimestamp`.
-pub fn epoch_ts(epoch_s: i64) -> String {
-    UtcTimestamp::from_unix_parts(epoch_s, 0)
-        .map(UtcTimestamp::format_utc_seconds)
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 
 /// Compute age in seconds between `now_s` and an ISO-8601 UTC timestamp string.
@@ -840,7 +834,6 @@ pub fn apply_payload(node: &mut Map<String, Value>, payload: &Map<String, Value>
 }
 
 
-
 /// vitals_probe.py PSEUDO_FS: filesystem types that are no disk.
 const PSEUDO_FS: [&str; 15] = [
     "tmpfs", "devtmpfs", "overlay", "squashfs", "proc", "sysfs", "cgroup", "cgroup2", "efivarfs", "securityfs", "debugfs",
@@ -1158,18 +1151,6 @@ static PCI_NAME_CACHE: OnceLock<Mutex<PciNameCache>> = OnceLock::new();
 
 fn pci_name_cache() -> &'static Mutex<PciNameCache> {
     PCI_NAME_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "housekeeping.vitals.pci_name_cache",
-                "vitals.rs:PCI_NAME_CACHE",
-                "stat-keyed pci.ids vendor:device lookup cache for vitals-probe",
-            )
-            .bound(PCI_NAME_CACHE_CAP);
-            let Some(cache) = PCI_NAME_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(cache, |r, c| r.entries(c.entries.len()))])
-        });
         Mutex::new(PciNameCache::default())
     })
 }

@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 
 pub const TREES_DIR: &str = "trees";
 pub const READS_LOG: &str = "reads.jsonl";
-/// The reader log turns over to its one older generation (`reads.jsonl.1`) at this size, as
-/// stop_guard.reads_ledger_mb does for the Stop reads ledger: it holds at most twice this.
+/// The reader log turns over to its one older generation (`reads.jsonl.1`) at this size: it holds at most twice this.
 pub const READS_LOG_MAX_BYTES: u64 = 16 << 20;
 pub const MAX_ENTRIES: usize = 16;
 pub const TREE_VERDICT_BYTES: u64 = 1 << 20;

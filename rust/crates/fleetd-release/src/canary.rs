@@ -348,7 +348,6 @@ pub fn check_fork_watch(estate_root: &Path, channel: door::Channel, forks_per_se
 }
 
 const SERVING_CANARY_KEYS: &[&str] = &[
-    "fleetd.rust_native_ops", "fleetd.rust_native_ops_pilots", "fleetd.rust_native_hook_events",
     "console.write_routes",
 ];
 const SETTING_ROLLBACK_MARKER: &str = "[release-canary-rollback]";
@@ -455,4 +454,16 @@ pub fn setting_canary_status(estate_root: &Path, settings: &CanarySettings) -> R
     let active: Option<SettingCanaryArm> = read_json_opt(&estate_root.join(&settings.setting_canary_filename))?;
     let audit: Vec<SettingCanaryArm> = read_jsonl_lines(&estate_root.join(&settings.setting_audit_filename))?;
     Ok(serde_json::json!({ "active": active, "audit": audit }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_canary_keys_exist_in_shipped_fleet_catalog() {
+        let cat = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+        let retired: Vec<&&str> = SERVING_CANARY_KEYS.iter().filter(|&&k| !cat.keys.contains_key(k)).collect();
+        assert!(retired.is_empty(), "SERVING_CANARY_KEYS holds keys absent from shipped_fleet.json: {retired:?}");
+    }
 }

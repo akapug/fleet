@@ -6,8 +6,8 @@
 //! once per blind stretch through one shared alarm (`switch_blind`).
 
 use super::agy::{
-    account_of, binary_of, cached_reading, five_hour_spent, left, no_conversation, orca_reading,
-    pct, roomy_login, seat_bucket, user_home, with_account, Account, Orca,
+    account_of, cached_reading, five_hour_spent, left, no_conversation, orca_reading,
+    pct, record_binary, roomy_login, seat_bucket, user_home, with_account, Account, Orca,
 };
 use super::rule::{self, Reading};
 use super::{real, HostAccount, Pass, RETIRING};
@@ -265,8 +265,7 @@ fn rehearse_one_orca(
             item.seat, item.from_name
         )
     };
-    let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
-    let Some(binary) = binary_of(cmd) else {
+    let Some(binary) = record_binary(&p.s, rec) else {
         return fail("record agent_cmd runs no agy".into());
     };
     if let Err(why) = find_program(&binary) {
@@ -377,7 +376,7 @@ pub(super) fn gemini_legacy(
             continue;
         };
         let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
-        let (Some(active), Some(binary)) = (account_of(accts, cmd), binary_of(cmd)) else {
+        let (Some(active), Some(binary)) = (account_of(accts, cmd), record_binary(&p.s, rec)) else {
             lines.push(format!(
                 "rehearsal gemini: would not move {seat} from ?: agent_cmd names no agy account or binary (no move)"
             ));

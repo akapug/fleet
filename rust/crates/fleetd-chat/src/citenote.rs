@@ -14,7 +14,6 @@ use crate::citeanchor::recover_line;
 use crate::gitread::{git, git_stdin};
 use crate::lineremap::{parse_hunk_headers, remap_line_through_hunks, DiffHunkWire, RemappedLineWire};
 use crate::render::{field, Row};
-use fleetd_infra::heap::Reading;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -47,40 +46,8 @@ static NOTE_CACHE: OnceLock<Mutex<NoteCache>> = OnceLock::new();
 
 fn note_cache() -> &'static Mutex<NoteCache> {
     NOTE_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![note_cache_census()]));
         Mutex::new(NoteCache::default())
     })
-}
-
-fn note_cache_census() -> Reading {
-    let r = Reading::new(
-        "chat.citenote.notes",
-        "citenote.rs:NOTE_CACHE",
-        "NOTE_CACHE_CAP (8192) resident cite-note answers",
-    )
-    .bound(NOTE_CACHE_CAP);
-    let Some(cache) = NOTE_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, held| {
-        let bytes: usize = held
-            .entries
-            .iter()
-            .map(|(k, (_, v))| {
-                k.repo.as_os_str().len()
-                    + k.tip.capacity()
-                    + k.ts.capacity()
-                    + k.path.capacity()
-                    + v.as_ref().map_or(0, String::capacity)
-                    + 160
-            })
-            .sum();
-        r.entries(held.entries.len()).bytes(bytes as u64)
-    })
-}
-
-pub(crate) fn census() -> Vec<Reading> {
-    vec![note_cache_census()]
 }
 
 fn note_cache_get(key: &NoteKey) -> Option<Option<String>> {

@@ -192,7 +192,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         unsized_rows |= !visitor && size == "not read";
         let add = if sid.is_empty() { String::new() } else if held.iter().any(|x| x == sid) { r#"<span class="pill ok">picked</span>"#.into() } else if visitor { String::new() } else {
             let mut next = held.clone(); next.push(sid.to_owned());
-            let mut btn = format!(r#"<a class="pill" href="{}">get resume line</a>"#, esc(&tray_href(&next, q, all, synthetic)));
+            let mut btn = format!(r#"<a class="pill" href="{}">pick to resume</a>"#, esc(&tray_href(&next, q, all, synthetic)));
             if door.is_some() && matches!(harness, "claude" | "codex") {
                 btn.push_str(&format!(r#" <a class="pill" href="{}">move or shrink</a>"#, esc(&crate::owner_forms::href("session", sid))));
             }
@@ -238,7 +238,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             || format!(r#"<p class="notice">{}<span class="cli"> Each line, with --go, opens its pane from a terminal.</span></p>"#, why),
             |_| String::new(), // its button stands above the page (crate::owner_forms::tray)
         );
-        format!(r#"<h2>Picked sessions <small>{} session{} to resume together. Bookmark this page to keep the set. <a href="{}">Empty it</a></small></h2>{go}<div class="nodes">{cards}</div>"#, held.len(), if held.len() == 1 { "" } else { "s" }, esc(&tray_href(&[], q, all, synthetic)))
+        format!(r#"<h2>Picked sessions <small>{} session{} to resume together. Bookmark this page to keep the set. <a class="pill" href="{}">Empty it</a></small></h2>{go}<div class="nodes">{cards}</div>"#, held.len(), if held.len() == 1 { "" } else { "s" }, esc(&tray_href(&[], q, all, synthetic)))
     };
     let scope = if all { "every session the catalog holds:" } else { "the newest" };
     let age = ago_words(page_age_s(data, None).unwrap_or(0));
@@ -490,7 +490,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let apart = view.shown.iter().find(|r| r.key == asked).filter(|_| !page_rows.iter().any(|r| r.key == asked)).or(alone.as_ref());
     let rows_html: String = apart.into_iter().chain(page_rows).map(|row| {
         let open = !asked.is_empty() && row.key == asked;
-        let act = if view.product == "fleet" && DUTY_KEYS.contains(&row.key.as_str()) { "Settings grant required".into() }
+        let act = if view.product == "fleet" && DUTY_KEYS.contains(&row.key.as_str()) { "Not changed on this page".into() }
             else if open { String::new() }
             else { setting_change(eff_door, &row.key, view.q, page) };
         let val_cell = if row.value.as_str() == Some(signed::SIGN_IN) {
@@ -534,7 +534,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         view.keys_n, view.changed_n, view.product, esc(view.q)
     );
     let table = if rows_html.is_empty() { r#"<p class="sub">None.</p>"#.into() } else { format!(r#"{nav}<div class="scroll"><table class="cols keys"><tr><th>Setting</th><th>Value</th><th>Source</th><th></th></tr>{rows_html}</table></div>"#) };
-    let more = if view.matched_n > view.shown.len() as u64 { format!(r#"<p class="sub">{} more: narrow the search.</p>"#, view.matched_n - view.shown.len() as u64) } else { String::new() };
+    let more = if view.matched_n > view.shown.len() as u64 { format!(r#"<p class="sub">The first {} are listed, {} more are not. Type part of a name in Find a setting above.</p>"#, SETTINGS_ROWS_SHOWN, view.matched_n - view.shown.len() as u64) } else { String::new() };
     let list = if view.q.is_empty() {
         let open = if !asked.is_empty() || !page.is_empty() { " open" } else { "" };
         format!(r#"{lost}<details class="quiet"{open}><summary>Not at their default</summary>{table}{more}</details>"#)
@@ -546,7 +546,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         else { esc("The build runner's settings are read here; your door does not change them yet.") };
     let pauses = if view.show_pauses {
         format!(
-            r#"<p class="sub">Context-bounded compaction (power-compaction via <code>seatconfig.auto_compact_enabled</code>) holds a declared duty (Settings grant required). To pause it, use a seat with the settings grant and name the deadline, reason and duty holder or accepted loss.</p>{}"#,
+            r#"<p class="sub">Agents shorten their own memory before it is full. The setting is <code>seatconfig.auto_compact_enabled</code>. It is not switched off here. An agent that may change settings can pause it for a stated time, with a reason:</p>{}"#,
             same_cli(&["fleet settings set seatconfig.auto_compact_enabled false --until 30m --because WHY --accept-loss WHY"])
         )
     } else { String::new() };
@@ -580,7 +580,7 @@ fn draw_signing_record(rec: &Value) -> String {
         else if st == "ok" { r#"<p class="sub">What it says is shown when you are signed in.</p>"#.to_owned() } else { String::new() };
     if bopt(rec, "masked") && !body.is_empty() { said.push_str(r#"<p class="sub">[masked]; the record itself is unchanged</p>"#); }
     let cli = match sv(rec, "command") { "" => String::new(), c => same_cli(&[c]) };
-    format!(r#"<div class="notice"><h2 id="record">Record <small>{} {}, read now</small></h2>{said}{body}{cli}<p class="sub"><a href="/signing">Back to every record</a></p></div>"#, esc(kind), esc(&id))
+    format!(r#"<div class="notice"><h2 id="record">Record <small>{} {}, read now</small></h2>{said}{body}{cli}<p class="sub"><a class="lone" href="/signing">Back to every record</a></p></div>"#, esc(kind), esc(&id))
 }
 
 /// The page's clock: every instant is said in the reader's own zone.
@@ -683,7 +683,7 @@ fn draw_signing_agents(seats: Option<&Value>, clock: &Clock<'_>) -> String {
     }
     let rows = rows_of(Some(seats));
     if rows.is_empty() {
-        return format!(r#"{title}<p>Not recorded yet. No seat keeps a record of its tool calls yet (seats with a model proxy: {}). A seat starts one when named in <code>notary.seats</code> (proxy <code>notary.enabled</code> or hook-recorded <code>notary/notary.jsonl</code>).</p>"#, count_words(seats, "proxied"));
+        return format!(r#"{title}<p title="An agent starts one when named in notary.seats (with notary.enabled, or a hook-recorded notary/notary.jsonl). Agents with a model proxy: {}.">Not recorded yet. No agent keeps a record of what it does with its tools.</p>"#, count_words(seats, "proxied"));
     }
     // An agent that wrote nothing down and whose record checked clear has nothing to show; one nobody could check does.
     let (idle, mut busy): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| r.get("digest").and_then(|d| u64_val(d, &["calls"])) == Some(0) && matches!(seat_check(r), SeatCheck::Clear));
@@ -833,7 +833,7 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
 }
 
 /// The one line that stands where a column of receipts would say nothing.
-pub(crate) fn no_receipt_since(at: f64, now: f64, zone: &Zone) -> String { format!("No receipt is kept for a change landed since {}.", look_feed::stamp(at, now, zone)) }
+pub(crate) fn no_receipt_since(at: f64, now: f64, zone: &Zone) -> String { format!("No change landed since {} has a signed receipt of its checks.", look_feed::stamp(at, now, zone)) }
 
 /// What the Signing page draws from, each source as it was read.
 struct Signing<'a> {
@@ -933,7 +933,7 @@ impl Signing<'_> {
         if calls.is_empty() && !whole { return format!("What your agents asked for was <b>{NOT_READ}</b>."); }
         let (sum, agents) = (calls.iter().fold(0u64, |a, n| a.saturating_add(*n)), calls.iter().filter(|n| **n > 0).count() as u64);
         let span = self.old_reading().map_or_else(|| "in the last 24 hours".into(), |at| format!("in the 24 hours before {at}"));
-        format!("<b>{agents}</b> {} wrote down {}<b>{}</b> request{} {span}.", agents_word(agents), if whole { "" } else { "at least " }, count_commas(sum), if sum == 1 { "" } else { "s" })
+        format!("<b>{agents}</b> of {} agents wrote down {}<b>{}</b> request{} {span}.", rows.len(), if whole { "" } else { "at least " }, count_commas(sum), if sum == 1 { "" } else { "s" })
     }
 
     /// How many changes landed in the day, and how many of them keep a receipt that reads as it was written.
@@ -1066,6 +1066,10 @@ impl Signing<'_> {
         let chain = self.chain;
         let state = chain.map_or("ok", |c| sv(c, "state"));
         // A chain that did not read says so first: "no rule changes" is a claim only a read chain can make.
+        // No file at all: only the fleet before this one wrote it, so a newer one never had it. A lost one looks the same.
+        if state != "ok" && chain.is_some_and(|c| sv(c, "why") == crate::backing::ReadError::NotFound.to_string()) {
+            return r#"<h2 id="chain">Rule records</h2><p class="notice warn">There are no rule records here. Nothing adds to this list any more, so a new fleet has none; if this one had some, they are missing.</p>"#.into();
+        }
         if state != "ok" {
             return format!(r#"<h2 id="chain">Rule records</h2><p class="notice warn">{}: {}</p>"#, esc(state), esc(chain.map_or("", |c| sv_any(c, &["why", "path"]))));
         }
@@ -1094,7 +1098,7 @@ impl Signing<'_> {
         let receipts = r#"<section id="part-receipts" class="part" data-part="receipts"><h2 id="native-records">Receipts fab kept</h2><p class="sub" data-part-wait>Not read yet; <a href="/signing?part=receipts#native-records">ask for them here</a>.</p></section>"#;
         let title = r#"<h2 id="activity">What happened on this machine <small>newest first; not signed</small></h2>"#;
         let body = match self.events {
-            None => r#"<p class="notice warn">UNKNOWN: host activity journal is not bound to this console.</p>"#.to_owned(),
+            None => r#"<p class="notice warn">Not known: this page is not connected to the list of what happened on this computer.</p>"#.to_owned(),
             Some(ev) if sv(ev, "state") != "ok" => format!(r#"<p class="notice warn">{}: {}</p>"#, esc(sv(ev, "state")), esc(sv_any(ev, &["path", "why"]))),
             Some(ev) => {
                 let (win, nav) = row_window(rows_of(Some(ev)), query, "activity_page", "/signing", LOG_SHOWN);

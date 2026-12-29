@@ -9,13 +9,13 @@ use crate::record::{s, Record};
 use crate::settings::Settings;
 use fleetd_infra::checkpoint::{self, Cursor};
 use fleetd_infra::crypto::Sha256Running;
-use fleetd_infra::filecache::{AppendProbe, FileStamp};
+use fleetd_infra::fs::LockGuard;
 use fleetd_infra::json::truthy;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 const SCHEMA: u64 = 1;
 const KIND: &str = "fab-ledger-routes";
@@ -53,8 +53,19 @@ impl Paths {
 }
 
 pub fn checkpoint_path(root: &Path, paths: &Paths) -> PathBuf {
+    // One file for each program that folds otherwise, as the record's (`crate::record::checkpoint_path`).
+    static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        fleetd_infra::crypto::digest_of_each([
+            member_code(), include_str!("../../fleetd-infra/src/ledger.rs"),
+            include_str!("../../fleetd-infra/src/fs/chain.rs"), include_str!("../../fleetd-infra/src/crypto.rs"),
+        ])
+    });
+    root.join(".state/folds").join(format!("{}-{}.ckpt", checkpoint_stem(paths), &CODE[..12]))
+}
+
+fn checkpoint_stem(paths: &Paths) -> String {
     let digest = fleetd_infra::crypto::sha256_hex(paths.ledger.to_string_lossy().as_bytes());
-    root.join(".state/folds").join(format!("task-union-{}.ckpt", &digest[..12]))
+    format!("task-union-{}", &digest[..12])
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,9 +88,6 @@ pub struct ColdLoc {
     pub len: u32,
 }
 
-impl fleetd_infra::heap::HeapSize for ColdLoc {
-    fn heap_bytes(&self) -> usize { 0 }
-}
 
 /// Fields kept hot in RAM for an ended (closed/done/archived/abandoned/dropped/cancelled) row: everything bulk scans
 /// (`fab task list`, `priorities`, `legacy::pick`, `relinked`, `current`, `map_index` rev & hit rendering) read without
@@ -106,125 +114,6 @@ fn is_ended_row(row: &Row) -> bool {
     matches!(st, "closed" | "done" | "archived" | "abandoned" | "dropped" | "cancelled" | "canceled")
 }
 
-const COLD_ROW_CACHE_MAX_FILES: usize = 32;
-const COLD_ROW_CACHE_MAX_BYTES: usize = 96 << 20;
-
-type ColdKey = (u64, u32);
-type ColdSlice = (ColdKey, Arc<[u8]>);
-type ColdHit<'a> = (usize, ColdLoc, &'a str, Arc<[u8]>);
-
-struct ColdFileEntry {
-    tick: u64,
-    probe: AppendProbe,
-    rows: HashMap<ColdKey, Arc<[u8]>>,
-    bytes: usize,
-}
-
-#[derive(Default)]
-struct ColdRowCache {
-    tick: u64,
-    total_bytes: usize,
-    files: HashMap<PathBuf, ColdFileEntry>,
-}
-
-impl ColdRowCache {
-    fn row_cost(len: usize) -> usize {
-        len.saturating_add(48)
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some(old) = self.files.remove(path) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-    }
-
-    fn evict_other_for(&mut self, keep: &Path, need_bytes: usize, need_slot: bool) {
-        while (need_slot && self.files.len() >= COLD_ROW_CACHE_MAX_FILES)
-            || self.total_bytes.saturating_add(need_bytes) > COLD_ROW_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self
-                .files
-                .iter()
-                .filter(|(k, _)| k.as_path() != keep)
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove(&oldest);
-        }
-    }
-
-    fn put_or_merge(&mut self, path: PathBuf, probe: AppendProbe, fresh: Vec<ColdSlice>, replace: bool) {
-        if replace {
-            self.remove(&path);
-        }
-        let add_bytes: usize = fresh
-            .iter()
-            .filter(|(k, _)| self.files.get(&path).is_none_or(|e| !e.rows.contains_key(k)))
-            .map(|(_, b)| Self::row_cost(b.len()))
-            .sum();
-        let need_slot = !self.files.contains_key(&path);
-        let budget_want = add_bytes.min(COLD_ROW_CACHE_MAX_BYTES);
-        self.evict_other_for(&path, budget_want, need_slot);
-        if need_slot && self.files.len() >= COLD_ROW_CACHE_MAX_FILES {
-            return;
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let entry = self.files.entry(path).or_insert_with(|| ColdFileEntry {
-            tick,
-            probe: probe.clone(),
-            rows: HashMap::new(),
-            bytes: 0,
-        });
-        entry.tick = tick;
-        entry.probe = probe;
-        for (k, v) in fresh {
-            let cost = Self::row_cost(v.len());
-            if let Some(prev) = entry.rows.get(&k) {
-                let old_cost = Self::row_cost(prev.len());
-                if self.total_bytes.saturating_sub(old_cost).saturating_add(cost) > COLD_ROW_CACHE_MAX_BYTES {
-                    continue;
-                }
-                entry.rows.insert(k, v);
-                entry.bytes = entry.bytes.saturating_sub(old_cost).saturating_add(cost);
-                self.total_bytes = self.total_bytes.saturating_sub(old_cost).saturating_add(cost);
-            } else {
-                if self.total_bytes.saturating_add(cost) > COLD_ROW_CACHE_MAX_BYTES {
-                    continue;
-                }
-                entry.rows.insert(k, v);
-                entry.bytes = entry.bytes.saturating_add(cost);
-                self.total_bytes = self.total_bytes.saturating_add(cost);
-            }
-        }
-    }
-}
-
-static COLD_ROW_CACHE: OnceLock<Mutex<ColdRowCache>> = OnceLock::new();
-
-fn cold_row_cache() -> &'static Mutex<ColdRowCache> {
-    COLD_ROW_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![cold_row_cache_census()]));
-        Mutex::new(ColdRowCache::default())
-    })
-}
-
-fn cold_row_cache_census() -> fleetd_infra::heap::Reading {
-    fleetd_infra::heap::Reading::new(
-        "tasks.cold_rows",
-        "union.rs:COLD_ROW_CACHE",
-        "COLD_ROW_CACHE_MAX_FILES (32) / COLD_ROW_CACHE_MAX_BYTES (96 MiB)",
-    )
-    .bound(COLD_ROW_CACHE_MAX_FILES)
-    .bound_bytes(COLD_ROW_CACHE_MAX_BYTES as u64)
-    .read(cold_row_cache(), |r, held| {
-        let rows: usize = held.files.values().map(|e| e.rows.len()).sum();
-        r.entries(rows).bytes(held.total_bytes as u64)
-    })
-}
-
 fn decode_cold_row(path: &Path, loc: ColdLoc, expected_id: &str, raw: &[u8]) -> Result<Row, String> {
     let row: Row = fleetd_infra::json::decode(raw)
         .map_err(|e| format!("cold row {expected_id} in {} at {}+{} does not decode: {e}", path.display(), loc.offset, loc.len))?;
@@ -240,134 +129,26 @@ pub(crate) fn read_cold_row(path: &Path, loc: ColdLoc, expected_id: &str) -> Res
     Ok(rows.pop().expect("single cold loc returns one row").1)
 }
 
-/// Rehydrate a batch of cold-slimmed rows from one ledger file, reusing append-verified cached slices
-/// (`COLD_ROW_CACHE`) so settled or append-only `task.list --all --json` calls avoid re-reading 15 MiB.
+/// Rehydrate a batch of cold-slimmed rows from one ledger file: one open, one read a row, in file order.
 pub(crate) fn read_cold_rows_from_file(path: &Path, locs: &[(usize, ColdLoc, &str)]) -> Result<Vec<(usize, Row)>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
     if locs.is_empty() {
         return Ok(Vec::new());
     }
-    // Fast settled path: 0 file opens and 0 read bytes when file stamp is settled and all locs are cached.
-    if let Some(stamp) = FileStamp::of_file(path).filter(FileStamp::settled) {
-        let cached: Option<Vec<ColdHit<'_>>> = {
-            let mut guard = cold_row_cache().lock().unwrap_or_else(|e| e.into_inner());
-            guard.tick = guard.tick.wrapping_add(1);
-            let tick = guard.tick;
-            guard.files.get_mut(path).and_then(|entry| {
-                if entry.probe.stamp != stamp {
-                    return None;
-                }
-                entry.tick = tick;
-                let mut hits = Vec::with_capacity(locs.len());
-                for &(idx, loc, expected_id) in locs {
-                    let raw = entry.rows.get(&(loc.offset, loc.len))?;
-                    hits.push((idx, loc, expected_id, Arc::clone(raw)));
-                }
-                Some(hits)
-            })
-        };
-        if let Some(hits) = cached {
-            let mut out = Vec::with_capacity(hits.len());
-            for (idx, loc, expected_id, raw) in hits {
-                out.push((idx, decode_cold_row(path, loc, expected_id, &raw)?));
-            }
-            return Ok(out);
-        }
-    }
-
-    let mut ordered: Vec<(usize, ColdLoc, &str)> = locs.to_vec();
-    ordered.sort_by_key(|&(_, loc, _)| loc.offset);
-    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
-        .map_err(|e| format!("cold rows unreadable in {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cold rows unreadable in {}: {e}", path.display()))?;
-    if !meta.is_file() {
+    let why = |e: std::io::Error| format!("cold rows unreadable in {}: {e}", path.display());
+    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(why)?;
+    if !file.metadata().map_err(why)?.is_file() {
         return Err(format!("cold rows unreadable in {}: not a regular file", path.display()));
     }
-    let post_stamp = FileStamp::from_meta(&meta);
-
-    let cached_probe = cold_row_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .files
-        .get(path)
-        .map(|e| e.probe.clone());
-    let prefix_ok = cached_probe
-        .as_ref()
-        .is_some_and(|probe| probe.prefix_matches(&mut file, post_stamp));
-
-    let mut raw_hits: Vec<ColdHit<'_>> = Vec::with_capacity(ordered.len());
-    let mut missing: Vec<(usize, ColdLoc, &str)> = Vec::new();
-    if prefix_ok {
-        let mut guard = cold_row_cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.tick = guard.tick.wrapping_add(1);
-        let tick = guard.tick;
-        if let Some(entry) = guard.files.get_mut(path) {
-            entry.tick = tick;
-            let safe_end = entry.probe.read_to;
-            for &(idx, loc, expected_id) in &ordered {
-                let end = loc.offset.saturating_add(u64::from(loc.len));
-                if end <= safe_end {
-                    if let Some(raw) = entry.rows.get(&(loc.offset, loc.len)) {
-                        raw_hits.push((idx, loc, expected_id, Arc::clone(raw)));
-                        continue;
-                    }
-                }
-                missing.push((idx, loc, expected_id));
-            }
-        } else {
-            missing = ordered;
-        }
-    } else {
-        missing = ordered;
-    }
-
-    let mut freshly_read: Vec<ColdSlice> = Vec::with_capacity(missing.len());
-    for (idx, loc, expected_id) in missing {
-        let why = |e: std::io::Error| format!("cold row {expected_id} unreadable in {} at {}+{}: {e}", path.display(), loc.offset, loc.len);
-        file.seek(SeekFrom::Start(loc.offset)).map_err(why)?;
-        let mut buf = vec![0u8; loc.len as usize];
-        file.read_exact(&mut buf).map_err(why)?;
-        let raw: Arc<[u8]> = Arc::from(buf);
-        freshly_read.push(((loc.offset, loc.len), Arc::clone(&raw)));
-        raw_hits.push((idx, loc, expected_id, raw));
-    }
-
-    let needs_cache_update = !prefix_ok
-        || !freshly_read.is_empty()
-        || cached_probe.as_ref().is_none_or(|p| p.stamp != post_stamp);
-    if needs_cache_update && post_stamp.len > 0 {
-        let end_stamp = file.metadata().ok().map(|m| FileStamp::from_meta(&m));
-        let end_ok = end_stamp.is_some_and(|s| {
-            s == post_stamp
-                || (s.dev == post_stamp.dev && s.ino == post_stamp.ino && s.len > post_stamp.len)
-        });
-        if let (true, Some(end_s)) = (end_ok, end_stamp) {
-            let still_valid = !prefix_ok
-                || cached_probe.as_ref().is_none_or(|p| p.prefix_matches(&mut file, end_s));
-            if still_valid {
-                if let Ok(probe) = AppendProbe::capture(&mut file, end_s, post_stamp.len) {
-                    cold_row_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .put_or_merge(path.to_path_buf(), probe, freshly_read, !prefix_ok);
-                }
-            } else {
-                cold_row_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-            }
-        } else if !prefix_ok {
-            cold_row_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-        }
-    } else if !prefix_ok {
-        cold_row_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-    }
-
-    let mut out = Vec::with_capacity(raw_hits.len());
-    for (idx, loc, expected_id, raw) in raw_hits {
-        out.push((idx, decode_cold_row(path, loc, expected_id, &raw)?));
-    }
-    Ok(out)
+    let mut ordered = locs.to_vec();
+    ordered.sort_by_key(|&(_, loc, _)| loc.offset);
+    let mut raw = Vec::new();
+    ordered.into_iter().map(|(idx, loc, expected_id)| {
+        raw.resize(loc.len as usize, 0);
+        file.read_exact_at(&mut raw, loc.offset)
+            .map_err(|e| format!("cold row {expected_id} unreadable in {} at {}+{}: {e}", path.display(), loc.offset, loc.len))?;
+        Ok((idx, decode_cold_row(path, loc, expected_id, &raw)?))
+    }).collect()
 }
 
 /// The published union: the latest row of every id, each migrated id's current one, and each own-ledger row's project.
@@ -1036,7 +817,8 @@ pub fn current_with_native(rows: &Rows, native: &HashMap<&str, &Row>, held: &mut
         let row = before.remove(id).filter(|row| s(row, "native_revision") == revision).unwrap_or_else(|| {
             let mut row = task_row_of(record, revision);
             by_what_it_is_about(&mut row);
-            Arc::new(row)
+            // Kept for as long as its record stands: without the room the inserts grew.
+            Arc::new(row.into_iter().collect())
         });
         held.insert(id.to_owned(), Arc::clone(&row));
         place.insert(row);
@@ -1112,6 +894,14 @@ impl Union {
     pub fn read_kept(&mut self, root: &Path, st: &Settings, paths: &Paths, save: bool) -> Result<Arc<Rows>, String> {
         let (ckpt, first, began) = (checkpoint_path(root, paths), self.resumed.is_none(), std::time::Instant::now());
         if first { self.resumed = Some(self.load_checkpoint(&ckpt)); }
+        // No fold of this program yet: one reader reads the ledgers whole and saves (`record::whole_read_turn`).
+        let turn = if first && self.resumed.as_ref().is_some_and(Result::is_err) {
+            let (turn, waited) = crate::record::whole_read_turn(&ckpt);
+            self.resumed = Some(self.load_checkpoint(&ckpt));
+            turn.filter(|_| !waited && self.resumed.as_ref().is_some_and(Result::is_err))
+        } else {
+            None
+        };
         let rows = match self.read(paths, st.ledger) {
             Ok(rows) => rows,
             Err(why) => {
@@ -1131,7 +921,7 @@ impl Union {
         }
         if save && self.saved_at.is_none_or(|at| at.elapsed() >= CHECKPOINT_EVERY) {
             self.saved_at = Some(std::time::Instant::now());
-            let saved = self.save_said(&ckpt, st, paths);
+            let saved = self.save_said(&ckpt, st, paths, turn.as_ref());
             if let Some(line) = self.latch.round_done() { eprintln!("{line}"); }
             if saved && !self.taken_up && self.stats.rows_folded > HOLES_ROWS {
                 drop(rows);
@@ -1158,15 +948,19 @@ impl Union {
 
     pub fn save_at_stop(&mut self, root: &Path, st: &Settings, paths: &Paths) {
         if self.resumed.is_some() {
-            self.save_said(&checkpoint_path(root, paths), st, paths);
+            self.save_said(&checkpoint_path(root, paths), st, paths, None);
         }
     }
 
     /// One save of the one checkpoint, its failure said once per change (crate::warmup::SaveLatch).
     /// True when it wrote one.
-    fn save_said(&mut self, ckpt: &Path, st: &Settings, paths: &Paths) -> bool {
+    fn save_said(&mut self, ckpt: &Path, st: &Settings, paths: &Paths, turn: Option<&LockGuard>) -> bool {
         use crate::warmup::Saved;
-        let got = self.save_checkpoint(ckpt, paths, st.ledger, CHECKPOINT_TAIL_BYTES).map(|out| match out {
+        let saved = match turn {
+            Some(held) => self.save_with_turn(ckpt, paths, st.ledger, CHECKPOINT_TAIL_BYTES, Some(held)),
+            None => self.save_checkpoint(ckpt, paths, st.ledger, CHECKPOINT_TAIL_BYTES),
+        };
+        let got = saved.map(|out| match out {
             SaveOutcome::Written(n) => Saved::Bytes(n),
             SaveOutcome::Unchanged => Saved::Word("unchanged".into()),
             SaveOutcome::NotFolded => Saved::Word("not folded".into()),
@@ -1275,6 +1069,12 @@ impl Union {
     }
 
     pub fn save_checkpoint(&mut self, checkpoint: &Path, paths: &Paths, bounds: Bounds, tail_bytes: u64) -> Result<SaveOutcome, String> {
+        self.save_with_turn(checkpoint, paths, bounds, tail_bytes, None)
+    }
+
+    fn save_with_turn(
+        &mut self, checkpoint: &Path, paths: &Paths, bounds: Bounds, tail_bytes: u64, turn: Option<&LockGuard>,
+    ) -> Result<SaveOutcome, String> {
         self.read(paths, bounds)?;
         let (mut cursors, mut entries) = (Vec::new(), Vec::new());
         if let Some(m) = &mut self.fleet { member_checkpoint(None, m, &mut cursors, &mut entries); }
@@ -1286,7 +1086,18 @@ impl Union {
             return Ok(SaveOutcome::Unchanged);
         }
         let payload = serde_json::to_vec(&entries).map_err(|e| format!("the checkpoint payload does not encode: {e}"))?;
+        // The cold reader already holds this turn. Independent saves must not replace a fold between
+        // a sweeper's last age check and unlink, or wait behind another writer (record::Keep::write).
+        let _independent = if turn.is_none() {
+            if let Some(dir) = checkpoint.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fleetd_infra::fs::create_private_dirs(dir).map_err(|e| format!("checkpoint dir: {e}"))?;
+            }
+            Some(LockGuard::try_exclusive(&checkpoint.with_extension("lock")).map_err(|e| format!("checkpoint turn: {e}"))?)
+        } else {
+            None
+        };
         let written = checkpoint::save(checkpoint, "fleetd-tasks", &cursors, &payload)?;
+        crate::record::sweep_other_folds(checkpoint, &checkpoint_stem(paths));
         self.checkpointed = Some((checkpoint.to_path_buf(), cursors, mark(checkpoint), proofs(&entries)));
         Ok(SaveOutcome::Written(written))
     }
@@ -1357,211 +1168,3 @@ impl Union {
     }
 }
 
-fleetd_infra::heap_size!(Route; prefix, org, ledger, aliases);
-fleetd_infra::heap_size!(Member; path, rows, cold, observation);
-
-/// What bounds the union's census reading: the tasks that exist (latest row per id), not their history.
-pub const CENSUS_BOUND: &str = "tasks (latest row per id)";
-
-/// The allocation an `Arc<T>` adds beside the heap its value owns: the two counts and the value.
-fn arc_cell<T>() -> usize {
-    2 * std::mem::size_of::<usize>() + std::mem::size_of::<T>()
-}
-
-impl Union {
-    /// The routed task union under `owner`: its entries the member folds' latest rows, its bytes each allocation once.
-    pub fn census(&self, owner: &str, source: &str) -> fleetd_infra::heap::Reading {
-        use fleetd_infra::heap::bytes_of;
-        let entries = self.members().map(|m| m.rows.len()).sum();
-        let mut bytes = bytes_of(&self.fleet) + bytes_of(&self.projects);
-        let published = self.published.as_ref();
-        if let Some(rows) = published {
-            bytes += self.rows_beyond(rows);
-        }
-        if let Some((laid_on, _, _, view)) = &self.merged {
-            if !published.is_some_and(|p| Arc::ptr_eq(p, laid_on)) {
-                bytes += self.rows_beyond(laid_on);
-            }
-            bytes += view_beyond(view, laid_on);
-        }
-        fleetd_infra::heap::Reading::new(owner, source, CENSUS_BOUND).entries(entries).bytes(bytes)
-    }
-
-    /// The heap a reader's `(view, rows)` snapshot keeps alive past this union: none while they are the union's own
-    /// published rows and merged view; for a snapshot of a union since replaced, its trees and the rows no member holds.
-    pub fn census_beyond(&self, view: &Arc<View>, rows: &Arc<Rows>) -> u64 {
-        let held_rows = self.published.iter().chain(self.merged.iter().map(|(r, _, _, _)| r)).any(|r| Arc::ptr_eq(r, rows));
-        let held_view = self.merged.as_ref().is_some_and(|(_, _, _, v)| Arc::ptr_eq(v, view));
-        (if held_rows { 0 } else { self.rows_beyond(rows) }) + if held_view { 0 } else { view_beyond(view, rows) }
-    }
-
-    fn members(&self) -> impl Iterator<Item = &Member> {
-        self.fleet.iter().chain(self.projects.values())
-    }
-
-    /// One published union's allocation: its `Arc`, its trees and side tables, and each row no member fold holds.
-    fn rows_beyond(&self, rows: &Arc<Rows>) -> u64 {
-        use fleetd_infra::heap::{sampled, shallow_hash, shallow_tree, HeapSize};
-        let own = arc_cell::<Rows>() + shallow_tree(&rows.rows) + shallow_hash(&rows.cold) + rows.aliases.heap_bytes() + rows.homes.heap_bytes() + rows.routes.heap_bytes();
-        let unshared = sampled(rows.rows.len(), rows.rows.iter(), |(id, row)| {
-            let held = self.members().any(|m| m.rows.get(id).is_some_and(|kept| Arc::ptr_eq(kept, row)));
-            if held { 0 } else { row.heap_bytes() }
-        });
-        (own + unshared) as u64
-    }
-}
-
-/// One merged view's allocation: its `Arc`, its tree, and each row the union `on` does not hold (a laid row).
-fn view_beyond(view: &Arc<View>, on: &Rows) -> u64 {
-    use fleetd_infra::heap::{sampled, shallow_tree, HeapSize};
-    let unshared = sampled(view.len(), view.iter(), |(id, row)| {
-        if on.rows.get(id).is_some_and(|kept| Arc::ptr_eq(kept, row)) { 0 } else { row.heap_bytes() }
-    });
-    (arc_cell::<View>() + shallow_tree(&**view) + unshared) as u64
-}
-
-#[cfg(test)]
-mod cold_row_cache_tests {
-    use super::*;
-    use std::io::Write;
-
-    /// danger: stuck: task.list --all --json calls read_cold_rows_from_file every 30s and re-reads 15 MiB of immutable historical closed rows from disk on every call even when settled or append-only
-    #[test]
-    fn read_cold_rows_from_file_caches_settled_and_append_only_prefix() {
-        let dir = std::env::temp_dir().join(format!(
-            "tasks-cold-cache-{}-{}",
-            std::process::id(),
-            fleetd_infra::time::unix_now_ns().unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("tasks.jsonl");
-        let pad = "n".repeat(1800);
-        let mut raw = Vec::new();
-        let mut locs: Vec<(usize, ColdLoc, String)> = Vec::new();
-        for i in 0..500usize {
-            let id = format!("task/{}", 20_000 + i);
-            let line = serde_json::to_string(&serde_json::json!({
-                "id": id,
-                "status": "done",
-                "title": format!("row {i}"),
-                "note": pad,
-            }))
-            .unwrap();
-            let offset = raw.len() as u64;
-            let len = line.len() as u32;
-            raw.extend_from_slice(line.as_bytes());
-            raw.push(b'\n');
-            locs.push((i, ColdLoc { offset, len }, id));
-        }
-        std::fs::write(&ledger, &raw).unwrap();
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-        let ask: Vec<(usize, ColdLoc, &str)> = locs.iter().map(|(i, l, id)| (*i, *l, id.as_str())).collect();
-
-        // Cold read warms the cache.
-        let first = read_cold_rows_from_file(&ledger, &ask).unwrap();
-        assert_eq!(first.len(), 500);
-
-        // Settled repeat must read 0 B (well under 32 KiB) instead of ~1 MiB.
-        let m0 = fleetd_infra::proc::thread_read_mark();
-        let second = read_cold_rows_from_file(&ledger, &ask).unwrap();
-        let delta_settled = fleetd_infra::proc::thread_read_delta(m0).unwrap_or(0);
-        assert_eq!(second.len(), 500);
-        assert!(
-            delta_settled < 32 * 1024,
-            "settled read_cold_rows_from_file re-read {delta_settled} B (expected < 32 KiB)"
-        );
-
-        // Append one new row at EOF: existing 500 prefix offsets stay cached; only probe + new row read.
-        let new_id = "task/29999".to_owned();
-        let new_line = serde_json::to_string(&serde_json::json!({
-            "id": new_id,
-            "status": "done",
-            "title": "appended row",
-            "note": "fresh",
-        }))
-        .unwrap();
-        let new_loc = ColdLoc { offset: raw.len() as u64, len: new_line.len() as u32 };
-        let mut f = std::fs::OpenOptions::new().append(true).open(&ledger).unwrap();
-        f.write_all(new_line.as_bytes()).unwrap();
-        f.write_all(b"\n").unwrap();
-        drop(f);
-        locs.push((500, new_loc, new_id));
-        let ask2: Vec<(usize, ColdLoc, &str)> = locs.iter().map(|(i, l, id)| (*i, *l, id.as_str())).collect();
-
-        let m1 = fleetd_infra::proc::thread_read_mark();
-        let third = read_cold_rows_from_file(&ledger, &ask2).unwrap();
-        let delta_append = fleetd_infra::proc::thread_read_delta(m1).unwrap_or(0);
-        assert_eq!(third.len(), 501);
-        assert!(
-            delta_append < 32 * 1024,
-            "append-only read_cold_rows_from_file re-read {delta_append} B (expected < 32 KiB)"
-        );
-
-        // Rewrite file in-place (replaced inode / changed row content): must invalidate and decode updated note.
-        let rewritten = serde_json::to_string(&serde_json::json!({
-            "id": "task/20000",
-            "status": "done",
-            "title": "rewritten",
-            "note": "updated",
-        }))
-        .unwrap();
-        let tmp = dir.join("tasks.jsonl.tmp");
-        std::fs::write(&tmp, format!("{rewritten}\n")).unwrap();
-        std::fs::rename(&tmp, &ledger).unwrap();
-        let one = [(0usize, ColdLoc { offset: 0, len: rewritten.len() as u32 }, "task/20000")];
-        let got = read_cold_rows_from_file(&ledger, &one).unwrap();
-        assert_eq!(got[0].1.get("note").and_then(Value::as_str), Some("updated"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// danger: stuck: live `task.list --all --json` re-reads 59.3 MiB of cold rows on every call (0.53 MiB/s) because
-    /// COLD_ROW_CACHE_MAX_BYTES (24 MiB) drops any ledger file whose cold rows exceed 24 MiB instead of caching them.
-    #[test]
-    fn cold_row_cache_holds_large_26_mib_ledger_on_warm_repeats() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("g5-cold-row-big-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("tasks-big.jsonl");
-        let pad = "c".repeat(16 * 1024);
-        let mut raw = Vec::with_capacity(28 << 20);
-        let mut locs: Vec<(usize, ColdLoc, String)> = Vec::with_capacity(1700);
-        for i in 0..1700usize {
-            let id = format!("task/{}", 50_000 + i);
-            let line = serde_json::to_string(&serde_json::json!({
-                "id": id,
-                "status": "done",
-                "title": format!("closed row {i}"),
-                "note": pad,
-            }))
-            .unwrap();
-            let offset = raw.len() as u64;
-            let len = line.len() as u32;
-            raw.extend_from_slice(line.as_bytes());
-            raw.push(b'\n');
-            locs.push((i, ColdLoc { offset, len }, id));
-        }
-        assert!(raw.len() > (26 << 20), "fixture must exceed old 24 MiB cap (got {})", raw.len());
-        std::fs::write(&ledger, &raw).unwrap();
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-        let ask: Vec<(usize, ColdLoc, &str)> = locs.iter().map(|(i, l, id)| (*i, *l, id.as_str())).collect();
-
-        let first = read_cold_rows_from_file(&ledger, &ask).unwrap();
-        assert_eq!(first.len(), 1700);
-
-        let m0 = fleetd_infra::proc::thread_read_mark();
-        let second = read_cold_rows_from_file(&ledger, &ask).unwrap();
-        let delta = fleetd_infra::proc::thread_read_delta(m0).unwrap_or(0);
-        assert_eq!(second.len(), 1700);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            delta < 64 * 1024,
-            "warm settled read of 27 MiB cold ledger re-read {delta} B (expected < 64 KiB)"
-        );
-    }
-}

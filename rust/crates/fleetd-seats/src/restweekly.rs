@@ -14,7 +14,7 @@
 //!
 //! OFF: `seats.rest_weekly` false (the rollback).
 
-use crate::bodies::{on, Emitted, Pass, Seams, Tell};
+use crate::bodies::{Emitted, Pass, Seams, Tell};
 use crate::wake::rest::{self, RestRecord};
 use crate::wake::Reader;
 use crate::SeatsDuty;
@@ -28,7 +28,6 @@ use std::sync::{Arc, Mutex};
 type Union = std::collections::BTreeMap<String, Arc<serde_json::Map<String, serde_json::Value>>>;
 
 pub const TICK: &str = "timer:kernel:tick:rest-weekly";
-pub const SWITCH: &str = "seats.rest_weekly";
 /// The week a rest is listed in: seven days. A rest standing past a week is listed once in the week it crossed.
 pub const WEEK_S: f64 = 604_800.0;
 /// A rest older than this counts its week from here, so the rests that predate the pass are listed in the first
@@ -181,11 +180,6 @@ struct Watch {
 
 impl Pass for Watch {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
-        if !on(&self.seams.setting, SWITCH) {
-            self.why = None;
-            self.told.get_mut().unwrap().clear();
-            return Vec::new();
-        }
         let Some(tell) = &self.seams.tell else {
             self.why = Some("no keyed delivery is bound here: the weekly rest list cannot be told".into());
             return Vec::new();
@@ -218,7 +212,9 @@ impl Pass for Watch {
     }
 }
 
-/// Mount the weekly rest listing on the kernel's clock: at start, then every `seats.rest_weekly.look_s`.
+const REST_WEEKLY_LOOK_S: f64 = 3600.0;
+
+/// Mount the weekly rest listing on the kernel's clock: at start, then every [`REST_WEEKLY_LOOK_S`].
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
     let setting = seams.setting.clone();
     let watch = Watch { duty, seams, why: None, told: Mutex::new(BTreeSet::new()) };
@@ -227,7 +223,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), St
         due_in: None,
         at_start: true,
         doc: "standing rests without an end, listed once a week to who set them".into(),
-        body: Box::new(crate::bodies::Tick { pass: watch, setting, look_key: "seats.rest_weekly.look_s", look_default: 3600.0, fold: Box::new(|_, _, _| {}) }),
+        body: Box::new(crate::bodies::Tick { pass: watch, setting, look_key: "", look_default: REST_WEEKLY_LOOK_S, fold: Box::new(|_, _, _| {}) }),
     })
 }
 

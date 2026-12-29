@@ -80,49 +80,6 @@ fn alias_cache() -> &'static Mutex<AliasCache> {
     ALIAS_CACHE.get_or_init(Default::default)
 }
 
-/// Bounded roster + alias caches for the front's heap census.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, shallow_hash, Reading};
-    let mut out = Vec::new();
-    if let Some(cache) = ROSTER_CACHE.get() {
-        out.push(
-            Reading::new("chat.roster.cache", "roster.rs:ROSTER_CACHE", "ROSTER_CACHE_MAX")
-                .bound(ROSTER_CACHE_MAX)
-                .read(cache, |r, held| {
-                    let bytes: usize = shallow_hash(&held.entries)
-                        + held
-                            .entries
-                            .iter()
-                            .map(|(k, (_, _, snap, _))| {
-                                bytes_of(k) as usize
-                                    + bytes_of(&*snap.rows) as usize
-                                    + bytes_of(&snap.sessions) as usize
-                            })
-                            .sum::<usize>();
-                    r.entries(held.entries.len()).bytes(bytes as u64)
-                }),
-        );
-    }
-    if let Some(cache) = ALIAS_CACHE.get() {
-        out.push(
-            Reading::new("chat.roster.aliases", "roster.rs:ALIAS_CACHE", "ALIAS_CACHE_MAX")
-                .bound(ALIAS_CACHE_MAX)
-                .read(cache, |r, held| {
-                    let bytes: usize = shallow_hash(&held.entries)
-                        + held
-                            .entries
-                            .iter()
-                            .map(|((c, g), (_, _, map))| {
-                                bytes_of(c) as usize + bytes_of(g) as usize + bytes_of(&**map) as usize
-                            })
-                            .sum::<usize>();
-                    r.entries(held.entries.len()).bytes(bytes as u64)
-                }),
-        );
-    }
-    out
-}
-
 /// own-stamp: a checked ns fold, settled past ROSTER_RACY_NS of its own
 fn settled_meta_stamp(meta: &fs::Metadata) -> Option<crate::statkey::Stamp> {
     use std::os::unix::fs::MetadataExt;
@@ -558,7 +515,6 @@ pub(crate) fn join_held_with(
     Ok(typed_entry(seat, row))
 }
 
-
 pub(crate) fn disown_held(store: &ChatStore, seat: &str, mut write: RosterWrite) -> Result<RosterEntry> {
     let key = canonical_keys(seat, &write.rows)
         .into_iter()
@@ -865,6 +821,29 @@ fn load_alias_map_with_roster(
     built
 }
 
+/// Each former name, casefolded, and the name its seat has now, by the lineage under `global`. A name a seat on the roster
+/// carries is that seat's own again, so a roster that does not read (None) or holds nobody proves no rename: empty.
+pub fn renamed(global: &std::path::Path, roster: Option<&Rows>) -> BTreeMap<String, String> {
+    let Some(rows) = roster.filter(|rows| !rows.is_empty()) else { return BTreeMap::new() };
+    fleetd_seats::record::current_names(global).iter()
+        .filter(|(old, _)| !rows.keys().any(|key| key.eq_ignore_ascii_case(old)))
+        .map(|(old, now)| (old.clone(), now.clone())).collect()
+}
+
+/// [`renamed`] by this store's own roster.
+pub(crate) fn renamed_here(store: &ChatStore) -> BTreeMap<String, String> {
+    let (rows, failed) = roster_checked_shared(store);
+    renamed(store.fleet_global(), (!failed).then_some(&*rows))
+}
+
+/// Former names of `seat` that no seat on the roster carries now, by [`renamed_here`].
+pub(crate) fn former_names_here(store: &ChatStore, seat: &str) -> Vec<String> {
+    renamed_here(store).into_iter()
+        .filter(|(_, now)| now.eq_ignore_ascii_case(seat))
+        .map(|(old, _)| old)
+        .collect()
+}
+
 /// Return every name `seat` may act as (itself + all historical aliases).
 pub fn aliases_for(store: &ChatStore, seat: &str) -> BTreeSet<String> {
     aliases_for_with_roster(store, seat, None)
@@ -1061,7 +1040,6 @@ mod persistence_audit11_teeth {
         assert!(warm.contains("old-seat-005"));
         assert!(warm.contains("seat-005"));
 
-
         let (r0, s0) = thread_io();
         for _ in 0..50 {
             let got = aliases_for(&store, "seat-005");
@@ -1097,10 +1075,6 @@ mod persistence_audit11_teeth {
         assert!(after_retarget.contains("retargeted-005"), "symlink retarget must invalidate alias cache");
         assert!(!after_retarget.contains("old-seat-005"), "old aliases must not linger after retarget");
 
-        // Census must report both bounded caches.
-        let readings = census();
-        assert!(readings.iter().any(|r| r.owner == "chat.roster.cache" && r.bound == Some(ROSTER_CACHE_MAX)));
-        assert!(readings.iter().any(|r| r.owner == "chat.roster.aliases" && r.bound == Some(ALIAS_CACHE_MAX)));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,16 +1,14 @@
 // fab node drain|maintain|return NODE: a node's maintenance hold bound to a drain generation (fabd op node.drain).
 // drain and maintain set the hold (maintain: no expiry), which fences every new placement and launch there, the
-// holder's own strict pins included; running jobs finish, and the verb waits for them. return runs the node's health
-// probe, places one return canary there, and clears the hold only for its own generation once the canary succeeded:
-// any failure leaves the node held and says why. fabd keeps every rule and every setting (node.drain_*,
+// holder's own strict pins included; running jobs finish, and the verb waits for them. return places one return canary
+// there, whose command reads what every job needs of the node, and clears the hold only for its own generation once the
+// canary succeeded: any failure leaves the node held and says why. fabd keeps every rule and every setting (node.drain_*,
 // node.return_*); this file asks, waits and says.
 package main
 
 import (
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,10 +30,10 @@ fab node: take a node out of fab for hardware work and put it back.
             running jobs finish, and this waits for them up to --within S (node.drain_wait_s), or returns at once
             with --no-wait. The hold ends by itself after node.drain_ttl_s unless returned first.
   maintain  the same hold with no end: for hardware work that takes as long as it takes.
-  return    run NODE's health probe (node.return_probe, FAB_FORCE=1; the jobs it submits carry FAB_DRAIN_CANARY,
-            so they pass the drain as this generation's), place one canary job there
-            (node.return_canary_command on node.return_canary_cores), then clear the hold, only for the drain
-            generation that set it (--gen G, else the one holding now). Any failure leaves NODE held and says why.
+  return    place one canary job on NODE (node.return_canary_command on node.return_canary_cores: its hot store is
+            mounted, its memory reads no uncorrected error), then clear the hold, only for the drain generation that
+            set it (--gen G, else the one holding now), if NODE's clock is right. Any failure leaves NODE held and
+            says why. Tools are not asked here: a missing one keeps back only the jobs that need it.
   status    the hold, its generation, and the jobs still running on NODE; without NODE, every computer and its state,
             a line each.
   add       make any Linux machine ssh reaches a build machine for a time (fab node add --help).
@@ -45,8 +43,8 @@ fab node: take a node out of fab for hardware work and put it back.
             runs there or waits pinned to it, or it is booked; a hold on it goes with the record.
 `
 
-// drainCanaryEnv names the drain generation whose canaries a submit from this process is: a probe's own jobs place on
-// the node it drained (fabd admits only that generation's canary there, and only from a node operator).
+// drainCanaryEnv names the drain generation whose canaries a submit from this process is: a check run by hand places its
+// jobs on the node it drained (fabd admits only that generation's canary there, and only from a node operator).
 const drainCanaryEnv = "FAB_DRAIN_CANARY"
 
 // withDrainCanary marks a submit as the drain canary FAB_DRAIN_CANARY names, when the environment names one.
@@ -59,49 +57,10 @@ func withDrainCanary(fields map[string]any) map[string]any {
 	return fields
 }
 
-// probeEnv is the probe child's environment: the caller's own minus every fabd binding and hop name left on fabc
-// (FABD_CLIENT_ROOT, FABD_SOCKET, FABD_TOKEN_FILE, FABD_PROJECT, FABD_REPO, FABD_DIALECT, FABD_EXIT_UNKNOWN:
-// route.go's fabBound, computeroute.go's computeBind/routePartialEnv/routeEnv, computeclient.go's bound). Keeping
-// FABD_CLIENT_ROOT or FABD_SOCKET makes `fab HOST ...` read itself as bound and skip the hop (REFUSED "missing or
-// empty 'host'"); dropping only the root while keeping FABD_PROJECT/FABD_REPO (set by computeBind for box-root
-// projects) or FABD_TOKEN_FILE trips refuseUnbound. Dropping FAB_FORCE and FAB_DRAIN_CANARY too prevents stale
-// duplicates before laying on the probe's marks.
-func probeEnv(gen string) []string {
-	env := make([]string, 0, len(os.Environ())+2)
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		switch name {
-		case "FABD_CLIENT_ROOT", "FABD_SOCKET", "FABD_TOKEN_FILE", "FABD_PROJECT", "FABD_REPO",
-			"FABD_DIALECT", "FABD_EXIT_UNKNOWN", "FAB_FORCE", drainCanaryEnv:
-			continue
-		}
-		env = append(env, kv)
-	}
-	return append(env, "FAB_FORCE=1", drainCanaryEnv+"="+gen)
-}
-
-// Seams the tests replace: the clock, the wait between reads, and the probe's run.
+// Seams the tests replace: the clock and the wait between reads.
 var (
 	nodeNow   = time.Now
 	nodeSleep = time.Sleep
-	nodeProbe = func(argv []string, gen string) (int, error) {
-		name := argv[0]
-		if rest, ok := strings.CutPrefix(name, "~/"); ok {
-			if home, err := os.UserHomeDir(); err == nil {
-				name = filepath.Join(home, rest)
-			}
-		}
-		cmd := exec.Command(name, argv[1:]...)
-		cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdout, os.Stderr, probeEnv(gen)
-		err := cmd.Run()
-		if exit, ok := err.(*exec.ExitError); ok {
-			return exit.ExitCode(), nil
-		}
-		if err != nil {
-			return -1, err
-		}
-		return 0, nil
-	}
 )
 
 // nodeStates is each computer of node.list on one line: up, NO or LATE (its probe), and the hold on it.
@@ -404,7 +363,7 @@ func nodeReturn(binding *fabd.Binding, node, gen string) int {
 			errf("node return: fabd refused the return; %s stays held (generation %s)", node, gen)
 			return 1
 		}
-		fmt.Printf("RETURNED %s: generation %s cleared; it stood under the hold on top, so no probe or canary ran\n", node, gen)
+		fmt.Printf("RETURNED %s: generation %s cleared; it stood under the hold on top, so no canary ran\n", node, gen)
 		return 0
 	}
 	held := func(why string) int {
@@ -417,18 +376,6 @@ func nodeReturn(binding *fabd.Binding, node, gen string) int {
 			errf("  running %s", line)
 		}
 		return code
-	}
-	probe := settingWords(status, "node.return_probe", node)
-	if len(probe) == 0 {
-		return held("node.return_probe names no probe")
-	}
-	fmt.Printf("probe: %s (FAB_FORCE=1)\n", strings.Join(probe, " "))
-	code, err := nodeProbe(probe, gen)
-	if err != nil {
-		return held(fmt.Sprintf("the probe did not run: %v", err))
-	}
-	if code != 0 {
-		return held(fmt.Sprintf("the probe failed (exit %d)", code))
 	}
 	command := settingWords(status, "node.return_canary_command", node)
 	if len(command) == 0 {
@@ -448,7 +395,7 @@ func nodeReturn(binding *fabd.Binding, node, gen string) int {
 		return held("the canary job was not accepted")
 	}
 	jobID := fabd.Str(submitted["job"])
-	fmt.Printf("canary: %s on %s: %s\n", jobID, node, strings.Join(command, " "))
+	fmt.Printf("canary: %s on %s\n", jobID, node)
 	waitS := settingInt(status, "node.return_canary_wait_s", 900)
 	poll := time.Duration(max(min(settingInt(status, "node.drain_poll_s", 30), 5), 1)) * time.Second
 	deadline := nodeNow().Add(time.Duration(waitS) * time.Second)
@@ -469,13 +416,12 @@ func nodeReturn(binding *fabd.Binding, node, gen string) int {
 		nodeSleep(poll)
 	}
 	if fabd.Str(job["state"]) != "SUCCEEDED" {
-		return held(fmt.Sprintf("canary %s ended %s (exit %s)", jobID, fabd.Str(job["state"]), fabd.PyStr(job["exit_code"])))
+		return held(fmt.Sprintf("canary %s ended %s (exit %s; its words: fab job log %s)", jobID, fabd.Str(job["state"]), fabd.PyStr(job["exit_code"]), jobID))
 	}
-	if _, err := nodeDrainCall(binding, map[string]any{"action": "return", "node": node, "gen": gen, "canary_job": jobID,
-		"probe": map[string]any{"argv": probe, "exit": 0}}); err != nil {
-		answerErr(err)
-		return held("fabd refused the return")
+	if _, err := nodeDrainCall(binding, map[string]any{"action": "return", "node": node, "gen": gen, "canary_job": jobID}); err != nil {
+		// Its words say what stands now: still held, or already returned by another.
+		return answerErr(err)
 	}
-	fmt.Printf("RETURNED %s: probe ok, canary %s ok, generation %s cleared; fab places work there again\n", node, jobID, gen)
+	fmt.Printf("RETURNED %s: canary %s ok, generation %s cleared; fab places work there again\n", node, jobID, gen)
 	return 0
 }

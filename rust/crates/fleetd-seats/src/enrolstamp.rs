@@ -12,9 +12,8 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// Full-pass interval (6 hours) before the enrolment stamp forces a whole pass.
 pub const ENROL_FULL_PASS_DEFAULT_S: f64 = 21_600.0;
-/// The setting's own name, read through the caller's fold.
-pub const ENROL_FULL_PASS_SETTING: &str = "seats.enrol_full_pass_s";
 pub const STAMP_NAME: &str = "seat-keys-pass.json";
 /// Upper bound on a stamp record file read, preventing unbounded allocation on corrupt files.
 const STAMP_MAX_BYTES: u64 = 64 * 1024;
@@ -34,8 +33,9 @@ pub struct Inputs {
     pub files: Vec<String>,
 }
 
-pub fn full_pass_seconds(setting: &dyn Fn(&str) -> Value) -> f64 {
-    setting(ENROL_FULL_PASS_SETTING).as_f64().filter(|s| s.is_finite()).unwrap_or(ENROL_FULL_PASS_DEFAULT_S).max(0.0)
+/// The full-pass interval in seconds.
+pub fn full_pass_seconds(_setting: &dyn Fn(&str) -> Value) -> f64 {
+    ENROL_FULL_PASS_DEFAULT_S
 }
 
 /// The stamp text: canonical, sorted, one field per line, so two runs over the same inputs hash the same and a human

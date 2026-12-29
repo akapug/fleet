@@ -120,7 +120,7 @@ fn parse<'a>(tasks: &Tasks, args: &'a [String], body: Option<&str>) -> Result<As
         .filter(|k| matches!(*k, "review" | "build"))
         .ok_or_else(|| refused(1, "--kind is build or review"))?;
     let tip = get("--ref")
-        .filter(|s| crate::owner::preread::full_tip(s))
+        .filter(|s| crate::owner::reviewrows::full_tip(s))
         .ok_or_else(|| refused(1, "--ref is the tip's full commit id, so the read names exact bytes"))?;
     let parent = get("--supersedes");
     if parent.is_some() == get("--new-work").is_some() {
@@ -409,7 +409,7 @@ fn tip_author(repo: Option<&str>, tip: &str, deadline: Instant) -> TipAuthor {
     let Some(repo) = repo.filter(|r| !r.is_empty()) else {
         return TipAuthor::Unread("the row names no repo_root to read its tip in".into());
     };
-    if !crate::owner::preread::full_tip(tip) {
+    if !crate::owner::reviewrows::full_tip(tip) {
         return TipAuthor::Unread(format!("{tip:?} is not an exact commit id"));
     }
     let left = deadline.saturating_duration_since(Instant::now()).min(std::time::Duration::from_secs(60));

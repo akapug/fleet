@@ -1,6 +1,7 @@
 
 use super::*;
 use fleetd_infra::teamstyle::Style;
+use std::collections::HashMap;
 use serde_json::json;
 
 struct Tree<'a> {
@@ -13,7 +14,11 @@ struct Tree<'a> {
     /// Who waits for each agent ([`waiting`] by name); null until it was read.
     waited: Value,
     tasks: Result<Vec<Value>, String>,
-    signed_in: bool,
+    owner: &'a str,
+    hand: Hand<'a>,
+    /// What he last asked of each agent, by name, and who he writes to now (`&to=NAME`).
+    lanes: HashMap<&'a str, Value>,
+    to: &'a str,
     now_s: f64,
     zone: &'a fleetd_infra::time::Zone,
     /// The team style whose words name the posts, one read for all cards.
@@ -30,18 +35,20 @@ fn name_link(r: &AgentRow<'_>) -> String {
     format!(r#"{face}<a href="/seats?seat={}">{}</a>"#, qenc(&r.seat), esc(&r.seat))
 }
 
+const A_MEETING: &str = "A meeting";
+
 fn plural(n: usize, one: &str) -> String { format!("{n} {one}{}", if n == 1 { "" } else { "s" }) }
 
-pub(super) fn waiting(reading: &fleetd_tasks::waits::Reading, now_s: f64) -> Value {
+pub(super) fn waiting(reading: &fleetd_tasks::waits::Reading) -> Value {
     use fleetd_tasks::waits::Kind;
     let mut who: Vec<(&str, f64, String, usize)> = Vec::new();
-    for w in reading.waits.iter().filter(|w| w.waited_s(now_s) >= 600.0) {
+    for w in &reading.waits {
         let (name, what) = match w.kind {
             Kind::Row => match w.what.split_once(" ← ").and_then(|(id, from)| Some((id, from.split_once(" (")?))) {
                 Some((id, (name, room))) => (name, format!("row {id} in {}", room.trim_end_matches(')'))),
                 None => (w.what.as_str(), String::new()),
             },
-            _ => ("a meeting", w.what.clone()),
+            _ => (A_MEETING, w.what.clone()),
         };
         match who.iter_mut().find(|(known, ..)| w.kind == Kind::Row && *known == name) {
             Some((.., more)) => *more += 1,
@@ -49,22 +56,6 @@ pub(super) fn waiting(reading: &fleetd_tasks::waits::Reading, now_s: f64) -> Val
         }
     }
     json!({"who": who, "faults": reading.faults})
-}
-
-/// The card's line of who waits for the agent: one line, each of them behind a tap. A visitor gets the count alone, never a
-/// name, a room or an id.
-fn waiting_line(waits: &Value, signed_in: bool, zone: &fleetd_infra::time::Zone) -> String {
-    let who = waits["who"].as_array().map_or(&[][..], Vec::as_slice);
-    let count = format!("{} {} on it", who.len(), if who.len() == 1 { "waits" } else { "wait" });
-    if !signed_in { return if who.is_empty() { String::new() } else { format!(r#"<p class="warn">{count}</p>"#) }; }
-    let since = |w: &Value| format!("{} since {}", esc(w[0].as_str().unwrap_or("somebody")), local_time_html(w[1].as_f64().unwrap_or(0.0) as i64, zone));
-    let mut out = String::new();
-    if let Some(first) = who.first() {
-        let rows: String = who.iter().map(|w| format!("<p>{}: {}{}</p>", since(w), esc(w[2].as_str().unwrap_or("")), match w[3].as_u64() { Some(more @ 1..) => format!(" and {more} more"), _ => String::new() })).collect();
-        let _ = write!(out, r#"<details><summary class="warn">{count}: {}</summary>{rows}</details>"#, since(first));
-    }
-    for why in waits["faults"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = write!(out, r#"<p class="bad">{}</p>"#, esc(why)); }
-    out
 }
 
 fn post(style: &Option<Style>, place: &str, area: &str) -> String {
@@ -75,22 +66,26 @@ impl Tree<'_> {
     fn row(&self, office: &Value) -> Option<&AgentRow<'_>> { let name = office["name"].as_str()?; self.rows.iter().find(|r| r.seat == name) }
     fn here(&self, r: &AgentRow<'_>) -> bool { r.project.is_empty() || r.project == self.project }
 
-    fn place(&self, office: &Value) -> String {
+    /// What it is here, and with `area` what for: on a card the area has a line of its own.
+    fn place(&self, office: &Value, area: bool) -> String {
         let place = match office["place"].as_str().unwrap_or("worker") { "front" => "front door", place => place };
-        let area = office["area"].as_str();
-        let said = match area { Some(area) => format!(" for {}", esc(area)), None if place == "expert" => " · no area written down yet".into(), None => String::new() };
-        format!("{}{}{said}", post(self.style, place, area.unwrap_or("")), esc(place))
+        let said = match office["area"].as_str() { Some(said) if area => format!(" for {}", esc(said)), Some(_) => String::new(), None if place == "expert" => " · no area written down yet".into(), None => String::new() };
+        format!("{}{}{said}", post(self.style, place, office["area"].as_str().unwrap_or("")), esc(place))
     }
-
 
     fn card(&self, office: &Value, r: &AgentRow<'_>) -> String {
         let word = r.word();
         let tone = match word { "Burning" => " on", "Stuck" | "Walled" | "Down" | "Deaf" | "Cut off" => " bad", _ => "" };
         let age = if word == "Burning" || r.last_str == "-" { String::new() } else { format!(" <small>last turn {}</small>", esc(&r.last_str)) };
         let helpers: Vec<&TeamAgent> = r.ordinary.iter().chain(r.swarms.values().flatten()).collect();
-        let mut out = format!(r#"<div class="tm-c" data-seat="{}"><p class="n"><b>{}</b><span class="s{tone}">{}{age}</span></p><p class="pl">{}{}</p>"#, esc(&r.seat), name_link(r), esc(word), self.place(office), if helpers.is_empty() && !rests(r) { format!(" · {} helpers{}", esc(&r.helpers()), if r.running.or(r.kids).is_some_and(|n| n > 0) { ", names not known" } else { "" }) } else { String::new() });
+        let write = if self.lanes.contains_key(r.seat.as_str()) {
+            let (to, word) = if self.to == r.seat { (String::new(), "Close") } else { (format!("&amp;to={}#write", qenc(&r.seat)), "Write") };
+            format!(r#" · <a class="pill" href="/seats?tab=team&amp;project={}{to}">{word}</a>"#, qenc(self.project))
+        } else { String::new() };
+        let mut out = format!(r#"<div class="tm-c" data-seat="{}"><p class="n"><b>{}</b><span class="s{tone}">{}{age}</span></p><p class="pl">{}{}{write}</p>"#, esc(&r.seat), name_link(r), esc(word), self.place(office, false), if helpers.is_empty() && !rests(r) { format!(" · {} helpers{}", esc(&r.helpers()), if r.running.or(r.kids).is_some_and(|n| n > 0) { ", names not known" } else { "" }) } else { String::new() });
+        if let Some(area) = office["area"].as_str() { let _ = write!(out, r#"<p class="ar" title="{0}">Area: {0}</p>"#, esc(area)); }
         let trouble = trouble_of(r, self.now_s, self.zone).filter(|t| !t.starts_with("Unhappy"));
-        if self.signed_in && is_up(r) {
+        if self.hand.signed_in && is_up(r) {
             let (doing, named, since) = doing_since(r, &self.tasks);
             let since = since.map(|since| match since {
                 Since::Helper(Some(age)) => format!("a helper, moved {} ago", ago_words(age)),
@@ -103,17 +98,63 @@ impl Tree<'_> {
         if let Some(why) = trouble {
             let _ = write!(out, r#"<p class="bad">{}</p>"#, why.strip_prefix("Stuck").map_or_else(|| why.clone(), |rest| format!("Blocked{rest}")));
         }
+        // Deaf is said of one that runs and is not held: Relaunch is the press for it, the same one its page has (look_seats::acts).
+        if word == "Deaf" {
+            let press = if self.hand.door.is_some() { format!(r#" <span class="ag-act">{}</span>"#, look_seats::act(&r.seat, "relaunch", "Relaunch", self.hand)) } else { String::new() };
+            let _ = write!(out, r#"<p class="bad">Messages do not reach it.{press}</p>"#);
+        }
         let asks: Vec<&str> = self.waits.iter().filter(|(_, seat)| *seat == r.seat).map(|(title, _)| title.as_str()).collect();
         if let Some(first) = asks.first() {
-            let said = if self.signed_in { format!("{}{}", esc(&clip(first, 110)), if asks.len() > 1 { format!(" and {} more", asks.len() - 1) } else { String::new() }) } else { asks.len().to_string() };
+            let said = if self.hand.signed_in { format!("{}{}", esc(&clip(first, 110)), if asks.len() > 1 { format!(" and {} more", asks.len() - 1) } else { String::new() }) } else { asks.len().to_string() };
             let _ = write!(out, r#"<p class="warn">Needs you: <a href="/on-you">{said}</a></p>"#);
         }
-        out.push_str(&waiting_line(&self.waited[r.seat.as_str()], self.signed_in, self.zone));
+        out.push_str(&self.waiting_line(r));
+        out.push_str(&self.asked(r));
         if !helpers.is_empty() {
             let _ = write!(out, r#"<details><summary>{} helpers</summary>{}</details>"#, esc(&r.helpers()), helpers.iter().map(|h| format!("<p>{}</p>", helper_html(h))).collect::<String>());
         }
         out + "</div>"
     }
+
+    /// What it said since he last wrote to it: its answer (`true`), else its newest words.
+    fn answer<'r>(&'r self, r: &'r AgentRow<'_>) -> Option<(&'r Value, bool)> {
+        let lane = self.lanes.get(r.seat.as_str())?;
+        let at = lane["at"].as_f64()?;
+        [(&lane["said"], true), (&r.raw["said"], false)].into_iter().find(|(said, _)| said["at"].as_f64().is_some_and(|then| then > at))
+    }
+
+    /// Who waits for the agent and for how long, a sentence each; more than two stand behind their names. A visitor gets the
+    /// count alone, never a name, a room or an id.
+    fn waiting_line(&self, r: &AgentRow<'_>) -> String {
+        let waits = &self.waited[r.seat.as_str()];
+        // His word waits no more once the card shows its answer, or what the agent said as its turn ended: more than a status
+        // line, and after it was shown his word. The chat knows only an answer written there.
+        let shown = self.lanes.get(r.seat.as_str()).and_then(|lane| lane["shown"].as_f64()).unwrap_or(0.0);
+        let answered = self.answer(r).filter(|(said, sure)| *sure || !matches!(r.word(), "Burning" | "Deaf") && fleetd_infra::statusline::is_reply(said["text"].as_str().unwrap_or("")) && said["at"].as_f64().is_some_and(|at| at > shown)).and_then(|(said, _)| said["at"].as_f64());
+        let his = |w: &Value| w[0].as_str().is_some_and(|name| name.eq_ignore_ascii_case(self.owner));
+        let who: Vec<&Value> = waits["who"].as_array().into_iter().flatten().filter(|w| !his(w) || answered.is_none_or(|at| w[1].as_f64().is_some_and(|since| since >= at))).collect();
+        let (first, seat) = match who.first() { Some(first) => (*first, esc(&r.seat)), None => (&Value::Null, String::new()) };
+        if !self.hand.signed_in { return if who.is_empty() { String::new() } else { format!(r#"<p class="warn">{} {} on it</p>"#, who.len(), if who.len() == 1 { "waits" } else { "wait" }) }; }
+        let since = |w: &Value| match (self.now_s - w[1].as_f64().unwrap_or(self.now_s)).max(60.0) as u64 { s @ ..3600 => format!("{} min", s / 60), s @ ..86_400 => format!("{} h", s / 3600), s => plural((s / 86_400) as usize, "day") };
+        let name = |w: &Value| if his(w) { "You".to_owned() } else { esc(w[0].as_str().unwrap_or("somebody")) };
+        let mut out: String = who.iter().map(|w| format!(r#"<p class="warn" title="{}">{} {} for {seat}{}, {}{}</p>"#, esc(w[2].as_str().unwrap_or("")), name(w), if his(w) { "wait" } else { "waits" }, if w[0] == A_MEETING { "" } else { "'s answer" }, since(w), match w[3].as_u64() { Some(more @ 1..) => format!(" and {more} more"), _ => String::new() })).collect();
+        if who.len() > 2 { out = format!(r#"<details><summary class="warn">{}, {} and {} more wait for {seat}, {}</summary>{out}</details>"#, name(first), name(who[1]), who.len() - 2, since(first)); }
+        for why in waits["faults"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = write!(out, r#"<p class="bad">{}</p>"#, esc(why)); }
+        out
+    }
+
+    /// What he last asked of the agent and its answer, a line each, or its newest words since, named so; where he writes to
+    /// it, their lane as Chat draws it, over the one box of the page.
+    fn asked(&self, r: &AgentRow<'_>) -> String {
+        let Some(lane) = self.lanes.get(r.seat.as_str()) else { return String::new() };
+        if self.to == r.seat { return format!(r#"<div class="tm-talk">{}{}</div>"#, lane["talk"].as_str().unwrap_or(""), look_seats::write_box(&r.seat, self.hand)); }
+        if lane["at"].is_null() { return String::new(); }
+        let line = |who: &str, more: &str, said: &Value| Some(format!("<p><b>{}</b> <small>{}{more}</small> {}</p>", esc(who), local_time_html(said["at"].as_f64()? as i64, self.zone), esc(&crate::chat::answer_line(&json!({"said": said, "face": r.face}))?.0)));
+        line("You", "", lane).unwrap_or_default() + &self.answer(r).and_then(|(said, sure)| line(&r.seat, if sure { "" } else { ", its newest words" }, said)).unwrap_or_else(|| r#"<p class="sub">No answer here yet.</p>"#.into())
+    }
+
+    /// It rests and he asked it nothing: its line folds away.
+    fn folds(&self, r: &AgentRow<'_>) -> bool { rests(r) && self.to != r.seat && self.lanes.get(r.seat.as_str()).is_none_or(|lane| lane["at"].is_null()) }
 
     /// What the person asked of this team: the project's open rows that carry their words, the first five by priority, then
     /// by age, the newest first.
@@ -124,7 +165,7 @@ impl Tree<'_> {
             .filter(|row| has(row, "refs", &|r| r.starts_with("owner-words:")) || (!label.is_empty() && has(row, "labels", &|l| l == label))).collect();
         if rows.is_empty() { return String::new(); }
         rows.sort_by_key(|row| (Some(word(row, "priority")).filter(|p| !p.is_empty()).unwrap_or_else(|| "P9".into()), std::cmp::Reverse(word(row, "ts"))));
-        let lines: String = rows.iter().take(5).map(|row| if self.signed_in {
+        let lines: String = rows.iter().take(5).map(|row| if self.hand.signed_in {
             let owner = word(row, "owner");
             format!("<li>{} <small>{}</small></li>", task_link(row), if owner.is_empty() || owner.eq_ignore_ascii_case("unowned") { "nobody has it".into() } else { esc(&owner) })
         } else { format!("<li>{}</li>", esc(&clip(&word(row, "title"), 110))) }).collect();
@@ -134,15 +175,15 @@ impl Tree<'_> {
     /// One group of agents: those at work first, then what else is up, and those at rest in one line.
     fn group(&self, title: &str, mut group: Vec<(&Value, &AgentRow<'_>)>) -> String {
         if group.is_empty() { return String::new(); }
-        group.sort_by_key(|(_, r)| (rests(r), !says_working(&r.state), sort_key(r, "last").is_none(), sort_key(r, "last")));
-        let up = group.iter().position(|(_, r)| rests(r)).unwrap_or(group.len());
+        group.sort_by_key(|(_, r)| (self.folds(r), !says_working(&r.state), sort_key(r, "last").is_none(), sort_key(r, "last")));
+        let up = group.iter().position(|(_, r)| self.folds(r)).unwrap_or(group.len());
         let mut out = format!(r#"<li class="tm-h">{title} <small>{} up</small></li>"#, group.iter().filter(|(_, r)| is_up(r)).count());
         for (office, r) in &group[..up] { let _ = write!(out, "<li>{}</li>", self.card(office, r)); }
         if up < group.len() {
             let (mut unread, mut gone) = (0, 0);
             for (_, r) in &group[up..] { unread += usize::from(is_unread(&r.state)); gone += usize::from(is_left_out(&r.state)); }
             let said = [(group.len() - up - unread - gone, "at rest"), (unread, "not read"), (gone, "gone")].iter().filter(|(n, _)| *n > 0).map(|(n, word)| format!("{n} {word}")).collect::<Vec<_>>().join(", ");
-            let names: String = group[up..].iter().map(|(office, r)| format!(r#"<p data-seat="{}"><b>{}</b> <small>{}, {}</small></p>"#, esc(&r.seat), name_link(r), esc(r.word()), self.place(office))).collect();
+            let names: String = group[up..].iter().map(|(office, r)| format!(r#"<p data-seat="{}"><b>{}</b> <small>{}, {}</small></p>"#, esc(&r.seat), name_link(r), esc(r.word()), self.place(office, true))).collect();
             let _ = write!(out, r#"<li class="tm-f"><details class="tm-r"><summary>{said}</summary>{names}</details></li>"#);
         }
         out
@@ -152,7 +193,7 @@ impl Tree<'_> {
     fn unread_card(&self, office: &Value) -> Option<String> {
         let name = office["name"].as_str().filter(|name| !name.is_empty())?;
         let unread = office["awake"] == "unknown" || office["state"].as_str().is_some_and(|s| !s.trim().is_empty() && is_unread(s));
-        unread.then(|| format!(r#"<p><b>{}</b> <small>Not read, {}</small></p>"#, esc(name), self.place(office)))
+        unread.then(|| format!(r#"<p><b>{}</b> <small>Not read, {}</small></p>"#, esc(name), self.place(office, true)))
     }
 
     fn draw(&self, chart: &Value, out: &mut String) {
@@ -182,14 +223,20 @@ impl Tree<'_> {
             (None, Some(r)) => format!("<p>Led by {}, who works in {}.</p>", name_link(r), esc(&r.project)),
             (None, None) => unread_lead.unwrap_or_else(|| format!(r#"<p class="warn">Led by {}, and no such agent is here.</p>"#, esc(lead["name"].as_str().unwrap_or("nobody")))),
         };
-        if let Some(wish) = chart["wish"].as_str().filter(|_| self.signed_in) { let _ = write!(head, "<p>{}</p>", esc(wish)); }
         let lead_is = match lead_row {
-            _ if lead_unread => "Its lead was not read and ",
+            _ if lead_unread => "Its lead was not read and ".to_owned(),
+            _ if !chart["lead_says"].is_null() => String::new(),
+            None => "Its lead is not here and ".to_owned(),
             // One that works on another computer is here, as the cards below count it (`is_up`), unless it went silent there
-            // (the reader writes `silent`, not `asleep`, for that: roster.rs). Down, Deaf and Walled stay out.
-            Some(r) if matches!(r.word(), "Burning" | "Idle") || (is_up(r) && r.state == fleetd_seats::state::ELSEWHERE && !r.raw["silent"].is_string()) => "",
-            _ if chart["lead_says"].is_null() => "Its lead is out and ",
-            _ => "",
+            // (the reader writes `silent`, not `asleep`, for that: roster.rs).
+            Some(r) => match r.word() {
+                "Burning" | "Idle" => String::new(),
+                fleetd_seats::state::ELSEWHERE if r.raw["silent"].is_string() => "Its lead went silent on another computer and ".to_owned(),
+                fleetd_seats::state::ELSEWHERE => String::new(),
+                // No watch wakes it: with a turn in the last hour it is here all the same.
+                "Deaf" => if r.raw["last_turn_age"].as_u64().is_some_and(|age| age <= STALE_TURN_S) { String::new() } else { "Messages do not reach its lead and ".to_owned() },
+                word => format!("Its lead is {} and ", word.to_lowercase()),
+            },
         };
         match &chart["stands_in"] {
             Value::Object(s) => { let _ = write!(head, "<p>{} stands in{}.</p>", esc(opt_str(s, "seat").unwrap_or("somebody")), until(s)); }
@@ -233,7 +280,6 @@ fn styles_row(press: bool, reads: &SeatsReads<'_>, out: &mut String) {
 }
 
 pub(super) fn draw(all: &[AgentRow<'_>], (hand, query): (Hand<'_>, &Map<String, Value>), zone: &fleetd_infra::time::Zone, reads: &SeatsReads<'_>, now_s: f64, out: &mut String) {
-    styles_row(hand.press, reads, out);
     let mut counts: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
     for r in all.iter().filter(|r| !is_left_out(&r.state) && !r.project.is_empty()) {
         let (up, unread) = counts.entry(&r.project).or_default();
@@ -245,6 +291,9 @@ pub(super) fn draw(all: &[AgentRow<'_>], (hand, query): (Hand<'_>, &Map<String, 
     projects.sort_by_key(|&(name, (up, _))| (up == 0, !name.starts_with("fleet"), std::cmp::Reverse(up), name));
     let asked = qstr(query, "project");
     let project = if asked.is_empty() { projects.first().map_or("", |p| p.0) } else { &asked };
+    let chart = if project.is_empty() { Err(String::new()) } else { (reads.chart)(project) };
+    if let Some(wish) = chart.as_ref().ok().and_then(|chart| chart["wish"].as_str()).filter(|_| hand.signed_in) { let _ = write!(out, "<p>{}</p>", esc(wish)); }
+    styles_row(hand.press, reads, out);
     let chip = |&(name, (up, unread)): &(&str, (usize, bool))| {
         let up = match (up, unread) { (0, true) => "?".into(), (_, true) => format!("{up}+?"), _ => up.to_string() };
         format!(r#"<a class="pill{}" href="/seats?tab=team&amp;project={}">{} {up}</a>"#, if name == project { r#" ok" aria-current="true"# } else { "" }, qenc(name), esc(name))
@@ -269,20 +318,25 @@ pub(super) fn draw(all: &[AgentRow<'_>], (hand, query): (Hand<'_>, &Map<String, 
         Ok(rows) => Ok(rows.iter().map(crate::home_work::work_row).collect()),
         Err(why) => Err(why.clone()),
     };
+    let to = qstr(query, "to");
+    // Those the chart gives a place; a lane is read only for the one who may write in it.
+    let named: BTreeSet<&str> = chart.as_ref().ok().filter(|_| hand.can_dm).into_iter()
+        .flat_map(|chart| [&chart["chief"], &chart["lead"]].into_iter().chain(chart["agents"].as_array().into_iter().flatten())).filter_map(|office| office["name"].as_str()).collect();
     let mut tree = Tree {
-        rows: all, project, waits: waits.unwrap_or_default(), open: open.unwrap_or_default(), signed_in: hand.signed_in, now_s, zone,
+        rows: all, project, waits: waits.unwrap_or_default(), open: open.unwrap_or_default(), owner: reads.owner, hand, now_s, zone, to: &to,
+        lanes: named.into_iter().map(|name| (name, (reads.lane)(name))).collect(),
         waited: Value::Null, tasks,
         style: &style,
     };
     out.push_str(&tree.wanted(reads.ask_label));
     team_press::draw(all, project, hand.press, reads, zone, out);
-    match (reads.chart)(project) {
-        Ok(mut chart) => {
-            tree.waited = chart["waited"].take();
-            if tree.waited.is_null() { out.push_str("<p>Who waits on whom is being read: look again in a moment.</p>"); }
-            tree.draw(&chart, out);
+    match &chart {
+        Ok(chart) => {
+            tree.waited = chart["waited"].clone();
+            if tree.waited.is_null() { out.push_str(r#"<p class="warn">Who waits on whom was not read.</p>"#); }
+            tree.draw(chart, out);
         }
-        Err(why) => { let _ = write!(out, r#"<p class="notice warn">Who has which place in {} did not read{}.</p>"#, esc(project), if hand.signed_in { format!(": {}", esc(&why)) } else { String::new() }); }
+        Err(why) => { let _ = write!(out, r#"<p class="notice warn">Who has which place in {} did not read{}.</p>"#, esc(project), if hand.signed_in { format!(": {}", esc(why)) } else { String::new() }); }
     }
     out.push_str("</div>");
     if hand.signed_in { out.push_str(&same_cli(&["fleet team PROJECT"])); }

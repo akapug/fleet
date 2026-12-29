@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
+use fleetd_infra::crypto::{hex_encode, is_lower_hex};
 use fleetd_infra::filecache::FileStamp;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -685,7 +686,7 @@ fn text(path: &Path, cap: usize) -> Result<Option<String>, ()> {
 }
 
 fn full_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    is_lower_hex(s, 40)
 }
 
 /// One parsed config file: (section, subsection, key) lowercased as git spells them in a listing, and the value (None for
@@ -743,16 +744,6 @@ const PACKED_REFS_SPARSE_CAP: usize = 2048;
 const CONFIG_CACHE_MAX: usize = 2048;
 const CONFIG_CACHE_MAX_BYTES: usize = 16 << 20;
 
-fn hex_encode(oid: &[u8; 20]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(40);
-    for &b in oid {
-        out.push(LUT[(b >> 4) as usize] as char);
-        out.push(LUT[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn sparse_packed_bytes(path: &Path, refs: &HashMap<Box<str>, Option<[u8; 20]>>) -> usize {
     let names_b: usize = refs.keys().map(|k| k.len()).sum();
     let table_b = refs
@@ -803,7 +794,7 @@ impl PackedRefsCache {
                 PackedEntry::Full(arc) => PackedHit::Full(Arc::clone(arc)),
                 PackedEntry::Sparse(refs) => {
                     let oid = refs.get(name)?;
-                    PackedHit::Sparse(oid.as_ref().map(hex_encode))
+                    PackedHit::Sparse(oid.as_ref().map(|o| hex_encode(o)))
                 }
             };
             (*old_tick, hit)
@@ -959,37 +950,6 @@ fn packed_refs_cache() -> &'static Mutex<PackedRefsCache> {
 
 fn config_cache() -> &'static Mutex<BoundedCache<Entries>> {
     CONFIG_CACHE.get_or_init(Default::default)
-}
-
-/// Non-blocking heap census readings for `gitfiles`'s bounded `packed-refs` and `.git/config` caches.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let mut out = Vec::new();
-    if let Some(c) = PACKED_REFS_CACHE.get() {
-        out.push(
-            Reading::new(
-                "tasks.gitfiles.packed_refs",
-                "gitfiles.rs:PACKED_REFS_CACHE",
-                "PACKED_REFS_CACHE_MAX / PACKED_REFS_CACHE_MAX_BYTES",
-            )
-            .bound(PACKED_REFS_CACHE_MAX)
-            .bound_bytes(PACKED_REFS_CACHE_MAX_BYTES as u64)
-            .read(c, |r, held| r.entries(held.entries.len()).bytes(held.total_bytes as u64)),
-        );
-    }
-    if let Some(c) = CONFIG_CACHE.get() {
-        out.push(
-            Reading::new(
-                "tasks.gitfiles.config",
-                "gitfiles.rs:CONFIG_CACHE",
-                "CONFIG_CACHE_MAX / CONFIG_CACHE_MAX_BYTES",
-            )
-            .bound(CONFIG_CACHE_MAX)
-            .bound_bytes(CONFIG_CACHE_MAX_BYTES as u64)
-            .read(c, |r, held| r.entries(held.entries.len()).bytes(held.total_bytes as u64)),
-        );
-    }
-    out
 }
 
 fn parse_packed_refs(body: &str) -> Option<PackedTable> {

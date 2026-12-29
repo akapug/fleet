@@ -2,9 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-#[path = "../../../testsupport/census_row.rs"]
-mod census_row;
 pub mod afterloss;
 pub mod bnw;
 pub mod clock;
@@ -604,14 +601,20 @@ impl Opener {
 
     /// [`Opener::obligate`], over a discharged obligation of the same id that is still held for the record: for an id
     /// that names a standing subject, whose next report is a new debt. An open or breached one is left as it is.
-    pub fn obligate_over_discharged(&self, ob: Obligation) -> Result<bool, String> {
+    pub fn obligate_over_discharged(&self, ob: Obligation, wants: Option<kernel::Wants>) -> Result<bool, String> {
         kernel::drop_discharged(&self.kernel, &ob.id);
-        self.obligate(ob)
+        self.obligate_waking(ob, wants)
     }
 
     /// Open an obligation, once per id (an id open already answers false and changes nothing). It is settled when its
     /// deadline comes due or one of its inputs moves.
     pub fn obligate(&self, ob: Obligation) -> Result<bool, String> {
+        self.obligate_waking(ob, None)
+    }
+
+    /// [`Opener::obligate`], whose file inputs wake it only when `wants` says so: for a discharge that reads a few rows
+    /// of a ledger everybody writes.
+    pub fn obligate_waking(&self, ob: Obligation, wants: Option<kernel::Wants>) -> Result<bool, String> {
         if kernel::is_open(&self.kernel, &ob.id) {
             return Ok(false);
         }
@@ -644,6 +647,7 @@ impl Opener {
             revisable: ob.revisable,
             deadline: ob.deadline,
             discharge: ob.discharge,
+            wants,
             tries: 0,
         };
         let m = Mount {
@@ -776,27 +780,6 @@ const SLOW: std::time::Duration = std::time::Duration::from_millis(500);
 impl Duty for Bones {
     fn number(&self) -> u8 {
         5
-    }
-
-    /// The kernel's resident state: every mounted body's own census and the clock's book (crate::clock), the held
-    /// obligations and their recorded outcomes, the loop ratings and self-healing's fold.
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        use fleetd_infra::heap::Reading;
-        let mut out = self.shared.census();
-        out.extend(self.kernel.census());
-        if let Some(fold) = self.loops.fold() {
-            out.push(Reading::new("bones.loops", "loops/ratings.rs:LoopState", "loops.window (pruned each fold)").read(&fold, |r, state| {
-                let (entries, bytes) = state.census();
-                r.entries(entries).bytes(bytes)
-            }));
-        }
-        if let Some(heal) = &self.heal {
-            out.push(
-                Reading::new("bones.heal", "heal.rs:HealState", "heal.window_days")
-                    .read(heal, |r, state| r.entries(state.census_entries()).bytes(fleetd_infra::heap::bytes_of(state))),
-            );
-        }
-        out
     }
 
     fn ops(&self) -> &[&'static str] {

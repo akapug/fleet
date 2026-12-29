@@ -271,8 +271,8 @@ fn places(cmd: &ShellCommand, verb_idx: usize) -> Vec<Option<String>> {
         let mut at = base.and_then(|d| place(None, &d));
         let settled = |w: &ShellWord| (!w.dynamic).then(|| w.text.clone());
         let (mut tree, mut dir) = (
-            cmd.assigns.iter().find(|(n, _)| n == "GIT_WORK_TREE").map(|(_, w)| settled(w)),
-            cmd.assigns.iter().find(|(n, _)| n == "GIT_DIR").map(|(_, w)| settled(w)),
+            cmd.assigns.iter().filter(|(n, _)| n == "GIT_WORK_TREE").last().map(|(_, w)| settled(w)),
+            cmd.assigns.iter().filter(|(n, _)| n == "GIT_DIR").last().map(|(_, w)| settled(w)),
         );
         let (mut unread, mut i) = (false, 0);
         while i < args.len() {
@@ -2116,13 +2116,7 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         }
         Ok(meta) => meta,
     };
-    let max_bytes = ctx
-        .settings
-        .get("console.decisions_read_bytes")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n >= 1024)
-        .unwrap_or(DEFAULT_MAX_BYTES);
+    let max_bytes = DEFAULT_MAX_BYTES;
 
     let chat_settings = ChatSettings::new(&ctx.global_dir);
     let mut owner_names: BTreeSet<String> = fleetd_chat::needs_act::owner_names(&chat_settings)
@@ -2657,81 +2651,12 @@ impl ParsedFabNodes {
         ParsedFabNodes { hub_names, nodes, has_hub, ambiguous }
     }
 
-    fn approx_bytes(&self) -> u64 {
-        let hub_b: u64 = self.hub_names.iter().map(|s| s.capacity() as u64 + 24).sum();
-        let node_b: u64 = self.nodes.iter().map(|(h, ns)| {
-            h.capacity() as u64 + 48 + ns.iter().map(|s| s.capacity() as u64 + 24).sum::<u64>()
-        }).sum();
-        64 + hub_b + node_b
-    }
 }
 
 static FAB_NODES_CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<ParsedFabNodes>>>> = OnceLock::new();
 
 fn fab_nodes_cache() -> &'static Mutex<StatCache<PathBuf, Arc<ParsedFabNodes>>> {
     FAB_NODES_CACHE.get_or_init(|| Mutex::new(StatCache::new(FAB_NODES_CACHE_CAP)))
-}
-
-pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = Vec::new();
-    if let Some(c) = FAB_NODES_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "hooks.facts.fab_nodes",
-                "facts/git.rs:FAB_NODES_CACHE",
-                "nodes.toml files",
-            )
-            .bound(FAB_NODES_CACHE_CAP)
-            .read(c, |r, held| {
-                let bytes: u64 = held.iter().map(|(p, _, v, _)| p.as_os_str().len() as u64 + v.approx_bytes()).sum();
-                r.entries(held.len()).bytes(bytes).estimate()
-            }),
-        );
-    }
-    if let Some(c) = GIT_CONFIG_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "hooks.git.config_files",
-                "facts/git.rs:GIT_CONFIG_CACHE",
-                "settled-stat-keyed git config files (PushScope, shared.top, attribution)",
-            )
-            .bound(GIT_CONFIG_CACHE_MAX_ENTRIES)
-            .bound_bytes(GIT_CONFIG_CACHE_MAX_BYTES as u64)
-            .read(c, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64).estimate()),
-        );
-    }
-    if let Some(c) = OUTWARD_RULING_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "hooks.git.outward_ruling",
-                "facts/git.rs:OUTWARD_RULING_CACHE",
-                "settled-stat-keyed verified outward ruling from owner-decisions.jsonl",
-            )
-            .bound(OUTWARD_RULING_CACHE_MAX_ENTRIES)
-            .bound_bytes(OUTWARD_RULING_CACHE_MAX_BYTES as u64)
-            .read(c, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64).estimate()),
-        );
-    }
-    if let Some(c) = GIT_IGNORED_CACHE.get() {
-        out.push(
-            fleetd_infra::heap::Reading::new(
-                "hooks.git.ignored",
-                "facts/git.rs:GIT_IGNORED_CACHE",
-                "settled-stat-keyed git check-ignore cache",
-            )
-            .bound(GIT_IGNORED_CACHE_MAX_ENTRIES)
-            .read(c, |r, held| {
-                let bytes: u64 = held
-                    .iter()
-                    .map(|((p, rel), st, _, _)| {
-                        96 + p.as_os_str().len() as u64 + rel.capacity() as u64 + (st.len() as u64) * 48
-                    })
-                    .sum();
-                r.entries(held.len()).bytes(bytes).estimate()
-            }),
-        );
-    }
-    out
 }
 
 /// Cached read & parse of `nodes.toml` (follows symlinks as `fs::read_to_string` does), returning `Ok(None)` on NotFound.
@@ -3228,11 +3153,6 @@ mod git_facts_security_tests {
             "updating .git/index must invalidate git.ignored cache immediately"
         );
 
-        let census = nodes_census();
-        assert!(
-            census.iter().any(|r| r.owner == "hooks.git.ignored" && r.bound.is_some()),
-            "nodes_census must report bounded hooks.git.ignored: {census:?}"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -371,9 +371,11 @@ fn whole_rows(store: &ChatStore, seat: &str) -> std::result::Result<WholeRows, S
     }
 }
 
-/// The ids of the rows `seat` was shown whole, answered or not; None when the record does not read.
+/// The ids of the rows `seat` was shown whole, under a former name too, answered or not; None when the record does not read.
 pub(crate) fn whole_ids(store: &ChatStore, seat: &str) -> Option<BTreeSet<String>> {
-    Some(whole_rows(store, seat).ok()?.into_iter().map(|r| r.0).collect())
+    let own = whole_rows(store, seat).ok()?;
+    let former = crate::roster::former_names_here(store, seat);
+    Some(own.into_iter().chain(former.into_iter().flat_map(|name| whole_rows(store, &name).unwrap_or_default())).map(|r| r.0).collect())
 }
 
 fn update_whole(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut WholeRows)) -> std::result::Result<(), String> {
@@ -381,8 +383,7 @@ fn update_whole(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut WholeRows)
     let mut rows = whole_rows(store, seat)?;
     edit(&mut rows);
     // Reuse the existing retained-row-ID budget. Eviction leaves an ask owed, never answered.
-    const ROW_HOME_KEEP_BYTES: usize = 1_048_576;
-    let bound = ROW_HOME_KEEP_BYTES;
+    let bound = crate::rotate::ROW_HOME_KEEP_BYTES as usize;
     let mut kept = rows.as_slice();
     loop {
         let bytes = serde_json::to_vec(kept).map_err(|e| e.to_string())?;
@@ -1749,26 +1750,6 @@ pub fn delivered(
     notes
 }
 
-/// The ack views: per room ack file, who acked each row and who withdrew, re-read when the file changes. Its entries are
-/// the (seat, session) answers [`ACK_VIEW_MAX`] counts: past it every view is dropped and read again ([`ack_view`]).
-/// Each answer's sets are its room's ack records, which the room's own rotation bounds.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    census_in(ack_views(), ACK_VIEW_MAX)
-}
-
-fn census_in(views: &AckViews, cap: usize) -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::HeapSize;
-    let reading = fleetd_infra::heap::Reading::new("chat.delivery.ack_views", "delivery.rs:VIEWS", "ACK_VIEW_MAX").bound(cap);
-    vec![reading.read(views, |r, held| {
-        // Each view's own sets are walked as samples past fleetd_infra::heap::SAMPLE; the views themselves are few (one a room).
-        let bytes: usize = held
-            .iter()
-            .map(|(path, (_, acked, withdrawn))| path.heap_bytes() + acked.heap_bytes() + withdrawn.heap_bytes() + std::mem::size_of::<(PathBuf, crate::statkey::Stamp)>())
-            .sum();
-        r.entries(held.values().map(|v| v.2.len()).sum()).bytes(bytes as u64)
-    })]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1940,9 +1921,6 @@ mod tests {
         assert_eq!(ack_view_in(&views, 1, &store, room, Some("bob"), &SessionKey::Every).0, BTreeSet::from(["r2".to_string()]));
         let answers = views.lock().unwrap().get(&path).map(|v| v.2.len());
         assert_eq!(answers, Some(1), "past ACK_VIEW_MAX the kept answers are dropped before the next is kept");
-        let reading = census_in(&views, 1).into_iter().next().unwrap();
-        assert_eq!(reading.bound_kind, "ACK_VIEW_MAX");
-        assert_eq!(reading.bound, Some(1), "{reading:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -29,7 +29,7 @@ pub struct UnitsSettings {
     #[serde(default = "UnitsSettings::def_replace_batch")] pub fab_restart_replace_batch_size: usize,
     #[serde(default = "UnitsSettings::def_replace_interval")] pub fab_restart_replace_interval_secs: u64,
     #[serde(default = "UnitsSettings::def_bed_settle")] pub bed_settle_ms: u64,
-    #[serde(default = "UnitsSettings::def_resident_stop_timeout", alias = "servicetier.resident_stop_timeout_s")]
+    #[serde(default = "UnitsSettings::def_resident_stop_timeout")]
     pub resident_stop_timeout_s: u64,
 }
 
@@ -49,32 +49,14 @@ impl UnitsSettings {
     pub const DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS: u64 = 5;
     pub const DEFAULT_BED_SETTLE_MS: u64 = 150;
     pub const DEFAULT_RESIDENT_STOP_TIMEOUT_S: u64 = 35;
-    pub const RESIDENT_STOP_TIMEOUT_KEY: &'static str = "servicetier.resident_stop_timeout_s";
-    pub const MIN_RESIDENT_STOP_TIMEOUT_S: u64 = 1;
-    pub const MAX_RESIDENT_STOP_TIMEOUT_S: u64 = 3600;
     fn def_replace_batch() -> usize { Self::DEFAULT_FAB_RESTART_REPLACE_BATCH_SIZE }
     fn def_replace_interval() -> u64 { Self::DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS }
     fn def_bed_settle() -> u64 { Self::DEFAULT_BED_SETTLE_MS }
     fn def_resident_stop_timeout() -> u64 { Self::DEFAULT_RESIDENT_STOP_TIMEOUT_S }
 
-    /// Overlay `servicetier.resident_stop_timeout_s` from a fleet `settings.json` object (honouring
-    /// `_settings_until` deadlines via `fleetd_infra::settings_until::over`). A missing/unreadable file or an
-    /// out-of-range value keeps the existing timeout.
-    pub fn with_fleet_settings(&self, settings_path: &Path, at: f64) -> Self {
-        let mut out = self.clone();
-        let Ok(raw) = read_regular(settings_path) else {
-            return out;
-        };
-        let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, serde_json::Value>>(&raw) else {
-            return out;
-        };
-        if let Some(secs) = fleetd_infra::settings_until::over(&doc, Self::RESIDENT_STOP_TIMEOUT_KEY, at)
-            .and_then(serde_json::Value::as_u64)
-            .filter(|v| (Self::MIN_RESIDENT_STOP_TIMEOUT_S..=Self::MAX_RESIDENT_STOP_TIMEOUT_S).contains(v))
-        {
-            out.resident_stop_timeout_s = secs;
-        }
-        out
+    /// Return a copy of these unit settings (resident stop timeout is fixed at [`Self::DEFAULT_RESIDENT_STOP_TIMEOUT_S`]).
+    pub fn with_fleet_settings(&self, _settings_path: &Path, _at: f64) -> Self {
+        self.clone()
     }
 }
 

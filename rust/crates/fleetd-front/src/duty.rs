@@ -127,13 +127,11 @@ impl FrontDuty {
             global.to_path_buf(),
             state_root.to_path_buf(),
         ));
-        crate::proxyusage::publish_proxy_usage_meter(&proxy_meter);
         let proxy_ticker = Some(crate::proxyusage::ProxyUsageTicker::start(
             proxy_meter,
             global.to_path_buf(),
         ));
         let loops = Arc::new(crate::contextloop::LoopMount::new());
-        register_loops(&heap, &loops);
         FrontDuty {
             meter,
             heap,
@@ -212,7 +210,6 @@ impl FrontDuty {
                     "trim": self.trim_ticker.as_ref().map_or(Value::Null, |t| t.report()),
                 }),
             );
-            obj.insert("heap_census".into(), json!(self.heap.snapshot()));
             let latest = self.heap.latest().unwrap_or(Value::Null);
             // The memory row's named / unnamed / kept split, as of the census line (`at`): readings are walked only there.
             if let Some(memory) = obj.get_mut("memory").and_then(Value::as_object_mut) {
@@ -355,32 +352,6 @@ impl Duty for FrontDuty {
         if let Some(ticker) = &self.trim_ticker {
             ticker.stop();
         }
-    }
-}
-
-/// `fleet loop`'s resident folds in the heap census (Weak, so the census holds no fold alive): the readers running behind
-/// an answer, each held fold's message ids (6 folds of at most IDS_KEEP each) and hook texts (TEXT_KEEP
-/// each), and the exact-floor index a call builds and drops before it answers (never resident: 0 between calls).
-/// One census row of `fleet loop`'s folds: (owner, source field, bound, which count of [`LoopMount::census_counts`]).
-type LoopField = (&'static str, &'static str, &'static str, fn((usize, usize, usize, usize)) -> usize);
-
-fn register_loops(heap: &HeapCensus, loops: &Arc<crate::contextloop::LoopMount>) {
-    use fleetd_infra::heap::Reading;
-    let fields: [LoopField; 6] = [
-        ("loop.runners", "contextloop.rs:LoopMount::runners", "one per transcript a read is folding", |c| c.0),
-        ("loop.fold.ids", "contextloop/fold.rs:Fold::ids", "IDS_KEEP per held fold, 6 folds", |c| c.1),
-        ("loop.fold.id_at", "contextloop/fold.rs:Fold::id_at", "IDS_KEEP per held fold, 6 folds", |c| c.2),
-        ("loop.fold.ups", "contextloop/fold.rs:Fold::ups", "TEXT_KEEP per held fold, 6 folds", |c| c.3),
-        ("loop.exact.counts", "contextloop/read.rs:Exact::counts", "per call, dropped before its answer", |_| 0),
-        ("loop.exact.counted", "contextloop/read.rs:Exact::counted", "per call, dropped before its answer", |_| 0),
-    ];
-    for (owner, field, kind, pick) in fields {
-        let weak = Arc::downgrade(loops);
-        heap.register(move || {
-            let mut reading = Reading::new(owner, field, kind);
-            reading.entries = weak.upgrade().map_or(0, |l| pick(l.census_counts()));
-            reading
-        });
     }
 }
 

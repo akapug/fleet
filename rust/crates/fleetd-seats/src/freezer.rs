@@ -34,12 +34,14 @@ pub struct Knobs {
 /// Grace window in seconds before a seat overdue on availability triggers freeze deadman clamp.
 const OVERDUE_GRACE_S: f64 = 300.0;
 
+/// Seconds the freezer waits for the kernel to report a unit frozen or thawed before calling the step failed.
+pub const FREEZE_VERIFY_S: f64 = 10.0;
+
 impl Knobs {
     pub fn of(global: &Path, get: &dyn Fn(&str) -> Option<Value>) -> Knobs {
-        let num = |k: &str, d: f64| get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(d);
         let text = |k: &str, d: &str| get(k).and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_owned());
         const FREEZE_DEADMAN_GRACE_S: f64 = 120.0;
-        let verify_s = num("proxy.freeze_verify_s", 10.0).clamp(0.1, 86_400.0 * 365.0);
+        let verify_s = FREEZE_VERIFY_S;
         let grace_s = FREEZE_DEADMAN_GRACE_S.min(OVERDUE_GRACE_S - verify_s - 1.0).max(1.0);
         Knobs {
             global: global.to_path_buf(),

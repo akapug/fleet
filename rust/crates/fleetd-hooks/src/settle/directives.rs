@@ -10,7 +10,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use fleetd_infra::fs::{open_no_follow, read_regular, LockGuard};
-use fleetd_infra::heap::Reading;
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::Value;
@@ -52,7 +51,6 @@ fn reject_non_regular(path: &Path) -> Result<bool, String> {
 const DIR_CACHE_CAP: usize = 64;
 const DIR_PROBE_BYTES: usize = 64;
 
-
 struct DirBoundEntry {
     parsed_end: u64,
     tail_probe: Vec<u8>,
@@ -70,19 +68,6 @@ static DIR_BOUND_CACHE: OnceLock<Mutex<StatCache<PathBuf, DirBoundEntry>>> = Onc
 
 fn dir_bound_cache() -> &'static Mutex<StatCache<PathBuf, DirBoundEntry>> {
     DIR_BOUND_CACHE.get_or_init(|| Mutex::new(StatCache::new(DIR_CACHE_CAP)))
-}
-
-pub(crate) fn census() -> Vec<Reading> {
-    let base = Reading::new(
-        "hooks.directives.bound_sessions",
-        "settle/directives.rs:DIR_BOUND_CACHE",
-        "DIR_CACHE_CAP (64) incremental directives session bindings",
-    )
-    .bound(DIR_CACHE_CAP);
-    match DIR_BOUND_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64))],
-        None => vec![base.entries(0).bytes(0)],
-    }
 }
 
 fn approx_dir_bytes(path: &Path, sessions: &HashMap<String, String>, trailing: &HashMap<String, String>) -> usize {

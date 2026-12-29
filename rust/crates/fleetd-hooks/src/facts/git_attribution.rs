@@ -244,11 +244,6 @@ struct OidRead {
     tick: u64,
 }
 
-impl fleetd_infra::heap::HeapSize for OidRead {
-    fn heap_bytes(&self) -> usize {
-        fleetd_infra::heap::HeapSize::heap_bytes(&self.peel)
-    }
-}
 
 const OID_READS_CACHE_MAX: usize = 1 << 16;
 
@@ -317,23 +312,6 @@ impl OidReads {
 fn ensure_oid_reads_heap_registered() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "hooks.git_attribution.oid_reads",
-                "facts/git_attribution.rs:oid_reads",
-                "per-oid cat-file answers held against object-store stamps",
-            )
-            .bound(OID_READS_CACHE_MAX)
-            .read(oid_reads_cache(), |r, st| {
-                let entries: usize = st.repos.values().map(HashMap::len).sum();
-                r.entries(entries).bytes(
-                    (fleetd_infra::heap::HeapSize::heap_bytes(&st.repos)
-                        .saturating_add(fleetd_infra::heap::HeapSize::heap_bytes(&st.order)))
-                    as u64,
-                )
-            });
-            Some(vec![r])
-        });
     });
 }
 
@@ -583,16 +561,6 @@ struct LsRemoteCache {
 fn ensure_ls_remote_heap_registered() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "hooks.git_attribution.ls_remote",
-                "facts/git_attribution.rs:ls_remote_cache",
-                "TTL-cached network git ls-remote tip OIDs",
-            )
-            .bound(LS_REMOTE_CACHE_MAX)
-            .read(ls_remote_cache(), |r, st| r.of(st.entries.len(), &st.entries));
-            Some(vec![r])
-        });
     });
 }
 
@@ -1223,18 +1191,6 @@ struct ScanCommitsCache {
 fn scan_commits_cache() -> &'static Mutex<ScanCommitsCache> {
     static CACHE: OnceLock<Mutex<ScanCommitsCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let r = fleetd_infra::heap::Reading::new(
-                "hooks.git_attribution.scan_commits",
-                "facts/git_attribution.rs:SCAN_COMMITS_CACHE",
-                "bounded immutable-OID git.scan_commits credit answers",
-            )
-            .bound(SCAN_COMMITS_CACHE_MAX);
-            let Some(cache) = CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(cache, |r, st| r.of(st.entries.len(), &st.entries))])
-        });
         Mutex::new(ScanCommitsCache::default())
     })
 }
@@ -1978,10 +1934,6 @@ mod tests {
         assert_eq!(fourth, want2);
         assert!(warm2.is_empty(), "re-settled object store must spawn no git child: {warm2:?}");
 
-        // The held answers register a bounded heap reading like the sibling caches.
-        let reading = crate::census_row::of("hooks.git_attribution.oid_reads", fleetd_infra::heap::registered);
-        assert_eq!(reading.bound, Some(OID_READS_CACHE_MAX));
-        assert!(reading.entries >= 1, "heap reading must report live entries: {reading:?}");
     }
 
     #[test]
@@ -2496,10 +2448,6 @@ mod tests {
         );
         assert_eq!(ssh_count(), 2, "fresh post-refresh hit must trigger 0 new ssh invocations");
 
-        // 4. Verify heap registration with finite bound.
-        let reading = crate::census_row::of("hooks.git_attribution.ls_remote", fleetd_infra::heap::registered);
-        assert_eq!(reading.bound, Some(LS_REMOTE_CACHE_MAX));
-        assert!(reading.entries >= 1, "heap reading must report live entries: {reading:?}");
     }
 
     #[test]
@@ -2622,11 +2570,6 @@ mod tests {
         assert_eq!(held_warm["hit"][0], json!(bad));
         assert_eq!(held_log.len(), 0, "repeated immutable-OID held scan_commits must spawn 0 git children: {held_log:?}");
 
-        let registered = fleetd_infra::heap::registered();
-        assert!(
-            registered.iter().any(|r| r.owner == "hooks.git_attribution.scan_commits" && r.bound.is_some()),
-            "hooks.git_attribution.scan_commits must be registered with finite bound"
-        );
     }
 
     /// Only a push the held answer would refuse waits for the destination: one its tracking refs clear returns before

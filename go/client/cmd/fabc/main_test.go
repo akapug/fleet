@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akapug/fleet/client/internal/byname"
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
@@ -214,20 +215,6 @@ func TestTestResources(t *testing.T) {
 	}
 	if res, err := testResources("", "", "", ""); err != nil || res != nil {
 		t.Fatalf("empty resources = %v, %v", res, err)
-	}
-}
-
-func TestCoresRange(t *testing.T) {
-	for word, want := range map[string][2]any{"12": {0, "12"}, "2:12": {2, "12"}, "": {0, ""}, "auto": {0, "auto"}} {
-		least, most, err := coresRange(word)
-		if err != nil || least != want[0] || most != want[1] {
-			t.Fatalf("coresRange(%q) = %d, %q, %v; want %v", word, least, most, err, want)
-		}
-	}
-	for _, bad := range []string{"0:4", "5:4", "a:4", "2:"} {
-		if _, _, err := coresRange(bad); err == nil {
-			t.Fatalf("--cores %q accepted", bad)
-		}
 	}
 }
 
@@ -674,7 +661,7 @@ func TestRunTestVerbEndToEnd(t *testing.T) {
 	// --quiet suppressed the key line; the receipt line too.
 }
 
-func TestAllEightNativeTestOptions(t *testing.T) {
+func TestAllFiveNativeTestOptions(t *testing.T) {
 	for _, tc := range []struct {
 		args  []string
 		field string
@@ -683,9 +670,6 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 		{[]string{"--p0"}, "priority", "p0"},
 		{[]string{"--research"}, "priority", "research"},
 		{[]string{"--priority=p0"}, "priority", "p0"},
-		{[]string{"--control", "main"}, "control", "main"},
-		{[]string{"--cache-results"}, "cache_results", true},
-		{[]string{"--rerun-since", "HEAD"}, "rerun_since", "HEAD"},
 		{[]string{"--focus"}, "focus", true},
 		{[]string{"--plan"}, "dry_run", true},
 	} {
@@ -706,13 +690,6 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 				t.Fatalf("exit = %d", code)
 			}
 			want := tc.want
-			if tc.field == "rerun_since" {
-				sha, err := fabd.Git(repo, "rev-parse", "HEAD")
-				if err != nil {
-					t.Fatal(err)
-				}
-				want = sha
-			}
 			submits, follows := 0, 0
 			for _, r := range s.Seen() {
 				if r.Op == "job.wait" {
@@ -763,32 +740,96 @@ func TestPositionalArgsWithoutSeparatorHintDashDash(t *testing.T) {
 		{
 			[]string{"--bogus", "tests.fleetd.test_foo"},
 			"TEST",
-			"fab: unknown argument(s): --bogus tests.fleetd.test_foo",
+			"fab: unknown argument(s): --bogus tests.fleetd.test_foo (fab test --help names the flags)",
 		},
 		{
 			[]string{"--package", "fleetd-front-tests", "--test", "suite"},
 			"TEST",
-			"fab: unknown argument(s): --package fleetd-front-tests --test suite:\n  --package is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test --repo . -- cargo test --package fleetd-front-tests --test suite",
+			"fab: unknown argument(s): --package fleetd-front-tests --test suite:\n  --package is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test -- cargo test --package fleetd-front-tests --test suite",
 		},
 		{
 			[]string{"--package", "fleetd-front-tests"},
 			"BUILD",
-			"fab: unknown argument(s): --package fleetd-front-tests",
+			"fab: unknown argument(s): --package fleetd-front-tests (fab test --help names the flags)",
 		},
 		{
 			[]string{"some_test::one", "-p", "CRATE"},
 			"TEST",
-			"fab: unknown argument(s): some_test::one -p CRATE:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test --repo . -- cargo test -p CRATE -- some_test::one",
+			"fab: unknown argument(s): some_test::one -p CRATE:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test -- cargo test -p CRATE -- some_test::one",
 		},
 		{
 			[]string{"--test", "suite", "some_test::one"},
 			"TEST",
-			"fab: unknown argument(s): --test suite some_test::one:\n  --test is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test --repo . -- cargo test --test suite -- some_test::one",
+			"fab: unknown argument(s): --test suite some_test::one:\n  --test is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test -- cargo test --test suite -- some_test::one",
+		},
+		{
+			[]string{"cargo", "test", "-p", "fleetd-fab"},
+			"TEST",
+			"fab: unknown argument(s): cargo test -p fleetd-fab:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test -- cargo test -p fleetd-fab",
+		},
+		{
+			[]string{"-p", "fleetd-fab"},
+			"TEST",
+			"fab: unknown argument(s): -p fleetd-fab:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test -- cargo test -p fleetd-fab",
+		},
+		{
+			[]string{"-p", "fleetd-fab", "some_test"},
+			"TEST",
+			"fab: unknown argument(s): -p fleetd-fab some_test:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test -- cargo test -p fleetd-fab -- some_test",
+		},
+		{
+			[]string{"test", "-p", "fleetd-fab"},
+			"TEST",
+			"fab: unknown argument(s): test -p fleetd-fab:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test -- cargo test -p fleetd-fab",
+		},
+		{
+			[]string{"cargo", "-p", "fleetd-fab", "test"},
+			"TEST",
+			"fab: unknown argument(s): cargo -p fleetd-fab test:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test -- cargo test -p fleetd-fab",
+		},
+		{
+			[]string{"-p", "fleetd-fab", "cargo", "test", "-p", "fleetd-fab"},
+			"TEST",
+			"fab: unknown argument(s): -p fleetd-fab cargo test -p fleetd-fab:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test -- cargo test -p fleetd-fab",
+		},
+		{
+			[]string{"cargo", "test", "some_test"},
+			"TEST",
+			"fab: unknown argument(s): cargo test some_test:\n  cargo is a command, so it goes after `--`. This is the call that works:\n  fab test -- cargo test some_test",
+		},
+		{
+			[]string{"some_test", "--nocapture"},
+			"TEST",
+			"fab: unknown argument(s): some_test --nocapture:\n  --nocapture is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test -- cargo test -- some_test --nocapture",
+		},
+		{
+			[]string{"rust/crates/x/tests/a.rs", "-p", "x"},
+			"TEST",
+			"fab: unknown argument(s): rust/crates/x/tests/a.rs -p x:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test rust/crates/x/tests/a.rs",
+		},
+		{
+			[]string{"go", "test", "-v", "./..."},
+			"TEST",
+			"fab: unknown argument(s): go test -v ./... (pass commands after `--`, e.g. `-- go test -v ./...`)",
 		},
 	} {
-		if got := unknownTestArgs(tc.argv, nil, tc.defaultKind); got != tc.want {
-			t.Fatalf("got %q, want %q", got, tc.want)
+		got := unknownTestArgs(tc.argv, nil, tc.defaultKind)
+		if got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
 		}
+		if _, call, ok := strings.Cut(got, "This is the call that works:\n  fab test "); ok && !strings.HasPrefix(call, "--repo") {
+			if command, dashed := strings.CutPrefix(call, "-- "); dashed {
+				if again, _ := byname.CargoCall(nil, strings.Fields(command)); byname.Asked(strings.Fields(command)[:1], nil, "TEST") || again != "" && again != "fab test "+call {
+					t.Errorf("%q proposes %q, which reads again as %q", tc.argv, call, again)
+				}
+			} else if !byname.Asked(strings.Fields(call), nil, "TEST") {
+				t.Errorf("%q proposes %q, which fab refuses", tc.argv, call)
+			}
+		}
+	}
+	// Cargo's words on both sides of `--`: once each, in one command.
+	if got := unknownTestArgs([]string{"-p", "x"}, []string{"cargo", "test", "-p", "x", "--", "--nocapture"}, "TEST"); !strings.HasSuffix(got, "\n  fab test -- cargo test -p x -- --nocapture") {
+		t.Errorf("got %q", got)
 	}
 }
 

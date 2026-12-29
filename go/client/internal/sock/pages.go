@@ -59,6 +59,9 @@ func (c *Client) CallPaged(req proto.Request, timeout time.Duration, out io.Writ
 			return unread(dialErr)
 		}
 		resp, err = next.Call(proto.Request{Op: "page.next", Fields: map[string]any{"cursor": *cursor}}, timeout)
+		// A page arrives on its own connection, so its bytes are counted here: the answer of a list is all of it,
+		// whatever connection each page came on (Answered).
+		c.answered += next.answered
 		next.Close()
 	}
 }

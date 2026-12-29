@@ -120,7 +120,7 @@ fn record_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// The recheck's `walk`: every string value (dict values, list items — never keys) scanned for id words.
-fn walk_strings(doc: &Value, word: &fleetd_infra::regex::Regex, tokens: &mut BTreeSet<String>) {
+pub fn walk_strings(doc: &Value, word: &fleetd_infra::regex::Regex, tokens: &mut BTreeSet<String>) {
     match doc {
         Value::Object(map) => {
             for v in map.values() {

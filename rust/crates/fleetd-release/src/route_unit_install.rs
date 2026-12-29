@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::release_follower::{Host, ReleaseFollowerSettings, LIVE_LINK};
-use crate::route_units::{render_route_units, RenderTarget};
+use crate::route_units::{render_route_units, RenderTarget, OLD_UNIT_MARK, UNIT_MARK};
 use crate::ReleaseError;
 
 /// Run only on the follower's selected green release, under its existing follow lock. With `apply` false nothing is
@@ -166,6 +166,10 @@ fn read_fragment(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn strip_mark<'a>(text: &'a str, unit: &str, suffix: &str) -> Option<&'a str> {
+    [UNIT_MARK, OLD_UNIT_MARK].iter().find_map(|mark| text.strip_prefix(&format!("{mark}{unit}.{suffix}\n")))
+}
+
 fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
     let mut paths = text
         .lines()
@@ -177,8 +181,7 @@ fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
         return false;
     }
     let path = Path::new(dir);
-    let marker = format!("# fleet route unit: {unit}.service\n");
-    let generated = text.strip_prefix(&marker);
+    let generated = strip_mark(text, unit, "service");
     if let (Some(body), Some(follower_estate)) = (generated, estates.first()) {
         if follower_estate.join(LIVE_LINK).as_os_str() == path.as_os_str() {
             return body.starts_with(&format!(
@@ -255,8 +258,7 @@ fn held_service(text: &str) -> bool {
 }
 
 fn owns_trigger(text: &str, unit: &str, suffix: &str) -> bool {
-    let marker = format!("# fleet route unit: {unit}.{suffix}\n");
-    let text = text.strip_prefix(&marker).unwrap_or(text);
+    let text = strip_mark(text, unit, suffix).unwrap_or(text);
     let lines = format!("\nUnit={unit}.service\n");
     text.contains(&lines)
         && match suffix {
@@ -999,6 +1001,15 @@ pub(crate) fn first_run_new_timers(
         String::new()
     } else {
         format!("; timer first runs: {}", parts.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    #[test]
+    fn a_fragment_under_the_old_first_line_is_still_read() {
+        assert_eq!(super::strip_mark("# fleet route unit: a.timer\nbody", "a", "timer"), Some("body"));
+        assert_eq!(super::strip_mark("# fleet route unit: a.timer\nbody", "a", "timer"), Some("body"));
     }
 }
 

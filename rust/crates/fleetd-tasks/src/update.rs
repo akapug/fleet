@@ -283,8 +283,12 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         for raw in &refs {
             // Accepts repo-relative paths and well-formed typed non-path refs (`mood:SEAT`, `meld:...`, `waits-on:...`)
             // while refusing bare/untyped non-path strings, URL schemes, and `claimed:` spoofing.
-            let item = match crate::commitproof::validate_task_ref(raw)? {
-                crate::commitproof::TaskRef::Path(p) | crate::commitproof::TaskRef::Typed(p) => p,
+            let item = match crate::commitproof::validate_task_ref(raw) {
+                Ok(crate::commitproof::TaskRef::Path(p) | crate::commitproof::TaskRef::Typed(p)) => p,
+                // A slash word with no extension: only git can say it names a file, so the verb asks the row's
+                // repositories before anything is written (`commitproof::untracked_ref`).
+                Err(_) if crate::commitproof::slash_word(raw.trim()) => raw.trim().to_owned(),
+                Err(refused) => return Err(refused),
             };
             if !validated.contains(&item) {
                 validated.push(item);
@@ -341,6 +345,10 @@ pub(crate) fn moved_project(root: &Path, name: &str) -> Result<String, String> {
     names.dedup();
     if let Some(known) = names.iter().find(|n| n.as_str() == name) {
         return Ok(known.clone());
+    }
+    let today = crate::custodyserve::Today::of(root);
+    if today.name(name) != name {
+        return Ok(today.name(name).into());
     }
     let near = nearest(&names, name);
     let shown: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
@@ -485,11 +493,16 @@ pub(crate) fn end_asked(got: &Parsed) -> Option<String> {
     flag(&got.opts, "end").map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned)
 }
 
-/// Who may stand a row down, renew its hold or end it (task/6062): the row's owner seat, its project's lead or the integrator, on
-/// both records. Two things more, as `goals::may_abandon` has them for a row: the owner himself may end any hold; and a hold the
-/// owner himself set is his alone to end or to renew, whoever the row belongs to, since a renewal over it would make it another's.
-/// He is known by `owner::owner_names`, a hold by the name its `by` keeps. `Err` says which of the two was asked and not given.
-pub(crate) fn may_touch_hold(root: &Path, st: &Settings, row: &Row, by: &str, ended: bool) -> Result<(), String> {
+pub(crate) fn writer_may(row: &Row, maker: Option<&str>, by: &str, what: &str) -> bool {
+    let me = by.trim();
+    if me.is_empty() || !maker.is_some_and(|m| m.eq_ignore_ascii_case(me)) {
+        return false;
+    }
+    what != "end" || crate::finished::trunk_commit(row).is_none()
+}
+
+/// Who may stand a row down, renew its hold or end it (task/6062): the row's owner seat, its project's lead or the integrator, on both records.
+pub(crate) fn may_touch_hold_with(root: &Path, st: &Settings, row: &Row, by: &str, ended: bool, maker: Option<&str>) -> Result<(), String> {
     let owner = crate::owner::owner_names(st);
     let his = |name: &str| {
         let name = name.trim().to_lowercase();
@@ -499,20 +512,24 @@ pub(crate) fn may_touch_hold(root: &Path, st: &Settings, row: &Row, by: &str, en
         let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
         return Err(format!("{id} is stood down by the owner himself, so only he ends it or renews it: his word ends it, from his own door, fab task standdown {id} --end WHY"));
     }
-    if !(ended && his(by)) && !crate::handoff::may_move(root, st, row, by) {
-        return Err(if ended { "only the row owner, project lead or integrator may end its stand-down".into() }
-                   else { "only the row owner, project lead or integrator may stand it down".into() });
+    let writer = writer_may(row, maker, by, "hold");
+    if !his(by) && !writer && !crate::handoff::may_move(root, st, row, by) {
+        return Err(if ended { "only the row writer, row owner, project lead or integrator may end its stand-down".into() }
+                   else { "only the row writer, row owner, project lead or integrator may stand it down".into() });
     }
     Ok(())
 }
 
-pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, scope: Option<&str>) -> Result<Done, String> {
+pub(crate) fn check_standdown_args(got: &Parsed, by: &str) -> Result<(Option<String>, String), String> {
     let ended = end_asked(got);
     if got.opts.contains_key("end") && ended.is_none() {
         return Err("--end needs the reason the hold ended".into());
     }
     if ended.is_some() && got.opts.contains_key("until") {
         return Err("--end ends the hold and takes no --until; a new hold is fab task standdown ID REASON --until WHEN".into());
+    }
+    if ended.is_some() && got.opts.contains_key("ends") {
+        return Err("--end ends the hold and takes no --ends; a new hold is fab task standdown ID REASON --ends TEXT".into());
     }
     if ended.is_some() && !got.text.is_empty() {
         return Err(format!("--end takes the reason it is given and no reason text: {}", got.text.join(" ").chars().take(80).collect::<String>()));
@@ -525,9 +542,16 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
     if reason.chars().count() + by.chars().count() + "reason".len() + "by".len() > 4000 {
         return Err("stand-down reason and author exceed the record's 4000-character bound".into());
     }
+    Ok((ended, reason))
+}
+
+pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, scope: Option<&str>) -> Result<Done, String> {
+    let (ended, reason) = check_standdown_args(got, by)?;
     record.locked(|r| {
         let current = editable_row(r, id, scope)?;
-        may_touch_hold(r.root(), &r.settings, &current, by, ended.is_some())?;
+        let maker = r.maker(id).map(str::to_owned);
+        eprintln!("MAKERS IN DOOR: id={id:?} maker={maker:?} by={by:?} writer_may_hold={} may_move={} his={} row_owner={:?}", writer_may(&current, maker.as_deref(), by, "hold"), crate::handoff::may_move(r.root(), &r.settings, &current, by), crate::owner::owner_names(&r.settings).iter().any(|n| n.eq_ignore_ascii_case(by)), current.get("owner"));
+        may_touch_hold_with(r.root(), &r.settings, &current, by, ended.is_some(), maker.as_deref())?;
         if closed(&current) {
             return Err(format!("{id} is {}; nothing to stand down", s(&current, "state")));
         }
@@ -739,6 +763,9 @@ pub(crate) fn update(
             // Who only landed the change adds to what the row waits for, and takes nothing off it.
             if !corrects && fleetd_bones::row_block::after_wait(&current).is_some() {
                 let mut held = crate::resident::after::items_of(&current);
+                if held.iter().any(|h| h.starts_with("live:")) && current.get("after_repo") != got.opts.get("after_repo") {
+                    return Err(format!("{id} already waits for a live commit from a different repository; use a separate row for this landing"));
+                }
                 held.retain(|h| !items.contains(h));
                 held.append(&mut items);
                 items = held;
@@ -969,7 +996,10 @@ fn clock_fields(
     roster: &dyn Roster,
 ) -> Result<(Row, Option<String>), Stop> {
     if !crate::handoff::may_move(r.root(), &r.settings, row, by) {
-        return Err(Stop::No("only the row owner, project lead or integrator may move its clock".into()));
+        let (owner, id) = (s(row, "owner"), s(row, "id"));
+        return Err(Stop::No(format!(
+            "only the row owner ({owner}), project lead or integrator may move its clock; ask them on the row: fab task comment {id} WHY"
+        )));
     }
     if closed(row) {
         return Err(Stop::No(format!("{} is {}; its clock is stopped", s(row, "id"), s(row, "state"))));
@@ -1081,7 +1111,7 @@ pub(crate) fn may_correct(root: &Path, st: &Settings, row: &Row, by: &str) -> bo
 }
 
 pub(crate) fn filer_may_correct(maker: Option<&str>, row: &Row, by: &str, what: &str) -> bool {
-    if !matches!(what, "intent" | "ref" | "end") {
+    if !matches!(what, "intent" | "ref") {
         return false;
     }
     let me = by.trim();

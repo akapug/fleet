@@ -292,7 +292,7 @@ fn agy_meter_pace_skips_the_remaining_drop_at_a_usage_multiplier_end() {
         .map(|(ts, used)| json!([ts, (100.0 - used) / 100.0]))
         .collect::<Vec<_>>());
     let day_rate = |s: &Settings| {
-        crate::agymeter::meter_pace(&history, NOW, s, Some("acct1"), None).as_array().expect("paces")
+        crate::agymeter::meter_pace(&history, NOW, s, "antigravity", Some("acct1"), None).as_array().expect("paces")
             .iter().find(|w| w["window"] == "24h").expect("24h")["pct_per_h"].as_f64().expect("pct_per_h")
     };
     let ctrl = day_rate(&with(&[]));

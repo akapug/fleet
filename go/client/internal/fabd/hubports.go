@@ -31,6 +31,21 @@ const (
 	sshStderrTail = 2048
 )
 
+// HubPortRefusal is Start's refusal when the node refused the forward itself: ssh said so in its own words, so the
+// caller may ask another box without reading the words. Only the refused-forward answer is marked; a timeout and every
+// other end of ssh is not.
+type HubPortRefusal struct {
+	Host string
+	Err  error
+}
+
+func (e *HubPortRefusal) Error() string { return e.Err.Error() }
+func (e *HubPortRefusal) Unwrap() error { return e.Err }
+
+// sshRefusesForward is ssh's own refusal of a port forward, under ExitOnForwardFailure: "Error: remote port forwarding
+// failed for listen port P". Its words are the one answer a refused forward leaves behind.
+var sshRefusesForward = regexp.MustCompile(`remote port forwarding failed`)
+
 // tailWriter keeps the last sshStderrTail bytes of ssh's stderr, which never reaches the caller's terminal.
 type tailWriter struct {
 	sync.Mutex
@@ -204,7 +219,8 @@ func (c *Carrier) SSHArgv(host string) ([]string, error) {
 
 // Start opens the forward to host and waits, up to policy.Wait, for the node's proof that every port
 // listens on loopback only. Any other answer, or none, closes the carrier and refuses, naming host and the tail of
-// ssh's stderr: nothing was submitted.
+// ssh's stderr: nothing was submitted. When ssh itself refused the forward, the refusal is a *HubPortRefusal: the
+// node forwards no port at all, and the caller may ask another box.
 func (c *Carrier) Start(host string) error {
 	c.Close()
 	argv, err := c.SSHArgv(host)
@@ -244,7 +260,11 @@ func (c *Carrier) Start(host string) error {
 		if answer == "" {
 			answer = "SSH ended"
 		}
-		return fmt.Errorf("hub-port carrier to %s not confirmed: %s%s; nothing was submitted", host, answer, sshErr.said())
+		err := fmt.Errorf("hub-port carrier to %s not confirmed: %s%s; nothing was submitted", host, answer, sshErr.said())
+		if sshRefusesForward.MatchString(err.Error()) {
+			return &HubPortRefusal{Host: host, Err: err}
+		}
+		return err
 	case <-time.After(c.policy.Wait):
 		c.Close()
 		return fmt.Errorf("hub-port carrier to %s confirmation UNKNOWN: deadline exceeded%s; nothing was submitted", host, sshErr.said())

@@ -53,7 +53,7 @@ impl ProductionRuleHost {
             .harness_words()
             .get("FLEET_AGENT_HARNESS")
             .map_or(crate::answer_limit::CLAUDE, |h| h.trim());
-        let limit = crate::answer_limit::limit(&self.live_settings(), harness);
+        let limit = crate::answer_limit::limit(self.config.answer_max_chars, harness);
         if limit.is_some_and(|lim| crate::answer_limit::len(&text) > lim) {
             judgment.notes.push(text);
             return;
@@ -279,6 +279,11 @@ impl ProductionRuleHost {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let seat = self.call_seat(call);
+        if let Some(seat) = &seat {
+            for line in &mut inject_cfg.subagent_helper_lines {
+                *line = line.replace("fleet dm SEAT ", &format!("fleet dm {seat} "));
+            }
+        }
         let project = self
             .lane
             .project_of(call.payload())
@@ -421,7 +426,7 @@ impl ProductionRuleHost {
         let reason = effect.args.get("reason").and_then(Value::as_str).unwrap_or("bypass:fable-reasoned");
         let live_settings = self.live_settings.current();
         let per_day = live_settings.get("capacity.fable_reasoned_spawns_per_day").and_then(Value::as_i64).unwrap_or(3);
-        let retain = live_settings.get("friction.retain_days").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(29);
+        let retain = crate::settle::friction::DEFAULT_RETAIN_DAYS;
         let index_bytes = crate::friction::FRICTION_TAIL_MAX_BYTES;
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
         let tail = "name opus, or have the owner run `fleet settings set capacity.fable_lanes_allowed true --because <why>`.";

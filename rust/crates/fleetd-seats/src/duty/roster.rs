@@ -2,8 +2,8 @@ use super::*;
 
 const LIST_USAGE: &str = "usage: fleet seat list [--all] [--json]";
 
-/// The seat states `fleet seat list` leaves out unless `--all` is given (shipped: Gone, Archived).
-pub(super) const LIST_HIDDEN_KEY: &str = "seats.list_hidden_states";
+/// The seat states `fleet seat list` leaves out unless `--all` is given.
+const LIST_HIDDEN_STATES: &[&str] = &["Gone", "Archived"];
 const CHAT_SEATS_USAGE: &str = "usage: fleet chat seats [--all] [--room R] [--json]";
 
 const WHERE_USAGE: &str = "usage: fleet seat where <seat> [--json]";
@@ -92,24 +92,6 @@ static LIVE_SET_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::Ha
 
 fn live_set_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedLiveSets>> {
     LIVE_SET_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "seats.roster.live_set_cache",
-                "duty/roster.rs:LIVE_SET_CACHE",
-                "stat-stamped .state/resume-live-set cache",
-            )
-            .bound(LIVE_SET_CACHE_CAP);
-            let Some(held) = LIVE_SET_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.values().map(|v| {
-                    v.file_stamps.iter().map(|(_, s)| s.size).sum::<u64>().saturating_add(256)
-                }).sum();
-                r.entries(c.len()).bytes(bytes).estimate()
-            })])
-        });
         std::sync::Mutex::new(std::collections::HashMap::new())
     })
 }
@@ -295,7 +277,7 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         },
     };
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-    // The stale-binary bound's last readings (crate::harnessver, one look per `bones.seat_harness.look_s`): a seat
+    // The stale-binary bound's last readings (crate::harnessver, one look per 900 s): a seat
     // behind the installed harness release says so here, and a seat it read current says nothing.
     let harness = crate::harnessver::readings(&duty.global_dir);
     let mut rows: Vec<Value> = Vec::new();
@@ -416,11 +398,9 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Ok(views) => views,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat list: {err}")),
     };
-    let (hide, unread) = if flags.contains("--all") { (Vec::new(), None) } else {
-        match list_hidden_states(duty) { Ok(states) => (states, None), Err(why) => (Vec::new(), Some(why)) }
-    };
+    let hide: &[&str] = if flags.contains("--all") { &[] } else { LIST_HIDDEN_STATES };
     let total = views.len();
-    let views: Vec<SeatView> = views.into_iter().filter(|v| never_started(v) || !hide.iter().any(|s| s.trim().eq_ignore_ascii_case(v.state))).collect();
+    let views: Vec<SeatView> = views.into_iter().filter(|v| never_started(v) || !hide.iter().any(|s| s.eq_ignore_ascii_case(v.state))).collect();
     let hidden = total - views.len();
     if flags.contains("--json") {
         let rows: Vec<Value> = views.iter().map(|v| {
@@ -436,8 +416,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             row.insert("home".into(), crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).json());
             Value::Object(row)
         }).collect();
-        let mut doc = json!({"seats": rows, "hidden": hidden, "hidden_states": hide});
-        if let Some(why) = &unread { doc["hidden_unread"] = json!(why); }
+        let doc = json!({"seats": rows, "hidden": hidden, "hidden_states": hide});
         return CliAnswer::out(0, vec![doc.to_string()]);
     }
     if total == 0 { return CliAnswer::out(0, vec!["fleet seat: no seats yet".into()]); }
@@ -467,29 +446,12 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     }
     if hidden > 0 {
         let noun = if hidden == 1 { "seat" } else { "seats" };
-        lines.push(format!("{hidden} retired {noun} hidden ({}); --all shows them; setting {LIST_HIDDEN_KEY}", hide.join(", ")));
-    }
-    if let Some(why) = unread {
-        lines.push(format!("which states are hidden is UNKNOWN ({why}), so every seat is shown; setting {LIST_HIDDEN_KEY}"));
+        lines.push(format!("{hidden} retired {noun} hidden ({}); --all shows them", hide.join(", ")));
     }
     CliAnswer::out(0, lines)
 }
 
-/// [`LIST_HIDDEN_KEY`]'s words: the settings file's, else the shipped catalog's. An empty list hides nothing.
-fn list_hidden_states(duty: &SeatsDuty) -> Result<Vec<String>, String> {
-    let file = read_settings_map(&duty.global_dir)?;
-    let value = super::settings::fleet_setting(&file, LIST_HIDDEN_KEY, &duty.state_root)?;
-    let words = value.as_array().ok_or_else(|| format!("{LIST_HIDDEN_KEY} is {}, not a list of words", shape_of(&value)))?;
-    Ok(words.iter().filter_map(Value::as_str).filter(|w| !w.trim().is_empty()).map(str::to_owned).collect())
-}
-
-/// A seat `fleet seat add` recorded (it stamps `ts`) that nobody has started: Gone, yet a seat to act on, so it is listed.
-/// Whatever a start leaves in the record ([`crate::record::never_started`]), its pane or pid, and a mark that keeps the seat
-/// down, says otherwise.
-fn never_started(v: &SeatView) -> bool {
-    v.state == crate::state::GONE && v.record.contains_key("ts") && crate::record::never_started(&v.record)
-        && ["handle", "pid", "desired_down"].iter().all(|k| v.record.get(*k).is_none_or(Value::is_null))
-}
+fn never_started(v: &SeatView) -> bool { crate::record::added_never_started(v.state, &v.record) }
 
 /// A seat in play whose readable record names no family (`registered_family` reads none). A record that did not read
 /// is not flagged: its family is unread, not unset, and its state already names the read.
@@ -619,8 +581,7 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         doc.insert("alive".into(), alive.map(Value::Bool).unwrap_or(Value::Null));
         doc.insert("state".into(), Value::from(state));
         doc.insert("state_reason".into(), Value::from(reason));
-        let settings_map = read_settings_map(&duty.global_dir).unwrap_or_default();
-        let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or_else(|| super::settings::shipped_num("seats.transcript_tail_bytes") as u64);
+        let tail = crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT;
         doc.insert("helpers".into(), crate::helperdoor::read(&duty.state_root.join("seats"), &bound).and_then(|d| serde_json::to_value(d).ok()).unwrap_or(Value::Null));
         doc.insert("session_model".into(), crate::facts::session_model(&record, tail).map(Value::String).unwrap_or(Value::Null));
         doc.insert("does".into(), does(duty, &bound, &record).into_iter().map(|(name, said)| (name.to_owned(), json!({"value": said.value, "why": said.why}))).collect::<Map<_, _>>().into());

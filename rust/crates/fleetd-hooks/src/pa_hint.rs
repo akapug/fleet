@@ -20,11 +20,6 @@ mod unfilter;
 mod heard;
 mod whose_red;
 
-/// Process-wide heap census readings for `pa_hint` caches.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![heard::census(), whose_red::census()]
-}
-
 /// `judge.pa_equivalents` default: none — a team ships its own `SHAPE=TEXT` rows (an overlay's
 /// `judge.pa_equivalents` carries the texts that name its assistant tool's calls).
 pub fn default_equivalents() -> Vec<String> {
@@ -150,12 +145,15 @@ impl PaHints {
         let refused = !self.assistant.is_empty() && reason.contains(&own);
         let dir_blocked = reason.contains(PROTECTED_ROOT)
             || (reason.contains(OUTSIDE_GIT) && !refused_targets_repo_folder(payload));
-        self.equivalent(rule, payload)
+        // A heavy refusal names the shape it refused: the row is that command's, not another's in the same call (a test
+        // run beside a grep was answered with the search call).
+        let only = reason.split_once("known-heavy workload shape `").and_then(|(_, rest)| rest.split([' ', '`']).next());
+        self.equivalent(rule, payload, only)
             .filter(|row| !(row.contains("<dir>") && dir_blocked))
             .filter(|row| !(refused && row.contains(&own)))
     }
 
-    fn equivalent(&self, rule: &str, payload: &Map<String, Value>) -> Option<&str> {
+    fn equivalent(&self, rule: &str, payload: &Map<String, Value>, only: Option<&str>) -> Option<&str> {
         if !self.rules.iter().any(|r| r == rule) {
             return None;
         }
@@ -167,6 +165,9 @@ impl PaHints {
         let command = input.and_then(|i| i.get("command")).and_then(Value::as_str)?;
         let mut best: Option<&(Vec<String>, String)> = None;
         for words in commands(command) {
+            if only.is_some_and(|program| words.first().is_none_or(|w| w.rsplit('/').next() != Some(program))) {
+                continue;
+            }
             for row in &self.equivalents {
                 if opens(&words, &row.0) && best.is_none_or(|b| row.0.len() > b.0.len()) {
                     best = Some(row);
@@ -454,10 +455,6 @@ fn named(pattern: &str) -> Named {
 pub(crate) struct GrepHintClock(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>>);
 
 impl GrepHintClock {
-    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("hooks.grep_hints", "pa_hint.rs:GrepHintClock::0", "pa_hint.grep_hint_seats")
-            .read(&self.0, |r, m| r.of(m.len(), m))
-    }
 
     /// Whether `seat` may be hinted at `now`; a true answer starts its next window.
     pub(crate) fn take(&self, seat: &str, now: std::time::Instant, every: std::time::Duration) -> bool {
@@ -840,7 +837,6 @@ mod tests {
         assert_eq!(default("classbrief.pa_angle"), json!(DEFAULT_ANGLE));
         assert_eq!(default("hub_cost.rewrite_grep_to_pa"), json!(DEFAULT_REWRITE_GREP));
         assert_eq!(default("pa_hint.grep_hint_seats"), json!(default_grep_hint_seats()));
-        assert_eq!(default("pa_hint.grep_hint_every_s"), json!(DEFAULT_GREP_HINT_EVERY_S));
     }
 
     #[test]

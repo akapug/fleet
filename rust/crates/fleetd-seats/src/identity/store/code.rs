@@ -1,7 +1,6 @@
 
 use std::fmt;
 
-pub const RUNTIME_UNSUPPORTED: &str = "RUNTIME_UNSUPPORTED";
 pub const DURABILITY_UNAVAILABLE: &str = "DURABILITY_UNAVAILABLE";
 pub const BACKPRESSURE: &str = "BACKPRESSURE";
 pub const SCHEMA_UNSAFE: &str = "SCHEMA_UNSAFE";

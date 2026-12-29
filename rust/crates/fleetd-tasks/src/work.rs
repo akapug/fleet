@@ -8,8 +8,8 @@ use crate::vcs::full_sha;
 use crate::verbs::Say;
 use crate::Caller;
 use fleetd_infra::refcheck::valid_full_ref;
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub mod old;
@@ -153,26 +153,29 @@ pub fn work(
     args: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     panes: Panes,
 ) -> Result<Say, String> {
-    work_at(tasks, verb, args, cwd, caller, panes, std::time::SystemTime::now())
+    work_at(tasks, verb, args, cwd, caller, caller_pid, panes, std::time::SystemTime::now())
 }
 
 /// `work` at the instant `now`: the wall clock is read once, by `work`, and every pass of the call reads this one
 /// instant, so a test hands a fixed one and its answer never rides a second boundary on a loaded node.
+#[allow(clippy::too_many_arguments)]
 pub fn work_at(
     tasks: &crate::Tasks,
     verb: &str,
     args: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     panes: Panes,
     now: std::time::SystemTime,
 ) -> Result<Say, String> {
     let root = tasks.root();
     let settings = Settings::load(root)?;
     crate::git::with_scoped_bin(root, settings.git_bin.as_deref(), || {
-        work_at_inner(tasks, &settings, verb, args, cwd, caller, panes, now)
+        work_at_inner(tasks, &settings, verb, args, cwd, caller, caller_pid, panes, now)
     })
 }
 
@@ -184,6 +187,7 @@ fn work_at_inner(
     args: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     panes: Panes,
     now: std::time::SystemTime,
 ) -> Result<Say, String> {
@@ -195,11 +199,11 @@ fn work_at_inner(
     }
     let ran = match verb {
         "claim" => {
-            let got = claim(tasks, &book, settings, args, cwd, caller, &mut notes);
+            let got = claim(tasks, &book, settings, args, cwd, caller, caller_pid, &mut notes);
             if got.is_ok() { notes.extend(short_ttl(args, epoch_s(now), settings.lease_ttl_s)); }
             got
         }
-        "release" => release(tasks, &book, settings, args, cwd, caller, panes),
+        "release" => release(tasks, &book, settings, args, cwd, caller, caller_pid, panes),
         "gc" | "reap" => gc_or_reap(tasks, settings, verb, args, cwd, panes, now),
         "current" | "show" => Err(Stop::Refused(
             format!(
@@ -213,7 +217,14 @@ fn work_at_inner(
             2,
         )),
     };
+    if let Some(seat) = caller.name.filter(|_| matches!(verb, "claim" | "release")) {
+        old::note_worked(root, seat);
+    }
     let mut say = Say::default();
+    let carried = |line: &str| match notes.is_empty() {
+        true => line.to_owned(),
+        false => format!("{line}\n{}", notes.join("\n")),
+    };
     match ran {
         Ok(lines) => {
             say.out(&lines.join("\n"));
@@ -221,8 +232,8 @@ fn work_at_inner(
                 say.err(&notes.join("\n"));
             }
         }
-        Err(Stop::Refused(line, 0)) => say.out(&line),
-        Err(Stop::Refused(line, code)) => say = say.fail(code, &line),
+        Err(Stop::Refused(line, 0)) => say.out(&carried(&line)),
+        Err(Stop::Refused(line, code)) => say = say.fail(code, &carried(&line)),
         Err(Stop::Unknown(why)) => {
             say = say.fail(
                 1,
@@ -331,18 +342,19 @@ fn ttl_of(text: &str) -> Result<u64, Stop> {
     }
 }
 
-/// The ceiling on a wish (`work.claim_ttl_max_s`, 24 h by default): a `--ttl` longer than it is CUT to it and the
-/// claim's own note says so. Nothing is refused — a long wish is a seat asking for a long lane, and the answer that
-/// says what it was given is the whole cure (task/3167: the ceiling, not a nudge to the holder). A claim with no
-/// `--ttl` never comes here: it lives `work.lease_ttl_s` (4 h), which sits under the ceiling.
+/// The ceiling on a wish (24 h): a `--ttl` longer than it is CUT to it and the claim's own note says so. Nothing is
+/// refused — a long wish is a seat asking for a long lane, and the answer that says what it was given is the whole
+/// cure (task/3167: the ceiling, not a nudge to the holder). A claim with no `--ttl` never comes here: it lives
+/// `work.lease_ttl_s` (4 h), which sits under the ceiling.
 fn ttl_capped(text: &str, max_s: u64, notes: &mut Vec<String>) -> Result<u64, Stop> {
     let ttl = ttl_of(text)?;
     if ttl <= max_s {
         return Ok(ttl);
     }
     let until = crate::clock::iso((epoch_s(std::time::SystemTime::now()) + max_s as i64) as f64);
+    let hours = max_s / 3600;
     notes.push(format!(
-        "fab work: NOTE --ttl {text} is over the {max_s}s ceiling (work.claim_ttl_max_s), so it is cut to {max_s}s and this lease ends {until}; a longer lane needs the setting raised"
+        "fab work: NOTE --ttl {text} is over the {hours} h a lease may last, so it is cut to that and this lease ends {until}; for a longer lane claim it again before then (fab work claim LANE --lease ID)"
     ));
     Ok(max_s)
 }
@@ -475,6 +487,7 @@ fn overlaps(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn claim(
     tasks: &crate::Tasks,
     book: &Book,
@@ -482,11 +495,12 @@ fn claim(
     args: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     notes: &mut Vec<String>,
 ) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse("claim", args)?;
     let Some(path) = opts.get("--path") else {
-        return claim_lane(tasks, book, settings, &opts, &pos, cwd, caller, notes);
+        return claim_lane(tasks, book, settings, &opts, &pos, cwd, caller, caller_pid, notes);
     };
     if !pos.is_empty()
         || ["--task", "--whole", "--part", "--lease"]
@@ -579,6 +593,7 @@ fn epoch_s(now: std::time::SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)] // the call's request and the readings it acts on
 fn release(
     tasks: &crate::Tasks,
     book: &Book,
@@ -586,6 +601,7 @@ fn release(
     args: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     panes: Panes,
 ) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse("release", args)?;
@@ -596,7 +612,7 @@ fn release(
         return file_superseded(tasks, settings, &opts, &pos, cwd, caller);
     }
     let Some(path) = opts.get("--path") else {
-        return release_lane(tasks, book, settings, &opts, &pos, cwd, caller, panes);
+        return release_lane(tasks, book, settings, &opts, &pos, cwd, caller, caller_pid, panes);
     };
     if !pos.is_empty()
         || ["--stale", "--park", "--superseded", "--generation"]
@@ -1205,6 +1221,7 @@ fn claim_lane(
     pos: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     notes: &mut Vec<String>,
 ) -> Result<Vec<String>, Stop> {
     if pos.len() != 1 || pos[0].starts_with('-') {
@@ -1246,6 +1263,10 @@ fn claim_lane(
         notes.extend(task_elsewhere(tasks, settings, &root, lane, task));
     }
     let seat = actor("claim", opts, caller)?;
+    if !opts.contains_key("--lease") {
+        notes.extend(sibling_live_lanes(tasks, book, settings, &root, lane, task.as_deref(), seat));
+        notes.extend(being_built(settings, &root, lane, task.as_deref(), seat));
+    }
     // `--at SHA` cuts the room from a commit that is not the trunk's tip, so a seat standing on another tip needs no
     // `git reset --hard`. Read before any room, lane record or grant is touched.
     let at = match opts.get("--at") {
@@ -1345,13 +1366,11 @@ fn claim_lane(
         back_on_lane(settings, &git, book, &root, lane, seat, notes)?;
     }
     let (path, room) = room_of(&git, &root, lane, renewal)?;
-    let occupied = room
-        .as_ref()
-        .and_then(|_| crate::retire::occupants(Path::new(&path)).ok().flatten());
     let mut taken = None;
     if room.as_ref().is_some_and(|r| r.branch.as_deref() == Some(&format!("refs/heads/{branch}"))) {
+        let occupied = crate::retire::occupants_by(caller_pid, Path::new(&path));
         let held = book.read()?.live(&res).is_some();
-        taken_back(tasks, settings, &git, &root, &path, notes, occupied.as_deref(), held, &mut taken);
+        taken_back(tasks, settings, &git, &root, &path, notes, occupied, held, &mut taken);
     }
     if let Some(room) = room
         .as_ref()
@@ -1476,7 +1495,7 @@ fn claim_lane(
                             None => {
                                 return refused(
                                     format!(
-                                        "fab work claim: {seat} already holds a live lane for {} ({}); nothing claimed. Work in that standing lane, let it go with `fab work release {}` in its repository (--repo DIR), or if this is a separate slice claim again with --because 'REASON'",
+                                        "fab work claim: {seat} already holds a live lane for {} ({}); nothing claimed. For a separate slice run `fab work claim {lane} --because 'REASON'`; else work in that standing lane, or let it go with `fab work release {}` in its repository (--repo DIR)",
                                         conflicts[0].0,
                                         named.join(", "),
                                         conflicts[0].1
@@ -1818,26 +1837,213 @@ fn resolve_task(tasks: &crate::Tasks, cwd: &str, caller: &Caller, token: &str) -
 fn task_elsewhere(tasks: &crate::Tasks, settings: &Settings, root: &Path, lane: &str, task: &str) -> Option<String> {
     let row = tasks.row(task).ok()??;
     let project = row.get("project").and_then(Value::as_str)?;
-    let here = crate::vcs::common_of(root).map(|(_, common)| common);
-    let mut theirs = Vec::new();
-    for path in crate::commitproof::project_checkouts(tasks.root(), project, "") {
-        let Some((_, common)) = crate::vcs::common_of(&path) else { continue };
-        if std::fs::metadata(&common).is_ok_and(|m| !m.permissions().readonly()) {
-            if Some(&common) == here.as_ref() {
-                return None;
-            }
-            theirs.push(path.display().to_string());
-        }
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let folder = crate::commitproof::project_folder(tasks.root(), project)?;
+    let here = real(root);
+    let theirs = real(&folder);
+    if here.starts_with(&theirs) {
+        return None;
+    }
+    let common = crate::vcs::common_of(&folder).map(|(_, common)| common);
+    if !common.is_some_and(|common| !std::fs::metadata(&common).is_ok_and(|m| m.permissions().readonly())) {
+        return None;
     }
     let git = Git { timeout: settings.git_timeout };
-    if theirs.is_empty() || git.run(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/lane/{lane}")]).ok() {
+    if git.run(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/lane/{lane}")]).ok() {
         return None;
     }
     Some(format!(
         "fab work: NOTE {task} is of project {project}, which works in {}; this lane is in {}. If the change belongs there: fab work release {lane}, then fab work claim {lane} --task {task} --repo DIR",
-        theirs.join(", "),
+        folder.display(),
         root.display()
     ))
+}
+
+/// Resolve the worktree room folder for a custody grant (`worktree`/`room`/`path`/`dir`, else `<repo>-wt/<lane>`).
+fn grant_room_path(grant: &Map<String, Value>, lane: &str, fallback_root: &Path) -> PathBuf {
+    for key in ["worktree", "room", "path", "dir"] {
+        if let Some(path) = grant.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(path);
+        }
+    }
+    let repo_root = grant
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|r| r.trim_end_matches('/').strip_suffix("/.git"))
+        .filter(|s| !s.is_empty());
+    match repo_root {
+        Some(base) => PathBuf::from(format!("{base}-wt/{lane}")),
+        None => PathBuf::from(format!("{}-wt/{lane}", fallback_root.display())),
+    }
+}
+
+/// Concise sorted list of files changed in a sibling lane's room (committed off trunk plus uncommitted/untracked),
+/// or `None` when the room is missing or unreadable. Runs bounded, fail-open git reads outside any writer lock.
+fn lane_changed_files(git: &Git, room: &Path) -> Option<Vec<String>> {
+    if !room.is_dir() {
+        return None;
+    }
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut any_ok = false;
+    for args in [
+        &["diff", "--name-only", "HEAD"][..],
+        &["ls-files", "--others", "--exclude-standard"][..],
+    ] {
+        let ran = git.run(room, args);
+        if ran.ok() {
+            any_ok = true;
+            for line in ran.out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                files.insert(line.to_owned());
+            }
+        }
+    }
+    let refs = git.run(
+        room,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/remotes/origin/main",
+            "refs/heads/main",
+            "refs/remotes/origin/master",
+            "refs/heads/master",
+        ],
+    );
+    let base = refs.ok().then(|| {
+        let have: BTreeSet<&str> = refs.out.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        [
+            "refs/remotes/origin/main",
+            "refs/heads/main",
+            "refs/remotes/origin/master",
+            "refs/heads/master",
+        ]
+        .into_iter()
+        .find(|cand| have.contains(cand))
+    }).flatten();
+    if let Some(base_ref) = base {
+        let diff = git.run(room, &["diff", "--name-only", &format!("{base_ref}...HEAD")]);
+        if diff.ok() {
+            any_ok = true;
+            for line in diff.out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                files.insert(line.to_owned());
+            }
+        }
+    }
+    any_ok.then(|| files.into_iter().collect())
+}
+
+fn sibling_live_lanes(
+    tasks: &crate::Tasks,
+    book: &Book,
+    settings: &Settings,
+    root: &Path,
+    lane: &str,
+    task: Option<&str>,
+    seat: &str,
+) -> Vec<String> {
+    let want_tasks = crate::custody::grant_task_ids(lane, task);
+    if want_tasks.is_empty() {
+        return Vec::new();
+    }
+    let Ok(g) = book.read() else {
+        return Vec::new();
+    };
+    let aliases = fleetd_seats::record::current_names(&tasks.root);
+    let mut candidates: Vec<(String, String, String, PathBuf)> = Vec::new();
+    for (resource, existing) in g.all_live() {
+        let Some(other_lane) = crate::custody::worktree_lane(resource) else { continue };
+        if other_lane == lane {
+            continue;
+        }
+        let holder = existing.get("holder").and_then(Value::as_str).unwrap_or("").trim();
+        if holder.is_empty() || fleetd_bones::seat_passes::lifecycle::same_seat(holder, seat, &aliases) {
+            continue;
+        }
+        let other_tasks = crate::custody::grant_task_ids(other_lane, existing.get("task").and_then(Value::as_str));
+        for tid in &want_tasks {
+            if other_tasks.iter().any(|t| t == tid) {
+                let room = grant_room_path(existing, other_lane, root);
+                if !candidates.iter().any(|(t, l, h, _)| t == tid && l == other_lane && h.eq_ignore_ascii_case(holder)) {
+                    candidates.push((tid.clone(), other_lane.to_owned(), holder.to_owned(), room));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut cache = crate::resident::lanefill::StandingLaneCache::default();
+    let mut blocking_by_tid: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+    let mut live: Vec<(String, String, String, PathBuf)> = Vec::new();
+    for (tid, other_lane, holder, room) in candidates {
+        let blocking = blocking_by_tid.entry(tid.clone()).or_insert_with(|| {
+            fleetd_infra::roomstatus::fresh(|| {
+                crate::resident::lanefill::blocking_lanes_for_row(&tasks.root, &g.rows, g.now, &tid, None, &mut cache)
+            })
+        });
+        if blocking.iter().any(|(l, h)| l == &other_lane && h.eq_ignore_ascii_case(&holder)) {
+            live.push((tid, other_lane, holder, room));
+        }
+    }
+    live.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    const MAX_FILES: usize = 8;
+    let git = Git { timeout: settings.git_timeout };
+    live.into_iter()
+        .map(|(tid, other_lane, holder, room)| {
+            let summary = match lane_changed_files(&git, &room) {
+                None => "room unreadable".to_owned(),
+                Some(files) if files.is_empty() => "no changed files yet".to_owned(),
+                Some(files) if files.len() <= MAX_FILES => format!("changed: {}", files.join(", ")),
+                Some(files) => format!("changed: {}, +{} more", files[..MAX_FILES].join(", "), files.len() - MAX_FILES),
+            };
+            format!("fab work: NOTE {tid} has another live lane: {holder} on lane {other_lane} ({summary})")
+        })
+        .collect()
+}
+
+fn being_built(settings: &Settings, root: &Path, lane: &str, task: Option<&str>, seat: &str) -> Vec<String> {
+    let mut ids = fleetd_infra::taskid::lane_task_ids(lane);
+    if let Some(task) = task.filter(|t| !ids.iter().any(|id| id == t)) {
+        ids.push(task.to_owned());
+    }
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let git = Git { timeout: settings.git_timeout };
+    let greps: Vec<String> = ids.iter().map(|id| format!("--grep=({id})")).collect();
+    let mut args = vec![
+        "log", "--ignore-missing", "--fixed-strings", "--since=1.day.ago", "--source",
+        "--format=%x1e%S%x1f%ct%x1f%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)%x1f%B",
+    ];
+    args.extend(greps.iter().map(String::as_str));
+    args.extend(["--glob=refs/heads/lane/", "--not", "refs/heads/main", "refs/remotes/origin/main", "--"]);
+    let ran = git.run(root, &args);
+    if !ran.ok() {
+        return Vec::new();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut told = std::collections::BTreeSet::new();
+    let mut lines = Vec::new();
+    for entry in ran.out.split('\u{1e}') {
+        let mut field = entry.splitn(4, '\u{1f}');
+        let (Some(source), Some(at), Some(trailer), Some(message)) = (field.next(), field.next(), field.next(), field.next()) else { continue };
+        let Some(theirs) = source.strip_prefix("refs/heads/lane/").filter(|l| *l != lane) else { continue };
+        let holder = || git.run(root, &["config", "--get", &format!("branch.lane/{theirs}.fabLeaseHolder")]).out.trim().to_owned();
+        let who = Some(trailer.trim().to_owned()).filter(|w| !w.is_empty()).unwrap_or_else(holder);
+        if who == seat {
+            continue;
+        }
+        for id in ids.iter().filter(|id| message.contains(&format!("({id})"))) {
+            if !told.insert((id.clone(), theirs.to_owned())) {
+                continue;
+            }
+            let tip = git.run(root, &["rev-parse", "--short=11", source]).out.trim().to_owned();
+            let ago = at.parse::<i64>().map_or(0, |at| (now - at).max(0) / 60);
+            let who = if who.is_empty() { "an unnamed agent" } else { &who };
+            lines.push(format!("fab work: NOTE {id} is being built: {who}, lane {theirs}, tip {tip}, {ago} min ago"));
+        }
+    }
+    lines
 }
 
 #[allow(clippy::too_many_arguments)] // the call's request and the readings it acts on
@@ -1849,6 +2055,7 @@ fn release_lane(
     pos: &[String],
     cwd: &str,
     caller: &Caller,
+    caller_pid: Option<u32>,
     panes: Panes,
 ) -> Result<Vec<String>, Stop> {
     let root = root_of(opts, cwd)?;
@@ -1868,16 +2075,14 @@ fn release_lane(
             .then(|| Path::new(&top.out).file_name().map(|n| n.to_string_lossy().into_owned()))
             .flatten())
     };
-    let lane = match pos.first().cloned() {
-        Some(lane) => Some(lane),
+    let lane = match pos.first() {
+        Some(word) => Some(word.strip_prefix("lane/").unwrap_or(word).to_owned()),
         None => here()?,
     };
     let Some(lane) = lane.filter(|l| lane_ok(l) && pos.len() <= 2) else {
         let room = here().ok().flatten();
         let wrong = if pos.len() > 2 {
             format!("too many words: release takes one lane and got {}", pos.len())
-        } else if let Some(l) = pos.first().filter(|l| l.contains('/')) {
-            format!("{l:?} is not a lane name: the lane is the room's own name, without the branch's `lane/`")
         } else if let Some(l) = pos.first() {
             format!("{l:?} is not a lane name (letters, digits and . _ -, at most 64)")
         } else {
@@ -1918,7 +2123,7 @@ fn release_lane(
         // The room goes by the release's own judgement, now that no lease holds it; where it stays, the answer says why.
         if stands {
             let own: Opts = [("--repo", root.display().to_string())].into_iter().collect();
-            match release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane), cwd, caller, panes) {
+            match release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane), cwd, caller, caller_pid, panes) {
                 Ok(more) => lines.extend(more),
                 Err(Stop::Refused(why, _)) => lines.push(format!("fab work: THE ROOM STAYS: {}", why.trim_start_matches("fab work: "))),
                 Err(Stop::Unknown(why)) => lines.push(format!("fab work: THE ROOM STAYS: UNKNOWN: {why}; when that reads again: fab work release {lane} --stale --repo {}", root.display())),
@@ -1999,29 +2204,41 @@ fn release_lane(
         }
         let dirt = dirty_of(&git, &path);
         dirty = dirt.kept();
-        if dirty && grant.is_none() {
-            return refused(format!("fab work: {path} is DIRTY of {}: {res} is not claimed: commit in the room (nothing is ever discarded), then retry: {again}", dirt_words(&dirt)), 1);
-        }
         if dirty && !park {
-            return refused(format!("fab work: {path} is DIRTY of {}: two exits, no third: commit in the room and re-run, or --park (WIP-commits onto the room's branch; nothing is ever discarded)", dirt_words(&dirt)), 1);
+            return refused(format!("fab work: {path} is DIRTY of {}: two exits, no third: commit in the room and re-run, or --park, the way for a room older than its base (`{again} --park` saves them under refs/lanes/{lane}/stash, so no commit check runs; nothing is ever discarded)", dirt_words(&dirt)), 1);
+        }
+        if dirty {
+            if grant.is_none()
+                && gone_grant_proof(&git, &root, &path, room.as_ref(), &lane, lease, ended.as_ref(), seat)?.is_none()
+            {
+                return refused(format!("fab work: {path} is DIRTY of {}: {res} is not claimed and nothing proves the room is yours, so nothing is parked (nothing is ever discarded); commit in the room, then retry: {again}", dirt_words(&dirt)), 1);
+            }
+            let who = match crate::retire::occupants_by(caller_pid, Path::new(&path)) {
+                Ok(None) => panes().map_or(true, |p| !p.at(Path::new(&path)).is_empty()).then(|| "a pane may be in it".to_owned()),
+                Ok(held) => held,
+                Err(_) => Some("who is in it did not read".to_owned()),
+            };
+            if let Some(who) = who {
+                return refused(format!("fab work: {path} is DIRTY of {} and in use ({who}), so nothing is parked (nothing is ever discarded). A pipe behind this command (`| tail`) counts as in use too: run it alone. Else wait for it to finish or commit in the room, then retry: {again} --park", dirt_words(&dirt)), 1);
+            }
         }
     }
-    // Contention is a retryable refusal, not a landedness observation. Acquire before any park commit or lease write;
-    // judge the post-park tip, and let the board go before taking the lease book's write lock.
-    let verdict = {
-        let mut held = match tasks.board.hold_within(crate::settings::BOARD_WARM_WAIT, &format!("work.release of {lane}")) {
+    {
+        let _held = match tasks.board.hold_within(crate::settings::BOARD_WARM_WAIT, &format!("work.release of {lane}")) {
             Ok(held) => held,
             Err(held_by) => return refused(format!("fab work: {}; nothing parked or released: {again}", board_busy(&held_by)), 1),
         };
         if dirty {
             lines.push(park_room(&git, &path, &lane)?);
         }
-        let resident = held.get_or_insert_with(|| crate::board::Resident::new(settings));
+    }
+    let verdict = {
+        let mut resident = crate::board::Resident::new(settings);
         let doc = crate::workgc::land_doc_for(tasks.root());
         let project = project_of_root(tasks.root(), &root);
         let first = settings.land_record_first == "on";
         let shadow = (!first).then(|| tasks.root().join(".state/land-record-shadow.jsonl"));
-        landedness(resident, settings, &git, &root, &lane, &doc, project.as_deref(), first, shadow.as_deref())
+        landedness(&mut resident, settings, &git, &root, &lane, &doc, project.as_deref(), first, shadow.as_deref())
     };
     let landed = [crate::vcs::LANE_LANDED, crate::vcs::LANE_UNSTARTED].contains(&verdict.state);
     let tip = resolve_ref_fast(&git, &root, &format!("refs/heads/{branch}"));
@@ -2055,14 +2272,20 @@ fn release_lane(
     // Whether the room stayed because a live process is still in it: the folder stays, the claim went, so the answer
     // says the room stays rather than that it was removed.
     let mut room_stayed = false;
+    let mut shelved = None;
     let released = book.change(|g: &mut Grants| -> Result<(bool, bool), Stop> {
         g.sweep();
         let now = g.live(&res).cloned();
+        let fail_with = |msg: String| {
+            let mut all = lines.clone();
+            all.push(msg);
+            refused(all.join("\n"), 1)
+        };
         if now.is_some() != grant.is_some() || now.as_ref().and_then(|n| n.get("lease")) != grant.as_ref().and_then(|n| n.get("lease")) {
-            return refused(format!("fab work: {res} changed under this release; nothing released, retry: {again}"), 1);
+            return fail_with(format!("fab work: {res} changed under this release; nothing released, retry: {again}"));
         }
         if now.is_none() && room.is_none() {
-            return refused(format!("fab work: {res} is not claimed, and no room is registered at {path}; nothing to release or retire. A held lane releases with its token: fab work list names it"), 1);
+            return fail_with(format!("fab work: {res} is not claimed, and no room is registered at {path}; nothing to release or retire. A held lane releases with its token: fab work list names it"));
         }
         // The room is retired BEFORE the lease goes back, and a room that stays keeps the claim with it: a release finishes
         // whole or releases nothing, so no lease-free room is left for nobody to finish. The one exception is a room a live
@@ -2070,9 +2293,12 @@ fn release_lane(
         // the folder stays for that process to finish in, until the gc or `release --old` takes it.
         if retire {
             let superseded_by = (gone.is_some() && !park && !landed).then_some(seat);
-            if let Some(kept) = retire_room(settings, tasks.root(), &root, &path, kind.unwrap_or("lane"), held_lease.as_deref(), &branch, tip.as_deref(), superseded_by, landed, panes) {
+            let (kept, moved) = retire_room(settings, tasks.root(), &root, &path, kind.unwrap_or("lane"), held_lease.as_deref(), &branch, tip.as_deref(), superseded_by, landed, panes);
+            shelved = moved.map(|said| format!("fab work: {path}{said}"));
+            if let Some(kept) = kept {
                 let stays = if now.is_some() { format!(" ({res} stays held)") } else { String::new() };
                 let mut all = lines.clone();
+                all.extend(shelved.clone());
                 all.push(match kept.live_work {
                     true => format!("fab work: room {path} kept: live work is still in it; the gc or `fab work release --old` takes it once that process is gone"),
                     false => format!("fab work: room {path} kept: {}; nothing released{stays}. Cure that, then retry: {again}", kept.lines),
@@ -2088,6 +2314,7 @@ fn release_lane(
         let had = g.rows.remove(&res).is_some() && now.is_some();
         Ok((had, had))
     })?;
+    lines.extend(shelved);
     lines.push(if released {
         format!("fab work: {res} released")
     } else if proven.is_some() {
@@ -2205,7 +2432,11 @@ fn file_superseded(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, pos: 
 /// `held`: a live lease stands on the lane, so this claim renews it and takes nothing back. The folder is not moved: a
 /// room cut with `--at` stands behind main on purpose.
 #[allow(clippy::too_many_arguments)]
-fn taken_back(tasks: &crate::Tasks, settings: &Settings, git: &Git, root: &Path, path: &str, notes: &mut Vec<String>, occupied: Option<&str>, held: bool, out: &mut Option<String>) {
+fn taken_back(tasks: &crate::Tasks, settings: &Settings, git: &Git, root: &Path, path: &str, notes: &mut Vec<String>, occupied: Result<Option<String>, Keep>, held: bool, out: &mut Option<String>) {
+    let Ok(occupied) = occupied else {
+        *out = Some(format!("fab work: occupancy of {path} is UNKNOWN (process census unreadable); the folder is left as it is and main is not merged into it"));
+        return;
+    };
     let Some(Apart { trunk_ref, trunk_sha, tip, behind, ahead: not_on_main }) = apart(settings, git, root, path) else { return };
     let room = Path::new(path);
     let short = crate::vcs::trunk_ref_full(&trunk_ref).map(|r| r.trim_start_matches("refs/remotes/").to_owned()).unwrap_or_else(|| trunk_ref.clone());
@@ -2213,11 +2444,15 @@ fn taken_back(tasks: &crate::Tasks, settings: &Settings, git: &Git, root: &Path,
     if let Some(held) = occupied {
         // The folder stays where it is: nobody merges into a room a live process stands in.
         *out = Some(format!(
-            "fab work: old lane, taken back: {behind} behind main ({short}), {not_on_main} commits not on main; the room is OCCUPIED ({held}), so the folder is left as it is and main is not merged into it: finish or move that work out, then `git -C {path} merge {short}`"
+            "fab work: old lane: {behind} behind main ({short}), {not_on_main} commits not on main; the room is OCCUPIED ({held}), so the folder is left as it is and main is not merged into it: finish or move that work out, then `git -C {path} merge {short}`"
         ));
         return;
     }
-    notes.push(format!("fab work: NOTE old lane, taken back: {behind} behind main ({short}), {not_on_main} commits not on main"));
+    // What was READ of the old lane, not what was done with it: this claim may still refuse below, so nothing has been
+    // taken back here. A lane standing exactly on main stands nowhere from it: there is nothing read and no line.
+    if behind != 0 || not_on_main != 0 {
+        notes.push(format!("fab work: NOTE old lane: {behind} behind main ({short}), {not_on_main} commits not on main"));
+    }
     if behind == 0 {
         return;
     }
@@ -2503,7 +2738,6 @@ fn dirt_words(dirty: &Dirty) -> String {
     }
 }
 
-/// --park: the room's dirt WIP-committed onto its own branch, never discarded.
 fn park_room(git: &Git, path: &str, lane: &str) -> Result<String, Stop> {
     let here = Path::new(path);
     // A room with no index reads every tracked path as deleted, so this `add -A` would stage the deletion of the whole
@@ -2511,16 +2745,12 @@ fn park_room(git: &Git, path: &str, lane: &str) -> Result<String, Stop> {
     if no_index_of(here) {
         return refused(format!("fab work: {path} has no index: {} — the park is refused, since `git add -A` here would commit the deletion of every file (lease kept, nothing touched)", no_index_why()), 1);
     }
-    let mut ran = git.run(here, &["add", "-A"]);
-    if ran.ok() {
-        let message = format!("wip: parked {lane} {}", crate::clock::iso(crate::clock::now()));
-        ran = git.run(here, &["commit", "-q", "-m", &message]);
+    let message = format!("parked {lane} {}", crate::clock::iso(crate::clock::now()));
+    let said = crate::stash::lane_push(git, here, lane, &message)?;
+    if !said.first().is_some_and(|l| l.starts_with("stashed ")) {
+        return refused(format!("fab work: park failed: {} (room untouched, lease kept)", said.join("; ")), 1);
     }
-    if !ran.ok() {
-        return refused(format!("fab work: park commit failed: {} (room untouched, lease kept)", ran.err), 1);
-    }
-    let onto = Some(git.run(here, &["symbolic-ref", "-q", "HEAD"])).filter(|r| r.ok() && !r.out.is_empty()).map(|r| r.out);
-    Ok(format!("fab work: parked WIP onto {}", onto.as_deref().unwrap_or("its HEAD")))
+    Ok(format!("fab work: {}. Bring them back: fab work claim {lane}, then in its room: fab work stash apply \"{message}\" --lane", said.join("; ")))
 }
 
 fn project_of_root(state_root: &Path, root: &Path) -> Option<String> {
@@ -2582,6 +2812,19 @@ fn gone_grant_proof(
     let Some(reason) = room.and_then(|r| r.locked.clone()).filter(|r| r.starts_with("lease:")) else {
         return Ok(None);
     };
+    let own = || {
+        let word = |key: &str| {
+            let ran = git.run(root, &["config", "--get-all", &format!("branch.lane/{lane}.{key}")]);
+            (ran.code == 0).then(|| ran.out.lines().last().unwrap_or("").trim().to_owned())
+        };
+        let id = word("fabLeaseId").filter(|id| !id.is_empty() && reason == format!("lease:{id}"))?;
+        word("fabLeaseHolder").filter(|holder| holder == seat)?;
+        let of = |k: &str| ended.and_then(|g| g.get(k)).and_then(Value::as_str).unwrap_or("");
+        (ended.is_none() || (of("holder") == seat && of("lease").starts_with(&id))).then_some(id)
+    };
+    if let Some(id) = lease.is_none().then(own).flatten() {
+        return Ok(Some(id));
+    }
     let Some(lease) = lease else {
         // With no grant on record there is no lease id to present — `fab work list` reprints nothing — so sending the
         // caller back with the command it just ran would loop. --stale is the way out: it reads the room's own lock.
@@ -2623,7 +2866,8 @@ fn gone_grant_proof(
 }
 
 #[allow(clippy::too_many_arguments)] // the room, the proofs the release already holds and the pane reading
-fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, kind: &'static str, lease: Option<&str>, branch: &str, tip: Option<&str>, superseded_by: Option<&str>, landed: bool, panes: Panes) -> Option<crate::retire::Kept> {
+fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, kind: &'static str, lease: Option<&str>, branch: &str, tip: Option<&str>, superseded_by: Option<&str>, landed: bool, panes: Panes) -> (Option<crate::retire::Kept>, Option<String>) {
+    let mut shelved = None;
     let cx = crate::retire::Cx::new(st, state);
     let reason = lease.map(|l| format!("lease:{}", crate::text::cut(l, 8)));
     let room = Path::new(path);
@@ -2641,7 +2885,14 @@ fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, kind: &'sta
     let want = crate::retire::Want { kind, phantom: false, lease_lock: reason.as_deref() };
     let mut observe = || -> Result<crate::retire::Snap, Keep> {
         custody()?;
-        let mut snap = crate::retire::snapshot(&cx, root, room, &want)?;
+        let mut got = crate::retire::snapshot(&cx, root, room, &want);
+        if matches!(got, Err(Keep::Refused("ignored-keepsake", _))) {
+            if let Some(said) = crate::retire::shelve_outputs(&cx, root, room, tip.unwrap_or(""))? {
+                shelved = Some(said);
+                got = crate::retire::snapshot(&cx, root, room, &want);
+            }
+        }
+        let mut snap = got?;
         if snap.branch.as_deref() != Some(&format!("refs/heads/{branch}")) || tip.is_some_and(|t| t != snap.head) {
             return Err(Keep::Unknown("the room's tip or branch changed after release qualified it".into()));
         }
@@ -2661,7 +2912,7 @@ fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, kind: &'sta
     let done = crate::retire::retire(&cx, root, room, &mut observe, &mut last, &mut remove);
     // What stayed says whether it stayed because a process is still working here: that keeps the FOLDER alone, and every
     // other reason keeps the claim too, a release finishing whole.
-    done.kept()
+    (done.kept(), shelved)
 }
 
 #[cfg(test)]
@@ -2699,7 +2950,7 @@ mod tests {
     fn claim(root: &Path, repo: &Path) -> Say {
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args: Vec<String> = ["lane-x", "--repo", repo.to_str().unwrap()].map(String::from).into();
-        work_at(&crate::Tasks::open(root), "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+        work_at(&crate::Tasks::open(root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
             .expect("the work door answers")
     }
 
@@ -2719,6 +2970,28 @@ mod tests {
         )
         .unwrap();
         lock
+    }
+
+    #[test]
+    fn a_claim_names_who_already_builds_the_row_and_its_tip() {
+        let (root, repo) = estate("who-builds");
+        for args in [
+            &["switch", "-q", "-c", "lane/newer-intent-16264"][..],
+            &["commit", "-q", "--allow-empty", "-m", "test(release): every late intent", "-m", "Fleet-Seat: fleet-demoqc-qwen-2"],
+            &["commit", "-q", "--allow-empty", "-m", "merge origin/main into the lane", "-m", "Fleet-Seat: fleet-demoqc-qwen-2"],
+            &["switch", "-q", "main"],
+        ] {
+            assert!(git_in(&repo, args).status.success(), "git {args:?}");
+        }
+        let tip = String::from_utf8(git_in(&repo, &["rev-parse", "lane/newer-intent-16264"]).stdout).unwrap();
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args: Vec<String> = ["codex-all-late-16264", "--repo", repo.to_str().unwrap()].map(String::from).into();
+        let said = work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("the work door answers");
+        std::fs::remove_dir_all(root.parent().unwrap()).ok();
+        assert_eq!(said.code, 0, "the claim is still taken: {}", said.stderr());
+        let want = format!("task/26264 is being built: fleet-demoqc-qwen-2, lane newer-intent-16264, tip {}, 0 min ago", &tip[..11]);
+        assert!(said.stderr().contains(&want), "want {want:?} in: {}", said.stderr());
     }
 
     /// Another git's hold, lifted `after` on: a thread that looks for the lock's end through `testwait` (no wall-clock
@@ -2830,7 +3103,7 @@ mod tests {
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args: Vec<String> = ["--repo", repo.to_str().unwrap()].map(String::from).into();
         for verb in ["current", "show"] {
-            let all = work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).expect("the work door answers").stderr();
+            let all = work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).expect("the work door answers").stderr();
             assert!(all.contains("git branch --show-current") && all.contains("fab work list --mine"), "{verb} names no command that asks which lane a folder is: {all}");
         }
         std::fs::remove_dir_all(root.parent().unwrap()).ok();
@@ -2840,7 +3113,7 @@ mod tests {
     fn claim_task(root: &Path, repo: &Path, seat: &str, lane: &str, task: &str) -> Say {
         let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
         let args: Vec<String> = [lane, "--task", task, "--repo", repo.to_str().unwrap()].map(String::from).into();
-        work_at(&crate::Tasks::open(root), "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+        work_at(&crate::Tasks::open(root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
             .expect("the work door answers")
     }
 
@@ -3034,42 +3307,42 @@ mod tests {
             let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
             let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
             args.extend(["--repo".to_owned(), repo.to_str().unwrap().to_owned()]);
-            work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+            work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
-        assert_eq!(ask("fleet-demojc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
 
-        let second = ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14583"]);
+        let second = ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14583"]);
         assert_ne!(second.code, 0, "second lane without --because must be refused");
         assert!(second.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
         assert!(second.stderr().contains("task/24583"), "{}", second.stderr());
         assert!(second.stderr().contains("--because"), "{}", second.stderr());
         assert!(second.stderr().contains("fab work release neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
-        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demojc-task-14583").exists());
+        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demokc-task-14583").exists());
 
-        assert_eq!(ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14583", "--because", "   "]).code, 2);
+        assert_eq!(ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14583", "--because", "   "]).code, 2);
 
-        let sliced = ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14583", "--because", "slice 2: docs"]);
+        let sliced = ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14583", "--because", "slice 2: docs"]);
         assert_eq!(sliced.code, 0, "{}", sliced.stderr());
         assert!(sliced.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", sliced.stderr());
         assert!(sliced.stderr().contains("slice 2: docs"), "{}", sliced.stderr());
         let claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
-        assert_eq!(claims["worktree:proj:helper-fleet-demojc-task-14583"]["because"], "slice 2: docs");
+        assert_eq!(claims["worktree:proj:helper-fleet-demokc-task-14583"]["because"], "slice 2: docs");
 
-        assert_eq!(ask("fleet-demonc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
+        assert_eq!(ask("fleet-demoqc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
 
-        assert_eq!(ask("fleet-demojc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
-        let dup_task = ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14582"]);
+        assert_eq!(ask("fleet-demokc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
+        let dup_task = ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14582"]);
         assert_ne!(dup_task.code, 0);
         assert!(dup_task.stderr().contains("custom-slice"), "{}", dup_task.stderr());
 
-        assert_eq!(ask("fleet-demonc-qwen-2", "claim", &["helper-fleet-demonc-qwen-2-task-14564"]).code, 0);
-        assert_eq!(ask("fleet-demonc-qwen-2", "claim", &["helper-fleet-demonc-qwen-2-task-14565"]).code, 0);
-        assert_eq!(ask("fleet-demojc", "claim", &["neon-alpha-1224"]).code, 0);
-        assert_eq!(ask("fleet-demojc", "claim", &["neon-beta-1224"]).code, 0);
+        assert_eq!(ask("fleet-demoqc-qwen-2", "claim", &["helper-fleet-demoqc-qwen-2-task-14564"]).code, 0);
+        assert_eq!(ask("fleet-demoqc-qwen-2", "claim", &["helper-fleet-demoqc-qwen-2-task-14565"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "claim", &["neon-alpha-1224"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "claim", &["neon-beta-1224"]).code, 0);
 
-        assert_eq!(ask("fleet-demojc", "release", &["custom-slice"]).code, 0);
-        assert_eq!(ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14582"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "release", &["custom-slice"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14582"]).code, 0);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -3086,13 +3359,13 @@ mod tests {
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args: Vec<String> = ["lane-x", "--task", "task/7"].map(String::from).into();
         let ask = |verb: &str, args: &[String]| {
-            work_at(&crate::Tasks::open(&root), verb, args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+            work_at(&crate::Tasks::open(&root), verb, args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
         let said = ask("claim", &args);
         assert_eq!(said.code, 0, "{}", said.stderr());
         assert!(said.stdout().contains("proj-wt/lane-x"), "{}", said.stdout());
-        let first = said.stderr().lines().next().unwrap_or_default().to_owned();
+        let first = said.stderr().lines().last().unwrap_or_default().to_owned();
         assert!(first.contains("task/7 is of project elsewhere, which works in"), "{first}");
         assert!(first.contains(&other.display().to_string()), "{first}");
         // The way the note names works: let this lane go, claim there.
@@ -3106,6 +3379,47 @@ mod tests {
     }
 
     #[test]
+    fn the_note_names_the_registered_folder_and_stays_silent_inside_it() {
+        let (root, dir) = estate("note-folder");
+        let git_at = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "one"]] {
+                assert!(git_in(dir, args).status.success(), "git {args:?}");
+            }
+        };
+        let (outer, inner, extra) = (dir.join("outer"), dir.join("outer").join("inner"), dir.join("extra"));
+        git_at(&outer);
+        git_at(&inner); // a checkout of the project's own folder, one level in
+        git_at(&extra);
+        // `elsewhere` also declares `extra`: `fleet projects list` names only its registered folder, `outer`.
+        let doc = json!({"projects": {"elsewhere": {"path": outer, "extra_repos": [extra.display().to_string() + "@main"]}}});
+        std::fs::write(root.join("registry.json"), doc.to_string()).unwrap();
+        seed_row_of(&root, "task/7", "seat-me", "elsewhere");
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let ask = |verb: &str, cwd: &Path| {
+            let args: Vec<String> = if verb == "claim" {
+                ["lane-x", "--task", "task/7"].map(String::from).into()
+            } else {
+                ["lane-x".to_owned()].to_vec()
+            };
+            work_at(&crate::Tasks::open(&root), verb, &args, cwd.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+                .expect("the work door answers")
+        };
+        // asked for in a folder inside the registered one: the note stays silent, and the claim takes.
+        let inside = ask("claim", &inner);
+        assert!(!inside.stderr().contains("which works in"), "a lane inside the registered folder takes the note: {}", inside.stderr());
+        // asked for in a checkout of its own, outside the registered folder: the note names that one folder, and no
+        // extra repo the project list does not show.
+        let said = ask("claim", &dir);
+        assert_eq!(said.code, 1, "{}", said.stderr()); // its own standing lane refuses the claim, and carries the NOTE
+        let first = said.stderr().lines().last().unwrap_or_default().to_owned();
+        assert!(first.contains("which works in /"), "{first}");
+        assert!(first.contains(&outer.display().to_string()), "{first}");
+        assert!(!first.contains(&extra.display().to_string()), "the note named an extra repo the project list does not show: {first}");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
     fn a_landed_standing_lane_does_not_block_claiming_a_followup_lane_for_the_same_task() {
         let (root, repo) = estate("standing-landed");
         let now = std::time::SystemTime::now();
@@ -3115,7 +3429,7 @@ mod tests {
             let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
             let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
             args.extend(["--repo".to_owned(), repo.to_str().unwrap().to_owned()]);
-            work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), now)
+            work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), now)
                 .expect("the work door answers")
         };
         let git_at_date = |cwd: &Path, args: &[&str]| {
@@ -3132,7 +3446,7 @@ mod tests {
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
 
-        assert_eq!(ask("fleet-demojc", "claim", &["neon-14721-first"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "claim", &["neon-14721-first"]).code, 0);
         let room = repo.with_file_name("proj-wt").join("neon-14721-first");
         std::fs::write(room.join("done.txt"), b"done\n").unwrap();
         git_at_date(&room, &["add", "done.txt"]);
@@ -3140,22 +3454,22 @@ mod tests {
         git_at_date(&repo, &["merge", "-q", "--no-ff", "--no-edit", "lane/neon-14721-first"]);
 
         // Follow-up helper lane for the same task must be admitted without --because.
-        let followup = ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14721"]);
+        let followup = ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14721"]);
         assert_eq!(followup.code, 0, "landed lane must not block follow-up claim: {}", followup.stderr());
 
         // A freshly cut lane with no commit yet must still block a second claim without --because.
-        assert_eq!(ask("fleet-demojc", "claim", &["neon-14722-fresh"]).code, 0);
-        let blocked_fresh = ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14722"]);
+        assert_eq!(ask("fleet-demokc", "claim", &["neon-14722-fresh"]).code, 0);
+        let blocked_fresh = ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14722"]);
         assert_ne!(blocked_fresh.code, 0, "fresh lane without commits must still block duplicate claim");
         assert!(blocked_fresh.stderr().contains("neon-14722-fresh"), "{}", blocked_fresh.stderr());
 
         // An unlanded lane with a commit not on main must still block a second claim without --because.
-        assert_eq!(ask("fleet-demojc", "claim", &["neon-14723-wip"]).code, 0);
+        assert_eq!(ask("fleet-demokc", "claim", &["neon-14723-wip"]).code, 0);
         let wip_room = repo.with_file_name("proj-wt").join("neon-14723-wip");
         std::fs::write(wip_room.join("wip.txt"), b"wip\n").unwrap();
         git_at_date(&wip_room, &["add", "wip.txt"]);
         git_at_date(&wip_room, &["commit", "-q", "-m", "wip 14723"]);
-        let blocked_wip = ask("fleet-demojc", "claim", &["helper-fleet-demojc-task-14723"]);
+        let blocked_wip = ask("fleet-demokc", "claim", &["helper-fleet-demokc-task-14723"]);
         assert_ne!(blocked_wip.code, 0, "unlanded lane must still block duplicate claim");
         assert!(blocked_wip.stderr().contains("neon-14723-wip"), "{}", blocked_wip.stderr());
 
@@ -3182,7 +3496,7 @@ mod tests {
             let tip = git_in(&room, &["rev-parse", "HEAD"]).stdout;
             let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
             let args = ["lane-x", "--repo", repo.to_str().unwrap(), "--lease", lease, flag].map(String::from);
-            let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
+            let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
             assert_eq!(said.code, 0, "{flag}: {}", said.stderr());
             let branch = "refs/heads/lane/lane-x";
             let kept = git_in(&repo, &["rev-parse", "--verify", branch]);
@@ -3190,9 +3504,9 @@ mod tests {
             let common = repo.join(".git").canonicalize().unwrap();
             let journal = root.join("worktree-retirement").join(fleetd_infra::crypto::sha256_hex(common.as_os_str().as_encoded_bytes()));
             if flag == "--park" {
-                assert!(room.is_dir());
-                assert_ne!(kept.stdout, tip);
-                assert!(!journal.exists() || std::fs::read_dir(journal).unwrap().next().is_none());
+                assert!(crate::gone::went(&room), "{}", said.stdout());
+                assert_eq!(kept.stdout, tip);
+                assert!(!git_in(&repo, &["for-each-ref", "refs/lanes/lane-x/stash"]).stdout.is_empty());
             } else {
                 assert!(!room.join("change").exists());
                 assert_eq!(kept.stdout, tip);
@@ -3241,13 +3555,24 @@ mod tests {
         let held = tasks.board.hold("a test holding the board");
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args = ["lane-x", "--repo", repo.to_str().unwrap(), "--lease", lease, "--park"].map(String::from);
-        let said = work_at(&tasks, "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
+        let said = work_at(&tasks, "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
         drop(held);
         assert_eq!(said.code, 1, "{}", said.stdout());
         assert!(said.stderr().contains("nothing parked or released"), "{}", said.stderr());
         assert_eq!(std::fs::read(book_path).unwrap(), before);
         assert_eq!(git_in(&room, &["rev-parse", "HEAD"]).stdout, before_tip);
         assert!(room.join("dirty").exists());
+        let (bin, mark, go) = (root.join("slow-git"), root.join("judging"), root.join("go"));
+        std::fs::write(&bin, format!("#!/bin/sh\ncase \"$*\" in *ahead-behind*) : > '{}'; n=0; while [ ! -e '{}' ] && [ $n -lt 2000 ]; do n=$((n+1)); sleep 0.05; done;; esac\nexec git \"$@\"\n", mark.display(), go.display())).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::thread::scope(|scope| {
+            let release = scope.spawn(|| crate::git::with_bin(Some(&bin), || work_at(&tasks, "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap()));
+            crate::testwait::until("the judging begins", || mark.exists() || release.is_finished());
+            let free = tasks.board.hold_within(std::time::Duration::from_secs(1), "another lane").is_ok();
+            std::fs::write(&go, b"").unwrap();
+            release.join().unwrap();
+            assert!(mark.exists() && free, "the board was held over the judging");
+        });
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
@@ -3267,12 +3592,13 @@ mod tests {
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let now = std::time::SystemTime::now();
         let args = ["lane-x", "--repo", repo.to_str().unwrap()].map(String::from);
-        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), now).unwrap();
+        let other = Caller { principal_id: "seat-b", name: Some("seat-b"), project_id: None, session_id: None };
+        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &other, None, &|| Ok(Default::default()), now).unwrap();
         assert_eq!(said.code, 1, "{}", said.stdout());
         assert!(said.stderr().contains("fab work release lane-x --stale"), "the refusal must print the command that frees the room, not the one it just refused: {}", said.stderr());
         // The command it printed frees the room: the lock lifts and the release answers, it does not refuse again.
         let args = ["lane-x", "--stale", "--repo", repo.to_str().unwrap()].map(String::from);
-        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), now).unwrap();
+        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), now).unwrap();
         assert_eq!(said.code, 0, "{}", said.stdout());
         assert!(said.stdout().contains("unlocked"), "the lock must lift: {}", said.stdout());
         let locked = git_in(&repo, &["worktree", "list", "--porcelain"]).stdout;
@@ -3293,7 +3619,7 @@ mod tests {
         }
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args = ["lane-x", "--repo", repo.to_str().unwrap()].map(String::from);
-        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
+        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
         let said = format!("{}{}", said.stdout(), said.stderr());
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
         assert!(said.contains("names none to ask"), "the answer names no absent remote: {said}");
@@ -3311,7 +3637,7 @@ mod tests {
         std::fs::hard_link(chat.join(".claims.json.lock"), chat.join("state/lock/.claims.json.lock")).unwrap();
         std::fs::set_permissions(&chat, std::fs::Permissions::from_mode(0o555)).unwrap();
         if std::fs::write(chat.join("probe"), b"").is_ok() {
-            eprintln!("this user writes through a read-only folder (root?): the clean-failure arm is not reachable here");
+            fleetd_infra::not_run_here!("needs a user other than root");
             return;
         }
         let said = claim(&root, &repo);
@@ -3388,7 +3714,7 @@ mod tests {
             let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
             let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
             args.extend(["--repo".to_owned(), repo.to_str().unwrap().to_owned()]);
-            work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+            work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
 
@@ -3444,7 +3770,7 @@ mod tests {
             let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
             let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
             args.extend(["--repo".to_owned(), r.to_str().unwrap().to_owned()]);
-            work_at(&crate::Tasks::open(&root), "claim", &args, r.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+            work_at(&crate::Tasks::open(&root), "claim", &args, r.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
         assert_eq!(ask_in(&tag_repo, &["tag-at", "--at", &tag_sha]).code, 0);
@@ -3489,7 +3815,7 @@ mod tests {
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args: Vec<String> = ["lane-x", "--repo", repo.to_str().unwrap()].map(String::from).into();
         let release = || {
-            work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap()
+            work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap()
         };
         let room = repo.with_file_name("proj-wt").join("lane-x");
         assert_eq!(claim(&root, &repo).code, 0);
@@ -3529,7 +3855,7 @@ mod tests {
         // Claim a fresh lane first (new lane: no taken-back message, starts on fetched main).
         let fresh = claim(&root, &repo);
         assert_eq!(fresh.code, 0, "fresh claim must succeed: {}", fresh.stderr());
-        assert!(!fresh.stderr().contains("old lane, taken back"), "a new lane must not print the taken-back line: {}", fresh.stderr());
+        assert!(!fresh.stderr().contains("NOTE old lane"), "a new lane stands on main and reads nothing: {}", fresh.stderr());
 
         // Move main forward by one commit on the upstream so the lane falls behind.
         std::fs::write(seed.join("advance.txt"), b"advance\n").unwrap();
@@ -3557,6 +3883,15 @@ mod tests {
                 .unwrap();
         };
         lapse();
+        // An unreadable census is not an empty room, even when every other check permits the fast-forward.
+        let settings = Settings::load(&root).unwrap();
+        let git = Git { timeout: settings.git_timeout };
+        let mut taken = None;
+        let before = git_in(&room_path, &["rev-parse", "HEAD"]).stdout;
+        taken_back(&crate::Tasks::open(&root), &settings, &git, &repo, room_path.to_str().unwrap(), &mut Vec::new(),
+            Err(Keep::Unknown("census".into())), false, &mut taken);
+        assert_eq!(git_in(&room_path, &["rev-parse", "HEAD"]).stdout, before, "unreadable occupancy must not move HEAD");
+        assert!(taken.as_deref().is_some_and(|line| line.contains("UNKNOWN")), "{taken:?}");
         let moved = claim(&root, &repo);
         assert_eq!(moved.code, 0, "{}", moved.stderr());
         assert!(room_path.join("advance.txt").is_file(), "a clean lane that is only behind is moved to main: {}", moved.stderr());
@@ -3604,12 +3939,23 @@ mod tests {
         let again = claim(&root, &repo);
         assert_eq!(again.code, 0, "renewal claim must succeed: {}", again.stderr());
         let err = again.stderr();
-        assert!(err.contains("old lane, taken back"), "an old lane must print the taken-back line: {err}");
+        assert!(err.contains("NOTE old lane:"), "an old lane must print the line that reads it: {err}");
+        assert!(!err.contains("taken back"), "nothing was taken back, only read: {err}");
         assert!(err.contains("behind main"), "the line must say behind main: {err}");
         assert!(err.contains("commits not on main"), "the line must say commits not on main: {err}");
         // A commit of its own and nothing behind: it is not on main, and there is nothing to merge.
         assert!(err.contains("0 behind main") && err.contains("1 commits not on main"), "{err}");
         assert!(!err.contains("the lane is on main") && !err.contains("merges main"), "{err}");
+
+        lapse();
+        let lock = hold_config_lock(&root, &repo, 1);
+        let refused = claim(&root, &repo);
+        std::fs::remove_file(&lock).ok();
+        let said = format!("{}{}", refused.stdout(), refused.stderr());
+        assert_ne!(refused.code, 0, "a claim past the config lock wait must refuse: {said}");
+        assert!(said.contains("NOTE old lane:"), "a refused claim drops the reason it already read: {said}");
+        assert!(!said.contains("taken back"), "a refusal takes nothing back, it only reads the lane: {said}");
+        assert!(said.contains("behind main"), "a refused claim drops how far the lane stands: {said}");
     }
 
     #[test]
@@ -3629,7 +3975,8 @@ mod tests {
         let git = Git { timeout: std::time::Duration::from_secs(60) };
         let mut resident = crate::board::Resident::new(&settings);
         let mut doc = crate::workgc::LandDoc::default();
-        doc.rows.insert(tip.clone(), serde_json::json!({"project": "proj", "lane": "lane/lane-x", "seat": "seat-me", "commit": trunk, "at": "1970-01-01T00:00:00Z"}));
+        let row = serde_json::json!({"project": "proj", "lane": "lane/lane-x", "seat": "seat-me", "commit": trunk, "at": "1970-01-01T00:00:00Z"});
+        doc.rows.insert(tip.clone(), serde_json::from_value(row).unwrap());
         assert_eq!(landedness(&mut resident, &settings, &git, &repo, "lane-x", &doc, Some("proj"), true, None).state, crate::vcs::LANE_LANDED, "the record holds the tip");
         // Taken out while the tip is still an ancestor of main: git's ancestry alone would say landed.
         assert!(git_in(&repo, &["merge-base", "--is-ancestor", &tip, "main"]).status.success(), "the tip must be an ancestor of main for this test");
@@ -3812,7 +4159,7 @@ mod security_tests {
         );
         assert!(proof.is_err(), "mismatched non-ASCII lease must refuse cleanly, not panic");
 
-        let kept = super::retire_room(
+        let (kept, _) = super::retire_room(
             &st,
             &state,
             &root,
@@ -3960,7 +4307,7 @@ mod claim_occupancy_tests {
         assert!(unsupported_delta < 4096, "unsupported gitfiles::answer queries read {unsupported_delta} B (expected < 4096 B)");
 
         let mark = fleetd_infra::proc::thread_read_mark();
-        let said = work_at(&tasks, "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+        let said = work_at(&tasks, "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
             .expect("claim answers");
         let claim_delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
         assert_eq!(said.code, 0, "claim failed: {}", said.stderr());

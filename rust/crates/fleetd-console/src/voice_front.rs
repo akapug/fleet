@@ -15,9 +15,9 @@ use crate::voice_lookups::{
     told_plainly, LookResult, ProjectMatch, VoiceLookups,
 };
 use crate::voice_stream::{
-    asked_whom, asks_what_he_means, claims_agent_asked, claims_asked_before, classify_pass_policy, clean_spoken_talk, cut_report, hand_on, MORE_LINE, is_cut_sentence, named_in,
+    asked_whom, asks_what_he_means, claims_agent_asked, claims_asked_before, classify_pass_policy, clean_spoken_talk, redirects_to, cut_report, hand_on, MORE_LINE, is_cut_sentence, named_in,
     is_halt, is_his_subject, is_hold_phrase, is_name_of, is_pure_small_talk, line_word, seats_by_sound, LineWord, is_question_change_or_drop, llm_request_target,
-    match_seat_by_sound, offers_to_ask, points_back, stream_chat_completion, takes_it_back, tells_a_fault, wants_it_handed_on, wants_somebody_asked, wants_the_rest, promises_later, wants_telling, AskCmd, Directive, HandOn, LlmGate,
+    hands_to_him, match_seat_by_sound, offers_to_ask, points_back, stream_chat_completion, takes_it_back, tells_a_fault, wants_it_handed_on, wants_somebody_asked, wants_the_rest, promises_later, says_it_was_for_her, wants_telling, WORK_CUES, AskCmd, Directive, HandOn, LlmGate,
     LlmPriority, LookCmd, LookKind, PassCmd, PassPolicy, SpokenCap, StreamEvent, StreamOutcome, TalkStreamParser, Tries,
     TOTAL_STREAM_TIMEOUT_S,
 };
@@ -32,7 +32,7 @@ use fleetd_chat::wake::{PlaneSink, RoomWatch};
 use fleetd_infra::filecache::read_bounded;
 use fleetd_infra::time::{UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Default virtual DM seat name for the fast voice front lane (`console.voice_front_seat`).
+/// Virtual DM seat name for the fast voice front lane.
 const DEFAULT_FRONT_SEAT: &str = "voice-front";
 /// Default model name sent to the fast front OpenAI-compatible endpoint (`console.voice_front_model`).
 const DEFAULT_FRONT_MODEL: &str = "qwenlocal";
@@ -50,14 +50,10 @@ const DEFAULT_FRONT_ROOM: &str = "main";
 const DEFAULT_TIMEOUT_S: f64 = 4.0;
 const MIN_TIMEOUT_S: f64 = 0.2;
 const MAX_TIMEOUT_S: f64 = 15.0;
-/// Default follow-up wait budget in seconds (`console.voice_front_wait_s`).
+/// Default follow-up wait budget in seconds.
 const DEFAULT_WAIT_S: f64 = 600.0;
-const MIN_WAIT_S: f64 = 5.0;
-const MAX_WAIT_S: f64 = 3600.0;
-/// Default completion token cap (`console.voice_front_max_tokens`, used in `json` mode).
+/// Completion token cap used in `json` mode.
 const DEFAULT_MAX_TOKENS: usize = 140;
-const MIN_MAX_TOKENS: usize = 32;
-const MAX_MAX_TOKENS: usize = 512;
 /// Completion token cap for `talk` mode (Contract §6b: up to 600 for "tell me everything").
 const TALK_MAX_TOKENS: usize = 600;
 /// Live briefing soft char budget in `talk` mode (Contract §2b: under 1,500 tokens).
@@ -254,12 +250,7 @@ impl FrontConfig {
                 .unwrap_or(default)
                 .clamp(min, max)
         };
-        let max_tokens = settings
-            .foreign("console.voice_front_max_tokens")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(DEFAULT_MAX_TOKENS)
-            .clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS);
+        let max_tokens = DEFAULT_MAX_TOKENS;
 
         let style = match opt_text("console.voice_front_style").to_ascii_lowercase().as_str() {
             "json" => FrontStyle::Json,
@@ -269,14 +260,14 @@ impl FrontConfig {
         Self {
             url: opt_text("console.voice_front_url"),
             model: text("console.voice_front_model", DEFAULT_FRONT_MODEL),
-            seat: text("console.voice_front_seat", DEFAULT_FRONT_SEAT),
+            seat: DEFAULT_FRONT_SEAT.to_owned(),
             room: text("console.voice_front_room", DEFAULT_FRONT_ROOM),
             lead: opt_text("console.voice_front_lead"),
             loop_md: opt_text("console.voice_front_loop_md"),
             node_seat: opt_text("land.late.node_seat"),
             assistant_name,
             timeout_s: num("console.voice_front_timeout_s", DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S),
-            wait_s: num("console.voice_front_wait_s", DEFAULT_WAIT_S, MIN_WAIT_S, MAX_WAIT_S),
+            wait_s: DEFAULT_WAIT_S,
             max_tokens,
             style,
             tone: Tone::of_word(&opt_text("console.voice_tone")).unwrap_or_default(),
@@ -368,9 +359,200 @@ pub(crate) struct LiveDigest {
     pub via: TurnSource,
     /// When it was made: the ages on the call sheet are counted to here, so that a warm-up and its ask say the same.
     pub made_ms: u64,
+    /// The words of this turn as a microphone heard them; None: he typed them.
+    pub heard: Option<Arc<Heard>>,
+    /// The call they were heard in, as its page or its Call window names it. Empty: typed.
+    pub call: CallKey,
+}
+
+/// A browser names its calls; only the server names the window. Neither name alone is a lifetime.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct CallKey {
+    window: Option<String>,
+    name: String,
+}
+
+impl CallKey {
+    pub(crate) fn new(window: Option<&str>, name: &str) -> Self {
+        Self { window: window.map(str::to_owned), name: name.to_owned() }
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        self.window == other.window && (self.name.is_empty() || self.name == other.name)
+    }
+}
+
+/// Why a row of the voice's lane reads as redacted: the line was open, and he spoke with somebody else.
+const NOT_SAID_TO_HER: &str = "heard on an open line, not said to the voice";
+
+/// What she says to words she did not take as said to her, or to half a sentence: no answer, so the page's clock runs on.
+pub(crate) const NO_ANSWERS: [&str; 4] = [WAS_THAT_FOR_ME, NOT_MEANT_FOR_ME, TELL_WHOM, GO_ON];
+const TELL_WHOM: &str = "Tell whom?";
+const WAS_THAT_FOR_ME: &str = "Was that for me?";
+const NOT_MEANT_FOR_ME: &str = "I took that as not meant for me; nothing was sent.";
+const GO_ON: &str = "Go on, I'm listening.";
+
+/// The words of one turn that a microphone heard. An open line hears also what he says to others, so they come into the
+/// record of his words only when the voice has found that they were said to her, or can not say; else nothing of them stays.
+pub(crate) struct Heard {
+    row: String,
+    keep: Box<dyn Fn() + Send + Sync>,
+    /// Deletes the sound kept of them.
+    hush: Box<dyn Fn() + Send + Sync>,
+    settled: AtomicBool,
+    /// The halves of a sentence that these words end: what is found of the whole holds for each.
+    halves: Mutex<Vec<Arc<Heard>>>,
+    /// A later turn ends this half, and decides on it.
+    taken: AtomicBool,
+}
+
+impl std::fmt::Debug for Heard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Heard").field("row", &self.row).finish_non_exhaustive()
+    }
+}
+
+impl Heard {
+    pub(crate) fn new(row: String, keep: impl Fn() + Send + Sync + 'static, hush: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { row, keep: Box::new(keep), hush: Box::new(hush), settled: AtomicBool::new(false), halves: Mutex::default(), taken: AtomicBool::new(false) })
+    }
+
+    fn halves(&self) -> Vec<Arc<Heard>> {
+        self.halves.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn ends(&self, half: &Arc<Heard>) {
+        half.taken.store(true, Ordering::SeqCst);
+        self.halves.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(half));
+    }
+
+    fn keep(&self) {
+        self.halves().iter().for_each(|half| half.keep());
+        if !self.settled.swap(true, Ordering::SeqCst) {
+            (self.keep)();
+        }
+    }
+
+    /// The chat rows that hold them.
+    fn rows(&self) -> Vec<String> {
+        self.halves().iter().flat_map(|half| half.rows()).chain([self.row.clone()]).collect()
+    }
+
+    /// -> the chat rows that hold them.
+    fn forget(&self) -> Vec<String> {
+        self.halves().iter().for_each(|half| drop(half.forget()));
+        self.settled.store(true, Ordering::SeqCst);
+        (self.hush)();
+        self.rows()
+    }
+}
+
+/// One turn at work. However it ends, also in a fault or a panic, words that were not found to be said to others are kept.
+struct TurnAtWork(Option<Arc<Heard>>, Arc<AtomicUsize>);
+
+impl TurnAtWork {
+    fn new(heard: Option<Arc<Heard>>, turns: &Arc<AtomicUsize>) -> Self {
+        turns.fetch_add(1, Ordering::SeqCst);
+        Self(heard, Arc::clone(turns))
+    }
+}
+
+impl Drop for TurnAtWork {
+    fn drop(&mut self) {
+        if let Some(heard) = self.0.as_ref().filter(|heard| !heard.taken.load(Ordering::SeqCst)) {
+            heard.keep();
+        }
+        self.1.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// They were said to somebody else: nothing of them stays in the lane, in the sounds or in the record, and the sheet has none
+/// since it was found. The row keeps its id, its time, who wrote it, and that and why it was redacted.
+fn forget_words(store: &ChatStore, seat: &str, heard: &Heard) {
+    let rows = heard.forget();
+    for row in &rows {
+        let ask = serde_json::Map::from_iter([("id".to_owned(), json!(row)), ("because".to_owned(), json!(NOT_SAID_TO_HER))]);
+        let (_, notes, code, _) = fleetd_chat::redact::Redactor { store }.answer(&ask, seat);
+        if code != 0 {
+            eprintln!("fleetd-console: words not said to the voice stay in its lane: {}", notes.join("; "));
+        }
+    }
+}
+
+/// How long words found not to be for her wait for "I was talking to you".
+const OVERHEARD_WAITS: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(120) };
+
+/// Words of his that the model found not to be for her. It may be wrong, so they are forgotten only when they are dropped here:
+/// at his next words, the end of the call or of the server, or after [`OVERHEARD_WAITS`].
+struct Overheard {
+    store: ChatStore,
+    seat: String,
+    row: String,
+    words: String,
+    heard: Option<Arc<Heard>>,
+}
+
+impl Drop for Overheard {
+    fn drop(&mut self) {
+        if let Some(heard) = self.heard.take() {
+            forget_words(&self.store, &self.seat, &heard);
+        }
+    }
+}
+
+/// Open events need not carry an id. Remember recent named ends instead: partingWords and
+/// retries can arrive after End, even while another call is open. Never keep a call history.
+#[derive(Default)]
+struct QuietCalls {
+    waiting: HashMap<CallKey, Overheard>,
+    /// True for a revoked approval: even a delayed open must not undo that end.
+    ended: VecDeque<(CallKey, bool)>,
+    stopped: bool,
+}
+
+type Overheards = Arc<Mutex<QuietCalls>>;
+
+impl QuietCalls {
+    fn ended(&self, call: &CallKey) -> bool {
+        self.ended.iter().any(|(end, _)| end.covers(call))
+    }
+}
+
+/// Taken out first and dropped by the caller, so that nothing is deleted under the lock.
+fn take_overheard(waits: &Overheards, which: impl Fn(&CallKey, &Overheard) -> bool) -> Vec<Overheard> {
+    waits.lock().unwrap_or_else(|e| e.into_inner()).waiting.extract_if(|call, last| which(call, last)).map(|(_, last)| last).collect()
+}
+
+fn let_wait(store: &ChatStore, cfg: &FrontConfig, rt: &FrontRuntime, digest: &LiveDigest, heard: &Arc<Heard>, words: String) {
+    // The turn that ends now does not keep them.
+    heard.taken.store(true, Ordering::SeqCst);
+    let (call, row, waits) = (digest.call.clone(), digest.ask_id.clone(), Arc::clone(&rt.overheard));
+    let last = Overheard { store: store.clone().with_gate(None), seat: cfg.seat.clone(), row: row.clone(), words, heard: Some(Arc::clone(heard)) };
+    // Closing and admitting a wait are one decision. On either early return the guard drops before last.
+    let mut calls = rt.overheard.lock().unwrap_or_else(|e| e.into_inner());
+    if calls.stopped || calls.ended(&call) {
+        return;
+    }
+    let timer = std::thread::Builder::new().name("voice-overheard".into()).spawn(move || {
+        std::thread::sleep(OVERHEARD_WAITS);
+        fleetd_infra::dutyio::fold("voice-front", || drop(take_overheard(&waits, |_, last| last.row == row)));
+    });
+    if timer.is_err() {
+        return;
+    }
+    let gone = calls.waiting.insert(call, last);
+    drop(calls);
+    drop(gone);
 }
 
 impl LiveDigest {
+    /// The words were said to her: from here on they stand in the record of his words, before anything of them goes out.
+    fn said_to_her(&self) {
+        if let Some(heard) = &self.heard {
+            heard.keep();
+        }
+    }
+
     /// Render the live briefing, status digest, and dynamic routing table into a compact prompt block.
     fn format_prompt(&self) -> String {
         // What seldom changes stands first: the model's server keeps a prompt warm up to its first changed word, and the
@@ -464,7 +646,7 @@ impl LiveDigest {
         let mut out = String::from("LIVE BRIEFING:\n");
         out.push_str(&waiting_line(self.briefing.waiting.as_deref()));
         if !self.briefing.project_headlines.is_empty() {
-            out.push_str("Projects, each in its lead's own sentence:\n");
+            out.push_str("Projects, each in its lead's own sentence; where one asks something of his hands, say how old it is and name the machine as it does:\n");
             for line in &self.briefing.project_headlines {
                 out.push_str("- ");
                 out.push_str(line);
@@ -590,15 +772,19 @@ struct ResolvedRoute {
 /// and retained briefly after the 8 s nudge so a delayed continuation still joins cleanly.
 struct PendingCut {
     id: u64,
+    /// His chat row with it.
+    row: String,
     text: String,
     joined: bool,
     nudged_at: Option<Instant>,
+    heard: Option<Arc<Heard>>,
     /// The quick judge took the words for a whole sentence.
     whole: bool,
 }
 
 /// One place for each way his words come in ([`TurnSource`]): half a sentence of the page is never ended by phone.
-type PendingCuts = Arc<[(Mutex<Option<PendingCut>>, Condvar); 2]>;
+/// And one for each call ([`LiveDigest::call`]): what is found of the whole sentence never reaches words of another call.
+type PendingCuts = Arc<[(Mutex<HashMap<CallKey, PendingCut>>, Condvar); 2]>;
 
 type HeldOwnerState = Arc<(Mutex<(bool, Vec<HeldAnswer>)>, Condvar)>;
 
@@ -703,6 +889,7 @@ struct FrontRuntime {
     turn_seq: Arc<AtomicU64>,
     tries: Arc<Tries>,
     pending_cut: PendingCuts,
+    overheard: Overheards,
     cut_seq: Arc<AtomicU64>,
     held_for_owner: HeldOwnerState,
     lookups: VoiceLookups,
@@ -716,6 +903,8 @@ pub(crate) struct VoiceFront {
     state_root: PathBuf,
     settings_root: PathBuf,
     active: Arc<AtomicUsize>,
+    /// The turns of his at work now, without the threads that wait for an answer of others.
+    turns: Arc<AtomicUsize>,
     closing: Arc<AtomicBool>,
     warming: Arc<AtomicUsize>,
     warmed: Mutex<Option<WarmDigest>>,
@@ -724,6 +913,7 @@ pub(crate) struct VoiceFront {
     turn_seq: Arc<AtomicU64>,
     tries: Arc<Tries>,
     pending_cut: PendingCuts,
+    overheard: Overheards,
     cut_seq: Arc<AtomicU64>,
     held_for_owner: HeldOwnerState,
     resumed_open: Arc<AtomicBool>,
@@ -732,6 +922,7 @@ pub(crate) struct VoiceFront {
     spoken_to: Arc<AtomicBool>,
     lookups: OnceLock<VoiceLookups>,
     calls: Arc<OnceLock<CallGates>>,
+    wait_s_override: Arc<Mutex<Option<f64>>>,
     #[cfg(test)]
     last_turn: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -748,6 +939,7 @@ impl Drop for VoiceFront {
         self.closing.store(true, Ordering::SeqCst);
         self.pending_cut.iter().for_each(|(_, cv)| cv.notify_all());
         self.held_for_owner.1.notify_all();
+        self.stop_overheard();
     }
 }
 
@@ -760,13 +952,19 @@ impl Drop for WorkerGuard {
 }
 
 impl VoiceFront {
-    pub(crate) fn new(chat_dir: PathBuf, state_root: PathBuf, settings_root: PathBuf) -> Self {
+    pub(crate) fn new(
+        chat_dir: PathBuf,
+        state_root: PathBuf,
+        settings_root: PathBuf,
+        wait_s_override: Arc<Mutex<Option<f64>>>,
+    ) -> Self {
         let call = CallSheetStore::open(&state_root);
         Self {
             chat_dir,
             state_root,
             settings_root,
             active: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::default(),
             closing: Arc::new(AtomicBool::new(false)),
             warming: Arc::new(AtomicUsize::new(0)),
             warmed: Mutex::new(None),
@@ -775,6 +973,7 @@ impl VoiceFront {
             turn_seq: Arc::new(AtomicU64::new(0)),
             tries: Arc::default(),
             pending_cut: Arc::default(),
+            overheard: Arc::default(),
             cut_seq: Arc::new(AtomicU64::new(0)),
             held_for_owner: Arc::new((Mutex::new((false, Vec::new())), Condvar::new())),
             resumed_open: Arc::new(AtomicBool::new(false)),
@@ -782,6 +981,7 @@ impl VoiceFront {
             spoken_to: Arc::new(AtomicBool::new(false)),
             lookups: OnceLock::new(),
             calls: Arc::default(),
+            wait_s_override,
             #[cfg(test)]
             last_turn: Mutex::new(None),
         }
@@ -832,7 +1032,8 @@ impl VoiceFront {
                     }
                 };
                 let (endpoint, headers) = llm_request_target(&cfg, LlmPriority::Warm);
-                let body = no_think_chat_body(&cfg.model, 1, messages);
+                let mut body = no_think_chat_body(&cfg.model, 1, messages);
+                body["id_slot"] = json!(LONG_PROMPT_LANE);
                 if let Err(e) = fleetd_infra::http::post(&endpoint, &body.to_string(), &headers, WARM_TIMEOUT) {
                     eprintln!("fleetd-console: voice-front warm-up failed: {e}");
                 }
@@ -848,7 +1049,7 @@ impl VoiceFront {
     /// over when his turn comes with the same words. No words: he goes on speaking, and the try before is given up.
     pub(crate) fn try_ahead(&self, no: u64, words: &str, cfg: &FrontConfig, digest: &LiveDigest) -> Option<String> {
         let words = words.trim();
-        let joins = self.pending_cut.iter().any(|(cut, _)| cut.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        let joins = self.pending_cut.iter().any(|(cut, _)| !cut.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         // His turn asks no model for these: the rest of the last answer is kept, and the tone he sets or a topic he ends has its own words.
         let kept = { let call = self.call.lock().unwrap_or_else(|e| e.into_inner()); call.has_rest() && goes_on(&call, words) }
             || Tone::asked_for(words).is_some()
@@ -862,7 +1063,7 @@ impl VoiceFront {
         }
         // An answer the code says needs no model: its first sentence is known now, and its sound can be made.
         if self.call.lock().unwrap_or_else(|e| e.into_inner()).is_open() {
-            if let Some(told) = self.lookups.get().and_then(|lookups| told_by_code(&self.store(), lookups, cfg, digest, words)) {
+            if let Some(told) = self.lookups.get().and_then(|lookups| told_by_code(&self.store(), lookups, &self.call, cfg, digest, words)) {
                 self.tries.begin(no, None);
                 return crate::voice_call::split_sentences_for_dedup(&told.read).into_iter().next();
             }
@@ -1035,6 +1236,7 @@ impl VoiceFront {
             turn_seq: Arc::clone(&self.turn_seq),
             tries: Arc::clone(&self.tries),
             pending_cut: Arc::clone(&self.pending_cut),
+            overheard: Arc::clone(&self.overheard),
             cut_seq: Arc::clone(&self.cut_seq),
             held_for_owner: Arc::clone(&self.held_for_owner),
             lookups: self.lookups.get().cloned().unwrap_or_default(),
@@ -1048,28 +1250,70 @@ impl VoiceFront {
         let settings = ChatSettings::new(&self.settings_root);
         let mut cfg = FrontConfig::read(&settings);
         cfg.tone = Tone::kept(&self.state_root).unwrap_or(cfg.tone);
+        if let Some(wait_s) = *self.wait_s_override.lock().unwrap_or_else(|e| e.into_inner()) {
+            cfg.wait_s = wait_s.clamp(5.0, 3600.0);
+        }
         cfg
     }
 
-    /// Page closed the voice call.
-    pub(crate) fn on_call_close(&self) {
-        // Half a sentence of this call is no beginning of the next one's.
-        for (cut, _) in self.pending_cut.iter() {
-            cut.lock().unwrap_or_else(|e| e.into_inner()).take_if(|cut| cut.nudged_at.is_some());
+    /// None ends the approval itself; Some ends a call within it (legacy clients omit the name).
+    pub(crate) fn on_call_close(&self, window: Option<&str>, call: Option<&str>) {
+        let end = CallKey::new(window, call.unwrap_or_default());
+        let mut calls = self.overheard.lock().unwrap_or_else(|e| e.into_inner());
+        const RECENT_ENDS: usize = 256;
+        let expired = call.is_none() || calls.ended.iter().any(|(key, expired)| *expired && key == &end);
+        calls.ended.retain(|(key, _)| key != &end);
+        calls.ended.push_front((end.clone(), expired));
+        calls.ended.truncate(RECENT_ENDS);
+        let gone = calls.waiting.extract_if(|of, _| end.covers(of)).collect::<Vec<_>>();
+        drop(calls);
+        drop(gone);
+        // Half a sentence of this call is no beginning of the next one's. Its turn wakes and keeps the words, and the lead is told
+        // of them with the rest of the call.
+        let mut halves = Vec::new();
+        for (via, (cuts, cv)) in [TurnSource::Page, TurnSource::Phone].into_iter().zip(self.pending_cut.iter()) {
+            let mut cuts = cuts.lock().unwrap_or_else(|e| e.into_inner());
+            halves.extend(cuts.extract_if(|of, _| end.covers(of)).map(|(_, cut)| cut).filter(|cut| !cut.joined && cut.nudged_at.is_none()).map(|cut| (via, cut)));
+            cv.notify_all();
         }
         let mut c = self.call.lock().unwrap_or_else(|e| e.into_inner());
-        c.end_call();
+        for (via, cut) in halves {
+            c.record_owner_turn(&cut.row, &cut.text, via);
+        }
+        c.close_source(window);
+    }
+
+    /// Stop only the correction window: a model still judging late words must finish.
+    pub(crate) fn stop_overheard(&self) {
+        let mut calls = self.overheard.lock().unwrap_or_else(|e| e.into_inner());
+        calls.stopped = true;
+        let gone = std::mem::take(&mut calls.waiting);
+        drop(calls);
+        drop(gone);
     }
 
     /// A call begins: he speaks with the voice, also when the one before it broke off without a close.
-    pub(crate) fn on_call_open(&self) {
-        self.call.lock().unwrap_or_else(|e| e.into_inner()).set_line(None);
+    pub(crate) fn on_call_open(&self, window: Option<&str>) {
+        self.overheard.lock().unwrap_or_else(|e| e.into_inner()).ended.retain(|(end, expired)| {
+            *expired || !end.name.is_empty() || end.window.as_deref() != window
+        });
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).open_source(window);
     }
 
     /// The call has been quiet for a while: how many answers it still waits for.
     pub(crate) fn still_out(&self) -> usize {
         let c = self.call.lock().unwrap_or_else(|e| e.into_inner());
         c.out_at(crate::voice_call::now_epoch_ms())
+    }
+
+    /// How long ago he said something to her that has no answer ("hold on"), in ms.
+    pub(crate) fn said_ago_ms(&self) -> Option<u64> {
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).said_ago_ms()
+    }
+
+    /// Turns of his that are not decided yet: whether the words were for her is still to come.
+    pub(crate) fn turns_at_work(&self) -> usize {
+        self.turns.load(Ordering::SeqCst)
     }
 
     pub(crate) fn untold_rows(&self) -> Vec<String> {
@@ -1100,6 +1344,7 @@ impl VoiceFront {
         window: Option<&String>,
     ) -> bool {
         let digest = LiveDigest { via, ..digest };
+        let at_work = TurnAtWork::new(digest.heard.clone(), &self.turns);
         let gate = self.call_gate(window);
         if let Some(window) = window {
             self.call.lock().unwrap_or_else(|e| e.into_inner()).came_by_call(&digest.ask_id, window);
@@ -1126,6 +1371,7 @@ impl VoiceFront {
         let rt = self.runtime();
         let spawned = std::thread::Builder::new().name("voice-front".into()).spawn(move || {
             let _guard = guard;
+            let _at_work = at_work;
             let store = ChatStore::new(&chat_dir, &state_root).with_settings_root(&settings_root).with_gate(gate);
             fleetd_infra::dutyio::fold("voice-front", || {
                 match cfg.style {
@@ -1210,7 +1456,7 @@ fn extract_now_section(text: &str, max_chars: usize) -> String {
 
 /// The landings of the last hour and day by project, and the newest three: the counts `fleet q lands` gives, from the same log.
 /// A log that is not read says so, so that the front never makes up a number.
-pub(crate) fn summarize_landings(read: Result<Vec<(String, Vec<fleetd_land::lands::Land>)>, String>, now_ms: u64) -> Vec<String> {
+pub(crate) fn summarize_landings(read: Result<Vec<(String, crate::engine_lands::Landed)>, String>, now_ms: u64) -> Vec<String> {
     let projects = match read {
         Ok(projects) if projects.is_empty() => {
             return vec!["not known right now: no landing log".to_owned()];
@@ -1456,7 +1702,7 @@ pub(crate) fn extract_recent_dm_turns(
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
     for row in rows {
-        if truthy(row.get("ack")) || truthy(row.get("react")) {
+        if truthy(row.get("ack")) || truthy(row.get("react")) || truthy(row.get("redacted")) {
             continue;
         }
         let id = row.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1707,6 +1953,7 @@ fn run_json_turn(
     closing: &AtomicBool,
 ) {
     let started = Instant::now();
+    digest.said_to_her();
     let decision = decide_with_model(utterance, digest, cfg);
     let latency_ms = started.elapsed().as_millis() as u64;
     match decision {
@@ -1791,6 +2038,10 @@ fn run_json_turn(
     }
 }
 
+/// The lane of a llama.cpp server that holds the long prompt, so that only its new words are read; the quick word finds
+/// another one by itself. Lane 0 is there on every server; one that has no lanes ignores the field.
+const LONG_PROMPT_LANE: u8 = 0;
+
 /// Build a streaming non-thinking OpenAI chat completion request body for `talk` mode (Contract §1, §2b, §6b).
 /// Never sends `response_format` (some local serving endpoints return 400).
 fn talk_stream_body(model: &str, max_tokens: usize, messages: Vec<Value>) -> Value {
@@ -1803,6 +2054,7 @@ fn talk_stream_body(model: &str, max_tokens: usize, messages: Vec<Value>) -> Val
         "reasoning_effort": "none",
         "thinking_token_budget": 0,
         "chat_template_kwargs": {"enable_thinking": false},
+        "id_slot": LONG_PROMPT_LANE,
         "messages": messages,
     })
 }
@@ -1821,7 +2073,7 @@ const FAULT_LINE_WAIT: Duration = Duration::from_secs(1);
 const FAULT: &str = "fault";
 
 /// What an agent is given of him, word for word: this turn and, when it only points back ("yes, that", "ask him about it"),
-/// what he said before it. The voice's own summary stands behind it, never in its place.
+/// what he said before it. The voice's own summary never goes with it: it named a subject he had not said.
 struct HisWords {
     now: String,
     /// Oldest first.
@@ -1838,18 +2090,21 @@ struct HisWords {
     line: Option<Line>,
     /// He wants to be told later, which the voice can not do: the lead gets that said beside his words.
     back: bool,
+    /// Whom he names to get what he said before: it goes to that one, with those words.
+    to: Option<String>,
 }
 
 impl HisWords {
     fn of(call: &Mutex<CallSheetStore>, digest: &LiveDigest, now: &str, receivers: &[String]) -> Self {
         let said_before = call.lock().unwrap_or_else(|e| e.into_inner()).he_said_before(&digest.ask_id, digest.via);
         let mut before: Vec<String> = Vec::new();
-        if points_back(now, receivers) {
+        let to = redirects_to(now, receivers);
+        if to.is_some() || points_back(now, receivers) {
             let norm = format!(" {} ", crate::voice_call::normalize_sentence(now));
             let several = [" both ", " those ", " these ", " issues ", " bugs ", " problems ", " passing them ", " pass them "].iter().any(|w| norm.contains(w));
             before = said_before
                 .into_iter()
-                .filter(|t| !is_pure_small_talk(t) && !is_hold_phrase(t) && !points_back(t, receivers))
+                .filter(|t| !is_pure_small_talk(t) && !is_hold_phrase(t) && !points_back(t, receivers) && redirects_to(t, receivers).is_none())
                 .take(if several { 2 } else { 1 })
                 .collect();
             before.reverse();
@@ -1857,13 +2112,14 @@ impl HisWords {
         let told: Vec<&str> = before.iter().map(String::as_str).filter(|t| tells_a_fault(t)).collect();
         let unnamed = ["right", "appropriate", "proper", "correct"].iter().any(|w| crate::voice_call::normalize_sentence(now).split(' ').any(|said| said == *w));
         let fault = match (hand_on(now, receivers), classify_pass_policy(now, receivers)) {
+            _ if to.is_some() => None,
             (HandOn::No, PassPolicy::FrontQuestion) if tells_a_fault(now) => Some(now.to_owned()),
             // "Pass that on to the right person": whoever keeps it.
             (HandOn::Order, PassPolicy::OwnerPass) if !told.is_empty() && unnamed => Some(told.join(" ")),
             (HandOn::No, PassPolicy::FrontQuestion) if !told.is_empty() && wants_it_handed_on(now) => Some(told.join(" ")),
             _ => None,
         };
-        Self { now: now.to_owned(), before, fault, asked_back: None, adds_to: None, via: digest.via, line: None, back: false }
+        Self { now: now.to_owned(), before, fault, asked_back: None, adds_to: None, via: digest.via, line: None, back: false, to }
     }
 
     /// The words that carry the subject.
@@ -1903,10 +2159,10 @@ fn tell_lead_after_call(store: &ChatStore, cfg: &FrontConfig, call: &Mutex<CallS
     }
     let Ok(room) = require_forward_room(store, &cfg.room) else { return };
     let Some(lead) = resolve_lead(store, cfg, &room) else { return };
-    // The page hangs up by itself after this long; a minute more, and no close will come. Never by itself: the call is
+    // The page hangs up by itself; a minute more than it can take, and no close will come. Never by itself: the call is
     // over when the next words would open a new one.
-    let quiet_min = ChatSettings::new(store.settings_root()).foreign("console.voice_quiet_end_min").and_then(|v| v.as_u64()).unwrap_or(10);
-    let quiet_ms = if quiet_min == 0 { RESUME_IDLE_MS } else { (quiet_min.min(240) + 1) * 60_000 };
+    let quiet_min = ChatSettings::new(store.settings_root()).foreign("console.voice_quiet_end_min").and_then(|v| v.as_u64());
+    let quiet_ms = if quiet_min == Some(0) { RESUME_IDLE_MS } else { (fleetd_infra::oncall::unclosed_min(quiet_min).min(240) + 1) * 60_000 };
     let mut calls = call.lock().unwrap_or_else(|e| e.into_inner()).take_call_over(crate::voice_call::now_epoch_ms(), quiet_ms);
     // Before the start has bound the windows nobody can say whether a call by phone may be told: the next look takes it.
     if gates.get().is_none() && calls.iter().any(|c| !c.by_call.is_empty()) {
@@ -1965,7 +2221,7 @@ enum Fate {
 fn fate_of(calls: &[CallRecord], turn: &CallTurn, turn_over: bool, now_ms: u64) -> Fate {
     let norm = crate::voice_call::normalize_sentence(&turn.text);
     let id = turn.row_id.as_str();
-    let mut later = calls.iter().flat_map(|c| &c.turns).skip_while(|t| !std::ptr::eq(*t, turn)).skip(1).filter(|t| t.role == "user" && t.via == turn.via);
+    let mut later = calls.iter().flat_map(|c| &c.turns).skip_while(|t| !std::ptr::eq(*t, turn)).skip(1).filter(|t| t.role == "user" && t.via == turn.via && !t.not_to_her());
     let next = later.clone().next();
     let spoke_on = next.is_some();
     let dropped = next.is_some_and(|t| is_question_change_or_drop(&t.text));
@@ -2107,7 +2363,7 @@ fn line_of_his(calls: &[CallRecord], turn: &CallTurn, verb: &str) -> String {
         Some(_) => " (he cut it off)",
         None => "",
     };
-    let his = HisWords { now: plain(&turn.text, AFTER_CALL_HIS_CHARS), before: Vec::new(), fault: None, asked_back: None, adds_to: None, via: turn.via, line: None, back: false };
+    let his = HisWords { now: plain(&turn.text, AFTER_CALL_HIS_CHARS), before: Vec::new(), fault: None, asked_back: None, adds_to: None, via: turn.via, line: None, back: false, to: None };
     let answered = if answer.is_empty() { "I said nothing to it".to_owned() } else { format!("I {verb}: {answer}{cut}") };
     format!("{} PT {}. {answered}", zone.clock_12h((turn.at_ms / 1000) as i64), his.quoted())
 }
@@ -2115,18 +2371,35 @@ fn line_of_his(calls: &[CallRecord], turn: &CallTurn, verb: &str) -> String {
 /// Who keeps the part a fault is about ([`fleetd_seats::realms`], what `fleet expert who` answers), and why; None when nobody
 /// claims it, two do, or the keeper can not answer now: then it is the lead's.
 fn keeper_of_fault(store: &ChatStore, fault: &str) -> Option<(String, String)> {
-    // What he hears is this line, whatever word he has for it.
+    // What he hears is the sound of the voice; the page and its call button are the console's.
     const HEARD: &[&str] = &[
         " sound ", " sounds ", " hear ", " ear ", " ears ", " earbud ", " earbuds ", " headphones ", " speaker ", " audio ", " loud ", " quiet ", " volume ", " microphone ", " echo ",
-        " your voice ", " the call ",
+        " your voice ",
     ];
+    const SHOWN: &[&str] = &[" button ", " buttons ", " page ", " window ", " screen ", " start call ", " end call "];
     let norm = format!(" {} ", crate::voice_call::normalize_sentence(fault));
-    let ask = if HEARD.iter().any(|w| norm.contains(w)) { format!("{fault} voice call") } else { format!("{fault} ") };
+    let says = |any: &[&str]| any.iter().any(|w| norm.contains(w));
+    // A sound fault asks for that alone: another word of the sentence does not pull it to the call's page.
+    let heard = says(HEARD);
+    // Beside another part's word they name the part's page ("the kettle page"); alone, another's claim on them is no hit.
+    let ask = if heard {
+        "sound voice speech".to_owned()
+    } else if says(SHOWN) {
+        norm.split(' ').filter(|w| !SHOWN.iter().any(|s| s.trim() == *w)).collect::<Vec<_>>().join(" ")
+    } else {
+        format!("{fault} ")
+    };
     let now = fleetd_infra::time::now_epoch();
     let realms = fleetd_seats::realms::Realms {
         global: store.fleet_global(), state_root: &store.global_dir, chat_dir: Some(&store.chat_dir), setting: &|_| None, now,
     };
-    match realms.keeper(&realms.claims(), &ask, None) {
+    let claims = realms.claims();
+    let mut kept = realms.keeper(&claims, &ask, None);
+    // Its own words find a part of another first: "the kettle page" is the kettle's.
+    if !heard && says(SHOWN) && !matches!(kept, fleetd_seats::realms::Keeper::One { .. }) {
+        kept = realms.keeper(&claims, "console page", None);
+    }
+    match kept {
         fleetd_seats::realms::Keeper::One { seat, why } => {
             let rests = fleetd_seats::wake::policy::rests(&fleetd_seats::wake::read::rest_record(store.fleet_global(), &seat), now);
             if rests { return None; }
@@ -2232,7 +2505,7 @@ fn asks_of_the_projects(said: &str) -> bool {
         short out walking let know what whats now right today tonight yesterday morning night week day days hour hours last past twelve";
     (EVERY_PROJECT.iter().any(|w| said.contains(w)) || said.contains(" projects "))
         && ASKS.iter().any(|w| said.contains(w))
-        && said.split_whitespace().all(|w| PLAIN.split_whitespace().any(|p| p == w) || w.chars().all(|c| c.is_ascii_digit()))
+        && only(said, PLAIN)
 }
 
 /// "Status of all projects", "what landed", "the major things": not "what landed in X".
@@ -2259,7 +2532,24 @@ fn asks_to_be_told_landings(utterance: &str) -> bool {
 /// Whether he asks how the projects are, and for nothing that was done or waits.
 fn asks_how_the_projects_are(utterance: &str) -> bool {
     let said = format!(" {} ", crate::voice_call::normalize_sentence(utterance));
-    asks_of_the_projects(&said) && ![" landed ", " happened "].iter().any(|w| said.contains(w))
+    // "A status update please" and no more: with no night, time, project or agent in it, it is the list.
+    let bare = said.contains(" status update ") && only(&said, "a an the status update please give me can could you i want would like get have hey ok okay so just");
+    bare || asks_if_all_were_covered(utterance) || asks_of_the_projects(&said) && ![" landed ", " happened "].iter().any(|w| said.contains(w))
+}
+
+/// "Did you cover all of the projects?": only the code knows which of them this call has named.
+fn asks_if_all_were_covered(utterance: &str) -> bool {
+    const ASKS: &[&str] = &[" cover ", " covered ", " include ", " included ", " mention ", " mentioned ", " miss ", " missed ", " leave ", " left ", " forget ", " forgot ", " was that all ", " is that all "];
+    let said = format!(" {} ", crate::voice_call::normalize_sentence(utterance));
+    (EVERY_PROJECT.iter().any(|w| said.contains(w)) || [" projects ", " any project ", " a project "].iter().any(|w| said.contains(w)))
+        && ASKS.iter().any(|w| said.contains(w))
+        && only(&said, "a an the of all every each any active project projects did didnt do you have has was is that cover covered include included \
+            mention mentioned miss missed leave left out forget forgot so and ok okay hey just")
+}
+
+/// Every word of `said` is one of `plain` or a number.
+fn only(said: &str, plain: &str) -> bool {
+    said.split_whitespace().all(|w| plain.split_whitespace().any(|p| p == w) || w.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// "Go on", and "yes" right after an answer that ended by offering it.
@@ -2279,7 +2569,7 @@ struct Told {
 }
 
 /// How the projects are or what landed, when that is what these words of his ask for and nothing else is to be done with them.
-fn told_by_code(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups, cfg: &FrontConfig, digest: &LiveDigest, words: &str) -> Option<Told> {
+fn told_by_code(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups, call: &Mutex<CallSheetStore>, cfg: &FrontConfig, digest: &LiveDigest, words: &str) -> Option<Told> {
     let (projects, landings) = (asks_how_the_projects_are(words), asks_to_be_told_landings(words));
     if !(projects || landings) || is_hold_phrase(words) {
         return None;
@@ -2289,7 +2579,7 @@ fn told_by_code(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups,
     if classify_pass_policy(words, &receivers) != PassPolicy::FrontQuestion || hand_on(words, &receivers) != HandOn::No {
         return None;
     }
-    if let Some(told) = projects.then(|| told_projects(store, lookups, words)).flatten() {
+    if let Some(told) = projects.then(|| told_projects(store, lookups, call, words)).flatten() {
         return Some(told);
     }
     let answer = landings.then(|| crate::voice_lookups::landed_answer(store, lookups, &cfg.lead, words)).flatten()?;
@@ -2297,12 +2587,14 @@ fn told_by_code(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups,
     Some(Told { what: "landed", answer, read, rest, ask_for: None })
 }
 
-/// Each project's sentence, three at a time; asked for every one, also those with open tasks and nobody to speak.
-fn told_projects(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups, words: &str) -> Option<Told> {
+/// Each project's sentence, three at a time; asked for every one, also those with open tasks and nobody to speak. Asked
+/// whether all were covered: the count, then those this call has not named.
+fn told_projects(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups, call: &Mutex<CallSheetStore>, words: &str) -> Option<Told> {
     let said = crate::said::read(store).filter(|said| !said.rows.is_empty())?;
-    let mut lines = crate::said::told(&said.rows);
     let asked = format!(" {} ", crate::voice_call::normalize_sentence(words));
-    if EVERY_PROJECT.iter().any(|w| asked.contains(w)) {
+    let covered = asks_if_all_were_covered(words);
+    let (mut rows, mut nobody) = (said.rows.clone(), Vec::new());
+    if covered || EVERY_PROJECT.iter().any(|w| asked.contains(w)) {
         // fail-open-allow: with no task list the closing sentences are left out, the leads' own are told
         let tasks = lookups.tasks.as_ref().and_then(|read| read().ok()).unwrap_or_default();
         let open = |name: &String| {
@@ -2311,10 +2603,35 @@ fn told_projects(store: &ChatStore, lookups: &crate::voice_lookups::VoiceLookups
                 t["project"].as_str() == Some(name.as_str()) && !matches!(state, "done" | "closed" | "abandoned" | "cancelled")
             })
         };
-        lines.extend(said.leadless.iter().filter(|name| open(name)).map(|name| format!("{} has open tasks but nobody leading it.", crate::voice_lookups::spoken_project_name(name))));
+        nobody.extend(said.leadless.iter().filter(|name| open(name)).cloned());
+    }
+    let mut count = None;
+    if covered {
+        let names: Vec<&str> = rows.iter().filter_map(|r| r["project"].as_str()).chain(nobody.iter().map(String::as_str)).collect();
+        let heard = call.lock().unwrap_or_else(|e| e.into_inner()).told_him();
+        let named = crate::voice_lookups::named_in_text(&names, &heard);
+        let done: std::collections::HashSet<String> = names.iter().zip(&named).filter(|(_, named)| **named).map(|(name, _)| (*name).to_owned()).collect();
+        let (total, left) = (names.len(), names.len() - done.len());
+        let word = |n: usize| if n == 0 { "none".to_owned() } else { crate::said::in_words(n as u64) };
+        count = Some(if left == 0 {
+            format!("Yes, all {}.", word(total))
+        } else {
+            format!("I have named {} so far, {} {} left.", word(done.len()), word(left), if left == 1 { "is" } else { "are" })
+        });
+        rows.retain(|r| !done.contains(r["project"].as_str().unwrap_or("")));
+        nobody.retain(|name| !done.contains(name));
+    }
+    let mut lines = crate::said::told(&rows);
+    lines.extend(nobody.iter().map(|name| format!("{} has open tasks but nobody leading it.", crate::voice_lookups::spoken_project_name(name))));
+    if let Some(count) = count {
+        match lines.first_mut() {
+            Some(first) => *first = format!("{count} {first}"),
+            None => lines.push(count),
+        }
     }
     let pages: Vec<String> = lines.chunks(PROJECTS_AT_ONCE).map(|page| page.join(" ")).collect();
-    let owed = said.rows.iter().filter(|r| r["old"] != false);
+    // The question of what was covered wakes nobody.
+    let owed = said.rows.iter().filter(|r| !covered && r["old"] != false);
     let ask_for = owed.filter_map(|r| Some((r["project"].as_str()?.to_owned(), r["lead"].as_str()?.to_owned()))).collect();
     let (read, rest) = next_page(&pages.join(PAGE_BREAK));
     Some(Told { what: "projects", answer: lines.join(" "), read, rest, ask_for: Some(ask_for) })
@@ -2344,7 +2661,7 @@ fn ask_for_sentences(store: &ChatStore, cfg: &FrontConfig, owed: &[(String, Stri
         if asked.get(project).is_some_and(|at| now - at < 86_400.0) || fleetd_seats::wake::policy::rests(&fleetd_seats::wake::read::rest_record(store.fleet_global(), lead), now) {
             continue;
         }
-        let text = format!("@{lead} [ACT] how is {project}? Say it in one plain sentence a person understands on the phone: fleet projects say {project} \"what works now that did not, and what is in the way\", with --stuck when something is in the way.");
+        let text = format!("@{lead} [ACT] how is {project}? Say it in one plain sentence of at most {} words a person understands on the phone: fleet projects say {project} \"what works now that did not, and what is in the way\", with --stuck when something is in the way.", crate::said::SAID_MAX_WORDS);
         match chat_post(store, &room, &cfg.seat, &text, &opts) {
             Ok(_) => drop(asked.insert(project.clone(), now)),
             Err(e) => eprintln!("fleetd-console: voice-front did not ask {lead} how {project} is: {e}"),
@@ -2434,14 +2751,21 @@ fn maybe_join_cut_sentence(
     // On a straight line all he says goes out, so half of it is like half an order: not sent, and he hears that.
     let on_line = line_of(rt, digest).is_some();
     let mut joined_text = utterance.trim().to_owned();
+    let ends_half = |half: Option<&Arc<Heard>>| {
+        if let (Some(heard), Some(half)) = (&digest.heard, half) {
+            heard.ends(half);
+        }
+    };
     {
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = slot.as_mut() {
+        if let Some(prev) = slot.get_mut(&digest.call) {
             if let Some(at) = prev.nudged_at {
                 let prev_text = prev.text.trim().to_owned();
-                *slot = None;
+                let half = prev.heard.take();
+                slot.remove(&digest.call);
                 let agents = digest.routing_seat_names();
                 if at.elapsed() <= CUT_AFTER_NUDGE_WINDOW && should_join_after_nudge(&prev_text, &joined_text, &agents) {
+                    ends_half(half.as_ref());
                     joined_text = format!("{prev_text} {joined_text}");
                 } else if on_line || hand_on(&prev_text, &agents) == HandOn::Order && hand_on(&joined_text, &agents) == HandOn::No && !takes_it_back(&joined_text) {
                     // He began an order and never ended it: he must not think that it went out.
@@ -2449,6 +2773,7 @@ fn maybe_join_cut_sentence(
                 }
             } else if !prev.joined {
                 joined_text = format!("{} {}", prev.text.trim(), joined_text);
+                ends_half(prev.heard.as_ref());
                 prev.joined = true;
                 cv.notify_all();
             }
@@ -2459,20 +2784,26 @@ fn maybe_join_cut_sentence(
     }
     let my_id = rt.cut_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(PendingCut {
+    // Close marks the end before taking this lock. A turn queued before it must not reinstall the half.
+    if rt.overheard.lock().unwrap_or_else(|e| e.into_inner()).ended(&digest.call) {
+        return None;
+    }
+    slot.insert(digest.call.clone(), PendingCut {
         id: my_id,
+        row: digest.ask_id.clone(),
         text: joined_text.clone(),
         joined: false,
         nudged_at: None,
+        heard: digest.heard.clone(),
         whole: false,
     });
     let order = hand_on(&joined_text, &digest.routing_seat_names()) == HandOn::Order;
     if !order {
-        let (pending, gate, asked, words) = (Arc::clone(&rt.pending_cut), Arc::clone(&rt.gate), cfg.clone(), joined_text.clone());
+        let (pending, gate, asked, words, call) = (Arc::clone(&rt.pending_cut), Arc::clone(&rt.gate), cfg.clone(), joined_text.clone(), digest.call.clone());
         let _ = std::thread::Builder::new().name("voice-whole".into()).spawn(move || {
             fleetd_infra::dutyio::fold("voice-front", || {
                 if ask_whole(&gate, &words, &asked) == Some(true) {
-                    if let Some(cut) = pending[via].0.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|cut| cut.id == my_id) {
+                    if let Some(cut) = pending[via].0.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&call).filter(|cut| cut.id == my_id) {
                         cut.whole = true;
                         pending[via].1.notify_all();
                     }
@@ -2486,14 +2817,14 @@ fn maybe_join_cut_sentence(
         if rt.closing.load(Ordering::SeqCst) {
             return None;
         }
-        match slot.as_ref() {
+        match slot.get(&digest.call) {
             Some(p) if p.id == my_id && p.joined => {
-                *slot = None;
+                slot.remove(&digest.call);
                 return None;
             }
             Some(p) if p.id != my_id => return None,
             Some(p) if p.whole => {
-                *slot = None;
+                slot.remove(&digest.call);
                 return Some(joined_text);
             }
             None => return None,
@@ -2506,12 +2837,12 @@ fn maybe_join_cut_sentence(
             continue;
         }
         if nudged {
-            *slot = None;
+            slot.remove(&digest.call);
             break;
         }
         // Still nothing after 8 s of silence: nudge softly once, wake nobody, keep first half for continuation.
         nudged = true;
-        if let Some(p) = slot.as_mut() {
+        if let Some(p) = slot.get_mut(&digest.call) {
             p.nudged_at = Some(Instant::now());
         }
         drop(slot);
@@ -2528,7 +2859,7 @@ fn maybe_join_cut_sentence(
 }
 
 fn nudge_for_the_rest(store: &ChatStore, digest: &LiveDigest, cfg: &FrontConfig, rt: &FrontRuntime, joined_text: &str, started: Instant) {
-    let nudge = "Go on, I'm listening.";
+    let nudge = GO_ON;
     if let Ok(row_id) = append_front_reply_or_dm(store, &cfg.seat, &digest.ask_id, nudge) {
         let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
         call.record_owner_turn(&digest.ask_id, joined_text, digest.via);
@@ -2539,7 +2870,8 @@ fn nudge_for_the_rest(store: &ChatStore, digest: &LiveDigest, cfg: &FrontConfig,
         store,
         &digest.ask_id,
         None,
-        joined_text,
+        // Whether they were said to her is not known yet: the row has them.
+        if digest.heard.is_some() { "" } else { joined_text },
         &cfg.seat,
         &[],
         Some(1.0),
@@ -2641,6 +2973,20 @@ fn say_without_model(
     );
 }
 
+/// Whom "him" means: whoever his last words named, else her last answer, else his words before. One word of a name ("land") counts
+/// only where he hands something on. The inner None: nobody. None: he says no "him".
+fn whom_he_means(rt: &FrontRuntime, cfg: &FrontConfig, digest: &LiveDigest, words: &str, receivers: &[String]) -> Option<Option<String>> {
+    if !hands_to_him(words, receivers) {
+        return None;
+    }
+    let others: Vec<String> = receivers.iter().filter(|r| !r.eq_ignore_ascii_case(&cfg.seat)).cloned().collect();
+    let call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = call.he_said_before(&digest.ask_id, digest.via);
+    said.insert(said.len().min(1), call.last_spoken().unwrap_or_default());
+    let whole = |name: &str| name == "lead" || name.contains(' ') || others.iter().any(|r| r.eq_ignore_ascii_case(name));
+    Some(said.iter().find_map(|t| named_in(t, &others).filter(|name| whole(name) || hand_on(t, &others) != HandOn::No)))
+}
+
 /// The agent he is on a straight line with, for the words of this turn.
 fn line_of(rt: &FrontRuntime, digest: &LiveDigest) -> Option<Line> {
     rt.call.lock().unwrap_or_else(|e| e.into_inner()).line(&digest.ask_id, digest.via).cloned()
@@ -2653,7 +2999,7 @@ fn ends_the_half(store: &ChatStore, words: &str, digest: &LiveDigest, cfg: &Fron
         return false;
     }
     let (lock, cv) = &rt.pending_cut[digest.via as usize];
-    if lock.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+    if lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&digest.call).is_some() {
         cv.notify_all();
         let _ = append_front_reply_or_dm(store, &cfg.seat, &digest.ask_id, NOTHING_SENT);
     }
@@ -2675,7 +3021,7 @@ fn straight_line(store: &ChatStore, owner_name: &str, words: String, digest: &Li
         let my_seq = rt.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let earlier = rt.call.lock().unwrap_or_else(|e| e.into_inner()).earlier_calls_text().to_owned();
         let prefix = digest.format_talk_system_prefix(cfg.tone, &earlier, &active_project_spoken_names(store, &cfg.lead));
-        let his = HisWords { now: words.to_owned(), before: Vec::new(), fault: None, asked_back: None, adds_to: None, via: digest.via, line: Some(line.clone()), back: false };
+        let his = HisWords { now: words.to_owned(), before: Vec::new(), fault: None, asked_back: None, adds_to: None, via: digest.via, line: Some(line.clone()), to: None, back: false };
         let to = PassCmd { target: line.seat.clone(), reason: String::new() };
         execute_talk_pass(
             store, owner_name, &his, digest, cfg, rt, my_seq, started, &mut None, &[said], &prefix, &digest.format_talk_briefing(), &to, &[], false, &mut Vec::new(), &[],
@@ -2792,14 +3138,26 @@ fn run_talk_turn(
     rt: &FrontRuntime,
 ) {
     let started = Instant::now();
+    let mut waited = take_overheard(&rt.overheard, |call, _| call == &digest.call && says_it_was_for_her(utterance, &cfg.seat));
+    // The last words were for her: they are his turn, and what he says now has no answer of its own.
+    let brought = waited.pop().and_then(|mut last| {
+        last.heard.take()?.keep();
+        digest.said_to_her();
+        rt.call.lock().unwrap_or_else(|e| e.into_inner()).mark_turn_quiet(&digest.ask_id);
+        Some((LiveDigest { ask_id: std::mem::take(&mut last.row), heard: None, ..digest.clone() }, std::mem::take(&mut last.words)))
+    });
+    let digest = brought.as_ref().map_or(digest, |(digest, _)| digest);
     // "Grinch on" is a whole sentence of his, though it ends like half of one.
     let sets_tone = Tone::asked_for(utterance);
     // Turn 15: wait up to 8 s on mid-thought cut sentences and join with continuation (also after nudge).
-    let words = if sets_tone.is_some() || ends_the_half(store, utterance, digest, cfg, rt) { Some(utterance.to_owned()) } else { maybe_join_cut_sentence(store, utterance, digest, cfg, rt, started) };
+    let words = if let Some((_, words)) = &brought { Some(words.clone()) } else if sets_tone.is_some() || ends_the_half(store, utterance, digest, cfg, rt) { Some(utterance.to_owned()) } else { maybe_join_cut_sentence(store, utterance, digest, cfg, rt, started) };
     let Some(mut effective_utterance) = words else {
         return;
     };
+    // He has gone on: the words before these were not for her.
+    drop(take_overheard(&rt.overheard, |call, _| call == &digest.call));
     let hold_phrase = is_hold_phrase(&effective_utterance);
+    let mut withheld = String::new();
     if hold_phrase {
         // Item (5): park returning answers immediately whenever the owner says "hold on",
         // regardless of whether the model writes @quiet.
@@ -2835,6 +3193,7 @@ fn run_talk_turn(
         if goes_on {
             return;
         }
+        withheld = rest;
     }
 
     if sets_tone.is_none() {
@@ -2865,6 +3224,13 @@ fn run_talk_turn(
     receivers.extend(active_project_receivers(store, &cfg.lead));
     let policy = classify_pass_policy(&effective_utterance, &receivers);
     let hand_kind = hand_on(&effective_utterance, &receivers);
+    let him = whom_he_means(rt, cfg, digest, &effective_utterance, &receivers);
+    if him == Some(None) {
+        rt.turn_seq.fetch_add(1, Ordering::SeqCst);
+        say_without_model(store, cfg, rt, digest, started, &effective_utterance, TELL_WHOM, "nobody was named");
+        rt.call.lock().unwrap_or_else(|e| e.into_inner()).keep_rest(&withheld);
+        return;
+    }
     if policy == PassPolicy::FrontQuestion {
         if let Some(said) = crate::voice_lookups::agent_answer(&rt.lookups, &effective_utterance) {
             rt.turn_seq.fetch_add(1, Ordering::SeqCst);
@@ -2876,8 +3242,13 @@ fn run_talk_turn(
     // Under the challenge a musing is only talked about, and a wish goes to the lead as without it, with a question back to him.
     let musing = tone == Tone::Challenging && is_musing(&effective_utterance);
     let mut wish = tone == Tone::Challenging && policy == PassPolicy::FrontQuestion && is_wish(&effective_utterance, &receivers);
-    let asks_for_work = !musing && looks_like_action_request(&effective_utterance, &receivers);
+    let wanted = !musing && looks_like_action_request(&effective_utterance, &receivers);
     let mut his = HisWords::of(&rt.call, digest, &effective_utterance, &receivers);
+    // Nothing of it goes to an agent on a guess, the model's or ours. An answer to what she asked him is said to her.
+    let beside = digest.heard.is_some() && policy == PassPolicy::FrontQuestion && hand_kind == HandOn::No && his.fault.is_none() && his.before.is_empty()
+        && may_be_to_others(&effective_utterance, &receivers)
+        && !rt.call.lock().unwrap_or_else(|e| e.into_inner()).last_spoken().is_some_and(|said| said.ends_with('?'));
+    let asks_for_work = wanted && !beside;
     // His words of this turn go to an agent: a question back to him beside that would be the second of two answers.
     let goes_out = policy == PassPolicy::OwnerPass
         || his.fault.is_some()
@@ -2917,13 +3288,16 @@ fn run_talk_turn(
 
     let active_projects = active_project_spoken_names(store, &cfg.lead);
     let my_seq = rt.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let changed;
     let (earlier, messages) = {
         let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = call.close_out_for_change(&effective_utterance);
+        changed = call.close_out_for_change(&effective_utterance);
         call.record_owner_turn(&digest.ask_id, &effective_utterance, digest.via);
+        // By the same words alone the model would find again that they are not for her.
+        let asked = if brought.is_some() { format!("{effective_utterance} {utterance}") } else { effective_utterance.clone() };
         (
             call.earlier_calls_text().to_owned(),
-            talk_messages(digest, &call, &active_projects, Some(&digest.ask_id), cfg.tone, &effective_utterance),
+            talk_messages(digest, &call, &active_projects, Some(&digest.ask_id), cfg.tone, &asked),
         )
     };
 
@@ -2931,6 +3305,17 @@ fn run_talk_turn(
     let briefing_block = digest.format_talk_briefing();
     let first_timeout = fleetd_infra::time::safe_duration_secs(cfg.timeout_s);
     let total_timeout = fleetd_infra::time::safe_duration_secs(TOTAL_STREAM_TIMEOUT_S);
+    // "Was that for me?" "Yes.": the words she asked about go to the lead now, once, and no model is asked what the yes means.
+    let first = rt.call.lock().unwrap_or_else(|e| e.into_inner()).asked_about(WAS_THAT_FOR_ME, &digest.ask_id);
+    if let Some(first) = first.filter(|first| !first.trim_end().ends_with('?') && says_yes(&effective_utterance, cfg, &receivers)) {
+        his.before = vec![first];
+        let to = PassCmd { target: "lead".to_owned(), reason: String::new() };
+        execute_talk_pass(
+            store, owner_name, &his, digest, cfg, rt, my_seq, started, &mut None, &["I asked the lead.".to_owned()], &system_prefix, &briefing_block, &to, &[],
+            true, &mut Vec::new(), &[],
+        );
+        return;
+    }
     // What he wants to be told later goes to the lead now, as his order; no model is asked and no question comes back.
     if let Some(reminded) = wants_telling(&effective_utterance).filter(|_| his.fault.is_none()) {
         his.back = true;
@@ -2942,7 +3327,19 @@ fn run_talk_turn(
         );
         return;
     }
-    if let Some(told) = told_by_code(store, &rt.lookups, cfg, digest, &effective_utterance).filter(|_| !musing && his.fault.is_none()) {
+    let one = !effective_utterance.contains('?') && crate::voice_call::split_sentences_for_dedup(&effective_utterance).len() == 1
+        && !crate::voice_call::normalize_sentence(&effective_utterance).split(' ').skip(1).any(|w| matches!(w, "and" | "also" | "but"));
+    if let Some(name) = him.clone().flatten().filter(|_| one && policy == PassPolicy::OwnerPass && his.fault.is_none()) {
+        // "lead" is his own word for it; any other name is the seat his words resolve to, as it is spoken.
+        let seat = resolve_talk_pass(store, cfg, digest, &effective_utterance, &name).ok().and_then(|r| r.target).filter(|_| name != "lead");
+        let said = format!("I told {}.", seat.map_or_else(|| "the lead".to_owned(), |s| spoken_seat_label(store, &cfg.lead, &s).replacen("The ", "the ", 1)));
+        let to = PassCmd { target: name, reason: String::new() };
+        execute_talk_pass(
+            store, owner_name, &his, digest, cfg, rt, my_seq, started, &mut None, &[said], &system_prefix, &briefing_block, &to, &[], false, &mut Vec::new(), &[],
+        );
+        return;
+    }
+    if let Some(told) = told_by_code(store, &rt.lookups, &rt.call, cfg, digest, &effective_utterance).filter(|_| !musing && his.fault.is_none()) {
         {
             let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
             let what = told.what;
@@ -3282,7 +3679,7 @@ fn run_talk_turn(
     }
 
     // A fault goes out in the same turn, and nothing is looked up first; the model's own line about it is the summary.
-    if hand_kind == HandOn::No && policy == PassPolicy::FrontQuestion && his.fault.is_none() && pass.as_ref().is_some_and(|p| p.target == FAULT) {
+    if hand_kind == HandOn::No && policy == PassPolicy::FrontQuestion && his.fault.is_none() && his.to.is_none() && pass.as_ref().is_some_and(|p| p.target == FAULT) {
         his.fault = Some(his.subject().to_owned());
     }
     if his.fault.is_some() {
@@ -3345,8 +3742,21 @@ fn run_talk_turn(
         pass_dropped = true;
     }
 
+    // A guess that is held back is never dropped in silence: it may be a wish of his, and his "yes" sends it.
+    if beside && (pass.is_some() || !asks.is_empty() || !held_ask_sentences.is_empty() || wanted && looks.is_empty()) {
+        let _ = rt.call.lock().unwrap_or_else(|e| e.into_inner()).take_rest();
+        let _ = write_spoken_row(WAS_THAT_FOR_ME, true, &mut row1_ms, &mut spoken_log, &mut cut_log);
+        let ms = started.elapsed().as_millis() as u64;
+        append_triage_ledger(
+            store, &digest.ask_id, None, &effective_utterance, &cfg.seat, &[], Some(1.0), false, "maybe said to others", ms, row1_ms.unwrap_or(ms), &[],
+            FrontStyle::Talk, &spoken_log.join(" "), &cut_log.join(" "),
+        );
+        return;
+    }
+
     let asked_of_her = saw_quiet && !hold_phrase && policy == PassPolicy::FrontQuestion && asks_her_to(&effective_utterance);
-    if asked_of_her && asks_for_work {
+    // And so are words he said were for her.
+    if asked_of_her && asks_for_work || brought.is_some() {
         saw_quiet = false;
     }
 
@@ -3354,9 +3764,9 @@ fn run_talk_turn(
         let asked = !hold_phrase && effective_utterance.trim_end().ends_with('?');
         if asked || asked_of_her || policy == PassPolicy::OwnerPass {
             let line = match () {
-                () if policy == PassPolicy::OwnerPass => "I took that as not meant for me; nothing was sent.",
+                () if policy == PassPolicy::OwnerPass => NOT_MEANT_FOR_ME,
                 () if asked_of_her => "I can't do that from here.",
-                () => "Was that for me?",
+                () => WAS_THAT_FOR_ME,
             };
             let _ = write_spoken_row(
                 line,
@@ -3389,13 +3799,28 @@ fn run_talk_turn(
             let mut state = rt.held_for_owner.0.lock().unwrap_or_else(|e| e.into_inner());
             state.0 = true;
         }
-        rt.call.lock().unwrap_or_else(|e| e.into_inner()).mark_turn_quiet(&digest.ask_id);
+        // Typed words are always to her.
+        let overheard = digest.heard.as_ref().filter(|_| !hold_phrase);
+        match overheard {
+            Some(heard) => {
+                // No prompt and no line to the lead has them from now on. Nor do they take back what he had asked her, or the
+                // rest of her last answer.
+                {
+                    let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
+                    call.forget_turns(&heard.rows());
+                    changed.into_iter().for_each(|item| call.reopen_item(item));
+                    call.keep_rest(&withheld);
+                }
+                let_wait(store, cfg, rt, digest, heard, effective_utterance.clone());
+            }
+            None => rt.call.lock().unwrap_or_else(|e| e.into_inner()).mark_turn_quiet(&digest.ask_id),
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         append_triage_ledger(
             store,
             &digest.ask_id,
             None,
-            &effective_utterance,
+            if overheard.is_some() { "" } else { &effective_utterance },
             &cfg.seat,
             &[],
             Some(1.0),
@@ -3410,6 +3835,8 @@ fn run_talk_turn(
         );
         return;
     }
+
+    digest.said_to_her();
 
     // Item (6): handle dropped @pass cleanly without "One moment.".
     if pass_dropped && looks.is_empty() && asks.is_empty() {
@@ -3569,6 +3996,7 @@ fn run_talk_turn(
             looks = recovered.looks;
         }
         let may_ask = !ask_him
+            && !beside
             && !musing
             && !hold_phrase
             && hand_kind != HandOn::Forbidden
@@ -3618,6 +4046,12 @@ fn run_talk_turn(
             "lead".to_owned()
         };
         pass = Some(PassCmd { target, reason: String::new() });
+    }
+
+    // "Him" is the one named before, whoever the model gave it to.
+    if let Some(him) = him.flatten().filter(|him| policy == PassPolicy::OwnerPass && !pass.as_ref().is_some_and(|p| is_name_of(&p.target, &[him]))) {
+        held_ask_sentences.clear();
+        pass = Some(PassCmd { target: him, reason: String::new() });
     }
 
     // The question back to him stands only when his words go to nobody.
@@ -3864,8 +4298,8 @@ fn run_talk_turn(
 /// Words of his own life. A wish that holds one and names no agent or project wakes nobody. Any other is taken for work: of
 /// 900 of his written wishes this list holds 3 back, a list of work words lost 233, and a lost order costs more than a wake.
 const HIS_LIFE: &[&str] = &[
-    "kitchen", "garden", "fence", "car", "tire", "tires", "bike", "garage", "roof", "heating", "thermostat", "lamp", "lights", "oven",
-    "fridge", "cook", "cooking", "dinner", "lunch", "breakfast", "coffee", "groceries", "holiday", "holidays", "vacation", "weather", "winter", "summer",
+    "kitchen", "garden", "fence", "car", "tire", "bike", "garage", "roof", "heating", "thermostat", "lamp", "lights", "oven",
+    "fridge", "cook", "cooking", "dinner", "lunch", "breakfast", "coffee", "groceries", "holiday", "vacation", "weather", "winter", "summer",
     "dentist", "doctor", "gym", "kids", "dog", "paint", "laundry", "movie", "curtains",
 ];
 
@@ -3886,11 +4320,31 @@ pub(crate) fn looks_like_action_request(utterance: &str, receivers: &[String]) -
         return true;
     }
     let please = padded.contains(" please ") && !utterance.trim().ends_with('?') && norm.split_whitespace().count() >= 3;
-    let his_life = holds(&[" i want to talk ", " we should talk "]) || norm.split(' ').any(|w| HIS_LIFE.contains(&w));
+    let his_life = holds(&[" i want to talk ", " we should talk "]) || norm.split(' ').any(|w| holds_word(HIS_LIFE, w));
     (please || holds(&[" i want ", " i need ", " we should "])) && (!his_life || named_in(utterance, receivers).is_some())
 }
 
-/// He asks her to do a thing, in the polite words for it: "..., please", "can you ...". Not to tell or say something.
+/// "Two coffees, please.": no question, no "I want" or "we should", nobody named and no word of our work. He may be talking with
+/// somebody beside the phone.
+fn may_be_to_others(utterance: &str, receivers: &[String]) -> bool {
+    let bare = crate::voice_call::normalize_sentence(utterance).replace("please", "");
+    !utterance.trim_end().ends_with('?') && named_in(utterance, receivers).is_none() && !looks_like_action_request(&bare, receivers)
+        && !bare.split(' ').any(|w| holds_word(WORK_CUES, w))
+}
+
+/// "coffees" is "coffee" here.
+fn holds_word(list: &[&str], word: &str) -> bool {
+    list.contains(&word) || word.strip_suffix('s').is_some_and(|one| list.contains(&one))
+}
+
+/// His yes to "Was that for me?", with nothing else in it.
+fn says_yes(utterance: &str, cfg: &FrontConfig, receivers: &[String]) -> bool {
+    let no = crate::voice_call::normalize_sentence(utterance).split(' ').any(|w| matches!(w, "no" | "nope" | "not" | "dont" | "wasnt"));
+    says_it_was_for_her(utterance, &cfg.seat) || !no && has_consent_word(utterance) && points_back(utterance, receivers)
+}
+
+/// He asks her to do a thing: "..., please", "can you ..." (not to tell or say something), or a sentence that begins with
+/// the verb ("tell" and "look" open what he says to others in the room, so they count only with the polite words).
 fn asks_her_to(utterance: &str) -> bool {
     let norm = crate::voice_call::normalize_sentence(utterance);
     let words: Vec<&str> = norm.split_whitespace().collect();
@@ -3898,7 +4352,12 @@ fn asks_her_to(utterance: &str) -> bool {
     let tells = |at: usize| words.get(at + 2..).is_some_and(|rest| rest.iter().find(|w| **w != "please").is_some_and(|w| matches!(*w, "tell" | "say" | "hear" | "explain" | "repeat")));
     match can {
         Some(at) => !tells(at),
-        None => words.len() >= 3 && words.contains(&"please") && !utterance.trim_end().ends_with('?'),
+        None => {
+            words.len() >= 3
+                && !utterance.trim_end().ends_with('?')
+                && (words.contains(&"please")
+                    || matches!(words[0], "turn" | "switch" | "open" | "close" | "set" | "stop" | "start" | "show" | "give" | "read" | "check" | "find" | "play"))
+        }
     }
 }
 
@@ -4437,6 +4896,7 @@ fn execute_talk_asks(
     spoken_log: &mut Vec<String>,
     cut_log: &[String],
 ) {
+    digest.said_to_her();
     let utterance = his.now.as_str();
     let mut posted: Vec<(String, String, String, String, usize)> = Vec::new();
     let mut failed_any = false;
@@ -4485,9 +4945,8 @@ fn execute_talk_asks(
             .as_deref()
             .map(|p| format!(" about {p}"))
             .unwrap_or_default();
-        let short = if summary.is_empty() || his.before.contains(&summary) { String::new() } else { format!(" In short{proj_note}: {summary}") };
         let text = format!(
-            "@{target_seat} [ACT] voice-front, on the line with the owner. {}{short} (question only, not an order of his).",
+            "@{target_seat} [ACT] voice-front, on the line with the owner. {} (question only, not an order of his).",
             his.quoted()
         );
         let opts = PostOptions { origin: Some("voice-front".into()), ..Default::default() };
@@ -4772,10 +5231,12 @@ fn execute_talk_pass(
     spoken_log: &mut Vec<String>,
     cut_log: &[String],
 ) {
+    digest.said_to_her();
     let utterance = his.now.as_str();
     let summary = his.summary(&cmd.reason);
     let keeper = his.fault.as_deref().and_then(|fault| keeper_of_fault(store, fault));
-    let wanted = if cmd.target == FAULT { "lead" } else { cmd.target.as_str() };
+    // The name he said holds over the model's.
+    let wanted = his.to.as_deref().unwrap_or(if cmd.target == FAULT { "lead" } else { &cmd.target });
     // Said when what he wants to be told later could not be written down for anybody.
     let nobody = if his.back { " Nobody has it." } else { "" };
     let route = resolve_talk_pass(store, cfg, digest, utterance, wanted)
@@ -4859,7 +5320,7 @@ fn execute_talk_pass(
     }
     let actual_target: Option<String> = if let Some((seat, _)) = &keeper {
         Some(seat.clone())
-    } else if downgrade_to_front_question {
+    } else if downgrade_to_front_question && his.to.is_none() {
         resolved.lead.clone().or_else(|| resolved.target.clone())
     } else {
         resolved.target.clone()
@@ -4916,12 +5377,6 @@ fn execute_talk_pass(
         } else {
             format!("@{target_seat} ")
         };
-        let proj_note = resolved
-            .known_project
-            .as_deref()
-            .map(|p| format!(" about {p}"))
-            .unwrap_or_default();
-        let short = if summary.is_empty() { String::new() } else { format!(" In short{proj_note}: {summary}") };
         let what = match (&his.fault, &keeper) {
             (Some(_), Some((_, why))) => format!("a fault he tells, given to you as its keeper: {why}; "),
             (Some(_), None) => "a fault he tells; nobody who keeps that part was found, so hand it on; ".to_owned(),
@@ -4929,7 +5384,7 @@ fn execute_talk_pass(
         };
         (
             cfg.seat.as_str(),
-            format!("{mention}[ACT] voice-front, on the line with the owner. {}{short} ({what}not an order of his).", his.quoted()),
+            format!("{mention}[ACT] voice-front, on the line with the owner. {} ({what}not an order of his).", his.quoted()),
         )
     } else {
         // His order goes out word for word; what he pointed back to stands behind it.
@@ -5101,6 +5556,7 @@ fn talk_fallback_to_lead(
     reason: &str,
     already_spoke: bool,
 ) {
+    digest.said_to_her();
     if rt.closing.load(Ordering::SeqCst) {
         return;
     }
@@ -5158,7 +5614,9 @@ fn talk_fallback_to_lead(
         return;
     }
 
-    let resolved = match resolve_triage_route(store, cfg, None, &[], None, true) {
+    let him = his.to.clone().or_else(|| whom_he_means(rt, cfg, digest, utterance, &receivers).flatten().filter(|_| policy == PassPolicy::OwnerPass));
+    let route = him.map_or_else(|| resolve_triage_route(store, cfg, None, &[], None, true), |him| resolve_talk_pass(store, cfg, digest, utterance, &him));
+    let resolved = match route {
         Ok(dest) => dest,
         Err(why) => {
             // Item (4): ALWAYS tell him when forwarding failed (even after "One moment.").
@@ -5486,8 +5944,7 @@ fn resolve_lead(store: &ChatStore, cfg: &FrontConfig, room: &str) -> Option<Stri
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
-    let record = Map::from_iter([("room".into(), json!(room))]);
-    fleetd_seats::lead::lead_for(store.fleet_global(), Some(&store.chat_dir), &record, &|_| None, now_s)
+    fleetd_seats::lead::room_lead(store.fleet_global(), Some(&store.chat_dir), room, now_s)
 }
 
 /// Resolve primary destination, valid multi-topic `cc` seats, mandatory lead copy, and Guard (2)
@@ -6021,11 +6478,16 @@ mod tests {
             "how are the projects", "and how are the projects", "how is each project", "status projects", "so where are we with the projects",
             "give me one sentence for each project", "I'm out walking, tell me in short how it looks across all the projects",
             "could you please give us an update on every active project", "what's the latest news on my projects",
+            "status update", "a status update please", "give me a status update", "Did you cover all of the active projects?", "have you included every project",
+            "did you miss any projects", "did you leave any project out", "did you forget a project", "was that all of the projects", "did you mention all the projects",
         ];
         const NOT: &[&str] = &[
             "which projects are going well", "how many of the projects are doing fine", "how is the harbor project", "how is the projects page looking",
             "what landed across the projects", "how are the projects that are waiting", "are any of the projects blocked", "status of the broken projects",
             "how are the open tasks on the projects", "tell the lead how the projects are going", "the projects",
+            "status update on the night", "give me a status update on harbor", "a status update from overnight", "what happened overnight",
+            "which projects did you miss", "how many projects did you cover", "did you cover the harbor project", "did you miss any blocked projects",
+            "did you cover all of it",
         ];
         assert_eq!(KNOWN.iter().filter(|w| !asks_how_the_projects_are(w)).collect::<Vec<_>>(), Vec::<&&str>::new(), "not known");
         assert_eq!(NOT.iter().filter(|w| asks_how_the_projects_are(w)).collect::<Vec<_>>(), Vec::<&&str>::new(), "wrongly known");
@@ -6116,14 +6578,13 @@ mod tests {
             "chat.owner_names": ["owner-fixture"],
             "console.voice_front_url": "http://127.0.0.1:9",
             "console.voice_front_model": "qwenlocal",
-            "console.voice_front_seat": "voice-front",
             "console.voice_front_room": "alpha",
             "console.voice_front_lead": "lead-seat",
-            "console.voice_front_wait_s": 15.0,
         });
         std::fs::write(root.join("settings.json"), settings.to_string()).unwrap();
         let store = ChatStore::new(&chat, &root).with_settings_root(&root);
-        let cfg = FrontConfig::read(&ChatSettings::new(&root));
+        let mut cfg = FrontConfig::read(&ChatSettings::new(&root));
+        cfg.wait_s = 15.0;
         let (_, row) = chat_dm(&store, "voice-front", "owner-fixture", "Tell the lead to hold the release.", &PostOptions::default()).unwrap();
         (root, store, cfg, row.id.unwrap())
     }
@@ -6159,6 +6620,94 @@ mod tests {
         assert!(notify_unanswered_after_restart(&store, &cfg, &stale, &Arc::default(), 0.0), "the lane has no answer of his: the notice is spoken");
         assert_old_servers_sheet_kept(&root, &turn, order.id.as_deref());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: losing the phone window erases a desktop correction and the beginning of an order.
+    #[test]
+    fn phone_window_end_preserves_desktop_words() {
+        let (root, _, _, _) = handover_fixture("phone-overlap");
+        let page = Arc::new(crate::ChatPage::new(&root.join("chat"), &root));
+        page.bind_calls(Arc::new(|_: &str| fleetd_chat::store::PostGate::new(|| true)));
+        let (store, cfg, rt) = (page.voice_front.store(), page.voice_front.config(), page.voice_front.runtime());
+        let phone = json!({"seat":"voice-front", "text":"Tell the lead to", "heard":true, "call":"mobile"});
+        assert_eq!(page.call_dm(phone.as_object().unwrap(), &"window-a".to_owned()).0, 200);
+        let pending = |via: TurnSource| !rt.pending_cut[via as usize].0.lock().unwrap().is_empty();
+        crate::testwait::until("phone half", || pending(TurnSource::Phone));
+        let desktop = LiveDigest { call: CallKey::new(None, "mobile"), ..Default::default() };
+        std::thread::scope(|s| {
+            let half = s.spawn(|| maybe_join_cut_sentence(&store, "Tell the lead to", &desktop, &cfg, &rt, Instant::now()));
+            crate::testwait::until("desktop half", || pending(TurnSource::Page));
+            let quiet = |window: Option<&str>, name: &str| {
+                let heard = Heard::new(name.into(), || panic!("kept"), || {});
+                let digest = LiveDigest { ask_id: format!("{window:?}-{name}"), call: CallKey::new(window, name), ..Default::default() };
+                let_wait(&store, &cfg, &rt, &digest, &heard, "The cups are blue.".into());
+            };
+            let line = Line { seat: "lead".into(), label: "lead".into(), via: TurnSource::Page, window: None };
+            rt.call.lock().unwrap().record_owner_turn("desktop", "Please hold.", TurnSource::Page);
+            rt.call.lock().unwrap().set_line(Some(line.clone()));
+            quiet(None, "desk");
+            quiet(Some("window-a"), "desk");
+            quiet(Some("window-b"), "desk");
+            page.call_over("window-a");
+            page.voice_front.on_call_open(Some("window-b"));
+            quiet(Some("window-a"), "late-phone");
+            quiet(None, "late-desk");
+            let waiting = rt.overheard.lock().unwrap().waiting.keys().cloned().collect::<HashSet<_>>();
+            assert_eq!(waiting, HashSet::from([CallKey::new(None, "desk"), CallKey::new(None, "late-desk"), CallKey::new(Some("window-b"), "desk")]));
+            assert_eq!(rt.call.lock().unwrap().line("desktop", TurnSource::Page), Some(&line));
+            let whole = maybe_join_cut_sentence(&store, "merge the branch.", &desktop, &cfg, &rt, Instant::now());
+            assert_eq!(half.join().unwrap(), None);
+            assert_eq!((pending(TurnSource::Phone), whole.as_deref()), (false, Some("Tell the lead to merge the branch.")));
+        });
+        page.voice_settled();
+        page.voice_front.on_call_close(None, Some("mobile"));
+        assert!(!rt.call.lock().unwrap().is_open(), "the last source still ends the shared sheet");
+    }
+
+    // danger: lost-data: closing a call in an approved phone window leaves the half for the next call to erase
+    #[test]
+    fn phone_half_is_released_by_the_call_close_inside_a_still_open_window() {
+        let (root, _, _, _) = handover_fixture("phone-half-end");
+        let page = std::sync::Arc::new(crate::ChatPage::new(&root.join("chat"), &root));
+        page.bind_calls(std::sync::Arc::new(|_: &str| fleetd_chat::store::PostGate::new(|| true)));
+        let first = "The green plates belong on the";
+        let spoken = json!({"seat":"voice-front", "text":first, "heard":true, "call":"one"});
+        assert_eq!(page.call_dm(spoken.as_object().unwrap(), &"phone-window".to_owned()).0, 200);
+        let pending = || !page.voice_front.pending_cut[TurnSource::Phone as usize].0.lock().unwrap().is_empty();
+        crate::testwait::until("the first phone sentence waits", pending);
+        let end = json!({"seat":"voice-front", "event":"close", "call":"one"});
+        assert_eq!(page.voice_call(end.as_object().unwrap(), Some("phone-window")).0, 200);
+        let left = pending();
+        if left { page.call_over("phone-window"); }
+        page.voice_settled();
+        assert!(!left, "End call left the first half waiting for the next call in the same phone window");
+        assert!(std::fs::read_to_string(root.join(".state/owner-words.jsonl")).unwrap().contains(first));
+
+        // Words found not to be for her go by themselves after their time, and at once when the call or the server ends.
+        let (store, cfg, rt) = (page.voice_front.store(), page.voice_front.config(), page.voice_front.runtime());
+        let gone = Arc::new(AtomicUsize::new(0));
+        let overheard = |call: &str| {
+            let told = Arc::clone(&gone);
+            let heard = Heard::new("none".into(), || panic!("kept"), move || { told.fetch_add(1, Ordering::SeqCst); });
+            let digest = LiveDigest { ask_id: call.to_owned(), call: CallKey::new(None, call), heard: Some(Arc::clone(&heard)), ..Default::default() };
+            let_wait(&store, &cfg, &rt, &digest, &heard, "The blue cups stand in the kitchen.".into());
+            drop(TurnAtWork::new(Some(heard), &Arc::default()));
+        };
+        page.voice_front.on_call_open(None);
+        overheard("two");
+        crate::testwait::until("their time is over", || gone.load(Ordering::SeqCst) == 1);
+        overheard("three");
+        page.voice_front.on_call_close(None, Some("three"));
+        assert_eq!(gone.load(Ordering::SeqCst), 2);
+        overheard("four");
+        page.voice_stops();
+        assert_eq!(gone.load(Ordering::SeqCst), 3);
+        page.voice_front.on_call_open(None);
+        overheard("five");
+        assert_eq!(gone.load(Ordering::SeqCst), 4);
+        for (said, hers) in [("No, I was talking to you.", true), ("Hey voice, I meant you!", true), ("Yes, you.", true), ("That was for you, voice.", true), ("You.", false), ("I was talking to you about the lander.", false), ("That was for him.", false)] {
+            assert_eq!(says_it_was_for_her(said, "voice-front"), hers, "{said}");
+        }
     }
 
     // danger: login: an order he speaks on the phone goes out as if he had typed it on the page
@@ -6219,7 +6768,7 @@ mod tests {
         assert_ne!(last(&lane)["text"], json!("The pump is fixed."));
 
         // Half a sentence of the page and half a one by phone: each is ended by its own second half.
-        let waits = |via: TurnSource| crate::testwait::until("half a sentence that waits", || rt.pending_cut[via as usize].0.lock().unwrap().is_some());
+        let waits = |via: TurnSource| crate::testwait::until("half a sentence that waits", || !rt.pending_cut[via as usize].0.lock().unwrap().is_empty());
         std::thread::scope(|s| {
             let half = s.spawn(|| maybe_join_cut_sentence(&store, "Tell the lead to", &digest("b1", Page), &cfg, &rt, Instant::now()));
             waits(Page);
@@ -6243,8 +6792,12 @@ mod tests {
         fallback(&rt, "c3", Phone, "Tell the lead to water the garden.");
         went_out("Tell the lead to water the garden.", "phone");
 
-        // The summary after the call is the voice's own row.
+        // The summary after the call is the voice's own row. Words that were found not said to her are not in it, though he hung up before.
+        rt.call.lock().unwrap().came_by_call("c4", "w1");
+        rt.call.lock().unwrap().record_owner_turn("c4", "The blue cups stand in the kitchen.", Phone);
         rt.call.lock().unwrap().end_call();
+        rt.call.lock().unwrap().forget_turns(&["c4".to_owned()]);
+        assert!(!sheet_on_disk(&root)["quiet_turns"].as_array().unwrap().is_empty() && !sheet_on_disk(&root).to_string().contains("blue cups"));
         for path in std::fs::read_dir(root.join("voice-calls")).unwrap().flatten().map(|e| e.path()) {
             let mut sheet: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             sheet["updated_ms"] = json!(sheet["updated_ms"].as_u64().unwrap() - 120_000);
@@ -6265,7 +6818,7 @@ mod tests {
         }
         let row = last(&dm_room("lead-seat"));
         assert_eq!((&row["origin"], &row["from"]), (&json!("voice-front"), &json!("voice-front")), "{row:?}");
-        assert!(row["text"].as_str().unwrap().contains("He said by phone: \"The garden pump is broken again.\""), "{row:?}");
+        assert!(row["text"].as_str().unwrap().contains("He said by phone: \"The garden pump is broken again.\"") && !row["text"].as_str().unwrap().contains("blue cups"), "{row:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6566,6 +7119,9 @@ mod tests {
         assert!(looks_like_action_request("And just making sure any changes I'm requesting are being tested before they land.", &[]));
         for ours in ["I want the settings page to load faster.", "We should add a test for the lander.", "I want to change that.", "I want the pictures to load faster."] {
             assert!(looks_like_action_request(ours, &[]), "{ours}");
+        }
+        for (said, others) in [("Two coffees, please.", true), ("The soup is cold.", true), ("Open the garage door.", true), ("The page is too slow.", false), ("Pause the trains, please.", false), ("I want the header blue, please.", false), ("Meadow needs a rest.", false), ("Is it going to snow tonight?", false)] {
+            assert_eq!(may_be_to_others(said, &["meadow".to_owned()]), others, "{said}");
         }
         assert!(looks_like_action_request("We should give meadow a rest.", &["meadow".to_owned()]));
         assert!(!looks_like_action_request("We should paint the kitchen in a lighter color next year.", &[]));

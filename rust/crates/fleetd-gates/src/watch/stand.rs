@@ -71,6 +71,8 @@ const TOLD_PARTS_INCOMPLETE: u64 = 3;
 
 pub type Held = Arc<Mutex<Stands>>;
 
+const NOT_TESTED_COUNT_AFTER_S: f64 = 1800.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NotTestedBar {
     pub max_landings: usize,
@@ -155,6 +157,7 @@ struct Follow {
     /// Why no engine could start there, and since when.
     refused: Option<(f64, String)>,
     lint_finding: Option<String>,
+    lint_told_only: Option<String>,
     /// Settled `PROJECT.json` stamp -> `(log_path, trunk)` so unchanged ticks skip re-reading `PROJECT.json`.
     settings_cache: Option<(FileStamp, PathBuf, String)>,
     /// Settled `(PROJECT.json stamp, land.next.projects words)` -> cached `starts` refusal reason.
@@ -294,19 +297,30 @@ impl Follow {
         )
     }
 
-    fn not_tested(&self, now: f64, bar: NotTestedBar) -> Option<NotTested> {
+    /// The landings that the last ended whole round has not seen: how many, and when the first of them landed.
+    fn untested(&self) -> Option<(usize, u64)> {
         let lag = &self.watch.round_lag;
         if lag.own_tests || lag.landings == 0 {
             return None;
         }
-        let first_untested_ms = lag.first_untested_ms?;
+        if let Some(stand) = self.watch.head_stand.as_ref() {
+            if stand.tests > 0 && stand.red.is_empty() && stand.open.is_empty() {
+                return None;
+            }
+        }
+        Some((lag.landings, lag.first_untested_ms?))
+    }
+
+    fn not_tested(&self, now: f64, bar: NotTestedBar) -> Option<NotTested> {
+        let (landings, first_untested_ms) = self.untested()?;
         let age_ms = ms(now).saturating_sub(first_untested_ms);
-        if lag.landings <= bar.max_landings && age_ms <= ms(bar.max_age_s) {
+        let many = landings > bar.max_landings && age_ms > ms(NOT_TESTED_COUNT_AFTER_S);
+        if !many && age_ms <= ms(bar.max_age_s) {
             return None;
         }
         Some(NotTested {
-            since: lag.since.clone(),
-            landings: lag.landings,
+            since: self.watch.round_lag.since.clone(),
+            landings,
             age_min: age_ms / 60_000,
             first_untested_ms,
         })
@@ -593,7 +607,10 @@ impl Stands {
             let head = f.head_short();
             let (still, mut reds) = (f.still(now), f.watch.reds.open.clone());
             reds.sort_by_key(|r| r.since_ms);
-            let check = f.watch.red_lint.as_ref().map(|r| {
+            let told = f.watch.red_lint.as_ref()
+                .filter(|r| f.lint_told_only.as_ref() == Some(&r.newest_job))
+                .and(f.lint_finding.as_ref());
+            let check = f.watch.red_lint.as_ref().filter(|_| told.is_none()).map(|r| {
                 let at = r.first.as_str().get(..12).unwrap_or_default();
                 let now = r.newest_commit.as_str().get(..12).unwrap_or_default();
                 (r.since_ms, format!("the check behind main of {name} is RED since {at}; newest answer: job {} at {now}", r.newest_job))
@@ -635,8 +652,22 @@ impl Stands {
                 None if !still.is_empty() => (1, format!("main UNKNOWN at {head}: the landing system of {name} stands still, so nothing tests it")),
                 None => match &not_tested {
                     Some(nt) => (1, format!("{}: no test of {name} is red{}", nt.lead(name, head), f.round_said(now, false))),
-                    None => (2, format!("main green at {head}: no test of {name} is red{}", f.round_said(now, true))),
+                    None => {
+                        // A main in its usual round: green, with what that round has not seen and how old it is.
+                        let behind = f.untested().filter(|_| f.watch.round.is_some()).map(|(n, first)| {
+                            let noun = if n == 1 { "landing" } else { "landings" };
+                            format!("; {n} {noun} since that round, the oldest {} min ago", ms(now).saturating_sub(first) / 60_000)
+                        });
+                        (2, format!("main green at {head}: no test of {name} is red{}{}", f.round_said(now, true), behind.unwrap_or_default()))
+                    }
                 },
+            };
+            let first = match told {
+                Some(words) => {
+                    fact["told"] = words.clone().into();
+                    (first.0, format!("{}; only told: {words}", first.1))
+                }
+                None => first,
             };
             let [red, unknown, covered] = f.day(now);
             // Spells, not episodes: overlapping red spans of the last day (each test's mended and open
@@ -735,7 +766,11 @@ impl Stands {
         let mut rows = Vec::new();
         for (name, f) in self.projects.iter().filter(|(name, _)| only.is_none_or(|p| p == *name)) {
             for l in &f.watch.landed {
-                let (at, asked) = (s(l.at_ms), l.asked.as_ref().map(|(_, a)| (s(l.at_ms) - s(*a)).max(0.0) / 60.0));
+                let (at, asked, reader_min) = (
+                    s(l.at_ms),
+                    l.asked.as_ref().map(|(_, a)| (s(l.at_ms) - s(*a) - s(l.reader_ms)).max(0.0) / 60.0),
+                    (l.reader_ms > 0).then(|| s(l.reader_ms) / 60.0),
+                );
                 let in_window = at >= from;
                 let out_in = l.out.is_some() && s(l.out_at_ms) >= from;
                 if !in_window && !out_in {
@@ -748,7 +783,7 @@ impl Stands {
                     took.extend(asked);
                 }
                 out += usize::from(out_in);
-                rows.push((l.at_ms, json!({"project": name, "at": at, "commit": l.commit, "change": l.change, "author": l.author, "took_min": asked, "out": l.out})));
+                rows.push((l.at_ms, json!({"project": name, "at": at, "commit": l.commit, "change": l.change, "author": l.author, "took_min": asked, "reader_min": reader_min, "out": l.out})));
             }
             open += f.watch.reds.open.len();
             mended.extend(f.watch.reds.mended.iter().filter(|(_, to)| s(*to) >= from).map(|(since, to)| (s(*to) - s(*since)).max(0.0) / 60.0));
@@ -785,9 +820,10 @@ impl Stands {
         }
         lines.extend(shown.into_iter().map(|r| {
             let word = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
+            let held = r["reader_min"].as_f64().map_or_else(String::new, |m| format!(", reader wait {m:.1} min"));
             // The project's name in front of the line: one list carries all projects, and a reader who cannot
             // tell whose change it is looking at attributes work to the wrong project (the JSON row's "project").
-            format!("  {} {} {} {} by {}{}", word("project"), clock_day_hm(Some(r["at"].as_f64().unwrap_or_default())), word("commit").get(..12).unwrap_or_default(), word("change"), word("author"),
+            format!("  {} {} {} {} by {}{}{}", word("project"), clock_day_hm(Some(r["at"].as_f64().unwrap_or_default())), word("commit").get(..12).unwrap_or_default(), word("change"), word("author"), held,
                 if r["out"].is_null() { "" } else { ", out again" })
         }));
         Ok(lines)
@@ -1000,6 +1036,8 @@ struct ParsedFindings {
     findings: Vec<LintFinding>,
     exact_keys: HashSet<String>,
     truncated_checks: HashMap<String, usize>,
+    /// Every finding is a `TOLD` line and no other piece of the check ended red.
+    told_only: bool,
 }
 
 impl ParsedFindings {
@@ -1128,6 +1166,7 @@ fn lead_finding_names(findings: &[LintFinding]) -> String {
 /// Normalizes a single diagnostic line so line/column/row-number shifts or catalog-wording tweaks do not look like a new finding.
 fn normalize_finding_line(line: &str) -> String {
     let trimmed = line.split(": no production source under ").next().unwrap_or(line);
+    let trimmed = trimmed.split(BROUGHT_BY).next().unwrap_or(trimmed);
     let no_pos = trimmed
         .split(':')
         .filter(|f| !f.chars().all(|c| c.is_ascii_digit()))
@@ -1321,6 +1360,13 @@ fn parse_findings(log: &str) -> ParsedFindings {
         }
     }
     if !out.findings.is_empty() {
+        // Only the summary says that the pieces printing no `FAIL` block passed too.
+        out.told_only = summary.is_some_and(|s| s.front_ok && s.clippy_ok && s.checks_ok && s.mac_ok)
+            && out.findings.iter().all(|f| {
+                // A bare `FAIL` header with nothing under it says of no rule that it only tells.
+                let mut said = f.display.iter().filter(|l| !l.starts_with("FAIL ")).peekable();
+                said.peek().is_some() && said.all(|l| l.trim_start().starts_with("TOLD "))
+            });
         return out;
     }
 
@@ -1429,6 +1475,21 @@ fn finding_file_line(finding: &LintFinding) -> Option<(String, usize)> {
         }
     }
     None
+}
+
+/// How `scripts/land-tests` ends a `TOLD` line whose red it can lay to one landing: these words, 40 hex or `HEAD`, `)`.
+const BROUGHT_BY: &str = " (brought by ";
+
+/// The commit a finding's own `TOLD` line names as the one that brought it. `HEAD` is the commit the check was asked of: its job
+/// runs on a stand-in of that commit, whose id nobody else knows.
+fn brought_by<'a>(finding: &'a LintFinding, asked: &'a str) -> Option<&'a str> {
+    finding.display.iter().filter(|l| l.trim_start().starts_with("TOLD ")).find_map(|line| {
+        let commit = line.rsplit_once(BROUGHT_BY)?.1.strip_suffix(')')?;
+        match commit {
+            "HEAD" => Some(asked),
+            _ => (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit),
+        }
+    })
 }
 
 fn strip_line_comment(line: &str) -> &str {
@@ -1832,6 +1893,8 @@ impl Watch {
             if changes.is_empty() {
                 continue;
             }
+            // Settings that do not read name nobody: the door itself still refuses a reason it may not take.
+            let kept = crate::land::stand::kept(&self.binds.fleet_home, &project).ok();
             let store = fleetd_land::desk::store_of(&self.binds.fleet_home, &project).join(".git");
             let tips: Vec<&Oid> = changes.iter().map(|(_, c, _)| &c.tip).collect();
             let done = fleetd_land::watch::done_on(&store, &format!("refs/remotes/origin/{trunk}"), &tips);
@@ -1842,7 +1905,8 @@ impl Watch {
                     self.left.insert(c.tip.clone(), None);
                     continue;
                 }
-                let row = fleetd_land::words::say_left(&trunk, c, why, now_ms.saturating_sub(*at) / 60_000);
+                let reader_named = kept.as_ref().is_some_and(|k| k.project.reader_ms(&c.author).is_some());
+                let row = fleetd_land::words::say_left(&trunk, reader_named, c, why, now_ms.saturating_sub(*at) / 60_000);
                 let author = c.author.split_whitespace().next().unwrap_or_default();
                 rows.entry((author, self.left.contains_key(&c.tip))).or_default().push((&c.tip, row));
             }
@@ -1898,6 +1962,7 @@ impl Watch {
                     parsed
                 }
             };
+            let told_only = newest_parsed.as_ref().is_some_and(|p| p.told_only);
             let findings = match newest_parsed {
                 Some(parsed) if !parsed.findings.is_empty() => parsed.findings,
                 _ if !state.told.is_empty() || !state.told_truncated.is_empty() => continue,
@@ -1915,6 +1980,7 @@ impl Watch {
                 lead_finding_names(&findings)
             };
             if let Some(f) = hold(&self.held).projects.get_mut(&project) {
+                f.lint_told_only = told_only.then(|| job.clone());
                 f.lint_finding = (!what.is_empty()).then_some(what);
             }
 
@@ -1965,8 +2031,12 @@ impl Watch {
                             .map(|((change, author), commit)| (change.clone(), author.clone(), commit.clone()))
                     })
                     .collect();
+                let brought = brought_by(&finding, &newest)
+                    .and_then(|commit| blamed_window_lanes(&window, &[(commit.to_owned(), String::new())]));
                 let target = if window.is_empty() {
                     BlameTarget::Window
+                } else if let Some(lanes) = brought {
+                    BlameTarget::Blamed(lanes)
                 } else if let Some((raw_path, line)) = finding_file_line(&finding) {
                     let lines = blame_cache
                         .entry((raw_path.clone(), line))
@@ -2796,6 +2866,105 @@ mod tests {
         // danger: told twice: the same lines are not new news, so the next round says nothing.
         watch.round(at(7)).unwrap();
         assert_eq!(hold(&told).len(), 2, "the same failing lines must not be told twice: {rows:?}");
+    }
+
+    #[test]
+    fn a_told_line_that_names_its_landing_tells_that_author_alone() {
+        let lints = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        let by = |id: &str, c: char, parent: char, author: &str, min: u64| {
+            let mut row = landed(id, c, parent, min);
+            row.1["landed"]["author"] = json!(author);
+            row
+        };
+        let red = |words: String| format!("FAIL told-only: a rule about our own text does not hold\n  TOLD p::m::t: a page names seats.gone_mb{words}\n");
+        // What the line ends with, and who is told of it.
+        for (name, brought, want) in [
+            ("told-bare", None, &["seat-alpha", "seat-beta"][..]),
+            ("told-outside", Some('9'), &["seat-alpha", "seat-beta"][..]),
+            ("told-inside", Some('b'), &["seat-beta"][..]),
+            ("told-newest", Some('H'), &["seat-alpha"][..]),
+        ] {
+            let home = Home::new(name);
+            let held = Held::default();
+            home.log(1, &beats());
+            home.log(5, &[
+                landed("lane/a", 'a', 'e', 1), answered('a', 'e', "passed", 2), lints('a', 'e', "passed", "job_a", 2),
+                by("lane/b", 'b', 'a', "seat-beta", 3), answered('b', 'a', "passed", 3),
+                by("lane/c", 'c', 'b', "seat-alpha", 4), answered('c', 'b', "passed", 4), lints('c', 'b', "failed", "job_c1", 5), lints('c', 'b', "failed", "job_c2", 6),
+            ]);
+            let told: Arc<Mutex<Vec<String>>> = Arc::default();
+            let sink = Arc::clone(&told);
+            let binds = Binds {
+                tell: Arc::new(move |seat: &str, _: &str, key: &str| {
+                    if key.starts_with("land-lints/") {
+                        hold(&sink).push(seat.to_owned());
+                    }
+                    Ok(())
+                }),
+                ..binds_of(&home.0)
+            };
+            let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+            // The next check says the same red, and by then git names another landing for its word.
+            watch.log_of = Arc::new(move |job| {
+                let c = if job == "job_f" { Some('c') } else { brought };
+                Some(red(c.map_or_else(String::new, |c| format!(" (brought by {})", if c == 'H' { "HEAD".to_owned() } else { oid(c).as_str().to_owned() }))))
+            });
+            watch.round(at(6)).unwrap();
+            let mut seats = hold(&told).clone();
+            seats.sort_unstable();
+            assert_eq!(seats, want, "{name}");
+            if brought == Some('b') {
+                home.log(20, &[by("lane/f", 'f', 'c', "seat-gamma", 7), answered('f', 'c', "passed", 7), lints('f', 'c', "failed", "job_f", 8)]);
+                watch.round(at(9)).unwrap();
+                let after = hold(&told).clone();
+                assert_eq!(after, want, "other hex in the words is the same red: nobody is told again");
+            }
+        }
+    }
+
+    #[test]
+    fn a_red_that_only_tells_is_no_red_main() {
+        let lint = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        let told = "FAIL told-only: a rule about our own text does not hold\n  TOLD p::m::t: a page names seats.gone_mb\n";
+        let beside = "FAIL store-placement: 1 finding(s)\n  STORE_UNLISTED .state/t.json: unlisted\n";
+        let end = |mac: u8| format!("front-starts-once 0, checks/run 0, mac {mac}, tells 1\n");
+        for (name, log, red) in [
+            ("only-told", format!("{told}{}", end(0)), false),
+            ("told-and-a-finding", format!("{beside}{told}{}", end(0)), true),
+            ("told-and-a-red-piece", format!("{told}{}", end(101)), true),
+            ("a-header-alone", format!("FAIL store-placement: 1 finding(s)\n{}", end(0)), true),
+        ] {
+            let home = Home::new(name);
+            let held = Held::default();
+            home.log(1, &beats());
+            home.log(5, &[
+                landed("lane/a", 'a', 'e', 1), answered('a', 'e', "passed", 2), lint('a', 'e', "passed", "job_ok", 2),
+                landed("lane/b", 'b', 'a', 3), answered('b', 'a', "passed", 4),
+                lint('b', 'a', "failed", "job_j1", 4), lint('b', 'a', "failed", "job_j2", 5),
+            ]);
+            let binds = binds_of(&home.0);
+            let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+            watch.log_of = Arc::new(move |_| Some(log.clone()));
+            watch.round(at(6)).unwrap();
+            let line = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
+            let facts: Value = serde_json::from_str(&hold(&held).main_lines(&["--json".to_owned()], at(6)).unwrap().remove(0)).unwrap();
+            assert_eq!(line.starts_with("main RED since "), red, "{name}: {line}");
+            assert_eq!((&facts[0]["state"], &facts[0]["check"]), (&json!(if red { "red" } else { "green" }), &json!(red)), "{name}: {facts}");
+            if !red {
+                assert!(line.starts_with("main green at ") && line.contains("; only told: TOLD p::m::t"), "{line}");
+                assert!(facts[0]["told"].as_str().is_some_and(|t| t.starts_with("TOLD p::m::t")), "{facts}");
+            }
+        }
     }
 
     /// danger: false-green: `fleet q main` says "green" of a head; it must say how many of the head's
@@ -4069,19 +4238,24 @@ LEG clippy ended 0 after 68 s
         watch.round(at(316)).unwrap();
         let lf = hold(&held).main_lines(&[], at(316)).unwrap().remove(0);
         assert!(lf.starts_with(&format!("main green at {}", &prev[..12])) && hold(&told).is_empty(), "{lf}");
+        assert!(lf.contains("3 landings since that round, the oldest 10 min ago"), "{lf}");
         let mut tight = Conf::read(&|_| None);
         tight.not_tested_landings = 2;
         tight.not_tested_after_s = 300.0;
         let lt = hold(&held).main_lines_with(&[], at(316), tight.not_tested_bar(), MainBars::default()).unwrap().remove(0);
         assert!(lt.starts_with("main NOT TESTED since 799bf860ad4c, 3 landings") && !lt.contains("green"), "{lt}");
 
-        // 3) >20 landings behind (even with another round on old `base`) -> NOT TESTED + ONE keeper row across hours.
+        // 3) >20 landings behind for over 30 min (even with another round on old `base`) -> NOT TESTED + ONE keeper row
+        // across hours. A count alone never rings.
         let mut r = Vec::new();
         for i in 4..=21u64 { let c = sha_of(i); r.push(land_m(316 + i, &format!("lane/r{i}"), &c, &prev)); prev = c; }
         r.push(round_m(340, &base));
         r.extend(beats_m(340));
         add(&r);
         watch.round(at(341)).unwrap();
+        let l12 = hold(&held).main_lines(&[], at(318)).unwrap().remove(0);
+        assert!(l12.starts_with("main green at ") && l12.contains("21 landings since that round, the oldest 12 min ago"), "{l12}");
+        assert!(hold(&held).main_lines(&[], at(337)).unwrap()[0].starts_with("main NOT TESTED since 799bf860ad4c, 21 landings"));
         let l21 = hold(&held).main_lines(&[], at(341)).unwrap().remove(0);
         assert!(l21.starts_with("main NOT TESTED since 799bf860ad4c, 21 landings") && !l21.contains("green"), "{l21}");
         let j: Value = serde_json::from_str(&hold(&held).main_lines(&["--json".into()], at(341)).unwrap()[0]).unwrap();
@@ -4095,21 +4269,45 @@ LEG clippy ended 0 after 68 s
         Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None).round(at(523)).unwrap();
         assert_eq!(hold(&told).last().unwrap().1, r1[0].1);
 
-        // 4) Catch-up returns to green; >2h with 1 landing triggers NOT TESTED and ONE new keeper row.
+        // 4) Catch-up returns to green; >2h with 3 landings triggers NOT TESTED and ONE new keeper row.
         let mut r = vec![round_m(530, &prev)];
         r.extend(beats_m(530));
         add(&r);
         watch.round(at(531)).unwrap();
         assert!(hold(&held).main_lines(&[], at(531)).unwrap()[0].starts_with(&format!("main green at {}", &prev[..12])));
-        let mut r = vec![land_m(535, "lane/slow", &sha_of(99), &prev)];
+        let mut r = vec![land_m(533, "lane/slow1", &sha_of(97), &prev), land_m(534, "lane/slow2", &sha_of(98), &sha_of(97)), land_m(535, "lane/slow", &sha_of(99), &sha_of(98))];
         r.extend(beats_m(660));
         add(&r);
         watch.round(at(661)).unwrap();
         let la = hold(&held).main_lines(&[], at(661)).unwrap().remove(0);
-        assert!(la.starts_with(&format!("main NOT TESTED since {}, 1 landing", &prev[..12])) && !la.contains("green"), "{la}");
+        assert!(la.starts_with(&format!("main NOT TESTED since {}, 3 landings", &prev[..12])) && !la.contains("green"), "{la}");
         let r2 = hold(&told).clone();
         assert_eq!(r2.len(), 3, "new spell after catch-up must tell keeper once again: {r2:?}");
         assert_ne!(r2[0].1, r2[2].1);
+
+        let head = sha_of(99);
+        let place_of = |c: &str, p: &str| json!({"commit": c, "tree": oid('d'), "parent": p});
+        let listed = |m: u64, place: &Value, reads: Value| (m, json!({"listed": {"place": place.clone(), "reads": reads, "guards": [], "gone": []}}));
+        let passed = |m: u64, place: &Value, t: &str| (m, json!({"answered": {"check": {"test": ["p", "suite", t]}, "place": place.clone(), "answer": "passed", "runner": "r", "job": "jc", "started_ms": T + m * MIN, "ended_ms": T + m * MIN, "core_ms": 1}}));
+        let place = place_of(&head, &prev);
+        let both = json!([[["p", "suite", "m::one"], null], [["p", "suite", "m::two"], null]]);
+        let mut r = vec![listed(662, &place, both.clone()), passed(663, &place, "m::one"), passed(664, &place, "m::two")];
+        r.extend(beats_m(665));
+        add(&r);
+        watch.round(at(666)).unwrap();
+        let lc = hold(&held).main_lines(&[], at(666)).unwrap().remove(0);
+        assert!(lc.starts_with(&format!("main green at {}", &head[..12])) && lc.contains("2 of 2 have answered there") && !lc.contains("NOT TESTED"), "{lc}");
+
+        // A newer head with one of its three listed tests never answered owes that answer: NOT TESTED stands.
+        let next = sha_of(100);
+        let newer = place_of(&next, &head);
+        let three = json!([[["p", "suite", "m::one"], null], [["p", "suite", "m::two"], null], [["p", "suite", "m::three"], null]]);
+        let mut r = vec![land_m(667, "lane/third", &next, &head), listed(668, &newer, three), passed(669, &newer, "m::one"), passed(670, &newer, "m::two")];
+        r.extend(beats_m(671));
+        add(&r);
+        watch.round(at(672)).unwrap();
+        let lo = hold(&held).main_lines(&[], at(672)).unwrap().remove(0);
+        assert!(lo.starts_with(&format!("main NOT TESTED since {}, 4 landings", &prev[..12])) && lo.contains("2 of 3 have answered there") && !lo.contains("green"), "{lo}");
     }
 
     #[test]
@@ -4214,6 +4412,27 @@ LEG clippy ended 0 after 68 s
         assert_eq!((&doc["landed"], &doc["taken_out"]), (&json!(0), &json!(1)), "{doc}");
         assert_eq!(doc["rows"].as_array().map_or(0, Vec::len), 1, "{doc}");
         assert_eq!(doc["rows"][0]["change"], json!("lane/old"), "{doc}");
+    }
+
+    #[test]
+    fn a_reader_hold_shows_apart_in_q_lands() {
+        let home = Home::new("lands-reader-16171");
+        let held = Held::default();
+        let row = |min: u64, c: char, reader_ms: u64| (min, json!({"landed": {"change": format!("lane/{c}"), "author": "ann",
+            "place": {"commit": oid(c), "tree": oid('d'), "parent": oid('e')},
+            "touched": {"paths": [], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": T, "waited": [],
+            "reader_ms": reader_ms}}));
+        let ask = |c: char| (0, json!({"asked": {"id": format!("lane/{c}"), "project": "toy", "author": "ann", "author_family": "x",
+            "tip": oid(c), "base": oid('e'), "asked_at_ms": T}}));
+        home.log(1, &[ask('a'), ask('b'), row(10, 'a', 90_000), row(20, 'b', 0)]);
+        hold(&held).look(&home.0, at(21));
+        let doc: Value = serde_json::from_str(&hold(&held).lands(&["--json".to_owned()], at(21)).unwrap()[0]).unwrap();
+        let rows = doc["rows"].as_array().unwrap();
+        assert_eq!((&rows[0]["took_min"], &rows[0]["reader_min"]), (&json!(8.5), &json!(1.5)), "{doc}");
+        assert_eq!((&rows[1]["took_min"], &rows[1]["reader_min"]), (&json!(20.0), &Value::Null), "{doc}");
+        let plain = hold(&held).lands(&[], at(21)).unwrap();
+        let line = plain.iter().find(|l| l.contains("lane/a")).unwrap();
+        assert!(line.contains("reader wait 1.5 min"), "{line}");
     }
 
     #[test]

@@ -92,31 +92,21 @@ struct StopSettingsKey {
     broadcast_act_crosses_projects: bool,
     owner_names: Vec<String>,
     lean: bool,
-    urgent_words: Vec<String>,
-    urgent_over_fyi_words: Vec<String>,
 }
 
 impl StopSettingsKey {
     fn of(s: &crate::settings::Settings) -> Self {
         Self {
             scan_cap_bytes: s.usize("chat.scan_cap_bytes"),
-            pair_room_addressed: s.flag("chat.pair_room_addressed"),
-            broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
+            pair_room_addressed: crate::deliverable::PAIR_ROOM_ADDRESSED,
+            broadcast_lead_only: true,
             broadcast_any_room: true,
             broadcast_act_crosses_projects: true,
             owner_names: needs_act::owner_names(s),
             lean: s.flag("chat.lean"),
-            urgent_words: s.words("needs_act.urgent_words"),
-            urgent_over_fyi_words: s.words("needs_act.urgent_over_fyi_words"),
         }
     }
 
-    fn heap_bytes(&self) -> usize {
-        use fleetd_infra::heap::HeapSize;
-        self.owner_names.heap_bytes()
-            + self.urgent_words.heap_bytes()
-            + self.urgent_over_fyi_words.heap_bytes()
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -155,22 +145,6 @@ impl SeenMemo {
         self.lru.insert(key, SeenEntry { stamp, rows }, SEEN_MEMO_MAX);
     }
 
-    fn heap_bytes(&self) -> usize {
-        use fleetd_infra::heap::HeapSize;
-        self.lru
-            .values()
-            .map(|e| {
-                e.rows
-                    .iter()
-                    .map(|r| fleetd_infra::heap::json_object_bytes_unsampled(r) as usize)
-                    .sum::<usize>()
-                    + e.stamp.names.heap_bytes()
-                    + e.stamp.settings_key.heap_bytes()
-                    + std::mem::size_of::<SeenEntry>()
-            })
-            .sum::<usize>()
-            .saturating_add(self.lru.len() * std::mem::size_of::<(SeenKey, u64)>())
-    }
 }
 
 fn seen_memo() -> &'static Mutex<SeenMemo> {
@@ -193,19 +167,6 @@ fn clear_seen_memo_for_rooms(store: &ChatStore, rooms: &[&str], seat: &str, sess
             memo.lru.remove(&key);
         }
     }
-}
-
-/// Process-wide settled per-room Stop memo, bounded by `SEEN_MEMO_MAX` via `statkey::Lru`.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    vec![fleetd_infra::heap::Reading::new(
-        "chat.stopread.seen_memo",
-        "stopread.rs:MEMO",
-        "SEEN_MEMO_MAX",
-    )
-    .bound(SEEN_MEMO_MAX)
-    .read(seen_memo(), |r, held| {
-        r.entries(held.lru.len()).bytes(held.heap_bytes() as u64)
-    })]
 }
 
 #[allow(clippy::too_many_arguments)]

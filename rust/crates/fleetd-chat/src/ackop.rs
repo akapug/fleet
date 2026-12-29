@@ -17,9 +17,9 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const USAGE: &str = "usage: fleet chat ack <id> [<id> ...] [done|blocked] [--reply ROWID|--sha SHA|--task ID] [--note ...] [--seat S]  (a done on an [ACT] ask names its evidence; --note goes last, it takes the rest of the line)";
 const RELAY_USAGE: &str =
@@ -27,28 +27,6 @@ const RELAY_USAGE: &str =
 const EVIDENCE: [(&str, &str); 3] = [("--reply", "reply"), ("--sha", "sha"), ("--task", "task")];
 const DIRECTIVE_EVIDENCE: [&str; 3] = ["sha", "task", "reply"];
 pub use fleetd_seats::foldswitch::{keeper_name, KEEPER_SUFFIX};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShadowWrite {
-    pub target: PathBuf,
-    pub kind: &'static str,
-    pub data: Vec<u8>,
-    pub before: Option<(u64, u64, u64)>,
-}
-
-/// Optional shadowtap capture: when `dry_run` is true, appends are recorded here and NOT written
-/// to disk; when `dry_run` is false, real appends also record `(path, "append", data, before)`.
-#[derive(Debug, Default)]
-pub struct ShadowTap {
-    pub dry_run: bool,
-    pub writes: Mutex<Vec<ShadowWrite>>,
-}
-
-impl ShadowTap {
-    pub fn dry_run() -> Self { Self { dry_run: true, writes: Mutex::new(Vec::new()) } }
-    pub fn observer() -> Self { Self { dry_run: false, writes: Mutex::new(Vec::new()) } }
-    pub fn recorded(&self) -> Vec<ShadowWrite> { self.writes.lock().map(|g| g.clone()).unwrap_or_default() }
-}
 
 /// Result of settling an addressed row when an agent adds a reaction (`chat.react`).
 pub(crate) struct ReactAck {
@@ -276,7 +254,7 @@ pub fn evidence_words(ev: &[(String, String)]) -> String {
 /// mark, `tags::lead_end`), laundered and clipped to 80 exactly as the note beside it is (`clip` + `launder`).
 fn row_words(m: &Row) -> String {
     let cs: Vec<char> = rstr_or(m, "text", "").chars().collect();
-    clip(&launder(cs[crate::tags::lead_end(&cs)..].iter().collect::<String>().trim()), 80)
+    clip(&crate::names::one_line(&cs[crate::tags::lead_end(&cs)..].iter().collect::<String>()), 80)
 }
 
 /// `{sender}: "{the row's words}"` for an ack answer; the sender alone when the row carries no words of its own.
@@ -627,16 +605,6 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, proof: &Proo
     }
 }
 
-fn record_with_shadow(store: &ChatStore, room: &str, act: &Act<'_>, shadow: Option<&ShadowTap>) -> std::io::Result<()> {
-    let Some(tap) = shadow else { return record(store, room, act) };
-    let path = store.ack_path(room);
-    let before = fs::metadata(&path).ok().map(|m| (m.dev(), m.ino(), m.size()));
-    let data = crate::pending::encode(act)?;
-    if !tap.dry_run { record(store, room, act)?; }
-    if let Ok(mut g) = tap.writes.lock() { g.push(ShadowWrite { target: path, kind: "append", data, before }); }
-    Ok(())
-}
-
 fn last_read(store: &ChatStore, seat: &str) -> std::io::Result<Row> {
     let path = store.state_path(delivery::LASTREAD_FAMILY, &format!("{}.json", crate::store::seat_key(seat)));
     match read_regular(&path) {
@@ -740,22 +708,14 @@ impl Acker<'_> {
 
     /// `ack.py render_ack` -> `(lines, notes, rc)`.
     pub fn render(&self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>) -> Answer {
-        self.render_with(args, seat, note, session, None, None)
+        self.render_rows(args, seat, note, session, None, None)
     }
 
-    /// Full `render_ack` with optional wake plane notification and shadowtap dry-run capture.
-    pub fn render_with(
-        &self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>,
-        wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
-    ) -> Answer {
-        self.render_rows(args, seat, note, session, wake, shadow, None)
-    }
-
-    /// [`Self::render_with`] with the task record a `--task` proof is described from.
+    /// [`Self::render`] with the wake plane it tells and the task record a `--task` proof is described from.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_rows(
         &self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>,
-        wake: Option<&WakePlane>, shadow: Option<&ShadowTap>, rows: Option<&crate::whose::RowReader>,
+        wake: Option<&WakePlane>, rows: Option<&crate::whose::RowReader>,
     ) -> Answer {
         let relay = args.first().is_some_and(|a| a.starts_with("rel-"));
         let (args, evidence) = match evidence_flags(args) {
@@ -791,7 +751,7 @@ impl Acker<'_> {
             Err(e) => return err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
         };
         let state = states.first().copied().unwrap_or("done");
-        match self.ack_many(&tids, state, note, seat, session, evidence, wake, shadow, rows) {
+        match self.ack_many(&tids, state, note, seat, session, evidence, wake, rows) {
             Err(e) => err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
             Ok((results, skipped, told)) => self.lines(results, skipped, told, state, note, seat),
         }
@@ -800,20 +760,23 @@ impl Acker<'_> {
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn ack_many(
         &self, tids: &[String], state: &str, note: Option<&str>, seat: &str, session: Option<&str>,
-        evidence: EvidencePairs, wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
+        evidence: EvidencePairs, wake: Option<&WakePlane>,
         record: Option<&crate::whose::RowReader>,
     ) -> Result<(Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, Vec<Skip>, Vec<String>), String> {
         let mut note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
         let scf = canonical(seat).unwrap_or_default();
         let gate = AckGate::for_seat(self.store, seat);
         let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
+        let for_move = crate::look::ForAfterMove::of(self.store, self.settings, seat);
         for got in crate::locate::locate_rows_for_ack(self.store, tids, "ack", seat, &gate) {
             let (rid, room) = got?;
             let Some(m) = self.row_of(&rid, &room) else {
                 return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));
             };
             match gate.check(&room, &m) {
-                AckAccess::Allowed => {}
+                AckAccess::Allowed => if let Some(kept) = for_move.as_ref().filter(|kept| kept.keeps(&m)) {
+                    return Err(format!("{} {}", short_id(&rid), kept.said_of_ack()));
+                },
                 AckAccess::PrivateDm => {
                     push_skip(&mut skipped, rid, "foreign", String::new(), true);
                     continue;
@@ -858,10 +821,9 @@ impl Acker<'_> {
         for n in deliverable::seat_names(seat, &sc) {
             if !n.is_empty() && !asked.contains(&n) { asked.push(n); }
         }
-        let needs = self.settings.flag("chat.ack_done_needs_evidence");
         let act_asks: Vec<(String, Row)> = if matches!(state, "done" | "blocked") {
             rooms.iter().flat_map(|(room, rows)| rows.iter().map(move |m| (room.clone(), m.clone())))
-                .filter(|(_, m)| needs && address::declared_act(rstr_or(m, "text", "")) && !is_machine(rstr_or(m, "from", "")) && is_ask(m, &asked))
+                .filter(|(_, m)| address::declared_act(rstr_or(m, "text", "")) && !is_machine(rstr_or(m, "from", "")) && is_ask(m, &asked))
                 .collect()
         } else { Vec::new() };
         let asks: Vec<(String, Row)> = if state == "done" { act_asks.clone() } else { Vec::new() };
@@ -877,17 +839,17 @@ impl Acker<'_> {
             let ids = asks.iter().map(|(_, m)| short_id(&row_id(m))).collect::<Vec<_>>().join(", ");
             return Err(format!("a done closes ONE [ACT] ask with its own evidence; this call names {} ({ids}): ack each with its own --reply/--sha/--task", asks.len()));
         }
-        let said = note.as_deref().map(|n| clip(&launder(n), 400)).unwrap_or_default();
+        let said = note.as_deref().map(|n| clip(&crate::names::one_line(n), 400)).unwrap_or_default();
         let evidence = if !evidence.is_empty() && state == "done" {
             self.checked_evidence(&evidence, &mine, &asks)?;
             note = Some(format!("evidence: {}{}", evidence_words(&evidence), note.as_deref().map(|n| format!("; {n}")).unwrap_or_default()));
             evidence
         } else { Vec::new() };
         // Read before any room lock: git and the task record answer outside it.
-        let proof = (!asks.is_empty() && !shadow.is_some_and(|s| s.dry_run)).then(|| Proof { note: said, ..self.proof(&evidence, &mine, record) });
+        let proof = (!asks.is_empty()).then(|| Proof { note: said, ..self.proof(&evidence, &mine, record) });
         let delegated = delivery::delegate_marked(self.settings, self.store, session);
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
-        let (dry, mut out, mut told) = (shadow.is_some_and(|s| s.dry_run), Vec::new(), Vec::new());
+        let (mut out, mut told) = (Vec::new(), Vec::new());
         for (room, targets) in rooms {
             let lock = self.store.room_lock(&room).map_err(|e| format!("the ack in #{room} was not recorded (the room stayed locked: {e}); nothing in that room was acked, retry"))?;
             let ids: Vec<String> = targets.iter().map(row_id).collect();
@@ -910,41 +872,39 @@ impl Acker<'_> {
             let fresh: Vec<String> = ids.iter().filter(|t| !already.contains(t)).cloned().collect();
             if !fresh.is_empty() {
                 let act = Act { seat, keys: &fresh, state, session: stamp.as_ref().and(session), note: note.as_deref(), evidence: (!evidence.is_empty()).then_some(evidence.as_slice()) };
-                record_with_shadow(self.store, &room, &act, shadow).map_err(|e| {
+                crate::pending::record(self.store, &room, &act).map_err(|e| {
                     format!("the ack of {} in #{room} was not recorded (ack state unwritable ({})); nothing in that room was acked, retry", short_id(&fresh[0]), crate::readop::py_exc_name(&e))
                 })?;
             }
             drop(lock);
-            if !dry {
-                for (ask_room, m) in &asks {
-                    let aid = row_id(m);
-                    if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
-                        let Some(proof) = &proof else { continue };
-                        match tell_asker(self.store, seat, &room, m, proof, wake) {
-                            Ok(line) => told.extend(line.filter(|_| fresh.contains(&aid))),
-                            Err(warn) => told.push(warn),
-                        }
+            for (ask_room, m) in &asks {
+                let aid = row_id(m);
+                if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
+                    let Some(proof) = &proof else { continue };
+                    match tell_asker(self.store, seat, &room, m, proof, wake) {
+                        Ok(line) => told.extend(line.filter(|_| fresh.contains(&aid))),
+                        Err(warn) => told.push(warn),
                     }
                 }
-                for (ask_room, m) in &blocked_asks {
-                    let aid = row_id(m);
-                    if *ask_room == room && !crate::deliverable::is_helper_dm(m) && (fresh.contains(&aid) || already.contains(&aid)) {
-                        let asker = rstr_or(m, "from", "");
-                        let change = AskStateChange {
-                            ask_id: &aid,
-                            asker,
-                            from_state: "open",
-                            to_state: "blocked",
-                            by: seat,
-                            reason: note.as_deref().unwrap_or(""),
-                            key_detail: None,
-                        };
-                        if let Err(exc) = tell_ask_state(self.store, &change, wake) {
-                            told.push(format!(
-                                "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
-                                short_id(&aid), launder(asker), launder(&exc)
-                            ));
-                        }
+            }
+            for (ask_room, m) in &blocked_asks {
+                let aid = row_id(m);
+                if *ask_room == room && !crate::deliverable::is_helper_dm(m) && (fresh.contains(&aid) || already.contains(&aid)) {
+                    let asker = rstr_or(m, "from", "");
+                    let change = AskStateChange {
+                        ask_id: &aid,
+                        asker,
+                        from_state: "open",
+                        to_state: "blocked",
+                        by: seat,
+                        reason: note.as_deref().unwrap_or(""),
+                        key_detail: None,
+                    };
+                    if let Err(exc) = tell_ask_state(self.store, &change, wake) {
+                        told.push(format!(
+                            "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
+                            short_id(&aid), launder(asker), launder(&exc)
+                        ));
                     }
                 }
             }
@@ -956,7 +916,7 @@ impl Acker<'_> {
     /// What each evidence pair is, read once for the call: a commit by its subject, a task by its title and state, a
     /// reply by its first words.
     fn proof(&self, ev: &[(String, String)], mine: &[String], rows: Option<&crate::whose::RowReader>) -> Proof {
-        let quoted = |s: &str| format!("\"{}\"", clip(&launder(s.trim()), 80));
+        let quoted = |s: &str| format!("\"{}\"", clip(&crate::names::one_line(s), 80));
         let (mut said, mut tasks, mut read) = (Vec::new(), BTreeSet::new(), true);
         for (_, field) in EVIDENCE {
             let Some(v) = ev_get(ev, field) else { continue };
@@ -1018,7 +978,7 @@ impl Acker<'_> {
     }
 
     /// Settle an addressed row as `done` on an additive reaction (`chat.react`), reusing `chat.ack`'s
-    /// addressee check, `chat.ack_done_needs_evidence` guard, `record_with_shadow`, and `tell_asker`.
+    /// addressee check, `chat.ack_done_needs_evidence` guard, `record`, and `tell_asker`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ack_on_react(
         &self,
@@ -1067,14 +1027,15 @@ impl Acker<'_> {
                 return Ok(ReactAck { acked: false, note: None, warn: None });
             }
         }
+        if let Some(kept) = crate::look::ForAfterMove::of(self.store, self.settings, seat).filter(|kept| kept.keeps(target)) {
+            return Ok(ReactAck { acked: false, note: Some(format!("{} {}", short_id(&row_id(target)), kept.said_of_ack())), warn: None });
+        }
         let sc = delivery::seat_scope(self.store, seat);
         let mut asked = mine.clone();
         for n in deliverable::seat_names(seat, &sc) {
             if !n.is_empty() && !asked.contains(&n) { asked.push(n); }
         }
-        let needs = self.settings.flag("chat.ack_done_needs_evidence");
-        let is_evidenced_act = needs
-            && address::declared_act(rstr_or(target, "text", ""))
+        let is_evidenced_act = address::declared_act(rstr_or(target, "text", ""))
             && !is_machine(rstr_or(target, "from", ""))
             && (dm_lane_implied || is_ask(target, &asked));
         let aid = row_id(target);
@@ -1124,7 +1085,7 @@ impl Acker<'_> {
                 note: Some(&note_text),
                 evidence: (!evidence.is_empty()).then_some(evidence),
             };
-            record_with_shadow(self.store, room, &act, None).map_err(|e| {
+            record(self.store, room, &act).map_err(|e| {
                 format!("the ack of {} in #{room} was not recorded ({})", short_id(&aid), crate::readop::py_exc_name(&e))
             })?;
         }
@@ -1170,7 +1131,7 @@ impl Acker<'_> {
         senders.sort();
         senders.dedup();
         let what = if written.len() == 1 { short_id(written[0]) } else { format!("{} rows", written.len()) };
-        let quoted = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(": \"{}\"", clip(&launder(n), 80))).unwrap_or_default();
+        let quoted = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(": \"{}\"", clip(&crate::names::one_line(n), 80))).unwrap_or_default();
         let in_acks = if targets.len() > 1 { format!(" in {rows} ack{}", if rows == 1 { "" } else { "s" }) } else { String::new() };
         let already = if targets.len() > written.len() { format!(" ({} already acked)", targets.len() - written.len()) } else { String::new() };
         let tail = format!(

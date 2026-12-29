@@ -151,7 +151,7 @@ func (r *Reader) file(path string) settingsFile {
 	return got
 }
 
-func resolveWordsDelta(base, raw any) ([]any, bool) {
+func ResolveWordsDelta(base, raw any) ([]any, bool) {
 	obj, ok := raw.(map[string]any)
 	if !ok || len(obj) == 0 {
 		return nil, false
@@ -264,7 +264,7 @@ func (r *Reader) pick(key, path string, law *settingLaw, base any) (any, bool, e
 		return nil, false, nil
 	}
 	if law.Type == "words" {
-		if merged, ok := resolveWordsDelta(base, value); ok {
+		if merged, ok := ResolveWordsDelta(base, value); ok {
 			value = merged
 		}
 	}

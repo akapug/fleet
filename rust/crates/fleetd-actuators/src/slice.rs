@@ -304,7 +304,8 @@ fn apply_turn(
     if db.query_row("SELECT 1 FROM seen WHERE id=?", [id], |_| Ok(())).optional().map_err(db_fault)?.is_some() {
         return Ok(json!({"status": "unchanged", "reason": "duplicate event"}));
     }
-    let keep = number(settings, "actuators.slice_calibration.record_turns")?.trunc() as i64;
+    const RECORD_TURNS: i64 = 200;
+    let keep = RECORD_TURNS;
     if !observed {
         // Counted for the firing record's denominator, never as a turn the slice did not fire on.
         db.execute("INSERT OR IGNORE INTO slice_unmeasured(id) VALUES (?)", [id]).map_err(db_fault)?;
@@ -562,7 +563,7 @@ pub fn friction_refusal(
 ///
 /// A saved place whose identity no longer exists is FOLLOWED, never answered UNKNOWN in silence: a retained
 /// generation holding that identity is read from the saved offset, and one that is gone (pruned past
-/// `friction.retain_days`) or already drained falls back to the file that exists today. Every answer NAMES
+/// 29 days) or already drained falls back to the file that exists today. Every answer NAMES
 /// the file it read (`path`), so a stale saved place cannot leave the count standing still unseen. A torn
 /// line stops the sweep without advancing past it.
 pub fn friction_catch_up(
@@ -743,9 +744,8 @@ fn len_of(path: &Path) -> i64 {
 /// `fleetd_infra::friction::generations` is the mechanism that already walks the rotation (the `fleet friction`
 /// census and the mood row read through it); its list ends with the boundary file itself, which this caller
 /// opens on its own, so the match is taken over the generations before it.
-fn retained_generation(base: &Path, saved: &Value, at: f64, settings: &BTreeMap<String, Value>) -> Option<PathBuf> {
-    let retain = num_or_default(settings, "friction.retain_days")
-        .unwrap_or_else(|_| fleetd_infra::settings_read::fleet_default_f64("friction.retain_days")) as i64;
+fn retained_generation(base: &Path, saved: &Value, at: f64, _settings: &BTreeMap<String, Value>) -> Option<PathBuf> {
+    let retain: i64 = 29;
     let (want_dev, want_ino) = identity_of(saved)?;
     use std::os::unix::fs::MetadataExt;
     fleetd_infra::friction::generations(base, None, at, retain)

@@ -42,6 +42,8 @@ pub(crate) struct OwnerRow {
     pub(crate) private: bool,
     /// Whom the words are from when no trusted source gives them to a person: such a prompt backs nothing.
     pub(crate) not_his: Option<&'static str>,
+    /// He said it by phone (`ownerwords::phoned_to`): shown as heard, never as proven nor as another's.
+    pub(crate) phoned: bool,
     /// What a person typed of it; the whole of a prompt that is not his.
     pub(crate) text: String,
 }
@@ -64,6 +66,7 @@ impl OwnerRow {
                 _ => m.get("device_name").and_then(Value::as_str).map(str::to_owned),
             },
             private: fleetd_infra::ownerwords::private(m),
+            phoned: fleetd_infra::ownerwords::phoned_to(m).is_some(),
             to: fleetd_infra::ownerwords::sent_to(m).map(str::to_owned),
             seat: m.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
             session: m.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
@@ -240,7 +243,7 @@ pub fn resolve_owner_source(record: &Path, word: &str, sender: Option<&str>) -> 
         return Err(format!("owner record {ident} is missing or empty"));
     }
     if let Some(from) = row.not_his {
-        return Err(format!("owner record {ident} is not proven to be the owner's: typed by {from}"));
+        return Err(format!("owner record {ident} is not proven to be the owner's: {from}"));
     }
     if let Some(sender) = sender {
         let acts_path = fleetd_infra::ownerwords::acts_path(record);

@@ -178,66 +178,21 @@ pub fn resolve_lookback_turns(setting: &dyn Fn(&str) -> Option<Value>) -> i64 {
     resolve_lookback_turns_for(setting, None, None)
 }
 
-const LOOKBACK_BY_ROLE_SETTING: &str = "fold.lookback_by_role";
+const LOOKBACK_BY_ROLE_DEFAULT: &[(&str, i64)] = &[("lead", 12)];
 const REPLY_WHOLE_HOURS_SETTING: &str = "fold.reply_whole_hours";
-const LEAN_RECALL_BUDGET_SETTING: &str = "fold.lean_recall_budget_tokens";
+const LEAN_RECALL_BUDGET_TOKENS: i64 = 16_000;
 const LEAN_LOOKBACK_HOURS_SETTING: &str = "fold.lean_lookback_hours";
-const RECENT_VERBATIM_SHARE_SETTING: &str = "fold.recent_verbatim_share";
+const RECENT_VERBATIM_SHARE: f64 = 0.5;
 const DEFAULT_EXPERT_PACK_MAX_BYTES: usize = 120_000;
-
-fn parse_lookback_entries(raw: Option<&Value>) -> HashMap<String, i64> {
-    let mut parsed = HashMap::new();
-    let Some(raw) = raw else {
-        return parsed;
-    };
-    match raw {
-        Value::Object(map) => {
-            for (target, val) in map {
-                let key = target.trim().to_lowercase();
-                if !key.is_empty() {
-                    if let Some(turns) = valid_lookback(val) {
-                        parsed.insert(key, turns);
-                    }
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for word in arr {
-                let Some(text) = word.as_str() else {
-                    continue;
-                };
-                let Some((target, val)) = text.split_once('=') else {
-                    continue;
-                };
-                let key = target.trim().to_lowercase();
-                if !key.is_empty() {
-                    if let Some(turns) = valid_lookback(&Value::String(val.to_owned())) {
-                        parsed.insert(key, turns);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    parsed
-}
 
 pub(crate) fn resolve_lookback_turns_for(
     setting: &dyn Fn(&str) -> Option<Value>,
     role: Option<&str>,
-    project: Option<&str>,
+    _project: Option<&str>,
 ) -> i64 {
     let role_key = role.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let project_key = project.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let by_role = parse_lookback_entries(setting(LOOKBACK_BY_ROLE_SETTING).as_ref());
-    if let (Some(r), Some(p)) = (role_key.as_deref(), project_key.as_deref()) {
-        let compound = format!("{r}@{p}");
-        if let Some(&turns) = by_role.get(&compound) {
-            return turns;
-        }
-    }
     if let Some(r) = role_key.as_deref() {
-        if let Some(&turns) = by_role.get(r) {
+        if let Some(&(_, turns)) = LOOKBACK_BY_ROLE_DEFAULT.iter().find(|&&(k, _)| k == r) {
             return turns;
         }
     }
@@ -266,14 +221,14 @@ pub(crate) fn lean_selection_options(
     let reply_whole_hours = setting_i64(setting, REPLY_WHOLE_HOURS_SETTING, LEAN_REPLY_WHOLE_HOURS, 0, 8760);
     let typed_notes = true;
     let owner_recall = true;
-    let recall_budget_tokens = setting_i64(setting, LEAN_RECALL_BUDGET_SETTING, 16_000, 0, 200_000);
+    let recall_budget_tokens = LEAN_RECALL_BUDGET_TOKENS;
     let lookback_hours = setting_f64(setting, LEAN_LOOKBACK_HOURS_SETTING, 24.0, 0.0, 8760.0);
     let lookback_turns = if role.is_none() && project.is_none() {
         resolve_lookback_turns(setting)
     } else {
         resolve_lookback_turns_for(setting, role, project)
     };
-    let recent_verbatim_share = setting_f64(setting, RECENT_VERBATIM_SHARE_SETTING, 0.5, 0.0, 1.0);
+    let recent_verbatim_share = RECENT_VERBATIM_SHARE;
     serde_json::json!({
         "reply_whole_hours": reply_whole_hours,
         "typed_notes": typed_notes,
@@ -1075,12 +1030,11 @@ pub fn fill_kinds(records: &[Value], per_char: f64, top: usize) -> Vec<(String, 
 }
 
 
-pub const BOUND_SETTING: &str = "compaction.fold_bound_tokens";
 pub const BOUND_DEFAULT: i64 = 650_000;
 pub const KEEP_RECENT_SETTING: &str = "compaction.fold_keep_recent_s";
 pub const KEEP_RECENT_TOKENS_SETTING: &str = "compaction.fold_keep_recent_tokens";
 pub const COLLAPSE_AFTER_SETTING: &str = "compaction.fold_collapse_after_s";
-pub const BEACON_PATTERNS_SETTING: &str = "compaction.fold_beacon_patterns";
+pub const BEACON_PATTERNS_DEFAULT: &[&str] = &["fleet chat wait --seat"];
 pub const JOURNAL_DIRS_SETTING: &str = "compaction.fold_journal_dirs";
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -3383,18 +3337,6 @@ pub struct Window {
     pub collapse_after_s: i64,
     pub drop_summaries: bool,
     pub tight: bool,
-}
-
-impl Window {
-    pub fn as_value(&self) -> Value {
-        let mut m = serde_json::Map::new();
-        m.insert("keep_recent_s".into(), Value::from(self.keep_recent_s));
-        m.insert("keep_recent_tokens".into(), Value::from(self.keep_recent_tokens));
-        m.insert("collapse_after_s".into(), Value::from(self.collapse_after_s));
-        m.insert("drop_summaries".into(), Value::Bool(self.drop_summaries));
-        m.insert("tight".into(), Value::Bool(self.tight));
-        Value::Object(m)
-    }
 }
 
 /// `windows` — the knobs a targeted fold tries, in order, each keeping less than the one before, deduped.

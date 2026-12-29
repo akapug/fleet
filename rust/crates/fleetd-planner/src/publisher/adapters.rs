@@ -29,6 +29,14 @@ pub(crate) fn plan_actionable(row: &Value, now: f64) -> bool {
         && n(&plan["confidence_until"]).is_none_or(|e| now < e) && (plan["confidence_until"].is_null() || n(&plan["confidence_until"]).is_some())
 }
 
+/// Why an account cannot take a seat, from its used-up windows; "walled" first only when the pool's own week is one.
+pub(crate) fn spent_why(wins: &[Value], name: &str, used: &str, week: &Value) -> Option<String> {
+    let full: Vec<&Value> = wins.iter().filter(|w| n(&w[used]).is_some_and(|u| u >= 100.0)).collect();
+    let said = full.iter().map(|w| format!("{} window used up{}", text(&w[name]),
+        n(&w["reset_at"]).map_or_else(String::new, |r| format!(" until {}", super::epoch_ts(r))))).collect::<Vec<_>>().join(", ");
+    (!full.is_empty()).then(|| if full.iter().any(|w| w[name] == *week) { format!("walled: {said}") } else { said })
+}
+
 pub(crate) fn pool_member(cfg: &Cfg, row: &Value) -> Option<bool> {
     let effective = &row["effective_plan"];
     match effective["state"].as_str() {
@@ -98,14 +106,26 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         let pane = rec["source"] == "pane host";
         let selected = if pane { Some(true) } else { pool_member(cfg, rec) };
         let state = raw["state"].as_str().unwrap_or_default();
-        let usable = if plan_actionable(raw, now) && matches!(state, "ok" | "near") { Some(true) }
-                     else if matches!(state, "exhausted" | "auth-failed" | "disabled") { Some(false) } else { None };
         let pool = if selected != Some(false) { "codex pool".to_owned() } else { format!("codex {} {label}", rec["plan"].as_str().filter(|p| !p.is_empty()).unwrap_or("?")) };
         let credits: Map<String, Value> = [("reset credits", "credits_held"), ("bonus credits", "bonus_held")].iter().filter_map(|(k, f)| n(&rec[*f]).map(|v| (k.to_string(), json!(v)))).collect();
         let weight = if selected == Some(false) { Some(1.0) } else { scale.zip(n(&rec["tokens_per_pct"])).map(|(s, t)| t / s) };
         let live = orca.get(&format!("codex:{label}")).cloned().unwrap_or(Value::Null);
         let want = if pane { Some(key.clone()) } else { raw["email"].as_str().map(measured_key) };
         let live = if live["identity_key"].is_string() && live["identity_key"].as_str().map(str::to_owned) == want { live } else { json!({}) };
+        // The budget pass is up to 30 minutes old: a window it saw used up, read live since with a later reset, has rolled over.
+        let full: Vec<&Value> = arr(&raw["windows"]).iter().filter(|x| n(&x["used_percent"]).is_some_and(|u| u >= 100.0)).collect();
+        let rolled = state == "exhausted" && !full.is_empty() && live["quota_read_issue"].is_null()
+            && arr(&live["windows"]).iter().all(|l| n(&l["used_pct"]).is_some_and(|u| u < 100.0))
+            && full.iter().all(|x| arr(&live["windows"]).iter().any(|l| l["label"] == x["label"] && n(&l["reset_at"]) > n(&x["reset_at"])));
+        let usable = if plan_actionable(raw, now) && (matches!(state, "ok" | "near") || rolled) { Some(true) }
+                     else if matches!(state, "exhausted" | "auth-failed" | "disabled") { Some(false) } else { None };
+        let reason = match state {
+            _ if usable != Some(false) => None,
+            "auth-failed" => Some("its login is refused: a person must sign in".to_owned()),
+            "disabled" => Some("disabled in the proxy's pool".to_owned()),
+            _ => spent_why(arr(&raw["windows"]), "label", "used_percent", &rec["window"])
+                .or_else(|| raw["reached_type"].as_str().map(|r| format!("the vendor refuses it: {r}"))),
+        };
         let w = arr(&live["windows"]).iter().find(|w| w["label"] == rec["window"]).cloned();
         let mut rec = rec.clone();
         if let Some(w) = &w { rec["used_pct"] = w["used_pct"].clone(); rec["reset_at"] = w["reset_at"].clone(); }
@@ -125,7 +145,7 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         }
         let entries = per.get(&label).cloned().unwrap_or_default();
         let worth: f64 = entries.iter().filter_map(|p| n(&p["value_tokens"])).sum();
-        let mut acct = bound_account(&rec, &label, &key, wins, &pool, usable, plan_actionable(&rec, now), None, Value::Object(credits), vec![], weight, selected, end);
+        let mut acct = bound_account(&rec, &label, &key, wins, &pool, usable, plan_actionable(&rec, now), reason, Value::Object(credits), vec![], weight, selected, end);
         // Only the normalized baseline uses this calibration, not an authored weight or a detail pool's fixed unit.
         if selected != Some(false) && weight.is_some() && rec["effective_plan"]["state"] == "baseline" && rec["weight_source"] == "carried" {
             acct["weight_source"] = json!("carried");
@@ -386,8 +406,8 @@ pub fn longtail(cfg: &Cfg, facts: &mut Facts, now: f64, provider: &str) -> Adapt
 pub fn agy_accounts(cfg: &Cfg, facts: &Facts, now: f64, ambient: bool) -> Vec<Value> {
     let Some(doc) = facts.agy.as_ref() else { return vec![] };
     let (Some(rows), Some(at)) = (doc["accounts"].as_array(), n(&doc["at"])) else { return vec![] };
-    let max_age = cfg.settings.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
-    let stale = (now - at > max_age).then(|| format!("agy usage record {} old (autoswitch.agy_usage_max_age_s {}s)",
+    let max_age = 1200.0;
+    let stale = (now - at > max_age).then(|| format!("agy usage record {} old ({}s)",
                                                      super::age_dh(now - at), max_age as i64));
     let groups = crate::agymeter::logins(&cfg.settings, doc);
     let leads: std::collections::BTreeSet<&str> = groups.iter().filter_map(|g| g.first().map(String::as_str)).collect();

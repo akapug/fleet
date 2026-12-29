@@ -172,19 +172,6 @@ static ORCA_VERSIONS_CACHE: OnceLock<Mutex<Vec<CachedOrca>>> = OnceLock::new();
 
 fn orca_versions_cache() -> &'static Mutex<Vec<CachedOrca>> {
     ORCA_VERSIONS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.seat_walk.orca_versions_cache",
-                "seat_walk.rs:ORCA_VERSIONS_CACHE",
-                "validated Orca version-lag snapshot cache",
-            )
-            .bound(ORCA_CACHE_MAX_ENTRIES);
-            let Some(held) = ORCA_VERSIONS_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }
@@ -349,19 +336,6 @@ static WALK_CACHE: OnceLock<Mutex<Vec<CachedWalk>>> = OnceLock::new();
 
 fn walk_cache() -> &'static Mutex<Vec<CachedWalk>> {
     WALK_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "console.seat_walk.walk_cache",
-                "seat_walk.rs:WALK_CACHE",
-                "short-TTL completed seat walk cache",
-            )
-            .bound(WALK_CACHE_MAX_ENTRIES);
-            let Some(held) = WALK_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
         Mutex::new(Vec::new())
     })
 }

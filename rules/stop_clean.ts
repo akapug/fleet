@@ -28,18 +28,10 @@ export const descriptor: RungDescriptor = {
     "inbox_latch",
     "beacon_latch",
     "hooktext_teach",
-    "keeper_nag_mark",
     "record_event",
     "friction_record",
   ],
 };
-
-interface HelperNag {
-  readonly hold: string;
-  readonly seat: string;
-  readonly session: string | null;
-  readonly count: number;
-}
 
 interface StopContextExt {
   readonly stop_hook_active: boolean;
@@ -55,7 +47,6 @@ interface StopContextExt {
   readonly has_last_assistant_message: boolean;
   readonly last_assistant_message: string | null;
   readonly stop_line_chars?: number;
-  readonly helper_nag?: HelperNag | null;
 }
 
 function overBudget(text: string, limit: number): number {
@@ -476,19 +467,6 @@ export function judge(facts: Facts, host: Host): Verdict {
     }
     const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
     refuseReason = formatHeld(allBlocks, ctx.inbox_taught, ctx.beacon_taught, ctx.session, stopLimit, effects);
-  } else if (!ctx.keeping && ctx.helper_nag && ctx.helper_nag.hold && !passedOver(facts, "keeper")) {
-    if (ctx.helper_nag.session) {
-      effects.push({
-        op: "keeper_nag_mark",
-        args: {
-          seat: ctx.helper_nag.seat,
-          session: ctx.helper_nag.session,
-          count: ctx.helper_nag.count,
-        },
-      });
-    }
-    refuseReason = ctx.helper_nag.hold;
-    refuseName = "keeper";
   }
   if (refuseReason !== null) {
     return {

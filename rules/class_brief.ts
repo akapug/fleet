@@ -6,11 +6,14 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "payload:tool_input", "payload:session_id", "setting:classbrief.mode", "setting:classbrief.agent_types",
+    "payload:tool_input", "payload:session_id", "setting:classbrief.mode",
     "setting:classbrief.prior_art_mode", "setting:classbrief.prior_art_history", "setting:classbrief.angles_mode",
-    "setting:classbrief.angles_agent_types", "angles.named",
+    "angles.named",
   ],
 };
+
+const AGENT_TYPES: readonly string[] = ["builder", "fixer"];
+const ANGLES_AGENT_TYPES: readonly string[] = ["fixer", "explorer", "Explore", "diagnosis"];
 
 const ABSTAIN: Verdict = { kind: "abstain" };
 const PY_BLANK = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
@@ -273,7 +276,7 @@ function namesAngles(host: Host, text: string): number {
 
 function owesAngles(host: Host, kind: string, inputs: Inputs): boolean {
   if (host.fact("setting", "classbrief.angles_mode") !== "on") return false;
-  return member(kind, host.fact("setting", "classbrief.angles_agent_types")) || DIAGNOSIS.test(said(inputs["description"]));
+  return member(kind, ANGLES_AGENT_TYPES) || DIAGNOSIS.test(said(inputs["description"]));
 }
 
 /** The brief kinds that only read (Python `class_brief.READ_ONLY_TYPES`): a line such a brief lacks is a hint, never a refusal. */
@@ -315,7 +318,7 @@ function missingLines(host: Host, inputs: Inputs): Verdict | null {
   // `target` is `refuse` for CASE/OUT and PRIOR-ART; TARGET/BENCH ride beside it as a note (targetBenchNote).
   const kind = said(inputs["subagent_type"]);
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
-  const change = member(kind, host.fact("setting", "classbrief.agent_types"));
+  const change = member(kind, AGENT_TYPES);
   const lines = change ? classLines(host, mode, inputs, text) : [];
   const also = lines.length ? [OPS_ALSO] : [];
   const switches = lines.length ? [...SWITCHES] : [];
@@ -332,7 +335,7 @@ function missingLines(host: Host, inputs: Inputs): Verdict | null {
 function anglesNote(host: Host, inputs: Inputs): string | null {
   if (said(host.fact("setting", "classbrief.mode")) === "off") return null;
   const kind = said(inputs["subagent_type"]);
-  if (member(kind, host.fact("setting", "classbrief.agent_types")) || !readOnly(kind, inputs)) return null;
+  if (member(kind, AGENT_TYPES) || !readOnly(kind, inputs)) return null;
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
   if (!owesAngles(host, kind, inputs) || namesOpsWork(text) || namesAngles(host, text) >= ANGLES_MIN) return null;
   return "[fleet class-brief] NOTE (" + ANGLES_LINE.check + "): " + ANGLES_LINE.paste + " \u2014 " + ANGLES_LINE.why;
@@ -341,7 +344,7 @@ function anglesNote(host: Host, inputs: Inputs): string | null {
 function targetBenchNote(host: Host, inputs: Inputs): string[] {
   if (said(host.fact("setting", "classbrief.mode")) !== "target") return [];
   const kind = said(inputs["subagent_type"]);
-  if (!member(kind, host.fact("setting", "classbrief.agent_types"))) return [];
+  if (!member(kind, AGENT_TYPES)) return [];
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
   if (namesOpsWork(text)) return [];
   return targetBenchLines(text).map((line) => "[fleet class-brief] NOTE (" + line.check + "): " + line.paste + " \u2014 " + line.why);
@@ -356,7 +359,7 @@ function guardNote(host: Host, inputs: Inputs): string[] {
     return GUARD_NONE.test(answer) && !(shown && field(shown[1]));
   });
   if (!bare || said(host.fact("setting", "classbrief.mode")) === "off") return [];
-  return member(said(inputs["subagent_type"]), host.fact("setting", "classbrief.agent_types")) ? [GUARD_HINT] : [];
+  return member(said(inputs["subagent_type"]), AGENT_TYPES) ? [GUARD_HINT] : [];
 }
 
 export function judge(_facts: Facts, host: Host): Verdict {

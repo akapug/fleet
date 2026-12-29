@@ -29,19 +29,6 @@ pub enum Res {
     Defer(&'static str),
 }
 
-/// `float()` of a numeric setting, with `default` when the catalog answers none; a value Python's `float()` would
-/// raise on is a deferral.
-fn setting_f64(settings: &dyn Settings, key: &str, default: f64) -> Result<f64, &'static str> {
-    match settings.get(key) {
-        Ok(Value::Null) => Ok(default),
-        Ok(Value::Number(n)) => n.as_f64().ok_or("cli.run.cmd.setting_value"),
-        Ok(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| "cli.run.cmd.setting_value"),
-        Ok(Value::Bool(b)) => Ok(if b { 1.0 } else { 0.0 }),
-        Ok(_) => Err("cli.run.cmd.setting_value"),
-        Err(_) => Err("cli.run.cmd.setting"),
-    }
-}
-
 /// `home.setting(key)` as argv[0] text; absent or Null takes `default`; a non-string defers (Python's argv would
 /// raise `TypeError`, which no `cli.run` catch names).
 fn setting_str(settings: &dyn Settings, key: &str, default: &str) -> Result<String, &'static str> {
@@ -140,10 +127,7 @@ fn cv_rows(settings: &dyn Settings, global: &Path, whole: bool) -> Rows {
         Err(crate::sessions::CvOff::Chosen) => return Rows::Why(crate::sessions::NO_CV_HERE.to_owned()),
         Err(crate::sessions::CvOff::Absent) => return Rows::Why(CV_ABSENT.to_string()),
     };
-    let bound = match setting_f64(settings, "sessions.cv_timeout_s", DEFAULT_CV_TIMEOUT_S) {
-        Ok(bound) if bound.is_finite() && bound >= 0.0 => bound,
-        _ => return Rows::Defer("cli.run.cmd.setting_value"),
-    };
+    let bound = DEFAULT_CV_TIMEOUT_S;
     let mut cmd = Command::new(&exe);
     let limit = if whole { 20_000 } else { 60 };
     cmd.args(crate::sessions::cv_list_argv(limit, whole));

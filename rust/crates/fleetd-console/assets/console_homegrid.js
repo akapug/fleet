@@ -93,7 +93,9 @@
     function finish(event) {
       if (!drag || event.pointerId !== drag.id) return;
       const current = drag; drag = null; current.tile.classList.remove('dragging');
-      if (event.type === 'pointercancel') order(current.before); else save('Tile moved.');
+      if (event.type === 'pointercancel') order(current.before);
+      else if (keys().join() !== current.before.join()) save('Tile moved.');
+      else status.textContent = 'Drag it, or use the arrow keys.';
       if (current.handle.hasPointerCapture(current.id)) current.handle.releasePointerCapture(current.id);
     }
     grid.onpointerup = finish; grid.onpointercancel = finish;

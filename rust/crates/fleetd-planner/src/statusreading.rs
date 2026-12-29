@@ -17,8 +17,8 @@ const ONE_METER_S: f64 = 300.0;
 const MAX_BYTES: u64 = 16 << 10;
 const MAX_FILES: usize = 512;
 
-pub fn dir(root: &Path, s: &Settings) -> PathBuf {
-    PathBuf::from(s.text("statusline.dir").replace("{global}", &root.to_string_lossy()))
+pub fn dir(root: &Path, _s: &Settings) -> PathBuf {
+    root.join(fleetd_infra::STATUSLINE_DIR_REL)
 }
 
 /// Each seat's newest reading. A folder or file that does not read gives none.

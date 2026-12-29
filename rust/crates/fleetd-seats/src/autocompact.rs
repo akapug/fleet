@@ -21,8 +21,6 @@ const THRESHOLD_REFUSAL: &str = "fleet seat autocompact: --threshold wants a pos
 
 /// The default threshold percent the gauge prints against when `--threshold` is not given (prior default of seats.compact_threshold_pct).
 const COMPACT_THRESHOLD_PCT: f64 = 80.0;
-/// How much of a transcript's tail the gauge reads (transcripts.py `read`).
-const TAIL_KEY: &str = "seats.transcript_tail_bytes";
 
 /// harnesses.py `CLAUDE_NATIVE` / `CLAUDE_PROXY`: the seats the gauge reads when no `--seat` names one.
 const CLAUDE_HARNESSES: [&str; 2] = ["claude-native", "claude-proxy"];
@@ -103,13 +101,8 @@ impl SeatRow {
 /// The gauge: each named seat's (or each registered Claude seat's) context against its window. `names` is the register's
 /// seats, read once; `census` the one walk the binding and the window rule read.
 pub fn gauge(ask: &Ask, verbs: &dyn Verbs, names: &BTreeSet<String>, census: &Census) -> CliAnswer {
-    let settings = verbs.settings();
     let threshold = ask.threshold.unwrap_or(COMPACT_THRESHOLD_PCT);
-    let tail = match settings.number(TAIL_KEY) {
-        Ok(n) if n > 0.0 => n as u64,
-        Ok(n) => return CliAnswer::refuse(1, format!("fleet seat autocompact: setting {TAIL_KEY} is {n}, not a positive byte count")),
-        Err(why) => return CliAnswer::refuse(1, format!("fleet seat autocompact: {why}")),
-    };
+    let tail = crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT;
     let seats: Vec<String> = match &ask.seat {
         Some(seat) => vec![seat.clone()],
         None => names

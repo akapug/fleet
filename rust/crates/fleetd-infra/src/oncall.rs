@@ -2,6 +2,16 @@
 
 use std::path::Path;
 
+/// The page hangs up console.voice_quiet_end_min after her last answer, but an answer on its way or a long one holds it, and the
+/// sheet says nothing of that. So a call without a close stands no less than this.
+const UNCLOSED_MIN: u64 = 10;
+
+/// The minutes a call sheet without a close still says that he is on the line, by console.voice_quiet_end_min (0: the page
+/// never hangs up, and a forgotten sheet must not stand for ever).
+pub fn unclosed_min(quiet_end_min: Option<u64>) -> u64 {
+    quiet_end_min.unwrap_or(0).max(UNCLOSED_MIN)
+}
+
 /// The newest call sheet of the console under `front` (`voice-calls/<start>.json`): open until it says `ended`, or
 /// until neither it nor the newest recording of a turn has changed for `quiet_s`; one that says `ended` still counts for
 /// `redial_s` after it. One that does not read is no call.

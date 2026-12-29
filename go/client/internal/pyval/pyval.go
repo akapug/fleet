@@ -1,6 +1,5 @@
-// Package pyval holds decoded JSON values the way Python's json module and str()/repr() hold and print them, for the
-// compiled clients' ports of Python readers whose output must stay byte for byte (the fleet front's land reads,
-// client/cmd/fleet/landread.go).
+// Package pyval holds decoded JSON values the way Python's json module holds and prints them: the mirror's record
+// (client/cmd/fabc/mirror.go) must stay byte for byte.
 package pyval
 
 import (
@@ -11,11 +10,9 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -135,93 +132,6 @@ func decode(dec *json.Decoder) (any, error) {
 		return f, nil
 	}
 	return tok, nil // string, bool, nil
-}
-
-// Truth is Python's truthiness of a decoded value.
-func Truth(v any) bool {
-	switch t := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return t
-	case string:
-		return t != ""
-	case Int:
-		return t.V.Sign() != 0
-	case float64:
-		return t != 0
-	case []any:
-		return len(t) > 0
-	case *Obj:
-		return t != nil && len(t.Keys) > 0
-	}
-	return true
-}
-
-// IsInt is `type(v) is int`: an integer literal (a bool is not one).
-func IsInt(v any) bool {
-	_, ok := v.(Int)
-	return ok
-}
-
-// Number is v as a number for Python's ==: a bool is 0 or 1.
-func Number(v any) (*big.Float, bool) {
-	switch t := v.(type) {
-	case bool:
-		if t {
-			return big.NewFloat(1), true
-		}
-		return big.NewFloat(0), true
-	case Int:
-		return new(big.Float).SetInt(t.V), true
-	case float64:
-		if math.IsNaN(t) || math.IsInf(t, 0) {
-			return nil, false
-		}
-		return big.NewFloat(t), true
-	}
-	return nil, false
-}
-
-// Equal is Python's == over decoded values.
-func Equal(a, b any) bool {
-	if x, ok := Number(a); ok {
-		y, ok := Number(b)
-		return ok && x.Cmp(y) == 0
-	}
-	switch t := a.(type) {
-	case nil:
-		return b == nil
-	case string:
-		s, ok := b.(string)
-		return ok && s == t
-	case float64: // NaN or an infinity
-		f, ok := b.(float64)
-		return ok && f == t
-	case []any:
-		u, ok := b.([]any)
-		if !ok || len(u) != len(t) {
-			return false
-		}
-		for i := range t {
-			if !Equal(t[i], u[i]) {
-				return false
-			}
-		}
-		return true
-	case *Obj:
-		u, ok := b.(*Obj)
-		if !ok || len(u.Keys) != len(t.Keys) {
-			return false
-		}
-		for _, k := range t.Keys {
-			if !u.Has(k) || !Equal(t.Vals[k], u.Vals[k]) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
 }
 
 // ReprFloat is repr(float): the shortest round-trip digits, in fixed notation for decimal exponents -4 through 15.
@@ -399,169 +309,5 @@ func dumpString(b *strings.Builder, s string, ascii bool) {
 	b.WriteByte('"')
 }
 
-// Str is str(v) of a decoded value.
-func Str(v any) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	case nil:
-		return "None"
-	case bool:
-		if t {
-			return "True"
-		}
-		return "False"
-	case Int:
-		return t.V.String()
-	case float64:
-		return ReprFloat(t)
-	}
-	return Repr(v)
-}
-
-// Repr is repr(v) of a decoded value.
-func Repr(v any) string {
-	switch t := v.(type) {
-	case string:
-		return ReprString(t)
-	case []any:
-		parts := make([]string, len(t))
-		for i, item := range t {
-			parts[i] = Repr(item)
-		}
-		return "[" + strings.Join(parts, ", ") + "]"
-	case *Obj:
-		parts := make([]string, len(t.Keys))
-		for i, k := range t.Keys {
-			parts[i] = ReprString(k) + ": " + Repr(t.Vals[k])
-		}
-		return "{" + strings.Join(parts, ", ") + "}"
-	}
-	return Str(v)
-}
-
-// printable is str.isprintable for one rune: not Cc, Cf, Cs, Co, Cn, Zl, Zp, nor a Zs other than the space.
-func printable(r rune) bool {
-	if r == ' ' {
-		return true
-	}
-	return unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S)
-}
-
-func ReprString(s string) string {
-	quote := '\''
-	if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
-		quote = '"'
-	}
-	var b strings.Builder
-	b.WriteRune(quote)
-	for _, r := range s {
-		switch {
-		case r == quote || r == '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r < ' ' || r == 0x7f:
-			fmt.Fprintf(&b, `\x%02x`, r)
-		case r < 0x7f || printable(r):
-			b.WriteRune(r)
-		case r <= 0xff:
-			fmt.Fprintf(&b, `\x%02x`, r)
-		case r <= 0xffff:
-			fmt.Fprintf(&b, `\u%04x`, r)
-		default:
-			fmt.Fprintf(&b, `\U%08x`, r)
-		}
-	}
-	b.WriteRune(quote)
-	return b.String()
-}
-
 // Space is str.isspace for one rune.
 func Space(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }
-
-// Cut is s[:n] in code points.
-func Cut(s string, n int) string {
-	if utf8.RuneCountInString(s) <= n {
-		return s
-	}
-	return string([]rune(s)[:n])
-}
-
-// Left is "%-Ns" % s.
-func Left(s string, n int) string {
-	if c := utf8.RuneCountInString(s); c < n {
-		return s + strings.Repeat(" ", n-c)
-	}
-	return s
-}
-
-// Splitlines is str.splitlines().
-func Splitlines(s string) []string {
-	var out []string
-	rs := []rune(s)
-	start := 0
-	for i := 0; i < len(rs); i++ {
-		switch rs[i] {
-		case '\n', '\v', '\f', 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029:
-			out = append(out, string(rs[start:i]))
-			start = i + 1
-		case '\r':
-			out = append(out, string(rs[start:i]))
-			if i+1 < len(rs) && rs[i+1] == '\n' {
-				i++
-			}
-			start = i + 1
-		}
-	}
-	if start < len(rs) {
-		out = append(out, string(rs[start:]))
-	}
-	return out
-}
-
-// Join is sep.join(v or ()) over a decoded value; ok is false where Python raises TypeError.
-func Join(v any, sep string) (string, bool) {
-	if !Truth(v) {
-		return "", true
-	}
-	var words []string
-	switch t := v.(type) {
-	case []any:
-		for _, w := range t {
-			s, ok := w.(string)
-			if !ok {
-				return "", false
-			}
-			words = append(words, s)
-		}
-	case string:
-		for _, r := range t {
-			words = append(words, string(r))
-		}
-	case *Obj:
-		words = t.Keys
-	default:
-		return "", false
-	}
-	return strings.Join(words, sep), true
-}
-
-// OSError is str(OSError) for an open or read: "[Errno N] Message: 'path'".
-func OSError(err error) string {
-	var pe *os.PathError
-	var errno syscall.Errno
-	if errors.As(err, &pe) && errors.As(pe.Err, &errno) {
-		msg := errno.Error()
-		if msg != "" {
-			msg = strings.ToUpper(msg[:1]) + msg[1:]
-		}
-		return fmt.Sprintf("[Errno %d] %s: %s", int(errno), msg, ReprString(pe.Path))
-	}
-	return err.Error()
-}

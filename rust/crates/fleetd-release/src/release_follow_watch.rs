@@ -126,7 +126,7 @@ impl Default for HealthBars {
     }
 }
 
-/// The front's own cores (catalog keys `release.follow.watch_cores_ceiling`, `watch_call_cost_x`, `watch_cost_min_calls`,
+/// The front's own cores bars (`watch_cores_ceiling`, `watch_call_cost_x`, `watch_cost_min_calls`,
 /// `watch_cost_min_cores`). The default judges and names nothing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -699,7 +699,7 @@ enum Cores { Breach(String), Line(String) }
 /// The watched front as a whole against `watch_cores_ceiling`, whatever its calls. What a call costs takes no release back:
 /// [`CostByKind`] names it.
 fn cores(w: &mut Watch, r: &Sample, up_s: u64, s: &WatchSettings) -> Cores {
-    if s.cost.ceiling <= 0.0 { return Cores::Line(format!("up {up_s} s, cores unjudged (release.follow.watch_cores_ceiling 0)")); }
+    if s.cost.ceiling <= 0.0 { return Cores::Line(format!("up {up_s} s, cores unjudged (watch_cores_ceiling 0)")); }
     let Some(cpu_ns) = r.cpu_ns else { return Cores::Line(format!("up {up_s} s, unit CPU unread, cores held UNKNOWN")) };
     if up_s < s.warm_s { return Cores::Line(format!("up {up_s} s, inside its {} s start-up (release.follow.watch_warm_s)", s.warm_s)); }
     if w.points.last().is_none_or(|p| up_s > p.up_s) { w.points.push(Point { up_s, cpu_ns, calls: r.calls }); }
@@ -710,7 +710,7 @@ fn cores(w: &mut Watch, r: &Sample, up_s: u64, s: &WatchSettings) -> Cores {
     if span == 0 { return Cores::Line(format!("up {up_s} s, first cores sample")); }
     let got = cpu_ns.saturating_sub(first.cpu_ns) as f64 / 1e9 / span as f64;
     let rate = first.calls.zip(r.calls).and_then(|(a, b)| b.checked_sub(a)).map_or("unread".to_owned(), |n| format!("{:.1}", n as f64 / span as f64));
-    let line = format!("{got:.2} cores over {span} s past its {} s start-up at {rate} calls/s (pre-flip {}, release.follow.watch_cores_ceiling {})", s.warm_s,
+    let line = format!("{got:.2} cores over {span} s past its {} s start-up at {rate} calls/s (pre-flip {}, watch_cores_ceiling {})", s.warm_s,
         w.baseline.as_ref().and_then(|b| b.cores).map_or("unread".to_owned(), |f| format!("{f:.2}")), s.cost.ceiling);
     if got <= s.cost.ceiling { return Cores::Line(line); }
     if span < s.sustain_s {
@@ -718,7 +718,7 @@ fn cores(w: &mut Watch, r: &Sample, up_s: u64, s: &WatchSettings) -> Cores {
         w.over = Some(line.clone());
         return Cores::Line(line);
     }
-    Cores::Breach(format!("the front burned past release.follow.watch_cores_ceiling: {line}"))
+    Cores::Breach(format!("the front burned past watch_cores_ceiling: {line}"))
 }
 
 pub fn release_unit_names(unit_dir: &Path, estate_root: &Path) -> Vec<String> {

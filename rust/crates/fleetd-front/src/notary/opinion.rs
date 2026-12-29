@@ -124,8 +124,11 @@ pub fn sort_call(body: &PyJson, text_: &str) -> (String, Vec<String>, String) {
     (kind.into(), flags, "rule".into())
 }
 
+/// The characters of a call's text the digest shows.
+const SHOWN_TEXT: usize = 160;
+
 fn cut(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+    s.char_indices().nth(n).map_or(s, |(end, _)| &s[..end]).to_owned()
 }
 
 /// A call entry's record and the sorter's opinion of it, formed once.
@@ -134,6 +137,7 @@ pub struct Call {
     pub tool: Option<String>,
     /// The call's id as JSON text, the key its result names it by.
     pub id: String,
+    /// What the digest shows of it; whole, to the settings' bound, only where the embedder may still be asked (`by` none).
     pub text: String,
     pub kind: String,
     pub flags: Vec<String>,
@@ -154,8 +158,8 @@ pub struct Outcome {
 pub struct Entry {
     pub seq: i64,
     pub t: f64,
-    pub call: Option<Call>,
-    pub result: Option<Outcome>,
+    pub call: Option<Box<Call>>,
+    pub result: Option<Box<Outcome>>,
 }
 
 impl Entry {
@@ -166,7 +170,8 @@ impl Entry {
             let t = command_text(body);
             let (kind, flags, by) = sort_call(body, &t);
             let id = pyjson::dumps(body.get("call").unwrap_or(&PyJson::Null));
-            Call { tool: text(body, "tool").map(str::to_owned), id, text: cut(&t, keep), kind, flags, by }
+            let keep = if by == "none" { keep } else { keep.min(SHOWN_TEXT) };
+            Box::new(Call { tool: text(body, "tool").map(str::to_owned), id, text: cut(&t, keep), kind, flags, by })
         });
         let result = body.get("result_of").map(|of| {
             let excerpt = text(body, "excerpt").unwrap_or("");
@@ -181,12 +186,13 @@ impl Entry {
                 && !matches!(body.get("is_error"), Some(PyJson::Str(s)) if s.is_empty());
             Outcome { of: pyjson::dumps(of), seq: 0, excerpt: cut(excerpt, 120), failed: errored || rules().refused.is_match(excerpt), jobs }
         });
-        Some(Entry { seq: int(row.get("seq"))?, t: num(row.get("t"))?, call, result: result.map(|r| Outcome { seq: int(row.get("seq")).unwrap_or(0), ..r }) })
+        Some(Entry { seq: int(row.get("seq"))?, t: num(row.get("t"))?, call, result: result.map(|r| Box::new(Outcome { seq: int(row.get("seq")).unwrap_or(0), ..r })) })
     }
 
     pub fn bytes(&self) -> u64 {
         let c = self.call.as_ref().map_or(0, |c| {
-            c.text.capacity()
+            std::mem::size_of::<Call>()
+                + c.text.capacity()
                 + c.id.capacity()
                 + c.tool.as_ref().map_or(0, String::capacity)
                 + c.kind.capacity()
@@ -195,7 +201,8 @@ impl Entry {
                 + c.flags.iter().map(String::capacity).sum::<usize>()
         });
         let r = self.result.as_ref().map_or(0, |r| {
-            r.excerpt.capacity()
+            std::mem::size_of::<Outcome>()
+                + r.excerpt.capacity()
                 + r.of.capacity()
                 + r.jobs.capacity() * std::mem::size_of::<String>()
                 + r.jobs.iter().map(String::capacity).sum::<usize>()
@@ -271,7 +278,7 @@ pub fn digest(entries: &[Entry], since: Option<f64>, until: Option<f64>, mut emb
         }
     }
     let (mut kinds, mut by, mut sorted) = (Vec::<(String, i64)>::new(), [0i64; 3], Vec::<(i64, PyJson)>::new());
-    let calls: Vec<(&Entry, &Call)> = entries.iter().filter_map(|e| e.call.as_ref().map(|c| (*e, c))).collect();
+    let calls: Vec<(&Entry, &Call)> = entries.iter().filter_map(|e| e.call.as_deref().map(|c| (*e, c))).collect();
     for (e, c) in &calls {
         let (mut kind, mut how) = (c.kind.clone(), c.by.clone());
         if how == "none" {
@@ -298,7 +305,7 @@ pub fn digest(entries: &[Entry], since: Option<f64>, until: Option<f64>, mut emb
             ("seq".into(), PyJson::int(e.seq)),
             ("t".into(), PyJson::Float(e.t)),
             ("tool".into(), PyJson::opt(c.tool.as_deref())),
-            ("text".into(), PyJson::str(&cut(&c.text, 160))),
+            ("text".into(), PyJson::str(&cut(&c.text, SHOWN_TEXT))),
             ("kind".into(), PyJson::str(&kind)),
             ("by".into(), PyJson::str(&how)),
             ("flags".into(), PyJson::Array(c.flags.iter().map(|f| PyJson::str(f)).collect())),

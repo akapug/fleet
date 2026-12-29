@@ -1,6 +1,6 @@
 //! The one line an agent ends a quiet turn with: `ACL<n> // what changed | its project's parts | its face` (fleetd-hooks
-//! prompt_lanes.rs asks for it). The compaction's reader of replies leaves such a line out, and the console shows what it
-//! says; both know one by this reading.
+//! prompt_lanes.rs asks for it). The compaction's reader of replies and the console's reader of answers leave such a line
+//! out ([`is_reply`]), and the console shows what it says; both know one by this reading.
 
 /// What follows `ACL<n> //`, or None for a line that is no status line.
 fn body(line: &str) -> Option<&str> {
@@ -21,6 +21,13 @@ pub fn changed<'a>(line: &'a str, face: &str) -> Option<&'a str> {
     said.chars().any(char::is_alphanumeric).then_some(said)
 }
 
+/// Text that says something to whoever asked: not empty, `.`, a bare count or one status line alone.
+pub fn is_reply(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else { return false };
+    lines.next().is_some() || !(first == "." || first.bytes().all(|b| b.is_ascii_digit()) || is(first))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,5 +40,6 @@ mod tests {
         assert_eq!(changed("ACL4 // (o.o)", "(o.o)"), None, "a face alone says nothing");
         for no in ["ACL // no number", "ACLs 4 // a rule", "4 // fixed it / ACL90", "Both runs passed"] { assert!(!is(no) && changed(no, "").is_none(), "{no}"); }
         assert!(is("ACL97 //"));
+        assert_eq!([".", "7", " ACL97 // Both runs passed\n", "Yes, both.", "Yes.\nACL97 // Both runs passed"].map(is_reply), [false, false, false, true, true]);
     }
 }

@@ -53,6 +53,9 @@ func TestResources(cores, memory, scratch, wall string) (map[string]any, error) 
 	return resources, nil
 }
 
+// CoresRange reads --cores as (least, most): "N" is (0, "N"), "MIN:MAX" is (MIN, "MAX"), and "" passes through
+// (client.py cores_range). MIN is the hard admission floor fabd holds the job
+// unstarted below (resources.cpu_min_millicores); MAX is the ask it grows into.
 func CoresRange(word string) (int, string, error) {
 	low, high, ranged := strings.Cut(word, ":")
 	if !ranged {

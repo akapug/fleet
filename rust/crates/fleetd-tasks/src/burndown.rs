@@ -229,7 +229,8 @@ fn native(root: &Path) -> Result<Option<Native>, String> {
         if held.1 != open {
             held.2.push(event(if open { "reopened" } else { "closed" }, at, ""));
         }
-        held.0 = row.get("project").and_then(Value::as_str).unwrap_or("").to_owned();
+        let project = crate::record::s(&row, "project").trim();
+        held.0 = if project.is_empty() { crate::record::s(&row, "about").trim() } else { project }.to_owned();
         held.1 = open;
     }
     let mut by_project: BTreeMap<String, LedgerRead> = BTreeMap::new();
@@ -666,5 +667,39 @@ mod hardening_w2_tests {
         assert!(wk(540, 549, 10, 20).contains("open 540 -> 549 (+9); not burning down"));
         assert!(wk(549, 540, 20, 10).contains("open 549 -> 540 (-9); burning down"));
         assert!(wk(540, 540, 5, 10).contains("open 540 -> 540 (+0); steady"));
+    }
+
+    /// Native task records carry their project in `project`, or in `about` when `project` is absent or empty.
+    #[test]
+    fn native_record_counts_tasks_named_by_about_when_project_is_absent_or_empty() {
+        let dir = std::env::temp_dir().join(format!("g5-burndown-about-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let fab = dir.join("fab");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        let now = 1_798_500_000.0;
+        let record = [
+            json!({"id": "task/1", "kind": "task", "about": "fleet", "state": "open", "created": now - 600.0, "at": now - 600.0}),
+            json!({"id": "task/2", "kind": "task", "project": "", "about": "fleet", "state": "active", "created": now - 500.0, "at": now - 500.0}),
+            json!({"id": "task/3", "kind": "task", "project": "fleet", "about": "fleet", "state": "open", "created": now - 100_000.0, "at": now - 100_000.0}),
+            json!({"id": "task/3", "kind": "task", "about": "fleet", "state": "done", "created": now - 100_000.0, "at": now - 300.0}),
+            json!({"id": "task/4", "kind": "task", "about": "other", "state": "open", "created": now - 200.0, "at": now - 200.0}),
+        ]
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<String>();
+        std::fs::write(global.join("follow.jsonl"), record).unwrap();
+        let days = global.join(".state/burndown/days.jsonl");
+        let (rc, said, row) = tick_in(&days, &["fleet".into()], &fab, &global, now, &Zone::utc());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(rc, 0, "{said}");
+        let row = row.expect("day row");
+        let fleet = &row["projects"]["fleet"];
+        assert_eq!(fleet["open"].as_i64(), Some(2), "{row:#?}");
+        assert_eq!(fleet["opened"].as_i64(), Some(2), "{row:#?}");
+        assert_eq!(fleet["closed"].as_i64(), Some(1), "{row:#?}");
+        assert_eq!(fleet["problems"].as_i64(), Some(3), "{row:#?}");
+        assert_eq!(row["left_out"].as_i64(), Some(1), "{row:#?}");
     }
 }

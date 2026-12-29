@@ -193,11 +193,6 @@ impl Lints {
         })
     }
 
-    pub(crate) fn approx_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>()
-            + self.builds.line.capacity() * std::mem::size_of::<LandedRef>()
-            + self.said.len() * std::mem::size_of::<(Oid, Said)>()) as u64
-    }
 }
 
 /// The source file one word of a diagnostic names, with the line where it says one (`FILE`, `FILE:LINE`, `FILE:LINE:COL`).

@@ -39,25 +39,29 @@ pub const UPSTREAM_DARK: [&str; 15] = [
 pub const UPSTREAM_CLEAR: [&str; 3] = ["HEALTHY", "TURN-DEGRADED", "FAMILY-MIXED"];
 
 pub mod keys {
-    pub const PANE_BUSY_S: &str = "seats.pane_busy_s";
     pub const TURN_STALL_S: &str = "seats.turn_stall_s";
-    pub const IDLE_OWING_S: &str = "seats.idle_owing_s";
     pub const HOOK_RECENT_S: &str = "seats.hook_recent_s";
-    pub const TRANSCRIPT_TAIL_BYTES: &str = "seats.transcript_tail_bytes";
-    pub const REARM_LISTENING_S: &str = "seats.rearm_listening_s";
     pub const BEACONLESS_GRACE_S: &str = "seats.beaconless_grace_s";
-    pub const PANE_TAIL_LINES: &str = "seats.pane_tail_lines";
     /// How old a screen the pane host holds may answer a look (crate::host::PaneHost::tail_held).
     pub const PANE_TAIL_TTL_S: &str = "seats.pane_tail_ttl_s";
     pub const WALL_REGEX_BY_HARNESS: &str = "seats.wall_regex_by_harness";
     pub const VENDOR_LIMIT_REGEX: &str = "seats.vendor_cli_limit_regex";
     pub const WALL_REGEX: &str = "seats.wall_regex";
     pub const FREEZE_DIR: &str = "proxy.freeze_record_dir";
-    pub const STATED_WALL_PCT: &str = "usagestated.wall_pct";
-    pub const STATED_TTL_H: &str = "usagestated.wall_ttl_h";
-    /// How long a hookless pane may show no new bytes before its frame is not a turn (shipped default 600).
-    pub const FRAME_STALE_S: &str = "seats.frame_stale_s";
 }
+
+/// Seconds a recent wait expiry keeps a seat reading Listening across a re-arm gap.
+pub const REARM_LISTENING_DEFAULT_S: f64 = 60.0;
+/// Seconds a hookless pane may show no new bytes before its frame is not a turn.
+pub const FRAME_STALE_DEFAULT_S: f64 = 600.0;
+/// Seconds a provisional turn start may sit without a tool call before reading Unknown.
+const IDLE_OWING_DEFAULT_S: f64 = 600.0;
+/// How recent a pane host's last output must be to read a hookless seat as mid-turn (seconds).
+pub const PANE_BUSY_DEFAULT_S: f64 = 10.0;
+/// Trailing pane lines read when inspecting a seat's screen.
+pub const PANE_TAIL_LINES_DEFAULT: usize = 40;
+/// Maximum bytes of a seat-bound transcript tail parsed by lifecycle readers (256 KiB).
+pub const TRANSCRIPT_TAIL_BYTES_DEFAULT: u64 = 262_144;
 
 /// Lines after an empty completion checked for the no-visible-output nudge before assistant text.
 const DROP_LOOKAHEAD_LINES: usize = 8;
@@ -240,10 +244,6 @@ impl<'a> Gatherer<'a> {
         keyed.or_else(|| rows.get(seat)).and_then(Value::as_object)
     }
 
-    fn setting_f64(&self, key: &str) -> Result<f64, String> {
-        self.inst.settings.number(key).map_err(|e| format!("setting {key} did not read ({e})"))
-    }
-
     /// The hook and line readers over this walk's instruments and cache.
     fn reads(&self) -> LiveReads<'_> {
         LiveReads { global_dir: self.inst.global_dir, proc_root: Path::new("/proc"), settings: self.inst.settings, panes: self.inst.panes, now: self.inst.now, cache: &self.cache, chat: Some(self.inst.chat) }
@@ -355,7 +355,7 @@ impl<'a> Gatherer<'a> {
             det.insert("interrupted".to_owned(), text);
         }
         put(det, "turn", &mut f.turn, (turn, why));
-        // silentdrop.py `scan` (201) over this seat's own transcript tail: `seats.drop_lookahead` lines after an
+        // silentdrop.py `scan` (201) over this seat's own transcript tail: `DROP_LOOKAHEAD_LINES` lines after an
         // empty completion may carry the no-visible-output nudge before assistant text answers for it.
         if let Some(found) = self.silent_drop(rec.and_then(|r| r.get("config_home")).and_then(Value::as_str), session.as_deref()) {
             det.insert("drop".to_owned(), found);
@@ -451,17 +451,17 @@ impl<'a> Gatherer<'a> {
         }
     }
 
-    /// silentdrop.py `scan` (192-215) and `finding` (121) over this seat's own transcript tail: the newest empty completion — an assistant `end_turn` row with no tool_use, text or thinking block that still spent `usage.output_tokens` (silentdrop.py `is_drop`, 19) — that a `no visible output` nudge follows within `seats.drop_lookahead` lines and before any assistant text answers for it (silentdrop.py `followed_by_nudge`, 40).
+    /// silentdrop.py `scan` (192-215) and `finding` (121) over this seat's own transcript tail: the newest empty completion — an assistant `end_turn` row with no tool_use, text or thinking block that still spent `usage.output_tokens` (silentdrop.py `is_drop`, 19) — that a `no visible output` nudge follows within `DROP_LOOKAHEAD_LINES` lines and before any assistant text answers for it (silentdrop.py `followed_by_nudge`, 40).
     fn silent_drop(&self, config_home: Option<&str>, session: Option<&str>) -> Option<String> {
         let home = config_home.filter(|h| !h.is_empty())?;
         let session = session.filter(|s| !s.is_empty())?;
         let path = newest_transcript(home, session)?;
-        let limit = self.setting_f64(keys::TRANSCRIPT_TAIL_BYTES).ok()? as u64;
+        let limit = TRANSCRIPT_TAIL_BYTES_DEFAULT;
         let lines = tail_lines(&path, limit)?;
         let lookahead = DROP_LOOKAHEAD_LINES;
         let ts = silent_drop_finding(&lines, lookahead)?;
         Some(format!(
-            "an empty completion at {ts} was followed by the no-visible-output nudge within {lookahead} lines (seats.drop_lookahead)"
+            "an empty completion at {ts} was followed by the no-visible-output nudge within {lookahead} lines"
         ))
     }
 
@@ -536,7 +536,7 @@ impl<'a> Gatherer<'a> {
         if !state::interrupted_needs_tail(harness, turn, &patterns, within) {
             return None;
         }
-        let lines = self.inst.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let lines = PANE_TAIL_LINES_DEFAULT;
         let tail = self.reads().pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, true).ok()?;
         state::interrupted_detail(harness, turn, why, Some(&tail), &patterns, within)
     }
@@ -562,14 +562,11 @@ impl<'a> Gatherer<'a> {
             return (
                 Fact::word(state::LISTENER_ARMED),
                 Some(format!(
-                    "a wait of this seat is parked on this fleetd (pid {parked}), carried in place for the grace seats.move_waiter_carry_s {grace} s"
+                    "a wait of this seat is parked on this fleetd (pid {parked}), carried in place for {grace} s"
                 )),
             );
         }
-        let bound = match self.setting_f64(keys::REARM_LISTENING_S) {
-            Ok(b) => b,
-            Err(why) => return (Fact::Unknown, Some(why)),
-        };
+        let bound = REARM_LISTENING_DEFAULT_S;
         match self.rearm_gap_cached(seat, bound) {
             Err(why) => return (Fact::Unknown, Some(format!("the beacon registry could not be listed, so no absence is claimed: {why}"))),
             Ok(Some(gap)) => return (Fact::word(state::LISTENER_ARMED), Some(format!("re-arms within {} s (its last wait ended {} s ago)", bound as i64, gap as i64))),
@@ -697,10 +694,7 @@ impl LiveReads<'_> {
             }
             let dispatched = driver.as_ref().is_some_and(|d| pytext::py_truthy(d.get("dispatch")));
             let quiet = pane.and_then(|p| p.last_output_s);
-            let busy = match self.setting_f64(keys::PANE_BUSY_S) {
-                Ok(v) => v,
-                Err(why) => return (Fact::Unknown, Some(why)),
-            };
+            let busy = PANE_BUSY_DEFAULT_S;
             // A pane at its CLI's empty prompt (crate::cliprompt, seats.vendor_cli_idle_marker) is between turns, whatever
             // bytes it still writes. A held row is still a turn.
             let idle = (!dispatched).then(|| self.idle_prompt(rec, pane)).flatten();
@@ -745,10 +739,7 @@ impl LiveReads<'_> {
             if let Some(q) = quiet {
                 let mut quiet = format!("its pane has been quiet for {}", age(q));
                 if hookless_seat(rec) && alive == Some(true) {
-                    let stale = match self.setting_f64(keys::FRAME_STALE_S) {
-                        Ok(v) => v,
-                        Err(why) => return (Fact::Unknown, Some(why)),
-                    };
+                    let stale = FRAME_STALE_DEFAULT_S;
                     // A full-screen CLI that waits for a person writes nothing either: an old frame is no proof of a turn
                     // where the screen itself says none is under way.
                     if q >= stale && !self.no_turn_on_screen(rec, pane) {
@@ -785,7 +776,6 @@ impl LiveReads<'_> {
         self.hooks_turn(rec, session, alive)
     }
 
-
     fn hooks_turn(&self, rec: Option<&Rows>, session: Option<&str>, alive: Option<bool>) -> Pair {
         let (word, why) = match self.hook_turn(session, rec) {
             Ok(read) => read,
@@ -816,7 +806,7 @@ impl LiveReads<'_> {
         if remote_node(Some(rec)).is_some() || !(lost.is_some() || moving || devin || spinner.is_some()) {
             return None;
         }
-        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let lines = PANE_TAIL_LINES_DEFAULT;
         let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
         if tail.trim().is_empty() {
             return None;
@@ -890,7 +880,7 @@ impl LiveReads<'_> {
         if remote_node(Some(rec)).is_some() {
             return None;
         }
-        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let lines = PANE_TAIL_LINES_DEFAULT;
         let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
         let row = busy_spinner(&tail)?;
         let seat = rec.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&pane.handle);
@@ -918,7 +908,7 @@ impl LiveReads<'_> {
         if rows.is_empty() {
             return None;
         }
-        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let lines = PANE_TAIL_LINES_DEFAULT;
         let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
         crate::cliprompt::asking(&tail, &rows).map(|page| crate::cliprompt::blocked(&tail, page))
     }
@@ -938,7 +928,7 @@ impl LiveReads<'_> {
         if markers.is_empty() {
             return None;
         }
-        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let lines = PANE_TAIL_LINES_DEFAULT;
         let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
         crate::cliprompt::at_idle_prompt(&tail, &markers, &crate::cliprompt::chrome(self.settings)).map(|hit| crate::cliprompt::idle(&hit))
     }
@@ -948,8 +938,8 @@ impl LiveReads<'_> {
     fn no_turn_on_screen(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> bool {
         let (Some(rec), Some(pane)) = (rec, pane) else { return false };
         let Some(word) = recipe::program_row(rec).and_then(|f| f.no_turn).filter(|_| remote_node(Some(rec)).is_none()) else { return false };
-        let Ok(lines) = self.settings.count(keys::PANE_TAIL_LINES) else { return false };
-        self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines as usize, false)
+        let lines = PANE_TAIL_LINES_DEFAULT;
+        self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false)
             .is_ok_and(|tail| crate::cliprompt::at_idle_prompt(&tail, &[word.to_owned()], &crate::cliprompt::chrome(self.settings)).is_some())
     }
 
@@ -1040,10 +1030,7 @@ impl LiveReads<'_> {
             }
             Ok(Some(p)) => p,
         };
-        let lines = match self.settings.count(keys::PANE_TAIL_LINES) {
-            Ok(n) => n as usize,
-            Err(e) => return (Fact::Unknown, Some(format!("setting {} did not read ({e})", keys::PANE_TAIL_LINES))),
-        };
+        let lines = PANE_TAIL_LINES_DEFAULT;
         let tail = match self.pane_tail(rec.and_then(|r| r.get("pane_host")).and_then(Value::as_str), &pane.handle, lines, false) {
             Ok(t) => t,
             Err(why) => return (Fact::Unknown, Some(format!("{unwatched}the pane did not read ({why})"))),
@@ -1192,8 +1179,8 @@ impl LiveReads<'_> {
             return Ok(None);
         }
         let now = self.now;
-        let wall_pct = self.setting_f64(keys::STATED_WALL_PCT)?;
-        let ttl = self.setting_f64(keys::STATED_TTL_H)? * 3600.0;
+        let wall_pct = 100.0;
+        let ttl = 12.0 * 3600.0;
         let Some(wall) = seat_wall(&rows, seat, now, wall_pct, ttl, None) else { return Ok(None) };
         let w = self.watched();
         let mut clear: Vec<f64> = Vec::new();
@@ -1767,7 +1754,7 @@ pub(crate) fn hook_word(
 ) -> Result<(Option<&'static str>, String), String> {
     let config_home = record.get("config_home").and_then(Value::as_str);
     let transcript_end = |active: Option<f64>| -> Result<Option<(Option<&'static str>, String)>, String> {
-        transcript_ending(config_home, session, active, bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64, now)
+        transcript_ending(config_home, session, active, TRANSCRIPT_TAIL_BYTES_DEFAULT, now)
     };
     let (counters, why) = hook_record(global, session);
     let Some(counters) = counters else {
@@ -1783,9 +1770,7 @@ pub(crate) fn hook_word(
             if let Some((at, text)) = recorded_failure(&counters, now) {
                 let mut streak = recorded_error_streak(&counters);
                 if streak < 2 {
-                    if let Ok(limit) = bar(keys::TRANSCRIPT_TAIL_BYTES) {
-                        streak = streak.max(transcript_error_streak(config_home, session, limit as u64));
-                    }
+                    streak = streak.max(transcript_error_streak(config_home, session, TRANSCRIPT_TAIL_BYTES_DEFAULT));
                 }
                 return Ok(if streak >= 2 {
                     errored_repeating(at, &text, streak, now)
@@ -1794,7 +1779,7 @@ pub(crate) fn hook_word(
                 });
             }
             if let Some(session) = session.filter(|s| !s.is_empty()) {
-                let bars = crate::working::Bars { write_s: working_write_s, tail_bytes: bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64 };
+                let bars = crate::working::Bars { write_s: working_write_s, tail_bytes: TRANSCRIPT_TAIL_BYTES_DEFAULT };
                 if let Some(signal) = crate::working::in_flight_with_counters(global, proc_root, record, session, e, now, bars, Some(&counters)) {
                     return Ok((Some(crate::working::WORKING), format!("{} {} ago, but {signal}", crate::working::LEAD, age((now - e).max(0.0)))));
                 }
@@ -1807,11 +1792,11 @@ pub(crate) fn hook_word(
     }
     let quiet = now - active.unwrap_or(now);
     let provisional = opened.is_some() && call.is_none_or(|c| Some(c) < opened);
-    if provisional && quiet > bar(keys::IDLE_OWING_S)? {
+    if provisional && quiet > IDLE_OWING_DEFAULT_S {
         return Ok((None, format!("turn start was {} ago without a call in this turn", age(quiet))));
     }
     if !provisional && quiet > bar(keys::HOOK_RECENT_S)? {
-        if let Some(hung) = hung_request(config_home, session, bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64, bar(keys::TURN_STALL_S)?, quiet, now, active) {
+        if let Some(hung) = hung_request(config_home, session, TRANSCRIPT_TAIL_BYTES_DEFAULT, bar(keys::TURN_STALL_S)?, quiet, now, active) {
             return Ok((Some(state::TURN_JAMMED), hung));
         }
         if ended.is_none() {
@@ -1883,18 +1868,14 @@ pub fn session_hook_turn(
     session: &str,
     now: f64,
     record: &Map<String, Value>,
-    idle_owing_s: f64,
     hook_recent_s: f64,
     turn_stall_s: f64,
-    transcript_tail_bytes: u64,
     working_write_s: f64,
 ) -> (Option<&'static str>, String) {
     let bar = |key: &str| -> Result<f64, String> {
         Ok(match key {
-            keys::IDLE_OWING_S => idle_owing_s,
             keys::HOOK_RECENT_S => hook_recent_s,
             keys::TURN_STALL_S => turn_stall_s,
-            keys::TRANSCRIPT_TAIL_BYTES => transcript_tail_bytes as f64,
             other => return Err(format!("no bound {other} is given to this read")),
         })
     };
@@ -2030,69 +2011,6 @@ static HOOKED_FAILURES_CACHE: SidecarCache<bool> = std::sync::OnceLock::new();
 #[cfg(test)]
 static BEACON_INDEX_READDIRS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Non-blocking heap census readings for `gather.rs` stat-stamped sidecar caches.
-pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::Reading;
-    let mut out = Vec::with_capacity(6);
-    let bi = Reading::new("seats.gather.beacon_index_cache", "gather.rs:BEACON_INDEX_CACHE", "beacons directory listing cache")
-        .bound(BEACON_INDEX_CACHE_CAP)
-        .bound_bytes(4 << 20);
-    out.push(match BEACON_INDEX_CACHE.get() {
-        Some(m) => bi.read(m, |r, c| {
-            let bytes: u64 = c.values().map(|(_, idx)| {
-                idx.iter().map(|(k, v)| k.capacity() as u64 + (v.len() as u64) * 96 + 48).sum::<u64>() + 128
-            }).sum();
-            r.entries(c.len()).bytes(bytes).estimate()
-        }),
-        None => bi.entries(0).bytes(0),
-    });
-    let b = Reading::new("seats.gather.beacon_cache", "gather.rs:BEACON_CACHE", "beacon stat cache")
-        .bound(BEACON_CACHE_CAP)
-        .bound_bytes((BEACON_CACHE_CAP as u64) * 192);
-    out.push(match BEACON_CACHE.get() {
-        Some(m) => b.read(m, |r, c| r.entries(c.len()).bytes((c.len() as u64) * 160).estimate()),
-        None => b.entries(0).bytes(0),
-    });
-    let w = Reading::new("seats.gather.watched_cache", "gather.rs:WATCHED_CACHE", "proxywatch stat cache")
-        .bound(WATCHED_CACHE_CAP)
-        .bound_bytes(4 << 20);
-    out.push(match WATCHED_CACHE.get() {
-        Some(m) => w.read(m, |r, c| {
-            let bytes: u64 = c.values().map(|(st, _)| st.len.saturating_mul(2).saturating_add(256)).sum();
-            r.entries(c.len()).bytes(bytes).estimate()
-        }),
-        None => w.entries(0).bytes(0),
-    });
-    let s = Reading::new("seats.gather.stated_cache", "gather.rs:STATED_CACHE", "usage-stated stat cache")
-        .bound(STATED_CACHE_CAP)
-        .bound_bytes(2 << 20);
-    out.push(match STATED_CACHE.get() {
-        Some(m) => s.read(m, |r, c| {
-            let bytes: u64 = c.values().map(|(_, rows)| (rows.len() as u64) * 256 + 128).sum();
-            r.entries(c.len()).bytes(bytes).estimate()
-        }),
-        None => s.entries(0).bytes(0),
-    });
-    let h = Reading::new("seats.gather.hooked_failures_cache", "gather.rs:HOOKED_FAILURES_CACHE", "settings StopFailure stat cache")
-        .bound(HOOKED_FAILURES_CACHE_CAP)
-        .bound_bytes((HOOKED_FAILURES_CACHE_CAP as u64) * 192);
-    out.push(match HOOKED_FAILURES_CACHE.get() {
-        Some(m) => h.read(m, |r, c| r.entries(c.len()).bytes((c.len() as u64) * 128).estimate()),
-        None => h.entries(0).bytes(0),
-    });
-    let t = Reading::new("seats.gather.transcript_tail_cache", "gather.rs:TAIL_CACHE", "transcript tail growth cache")
-        .bound(TAIL_CACHE_MAX_PATHS)
-        .bound_bytes(TAIL_CACHE_MAX_BYTES + (TAIL_CACHE_MAX_PATHS as u64) * 192);
-    out.push(match TAIL_CACHE.get() {
-        Some(m) => t.read(m, |r, c| {
-            let bytes: u64 = c.entries.values().map(|e| e.window.len() as u64 + 160).sum();
-            r.entries(c.entries.len()).bytes(bytes)
-        }),
-        None => t.entries(0).bytes(0),
-    });
-    out
-}
-
 /// seathooks.py `runs(config_home, "StopFailure")`: the seat's settings run a fleet command on StopFailure.
 fn hooked_failures(home: &str) -> bool {
     let path = Path::new(home).join("settings.json");
@@ -2149,30 +2067,6 @@ fn is_fleet_command(text: &str) -> bool {
 /// transcripts.py `newest_transcript`: the newest regular `projects/*/<session>.jsonl`.
 use crate::facts::newest_transcript;
 
-/// Fast byte substring check without UTF-8 conversion or heap allocation.
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some(&first) = needle.first() else { return true };
-    let nlen = needle.len();
-    if haystack.len() < nlen {
-        return false;
-    }
-    let last_start = haystack.len() - nlen;
-    let mut pos = 0;
-    while pos <= last_start {
-        match haystack[pos..=last_start].iter().position(|&b| b == first) {
-            Some(off) => {
-                let at = pos + off;
-                if &haystack[at..at + nlen] == needle {
-                    return true;
-                }
-                pos = at + 1;
-            }
-            None => return false,
-        }
-    }
-    false
-}
-
 fn lines_from_tail(raw: &[u8], cut: bool) -> Vec<String> {
     let text = String::from_utf8_lossy(raw);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -2191,22 +2085,13 @@ fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
     Some((arc[start..].to_vec(), cut))
 }
 
+/// The last lines, asked first where they mostly settle the question: a wider [`tail_lines`] after it reads the rest alone.
+pub(crate) const TAIL_NEAR: u64 = 32 << 10;
+
 /// transcripts.py `tail_lines`: the whole lines in the last `limit` bytes.
 pub(crate) fn tail_lines(path: &Path, limit: u64) -> Option<Vec<String>> {
     let (raw, start, cut) = tail_window_arc(path, limit)?; // fail-open-allow: transcripts.py's tail answers no lines for a file that will not read
     Some(lines_from_tail(&raw[start..], cut))
-}
-
-/// Like [`tail_lines`], but checks `needle` on the cached tail bytes before UTF-8 decoding or allocating any
-/// line `String`s. Returns `None` on I/O error (never caching failure as absence), `Some(None)` when `needle`
-/// does not appear in the tail window, and `Some(Some(lines))` when it does.
-pub(crate) fn tail_lines_if_contains(path: &Path, limit: u64, needle: &[u8]) -> Option<Option<Vec<String>>> {
-    let (raw, start, cut) = tail_window_arc(path, limit)?;
-    let slice = &raw[start..];
-    if !contains_bytes(slice, needle) {
-        return Some(None);
-    }
-    Some(Some(lines_from_tail(slice, cut)))
 }
 
 /// The tail window one transcript path holds between [`tail_lines`] calls, and the offset it ends at. A transcript
@@ -2229,7 +2114,7 @@ struct TailEntry {
     mtime_ns: i64,
     ctime_ns: i64,
     /// The largest `limit` any call has asked for on this path: the window keeps at most this much tail (never past
-    /// `TAIL_WINDOW_CAP`), so a seat polling at `seats.transcript_tail_bytes` does not let every busy transcript
+    /// `TAIL_WINDOW_CAP`), so a seat polling at `TRANSCRIPT_TAIL_BYTES_DEFAULT` does not let every busy transcript
     /// climb to the cap. A later larger `limit` grows the window then, re-reading the needed prefix once.
     limit_cap: u64,
     /// The bytes `[end - window.len(), end)` of the transcript, shared so a cache hit clones a pointer, not the bytes.
@@ -3621,10 +3506,8 @@ mod flight_teeth {
     impl crate::host::Settings for StreamKeys {
         fn get(&self, key: &str) -> Result<Value, String> {
             match key {
-                "seats.pane_busy_s" => Ok(serde_json::json!(10)),
                 "seats.frame_stale_s" => Ok(serde_json::json!(600)),
                 "seats.turn_stall_s" => Ok(serde_json::json!(1200)),
-                "seats.pane_tail_lines" => Ok(serde_json::json!(40)),
                 _ => Err(format!("{key} is not set")),
             }
         }
@@ -3950,7 +3833,7 @@ mod flight_teeth {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// TOOTH: OpenCode 2.5.1 sitting at its empty local-provider prompt 4s after resume (inside `seats.pane_busy_s`)
+    /// TOOTH: OpenCode 2.5.1 sitting at its empty local-provider prompt 4s after resume (inside `PANE_BUSY_DEFAULT_S`)
     /// reads between turns via `seats.vendor_cli_idle_marker` rather than `"its pane wrote output 4s ago"`, while an
     /// actively streaming turn or a typed draft still reads mid-turn inside the busy window.
     #[test]
@@ -4323,7 +4206,6 @@ mod hung_turn_tests {
             match key {
                 keys::HOOK_RECENT_S => Ok(serde_json::json!(300)),
                 keys::TURN_STALL_S => Ok(serde_json::json!(1200)),
-                keys::TRANSCRIPT_TAIL_BYTES => Ok(serde_json::json!(262_144)),
                 _ => Err(format!("{key} is not set")),
             }
         }
@@ -4351,19 +4233,24 @@ mod hung_turn_tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let stamp = |ago: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts((NOW - ago) as i64, 0).unwrap().format_utc_seconds();
-        let result = |id: &str, ago: f64| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "timestamp": stamp(ago)});
-        let ask = |id: &str, name: &str| json!({"type": "assistant", "message": {"id": "msg_1", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": name, "input": {}}]}, "timestamp": stamp(quiet)});
+        let result = |id: &str, ago: f64| json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "timestamp": stamp(ago)});
+        // One record per tool_use, as Claude Code writes it: the two records of ONE reply carry the same `message.id`.
+        let ask = |id: &str, name: &str| json!({"type": "assistant", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": name, "input": {}}]}, "timestamp": stamp(quiet)});
         let last = match ending {
             "call" => json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}, "timestamp": stamp(byte_age)}),
             "thinking" => json!({"type": "assistant", "message": {"stop_reason": null, "content": [{"type": "text", "text": "thinking"}]}, "timestamp": stamp(byte_age)}),
             "ended" => json!({"type": "system", "subtype": "turn_duration", "timestamp": stamp(byte_age)}),
             _ => result("toolu_1", byte_age),
         };
-        let first = json!({"type": "user", "message": {"content": "carry on"}, "timestamp": stamp(quiet.max(byte_age))});
+        let first = json!({"type": "user", "message": {"role": "user", "content": "carry on"}, "timestamp": stamp(quiet.max(byte_age))});
         let mut file = std::fs::File::create(home.join("projects/proj").join(format!("{SESSION}.jsonl"))).unwrap();
+        // Claude Code writes one record per tool_use, oldest first, and both records of a reply carry one `message.id`.
+        // A reply that called two tools in parallel and had one answered leaves its tail on that result while the other
+        // still runs: "parallel" the FIRST answered ([use A][use B][result B]), "parallel-first" the SECOND
+        // ([use A][use B][result A]), so a read that holds only the first call it finds reads the second as answered.
         match ending {
-            "parallel" => writeln!(file, "{}\n{}\n{}", ask("toolu_2", "Read"), result("toolu_1", byte_age), ask("toolu_1", "Bash")).unwrap(),
-            "parallel-first" => writeln!(file, "{}\n{}\n{}", ask("toolu_1", "Bash"), result("toolu_2", byte_age), ask("toolu_2", "Read")).unwrap(),
+            "parallel" => writeln!(file, "{}\n{}\n{}", ask("toolu_A", "Bash"), ask("toolu_B", "Read"), result("toolu_B", byte_age)).unwrap(),
+            "parallel-first" => writeln!(file, "{}\n{}\n{}", ask("toolu_A", "Bash"), ask("toolu_B", "Read"), result("toolu_A", byte_age)).unwrap(),
             _ => writeln!(file, "{first}\n{last}").unwrap(),
         };
         let dir = counters_path(&global, SESSION).parent().unwrap().to_path_buf();

@@ -529,12 +529,12 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
         min_behind: 1,
         quiet_s: num("release.follow.quiet_s", 1100),
         min_interval_s: num("release.follow.min_interval_s", 600),
-        flip_at_behind: num("release.follow.flip_at_behind", 50),
+        flip_at_behind: 50,
         quiet_start: text("release.follow.quiet_start", ""),
         quiet_end: text("release.follow.quiet_end", ""),
         canary_s: 300,
         land_settings,
-        breakglass_ttl_s: num("release.follow.breakglass_ttl_s", 7200),
+        breakglass_ttl_s: 7200,
         client_root: expand("~/.local/state/current-land/prior-client", global),
         hub_bin_dir: expand("~/.local/bin", global),
         hub_bin_names: ["fleet", "lab", "fab"].map(str::to_owned).to_vec(),
@@ -542,28 +542,28 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
         front_state_root: global.join("fleetd-front"),
         watch: fleetd_release::release_follow_watch::WatchSettings {
             window_s: num("release.follow.watch_s", 1500),
-            whole_every_s: num("release.follow.watch_whole_every_s", 21600),
+            whole_every_s: 21_600,
             revert: setting(global, "release.follow.watch_revert").as_bool().unwrap_or(true),
             cores_max: 0.8,
             sustain_s: num("release.follow.watch_sustain_s", 600),
             warm_s: 420,
             cost: fleetd_release::release_follow_watch::CostBars {
-                x: setting(global, "release.follow.watch_call_cost_x").as_f64().unwrap_or(1.5),
-                min_calls: num("release.follow.watch_cost_min_calls", 100),
-                min_cores: setting(global, "release.follow.watch_cost_min_cores").as_f64().unwrap_or(0.05),
-                ceiling: setting(global, "release.follow.watch_cores_ceiling").as_f64().unwrap_or(4.0),
+                x: 1.5,
+                min_calls: 100,
+                min_cores: 0.25,
+                ceiling: 4.0,
             },
             baseline_s: 60,
             unanswered_ticks: 2,
             look_board: (setting(global, "sensors.enabled") != false).then(|| fleetd_bones::sensors::board_path(global)),
-            board_age_s: num("release.follow.watch_board_age_s", 180),
-            board_page_s: num("release.follow.board_page_s", 300),
+            board_age_s: 180,
+            board_page_s: 300,
             callers: Some(crate::recorder::Paths::for_front(global, global).folder.join(fleetd_release::release_follow_callers::TABLE)),
-            unit_cores_max: setting(global, "release.follow.unit_cores_max").as_f64().unwrap_or(0.8),
+            unit_cores_max: 0.8,
             unit_sustain_s: 300,
             unit_warm_s: 420,
-            unit_crashes: u32::try_from(num("release.follow.unit_crashes", 1)).unwrap_or(1),
-            answer_samples: u32::try_from(num("release.follow.answer_samples", 3)).unwrap_or(3),
+            unit_crashes: 1,
+            answer_samples: 3,
             answer_sample_s: 60,
             answer_min_calls: 100,
             answer_x: 2.0,
@@ -574,11 +574,11 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
             own_unit: fleetd_release::release_follow_watch::self_unit(),
             unit_map: Some(global.join(fleetd_release::units::UnitsSettings::DEFAULT_IDENTITY_STORE_FILE)),
         },
-        prebuild_during_watch: setting(global, "release.follow.prebuild_during_watch").as_bool().unwrap_or(true),
-        listed_reach_s: num("release.follow.listed_reach_s", 0),
-        stop_reds: num("release.follow.stop_reds", 5),
-        stop_new_reds: num("release.follow.stop_new_reds", 1),
-        stop_reds_heads: num("release.follow.stop_reds_heads", 40),
+        prebuild_during_watch: true,
+        listed_reach_s: 0,
+        stop_reds: 5,
+        stop_new_reds: 1,
+        stop_reds_heads: 40,
         build_min_cores: release_follower::BUILD_MIN_CORES_DEFAULT,
         build_strict: release_follower::BUILD_STRICT_DEFAULT.to_owned(),
         build_priority: text("release.follow.build_priority", release_follower::BUILD_PRIORITY_DEFAULT),
@@ -588,13 +588,13 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
         hook_homes: Some(global.to_path_buf()),
         page_seat,
         project_room,
-        cost_cleanroom: setting(global, "release.follow.cost_cleanroom").as_bool().unwrap_or(true),
+        cost_cleanroom: true,
         hold_rehearsal_s: num("release.follow.hold_rehearsal_s", 7200),
         outputs: fleetd_release::release_follow_outputs::OutputsSettings {
-            keep: usize::try_from(num("release.follow.keep_outputs", fleetd_release::release_follow_outputs::OutputsSettings::DEFAULT_KEEP)).unwrap_or(usize::MAX),
+            keep: fleetd_release::release_follow_outputs::OutputsSettings::DEFAULT_KEEP as usize,
             per_tick: usize::try_from(num("release.follow.drop_outputs_per_tick", 0)).unwrap_or(0),
         },
-        release_proof_per_day: num("release.follow.release_proof_per_day", 2),
+        release_proof_per_day: 2,
         fab_home: fab_home(),
     }
 }
@@ -890,7 +890,7 @@ fn texts(v: Value) -> Vec<String> {
 
 fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let settings = |global: &std::path::Path| fleetd_seats::corpus::Settings {
-        compare_buffer_bytes: setting(global, "corpus.compare_buffer_bytes").as_u64().unwrap_or(1 << 20) as usize,
+        compare_buffer_bytes: 1 << 20,
         dedup_prefix: setting(global, "corpus.dedup_prefix").as_bool().unwrap_or(true),
         claude_cleanup_days: setting(global, "corpus.claude_cleanup_days").as_i64().unwrap_or(36500),
         claude_cleanup_named: setting_override(global, "corpus.claude_cleanup_days").is_some(),
@@ -1118,13 +1118,12 @@ fn unit_identity_apply(
 
 /// One keyed machine row naming a unit with no bound key. A unit belongs to no project, so its row goes to
 /// `seats.integrator_seat`'s DM lane — the catch-all an incident no project lead owns reaches — or, when the estate
-/// names none, to `chat.alerts_room`. -> the post's answer.
+/// names none, to `alerts`. -> the post's answer.
 fn unit_identity_tell(global: &Path, text: &str, key: &str) -> Result<(), String> {
     let seat = setting(global, "seats.integrator_seat").as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let alerts = setting(global, "chat.alerts_room");
     let (room, text) = match seat {
         Some(seat) => (fleetd_chat::store::dm_room(&seat), fleetd_chat::store::address_dm_text(&seat, text)),
-        None => (alerts.as_str().unwrap_or("alerts").to_owned(), text.to_owned()),
+        None => ("alerts".to_owned(), text.to_owned()),
     };
     post_machine_row(global, &room, "unit-identity", &text, Some(key)).map(|_| ())
 }
@@ -1432,7 +1431,7 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
     };
     let state = global.join(crate::listen::DEFAULT_ROOT_DIR);
     let sock_path = crate::listen::socket_path_for(global, &state);
-    let max = setting(global, "fleetd.max_frame_bytes").as_u64().unwrap_or(16 << 20) as usize;
+    let max = 16 << 20;
     let node = |seat: &str| fleetd_seats::keycheck::recorded_node(global, &state, &read, Path::new("/proc"), seat);
     let role = |seat: &str| fleetd_seats::keycheck::recorded_role_rights(global, &state, seat);
     let mut front = FrontSocket(sock_path.clone(), max);
@@ -1479,7 +1478,7 @@ impl fleetd_seats::keycheck::Front for FrontSocket {
             s.read_exact(&mut head).map_err(|e| e.to_string())?;
             let size = u32::from_be_bytes(head) as usize;
             if size > max {
-                return Err(format!("an answer of {size} bytes passes fleetd.max_frame_bytes"));
+                return Err(format!("an answer of {size} bytes passes the {max}-byte frame bound"));
             }
             let mut answer = vec![0u8; size];
             s.read_exact(&mut answer).map_err(|e| e.to_string())?;
@@ -1635,7 +1634,7 @@ fn score_asked(global: &Path) -> Result<(i32, Value, Vec<String>), String> {
     use fleetd_seats::keycheck::Front;
     let state = global.join(crate::listen::DEFAULT_ROOT_DIR);
     let [run, sock] = crate::listen::SOCKET_REL;
-    let max = setting(global, "fleetd.max_frame_bytes").as_u64().unwrap_or(16 << 20) as usize;
+    let max = 16 << 20;
     let asked = json!({"op": "cli.run", "words": ["score", "refresh", "--json"]});
     let reply = FrontSocket(state.join(run).join(sock), max).call(&state.join(crate::keys::ADMIN_KEY_FILE), asked, SCORE_ASK)?;
     if reply["ok"] != json!(true) {
@@ -1955,8 +1954,8 @@ fn console_follow(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     let cfg = cf::ConsoleFollowConfig {
         enabled: setting(&global, "consolefollow.enabled").as_bool().unwrap_or(def.enabled),
         python: setting_override(&global, "consolefollow.python").and_then(|v| v.as_str().map(str::to_string)).unwrap_or(def.python),
-        browser_require: setting(&global, "consolefollow.browser_require").as_str().unwrap_or(&def.browser_require).to_string(),
-        timeout_s: setting(&global, "consolefollow.timeout_s").as_u64().unwrap_or(def.timeout_s),
+        browser_require: def.browser_require,
+        timeout_s: def.timeout_s,
         walks: setting(&global, "consolefollow.walks").as_u64().unwrap_or(def.walks),
         settle_s: setting(&global, "consolefollow.settle_s").as_u64().unwrap_or(def.settle_s),
     };
@@ -1972,7 +1971,7 @@ fn console_follow(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
             .map(|a| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect())
             .unwrap_or_else(|| fb.iter().map(|s| (*s).to_string()).collect())
     };
-    let mut widths = str_list(setting(&global, cf::WIDTHS_KEY), &["1440", "1024", "390"]);
+    let mut widths: Vec<String> = fleetd_infra::CONSOLE_WALK_WIDTHS.iter().map(|s| (*s).to_string()).collect();
     widths.sort();
     let surface = str_list(
         setting_override(&global, cf::SURFACE_KEY).unwrap_or(Value::Null),
@@ -2260,7 +2259,7 @@ fn testsize_pass(args: &[String]) -> Result<String, String> {
     // The running front opens the row, over its own socket: it holds the store of identities, and a second opening of it is refused.
     let root = crate::listen::state_root_from_env().unwrap_or_else(|_| global.join(crate::listen::DEFAULT_ROOT_DIR));
     let [run, sock] = crate::listen::SOCKET_REL;
-    let mut front = FrontSocket(root.join(run).join(sock), setting(&global, "fleetd.max_frame_bytes").as_u64().unwrap_or(16 << 20) as usize);
+    let mut front = FrontSocket(root.join(run).join(sock), 16 << 20);
     let mut file_row = |filing: &fleetd_gates::land::ports::Filing| -> Result<String, String> {
         use fleetd_seats::keycheck::Front;
         let asked = json!({"op": "task.report", "args": crate::landtasks::report_args(filing), "cwd": global.to_string_lossy(), "whole": true});
@@ -2906,7 +2905,7 @@ mod running_image_tests {
     /// lane or the alerts room again (unregistered sender, dead project-lead walk, wrong store root) and no unit with
     /// an unbound key is ever named to a reader.
     /// The daily unit-identity check's row must reach a reader: a unit belongs to no project, so the row goes to
-    /// `seats.integrator_seat`'s DM lane (addressed, so deliverable() hands it over), or `chat.alerts_room` when the
+    /// `seats.integrator_seat`'s DM lane (addressed, so deliverable() hands it over), or `alerts` when the
     /// estate names none — never to a project-lead walk that always answers "no lead reads for it".
     #[test]
     fn unit_identity_tell_reaches_the_integrators_dm_or_the_alerts_room() {
@@ -2925,17 +2924,17 @@ mod running_image_tests {
         let global = mk("dm");
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
         )
         .unwrap();
         super::unit_identity_tell(&global, "unit x.service posts with no bound key", "unit-identity-check/x.service/1")
             .expect("the tell posts");
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let room = fleetd_chat::store::dm_room("fleet-lead");
+        let room = fleetd_chat::store::dm_room("fleet-demojc");
         let dm = fleetd_chat::read::read_room_all(&store, &room).unwrap_or_default();
         assert_eq!(dm.len(), 1, "one row in the integrator's DM lane: {dm:?}");
         let text = dm[0].text.as_deref().unwrap_or_default();
-        assert!(text.starts_with("@fleet-lead "), "DM machine row must be addressed to the seat: {text:?}");
+        assert!(text.starts_with("@fleet-demojc "), "DM machine row must be addressed to the seat: {text:?}");
         assert!(text.contains("x.service posts with no bound key"), "{text:?}");
         let alerts = fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default();
         assert!(alerts.is_empty(), "no row may leak into alerts while an integrator is named: {alerts:?}");
@@ -2969,7 +2968,7 @@ mod running_image_tests {
         // Deliberately NO release.follow.repo in settings.json: the release binary must not need a git checkout or python3.
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
         )
         .unwrap();
 
@@ -3035,7 +3034,7 @@ mod running_image_tests {
         };
 
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let dm = fleetd_chat::store::dm_room("fleet-lead");
+        let dm = fleetd_chat::store::dm_room("fleet-demojc");
 
         // Pass 1: names both planted-nightly.service and planted-gate@seat1.service together in ONE row, never auto-enrols.
         let (out1, err1) = run_pass(1_798_156_800.0);
@@ -3128,7 +3127,7 @@ mod running_image_tests {
         std::fs::write(fail_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat"), "not-a-dir").unwrap();
         std::fs::write(
             fail_global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
         )
         .unwrap();
         let two_rows: Vec<crate::unit_identity::DailyRow> = [("fail-a.service", "fp-a"), ("fail-b.service", "fp-b")]
@@ -3164,7 +3163,7 @@ mod running_image_tests {
         std::fs::create_dir_all(cap_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
         std::fs::write(
             cap_global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
         )
         .unwrap();
         let many_rows: Vec<crate::unit_identity::DailyRow> = (0..43)
@@ -3229,7 +3228,7 @@ mod running_image_tests {
         std::fs::create_dir_all(&unit_dir).unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
         )
         .unwrap();
         let script_a = tmp.join("a.sh");
@@ -3252,7 +3251,7 @@ mod running_image_tests {
         };
 
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let dm = fleetd_chat::store::dm_room("fleet-lead");
+        let dm = fleetd_chat::store::dm_room("fleet-demojc");
 
         let all_refused = |units: &[&str]| -> Result<std::collections::BTreeMap<String, u64>, String> {
             Ok(units.iter().map(|u| ((*u).to_owned(), 1u64)).collect())
@@ -3295,7 +3294,7 @@ mod running_image_tests {
         std::fs::create_dir_all(global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-lead"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
         )
         .unwrap();
         let rows = vec![crate::unit_identity::DailyRow {
@@ -3306,7 +3305,7 @@ mod running_image_tests {
             enrol: "fleet unit enrol landed-a-card.service --name landed-a-card.service --apply".into(),
         }];
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let dm = fleetd_chat::store::dm_room("fleet-lead");
+        let dm = fleetd_chat::store::dm_room("fleet-demojc");
 
         // Day 1: 0 refused calls -> stay silent (no DM), record in unit-identity-named.json.
         let (mut out1, mut err1) = (Vec::new(), Vec::new());
